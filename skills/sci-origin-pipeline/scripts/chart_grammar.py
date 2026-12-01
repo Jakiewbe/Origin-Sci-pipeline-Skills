@@ -1464,9 +1464,13 @@ def _compile_line_scatter_layer(
         # High-contrast dark foreground colors over stacked bars (#A02333 wine, #111111 ink, #3E86DE blue)
         fg_defaults = ["#A02333", "#111111", "#3E86DE", "#6579BE"]
         resolved_colors = [fg_defaults[i % len(fg_defaults)] for i in range(len(raw_series))]
+    elif isinstance(theme.get("_custom_palette_override"), list) and theme["_custom_palette_override"] and "color_scheme" not in block:
+        cust = [ot.normalize_hex(c) for c in theme["_custom_palette_override"]]
+        resolved_colors = [cust[i % len(cust)] for i in range(len(raw_series))]
     else:
         roles = [s.get("role") for s in raw_series]
-        resolved_colors = ot.resolve_series_colors(len(raw_series), roles=roles, scheme=default_scheme)
+        eff_scheme = theme.get("_color_scheme_override") or default_scheme
+        resolved_colors = ot.resolve_series_colors(len(raw_series), roles=roles, scheme=eff_scheme)
 
     default_lw = float(theme.get("curve_linewidth", 3.0))
     default_marker = "circle_solid" if foreground_over_bars else block.get("marker_style", "circle_solid")
@@ -6344,6 +6348,9 @@ def compile_config_to_figure_spec(
     j_spec = cfg.get("journal_spec")
     if j_spec:
         theme = ot.apply_journal_spec(theme, j_spec)
+    style_ov = cfg.get("style_overrides")
+    if isinstance(style_ov, dict) and style_ov:
+        theme = ot.apply_style_overrides_to_theme(theme, style_ov)
 
     fig_spec: Optional[FigureSpec] = None
     if mode == "bar_grouped_gradient":
@@ -6408,11 +6415,45 @@ def compile_config_to_figure_spec(
 
     if j_spec:
         fig_spec.journal_spec = str(theme.get("journal_spec") or j_spec)
-        fig_spec.theme = theme
         if fig_spec.journal_spec != "presentation_4_3" and "width_mm" in theme and "height_mm" in theme:
             if "width_mm" not in cfg and "height_mm" not in cfg:
                 fig_spec.width_mm = float(theme["width_mm"])
                 fig_spec.height_mm = float(theme["height_mm"])
+    fig_spec.theme = theme
+    if isinstance(theme.get("_custom_palette_override"), list) and theme["_custom_palette_override"]:
+        cust_pal = [ot.normalize_hex(c) for c in theme["_custom_palette_override"]]
+        explicit_named_colors: Dict[str, str] = {}
+
+        def _reg_explicit(it: Any) -> None:
+            if isinstance(it, dict) and it.get("color") and it.get("name"):
+                raw_nm = str(it["name"]).strip()
+                c_norm = ot.normalize_hex(it["color"])
+                explicit_named_colors[raw_nm] = c_norm
+                explicit_named_colors[ot.clean_semantic_sample_name(raw_nm, True)] = c_norm
+
+        for seq_k in ("series", "curves", "stacks"):
+            for it in (cfg.get(seq_k) or []):
+                _reg_explicit(it)
+        for pnl in (cfg.get("panels") or []):
+            if not isinstance(pnl, dict):
+                continue
+            for ly_cfg in (pnl.get("layers") or []):
+                if isinstance(ly_cfg, dict):
+                    for it in (ly_cfg.get("series") or ly_cfg.get("curves") or []):
+                        _reg_explicit(it)
+        for pnl in fig_spec.panels:
+            for ly in pnl.layers:
+                pal_idx = 0
+                for s in ly.series:
+                    if s.name in explicit_named_colors:
+                        continue
+                    if s.role in ("fit", "model", "ci_band", "envelope") and len(ly.series) > 1:
+                        continue
+                    s.color = cust_pal[pal_idx % len(cust_pal)]
+                    pal_idx += 1
+    fig_spec.meta["style_provenance"] = ot.resolve_runtime_spec(
+        theme, style_overrides=style_ov
+    ).get("_provenance", {})
 
     # Allow top-level `x_breaks`, `y_breaks`, and `linked_top_x` across any single-panel mode
     if fig_spec.panels:

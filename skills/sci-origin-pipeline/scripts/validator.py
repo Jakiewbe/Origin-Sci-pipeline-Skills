@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import sys
 from pathlib import Path
@@ -584,19 +585,10 @@ def audit_figure_axes(fig_spec_or_dict: Any) -> List[Dict[str, str]]:
                 for ly in layers
             )
 
-            if sc == "log10" and inv:
-                findings.append(
-                    {
-                        "level": "WARN_LOG_AXIS_INVERTED",
-                        "region": f"{pid}.{ax_key}",
-                        "detail": f"Log10 axis '{pid}.{ax_key}' has invert=True; verify monotonic ascending direction.",
-                    }
-                )
-
             if isinstance(lims, (list, tuple)) and len(lims) == 2:
                 lo_raw, hi_raw = float(lims[0]), float(lims[1])
                 if sc == "log10":
-                    for msg in ot.audit_axis_range(lo_raw, hi_raw, 1.0, scale="log10"):
+                    for msg in ot.audit_axis_range(lo_raw, hi_raw, 1.0, scale="log10", invert=inv):
                         findings.append({"level": "WARN_AXIS_AUDIT", "region": f"{pid}.{ax_key}", "detail": msg})
                 elif step is not None or ax_is_100:
                     ax_from, ax_to = (max(lo_raw, hi_raw), min(lo_raw, hi_raw)) if inv else (lo_raw, hi_raw)
@@ -633,6 +625,21 @@ def audit_figure_axes(fig_spec_or_dict: Any) -> List[Dict[str, str]]:
             series_list = [s for s in (ly.get("series") or []) if isinstance(s, dict)]
             if len(series_list) >= 2:
                 seen_names: Dict[str, int] = {}
+                seen_roles_by_name: Dict[str, List[str]] = {}
+                seen_buckets_by_name: Dict[str, set[str]] = {}
+                exp_roles = {"raw", "experimental", "exp", "data", "measured", "scatter", "exp_scatter"}
+                fit_roles = {"fit", "fitted", "model", "trend", "baseline", "fit_line"}
+                band_roles = {"ci", "ci_band", "envelope", "band", "ribbon", "uncertainty"}
+
+                def _role_bucket(r: str) -> str:
+                    if r in exp_roles:
+                        return "exp"
+                    if r in fit_roles:
+                        return "fit"
+                    if r in band_roles:
+                        return "band"
+                    return ""
+
                 for s_idx, s in enumerate(series_list):
                     nm = str(s.get("name") or "").strip()
                     if not nm or nm.upper() in ("TODO", "TBD", "PLACEHOLDER"):
@@ -643,15 +650,302 @@ def audit_figure_axes(fig_spec_or_dict: Any) -> List[Dict[str, str]]:
                                 "detail": f"Series #{s_idx + 1} has empty or placeholder legend name {nm!r}; bind labels dynamically from data.",
                             }
                         )
-                    elif nm in seen_names:
+                    else:
+                        role_raw = str(s.get("role") or "").strip().lower()
+                        lstyle = str(s.get("line_style") or "solid").strip().lower()
+                        mstyle = str(s.get("marker_style") or "none").strip().lower()
+                        meta = s.get("meta") if isinstance(s.get("meta"), dict) else {}
+                        if not role_raw:
+                            if meta.get("is_fit") or str(meta.get("legend_role") or "").strip().lower() in ("fit", "model"):
+                                role_raw = "fit"
+                            elif str(meta.get("legend_role") or "").strip().lower() in ("ci", "ci_band", "envelope", "band"):
+                                role_raw = "ci_band"
+                            elif mstyle != "none" and lstyle == "none":
+                                role_raw = "exp_scatter"
+                            elif lstyle != "none" and mstyle == "none":
+                                role_raw = "fit_line"
+                        bucket = _role_bucket(role_raw)
+                        prev_idx = seen_names.get(nm)
+                        if prev_idx is not None:
+                            prev_roles = seen_roles_by_name.get(nm, [])
+                            prev_buckets = seen_buckets_by_name.get(nm, set())
+                            is_comp_role = (
+                                (bool(bucket) and bucket not in prev_buckets and bool(prev_buckets))
+                                or (
+                                    bool(role_raw)
+                                    and bool(meta.get("legend_group") or meta.get("suppress_legend"))
+                                    and role_raw not in prev_roles
+                                )
+                            )
+                            if not is_comp_role:
+                                findings.append(
+                                    {
+                                        "level": "WARN_DUPLICATE_SERIES_LABEL",
+                                        "region": f"{pid}.{ly_id}",
+                                        "detail": f"Duplicate legend label {nm!r} across series #{prev_idx + 1} and #{s_idx + 1}; ensure dynamic per-series naming.",
+                                    }
+                                )
+                            seen_roles_by_name[nm].append(role_raw)
+                            if bucket:
+                                seen_buckets_by_name[nm].add(bucket)
+                        else:
+                            seen_names[nm] = s_idx
+                            seen_roles_by_name[nm] = [role_raw]
+                            seen_buckets_by_name[nm] = {bucket} if bucket else set()
+
+    return findings
+
+
+def validate_plot_data_contract(
+    cfg_or_fig: Any,
+    fig_spec_or_dict: Any = None,
+) -> List[Dict[str, str]]:
+    """
+    Read-only, mark-aware validation of lightweight `data` contract metadata and
+    compiled `FigureSpec` series shapes/types/bounds. Never mutates input coordinates.
+    """
+    findings: List[Dict[str, str]] = []
+
+    def _to_obj(x: Any) -> Any:
+        if x is None:
+            return None
+        if hasattr(x, "to_dict") and callable(x.to_dict):
+            return x.to_dict()
+        return x if isinstance(x, dict) else None
+
+    if fig_spec_or_dict is None:
+        raw_obj = _to_obj(cfg_or_fig)
+        if isinstance(raw_obj, dict) and "panels" in raw_obj:
+            cfg_obj: Dict[str, Any] = raw_obj
+            fig_obj: Optional[Dict[str, Any]] = raw_obj
+        else:
+            cfg_obj = cfg_or_fig if isinstance(cfg_or_fig, dict) else {}
+            fig_obj = None
+    else:
+        cfg_obj = cfg_or_fig if isinstance(cfg_or_fig, dict) else {}
+        fig_obj = _to_obj(fig_spec_or_dict)
+
+    data_blk = cfg_obj.get("data")
+    if isinstance(data_blk, dict):
+        src = data_blk.get("source") or data_blk.get("file") or data_blk.get("input_file")
+        has_inline = bool(cfg_obj.get("series") or cfg_obj.get("panels"))
+        if not src and not has_inline:
+            findings.append(
+                {
+                    "level": "WARN_CONTRACT_FIELD_MISSING",
+                    "region": "data.source",
+                    "detail": "Data contract block is missing `source` file path and no inline `series`/`panels` were provided.",
+                }
+            )
+        for req_k in ("x", "y"):
+            if data_blk.get(req_k) is None and not has_inline:
+                findings.append(
+                    {
+                        "level": "WARN_CONTRACT_FIELD_MISSING",
+                        "region": f"data.{req_k}",
+                        "detail": f"Data contract is missing required column mapping `{req_k}`.",
+                    }
+                )
+        if data_blk.get("y_error") is not None and not str(data_blk.get("error_type") or "").strip():
+            findings.append(
+                {
+                    "level": "WARN_CONTRACT_ERROR_TYPE_MISSING",
+                    "region": "data.error_type",
+                    "detail": "`data.y_error` is specified without `data.error_type` (declare 'sd', 'sem', 'ci95', or 'custom').",
+                }
+            )
+        for bad_flag in ("auto_sort", "auto_smooth", "auto_interpolate", "auto_drop_outliers", "auto_normalize"):
+            if bool(data_blk.get(bad_flag, False)):
+                findings.append(
+                    {
+                        "level": "WARN_CONTRACT_SILENT_TRANSFORM",
+                        "region": f"data.{bad_flag}",
+                        "detail": f"Silent transform flag `{bad_flag}=True` in data contract is disallowed; perform explicit data prep before plotting.",
+                    }
+                )
+
+    if not isinstance(fig_obj, dict):
+        return findings
+
+    def _is_num(v: Any) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    def _count_nonfinite(seq: Any) -> int:
+        if not isinstance(seq, (list, tuple)):
+            return 0
+        return sum(1 for v in seq if _is_num(v) and not math.isfinite(float(v)))
+
+    panels = fig_obj.get("panels") or []
+    for p_idx, pnl in enumerate(panels):
+        if not isinstance(pnl, dict):
+            continue
+        pid = str(pnl.get("panel_id") or f"panel_{p_idx + 1}")
+        x_scale = str((pnl.get("x_axis") or {}).get("scale") or "linear").strip().lower()
+        y1_scale = str((pnl.get("y1_axis") or {}).get("scale") or "linear").strip().lower()
+        y2_scale = str((pnl.get("y2_axis") or {}).get("scale") or "linear").strip().lower()
+
+        for l_idx, ly in enumerate(pnl.get("layers") or []):
+            if not isinstance(ly, dict):
+                continue
+            mark = str(ly.get("mark") or "line_scatter").strip().lower()
+            ly_id = str(ly.get("layer_id") or f"{mark}_{l_idx + 1}")
+            y_axis_name = str(ly.get("y_axis") or "y1").strip().lower()
+            y_scale = y2_scale if y_axis_name == "y2" else y1_scale
+
+            for s_idx, s in enumerate(ly.get("series") or []):
+                if not isinstance(s, dict):
+                    continue
+                sname = str(s.get("name") or f"series_{s_idx + 1}")
+                sreg = f"{pid}.{ly_id}[{sname}]"
+
+                mz = s.get("matrix_z")
+                if mz is not None or mark in ("contour_pseudocolor", "heatmap", "matrix_heatmap"):
+                    if not isinstance(mz, (list, tuple)) or len(mz) == 0 or not isinstance(mz[0], (list, tuple)):
                         findings.append(
                             {
-                                "level": "WARN_DUPLICATE_SERIES_LABEL",
-                                "region": f"{pid}.{ly_id}",
-                                "detail": f"Duplicate legend label {nm!r} across series #{seen_names[nm] + 1} and #{s_idx + 1}; ensure dynamic per-series naming.",
+                                "level": "WARN_CONTRACT_EMPTY_MATRIX",
+                                "region": sreg,
+                                "detail": f"Matrix mark `{mark}` requires a non-empty 2D `matrix_z` grid.",
                             }
                         )
-                    else:
-                        seen_names[nm] = s_idx
+                        continue
+                    ny = len(mz)
+                    nx = len(mz[0])
+                    if any(not isinstance(row, (list, tuple)) or len(row) != nx for row in mz):
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_RAGGED_MATRIX",
+                                "region": sreg,
+                                "detail": f"`matrix_z` rows must have uniform length {nx}.",
+                            }
+                        )
+                    mx = s.get("matrix_x")
+                    my = s.get("matrix_y")
+                    if isinstance(mx, (list, tuple)) and len(mx) != nx:
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_LENGTH_MISMATCH",
+                                "region": sreg,
+                                "detail": f"len(matrix_x)={len(mx)} != matrix_z cols={nx}.",
+                            }
+                        )
+                    if isinstance(my, (list, tuple)) and len(my) != ny:
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_LENGTH_MISMATCH",
+                                "region": sreg,
+                                "detail": f"len(matrix_y)={len(my)} != matrix_z rows={ny}.",
+                            }
+                        )
+                    bad_z = sum(_count_nonfinite(row) for row in mz if isinstance(row, (list, tuple)))
+                    if bad_z > 0:
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_NONFINITE",
+                                "region": sreg,
+                                "detail": f"Matrix `{sname}` contains {bad_z} non-finite cells.",
+                            }
+                        )
+                    continue
+
+                xs = s.get("x")
+                ys = s.get("y") if s.get("y") is not None else s.get("values")
+                y_err = s.get("y_err")
+                y_low = s.get("y_low")
+                y_high = s.get("y_high")
+
+                if isinstance(ys, (list, tuple)):
+                    if len(ys) == 0:
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_EMPTY_SERIES",
+                                "region": sreg,
+                                "detail": f"Series `{sname}` has empty `y` array.",
+                            }
+                        )
+                    if mark in ("box", "violin", "box_dot", "stat_violin_raincloud"):
+                        fin_n = sum(1 for v in ys if _is_num(v) and math.isfinite(float(v)))
+                        if fin_n < 3:
+                            findings.append(
+                                {
+                                    "level": "WARN_CONTRACT_SMALL_DISTRIBUTION_N",
+                                    "region": sreg,
+                                    "detail": f"Distribution mark `{mark}` has only {fin_n} finite points (< 3).",
+                                }
+                            )
+                    if isinstance(xs, (list, tuple)) and len(xs) != len(ys):
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_LENGTH_MISMATCH",
+                                "region": sreg,
+                                "detail": f"len(x)={len(xs)} != len(y)={len(ys)}.",
+                            }
+                        )
+                    if isinstance(y_err, (list, tuple)) and len(y_err) != len(ys):
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_LENGTH_MISMATCH",
+                                "region": sreg,
+                                "detail": f"len(y_err)={len(y_err)} != len(y)={len(ys)}.",
+                            }
+                        )
+
+                for arr_name, arr in (("x", xs), ("y", ys), ("y_err", y_err), ("y_low", y_low), ("y_high", y_high)):
+                    nf = _count_nonfinite(arr)
+                    if nf > 0:
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_NONFINITE",
+                                "region": sreg,
+                                "detail": f"Series `{sname}` has {nf} non-finite entries in `{arr_name}`.",
+                            }
+                        )
+
+                if isinstance(y_err, (list, tuple)):
+                    neg_err = sum(1 for v in y_err if _is_num(v) and float(v) < 0.0)
+                    if neg_err > 0:
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_NEGATIVE_ERROR",
+                                "region": sreg,
+                                "detail": f"Series `{sname}` has {neg_err} negative `y_err` entries.",
+                            }
+                        )
+
+                if isinstance(y_low, (list, tuple)) and isinstance(y_high, (list, tuple)) and len(y_low) == len(y_high):
+                    inv_env = sum(
+                        1
+                        for lo, hi in zip(y_low, y_high)
+                        if _is_num(lo) and _is_num(hi) and math.isfinite(float(lo)) and math.isfinite(float(hi)) and float(lo) > float(hi)
+                    )
+                    if inv_env > 0:
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_ENVELOPE_INVERTED",
+                                "region": sreg,
+                                "detail": f"Band envelope has {inv_env} points with `y_low > y_high`.",
+                            }
+                        )
+
+                if x_scale in ("log", "log10") and isinstance(xs, (list, tuple)):
+                    nonpos_x = sum(1 for v in xs if _is_num(v) and float(v) <= 0.0)
+                    if nonpos_x > 0:
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_LOG_NONPOSITIVE",
+                                "region": sreg,
+                                "detail": f"Log10 x-axis has {nonpos_x} non-positive x values (<= 0).",
+                            }
+                        )
+                if y_scale in ("log", "log10") and isinstance(ys, (list, tuple)):
+                    nonpos_y = sum(1 for v in ys if _is_num(v) and float(v) <= 0.0)
+                    if nonpos_y > 0:
+                        findings.append(
+                            {
+                                "level": "WARN_CONTRACT_LOG_NONPOSITIVE",
+                                "region": sreg,
+                                "detail": f"Log10 {y_axis_name}-axis has {nonpos_y} non-positive y values (<= 0).",
+                            }
+                        )
 
     return findings

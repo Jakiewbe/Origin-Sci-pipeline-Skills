@@ -1,8 +1,8 @@
 {
   "name": "sci-origin-pipeline",
-  "displayName": "SciOrigin v8.3 · 全科研领域数据分析与 Origin 全版本原生出图套件",
-  "version": "8.3.0",
-  "description": "面向材料表征、电化学、生物医学/多组学、药理临床生存/ROC、化学催化、物理光学、地学测井与 AI4Science 的全科研领域工作流：内置 6 大可插拔学科包与 41 种分析及声明式图型模式（含三元相图、极坐标/雷达图、断轴、非线性双 X 轴与二维矢量场），固定「核对数据→选择方法→审查结论→原生交付」四卡闭环，支持双套出版预设 × 9 种顶刊栏宽规格（Nature/Science/Cell/ACS/IEEE）、6 条坐标轴适宜取值法则、Origin 2018–2026+ 全版本原生适配（<2018 自动降级 .opj）及 doctor 诊断，默认同源直出可编辑工程、300 DPI 紧凑 LZW .tif（可选 600 DPI/.png/.pdf）与中英双语 Source_Data.xlsx。",
+  "displayName": "SciOrigin v8.4 · 可组合 Origin 原生出图与全学科科研套件",
+  "version": "8.4.0",
+  "description": "面向全科研领域的 OriginPro 原生出图与可选分析套件（v8.4）：内置 L0–L3 四层可组合样式解析器（style_overrides × 双套出版预设 × 9 种顶刊栏宽，支持自定义字体/配色/open_l 轴框/镜像刻度与 provenance 溯源）、严格只读 Mark 感知 data 数据契约、独立 export 导出契约（300/600 DPI LZW .tif/.png/.pdf + .opju/.opj）、Origin 9.0–2026+ 能力矩阵（2024 实测验证）及按需懒加载的 6 大可选学科包与 41 种图型模式。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "运行 doctor 诊断本机 Origin 版本与 Python 环境，并扫描核对这批实验数据（含谱学/电化学/.jdx/.s2p/.fcs/.jsonl/CSV）",

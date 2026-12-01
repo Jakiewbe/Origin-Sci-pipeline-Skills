@@ -645,7 +645,202 @@ UNIFIED_SPEC: Dict[str, Any] = {
     "marker_cmd_2d": 2,  # Origin `-k 2`: pure 2D circle (interior 1=solid, 2=open white)
     "marker_size_pt": 7.5,
     "inset_marker_size_pt": 5.0,
+    # Composable Axis Frame / Tick / Ink Defaults (v8.4)
+    "axis_frame": "box",
+    "mirror_ticks": False,
+    "minor_ticks_linear": 1,
+    "minor_ticks_log": 8,
+    "ink_color": "#111111",
+    "series_palette": None,
 }
+
+
+def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalize structured (`typography`, `axes`, `colors`, `plots`) or flat style_overrides into canonical runtime keys."""
+    if not isinstance(style_overrides, dict) or not style_overrides:
+        return {}
+    flat: Dict[str, Any] = {}
+
+    typo = style_overrides.get("typography")
+    if isinstance(typo, dict):
+        if typo.get("font_family"):
+            flat["font_family"] = str(typo["font_family"]).strip()
+        if typo.get("font_weight") is not None:
+            wt = str(typo["font_weight"]).strip().lower()
+            flat["font_weight"] = wt
+            flat["bold"] = wt in ("bold", "700", "800", "900", "semibold", "demi")
+        elif "bold" in typo and typo["bold"] is not None:
+            is_b = bool(typo["bold"])
+            flat["bold"] = is_b
+            flat["font_weight"] = "bold" if is_b else "regular"
+        for k in ("axis_title_pt", "tick_label_pt", "legend_pt", "callout_pt", "inset_tick_pt", "inset_title_pt"):
+            if typo.get(k) is not None:
+                flat[k] = float(typo[k])
+
+    axes_ov = style_overrides.get("axes")
+    if isinstance(axes_ov, dict):
+        frame_val = axes_ov.get("frame", axes_ov.get("axis_frame"))
+        if frame_val is not None:
+            fv = str(frame_val).strip().lower()
+            flat["axis_frame"] = "open_l" if fv in ("open_l", "l_frame", "open", "l") else "box"
+        if axes_ov.get("mirror_ticks") is not None:
+            flat["mirror_ticks"] = bool(axes_ov["mirror_ticks"])
+        if axes_ov.get("minor_ticks_linear") is not None:
+            flat["minor_ticks_linear"] = max(0, int(axes_ov["minor_ticks_linear"]))
+        if axes_ov.get("minor_ticks_log") is not None:
+            flat["minor_ticks_log"] = max(0, int(axes_ov["minor_ticks_log"]))
+        lw_val = axes_ov.get("box_lw_pt", axes_ov.get("line_width_pt"))
+        if lw_val is not None:
+            flat["box_lw_pt"] = float(lw_val)
+        if axes_ov.get("inset_box_lw_pt") is not None:
+            flat["inset_box_lw_pt"] = float(axes_ov["inset_box_lw_pt"])
+        if axes_ov.get("ink_color"):
+            flat["ink_color"] = str(axes_ov["ink_color"]).strip()
+
+    colors_ov = style_overrides.get("colors")
+    if isinstance(colors_ov, dict):
+        pal = colors_ov.get("palette", colors_ov.get("series_palette"))
+        if isinstance(pal, (list, tuple)) and pal:
+            flat["series_palette"] = [str(c) for c in pal]
+        if colors_ov.get("color_scheme"):
+            flat["color_scheme"] = str(colors_ov["color_scheme"]).strip()
+        if colors_ov.get("ink_color"):
+            flat["ink_color"] = str(colors_ov["ink_color"]).strip()
+
+    plots_ov = style_overrides.get("plots")
+    if isinstance(plots_ov, dict):
+        for k in ("curve_lw_pt", "sub_lw_pt", "marker_size_pt", "inset_marker_size_pt", "bar_border_lw_pt"):
+            if plots_ov.get(k) is not None:
+                flat[k] = float(plots_ov[k])
+
+    # Also honor direct flat keys in style_overrides
+    direct_float_keys = (
+        "axis_title_pt",
+        "tick_label_pt",
+        "legend_pt",
+        "callout_pt",
+        "inset_tick_pt",
+        "inset_title_pt",
+        "box_lw_pt",
+        "inset_box_lw_pt",
+        "bar_border_lw_pt",
+        "curve_lw_pt",
+        "sub_lw_pt",
+        "marker_size_pt",
+        "inset_marker_size_pt",
+    )
+    for k in direct_float_keys:
+        if style_overrides.get(k) is not None:
+            flat[k] = float(style_overrides[k])
+    if style_overrides.get("font_family"):
+        flat["font_family"] = str(style_overrides["font_family"]).strip()
+    if style_overrides.get("font_weight") is not None:
+        wt = str(style_overrides["font_weight"]).strip().lower()
+        flat["font_weight"] = wt
+        flat["bold"] = wt in ("bold", "700", "800", "900", "semibold", "demi")
+    elif "bold" in style_overrides and style_overrides["bold"] is not None:
+        is_b = bool(style_overrides["bold"])
+        flat["bold"] = is_b
+        flat["font_weight"] = "bold" if is_b else "regular"
+    if style_overrides.get("axis_frame") is not None:
+        fv = str(style_overrides["axis_frame"]).strip().lower()
+        flat["axis_frame"] = "open_l" if fv in ("open_l", "l_frame", "open", "l") else "box"
+    if style_overrides.get("mirror_ticks") is not None:
+        flat["mirror_ticks"] = bool(style_overrides["mirror_ticks"])
+    if style_overrides.get("minor_ticks_linear") is not None:
+        flat["minor_ticks_linear"] = max(0, int(style_overrides["minor_ticks_linear"]))
+    if style_overrides.get("minor_ticks_log") is not None:
+        flat["minor_ticks_log"] = max(0, int(style_overrides["minor_ticks_log"]))
+    if style_overrides.get("ink_color"):
+        flat["ink_color"] = str(style_overrides["ink_color"]).strip()
+    if isinstance(style_overrides.get("custom_palette"), (list, tuple)) and style_overrides["custom_palette"]:
+        flat["series_palette"] = [str(c) for c in style_overrides["custom_palette"]]
+    if isinstance(style_overrides.get("series_palette"), (list, tuple)) and style_overrides["series_palette"]:
+        flat["series_palette"] = [str(c) for c in style_overrides["series_palette"]]
+    if style_overrides.get("color_scheme"):
+        flat["color_scheme"] = str(style_overrides["color_scheme"]).strip()
+
+    return flat
+
+
+def apply_style_overrides_to_theme(
+    theme_dict: Dict[str, Any],
+    style_overrides: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Layer L3 `style_overrides` (`typography`, `axes`, `colors`, `plots` or flat keys) onto a loaded
+    theme dictionary so downstream compilers inherit custom fonts, palettes, and stroke sizes.
+    """
+    out = copy.deepcopy(theme_dict)
+    if not isinstance(style_overrides, dict) or not style_overrides:
+        return out
+
+    merged_ov = copy.deepcopy(out.get("style_overrides") or {})
+    for k, v in style_overrides.items():
+        if isinstance(v, dict) and isinstance(merged_ov.get(k), dict):
+            merged_ov[k].update(copy.deepcopy(v))
+        else:
+            merged_ov[k] = copy.deepcopy(v)
+    out["style_overrides"] = merged_ov
+
+    flat = _extract_flat_style_overrides(merged_ov)
+    on = out.setdefault("origin_native", {})
+
+    if "font_family" in flat:
+        out["font_family"] = flat["font_family"]
+    if "font_weight" in flat:
+        out["font_weight"] = flat["font_weight"]
+    if "box_lw_pt" in flat:
+        out["figure_box_linewidth"] = flat["box_lw_pt"]
+        out["tick_width"] = flat["box_lw_pt"]
+        on["box_linewidth_pt"] = flat["box_lw_pt"]
+    if "inset_box_lw_pt" in flat:
+        out["inset_box_linewidth"] = flat["inset_box_lw_pt"]
+        on["inset_box_linewidth_pt"] = flat["inset_box_lw_pt"]
+    if "curve_lw_pt" in flat:
+        out["curve_linewidth"] = flat["curve_lw_pt"]
+        on["curve_w"] = int(round(flat["curve_lw_pt"] * 500.0))
+        on["fit_envelope_w"] = int(round(flat["curve_lw_pt"] * 500.0))
+    if "sub_lw_pt" in flat:
+        out["guide_linewidth"] = flat["sub_lw_pt"]
+        on["component_w"] = int(round(flat["sub_lw_pt"] * 500.0))
+        on["guide_w"] = int(round(flat["sub_lw_pt"] * 500.0))
+    if "bar_border_lw_pt" in flat:
+        on["bar_border_linewidth_pt"] = flat["bar_border_lw_pt"]
+    if "axis_title_pt" in flat:
+        out["axis_label_size"] = flat["axis_title_pt"]
+        on["axis_title_pt"] = flat["axis_title_pt"]
+        on["dual_y_axis_title_pt"] = flat["axis_title_pt"]
+    if "tick_label_pt" in flat:
+        out["tick_label_size"] = flat["tick_label_pt"]
+        on["tick_label_pt"] = flat["tick_label_pt"]
+    if "legend_pt" in flat:
+        out["title_annot_size"] = flat["legend_pt"]
+        on["legend_pt"] = flat["legend_pt"]
+    if "callout_pt" in flat:
+        out["callout_font_size"] = flat["callout_pt"]
+        out["bar_value_label_size"] = flat["callout_pt"]
+        on["value_label_pt"] = flat["callout_pt"]
+    if "inset_tick_pt" in flat:
+        on["inset_tick_label_pt"] = flat["inset_tick_pt"]
+    if "inset_title_pt" in flat:
+        on["inset_title_pt"] = flat["inset_title_pt"]
+    if "marker_size_pt" in flat:
+        on["marker_size_pt"] = flat["marker_size_pt"]
+    if "inset_marker_size_pt" in flat:
+        on["inset_marker_size_pt"] = flat["inset_marker_size_pt"]
+    if "series_palette" in flat:
+        out["series_palette"] = list(flat["series_palette"])
+        out["_custom_palette_override"] = list(flat["series_palette"])
+    if "color_scheme" in flat:
+        out["color_scheme"] = flat["color_scheme"]
+        out["_color_scheme_override"] = flat["color_scheme"]
+    if "ink_color" in flat:
+        out["ink_color"] = flat["ink_color"]
+    for ax_k in ("axis_frame", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log"):
+        if ax_k in flat:
+            out[ax_k] = flat[ax_k]
+    return out
 
 
 def load_journal_specs() -> Dict[str, Dict[str, Any]]:
@@ -781,20 +976,120 @@ def apply_journal_spec(theme_dict: Dict[str, Any], journal_spec: Optional[str]) 
     return out
 
 
-def resolve_runtime_spec(theme_or_name: Optional[Dict[str, Any] | str | Path] = None) -> Dict[str, Any]:
+def resolve_runtime_spec(
+    theme_or_name: Optional[Dict[str, Any] | str | Path] = None,
+    *,
+    style_overrides: Optional[Dict[str, Any]] = None,
+    journal_spec: Optional[str] = None,
+) -> Dict[str, Any]:
     """
-    Resolve a complete runtime layout/typography/stroke specification dictionary from either:
-      - `None` -> `style_publication_minimal` (Times New Roman Bold, 3.0pt box, 3.0pt curves, 28/24/22/22 pt)
-      - `"style_arial_clean"` / `"arial"` -> Arial Regular, 1.5pt box, 2.0pt curves, 28/24/22/22 pt
-      - Any loaded theme dictionary from `load_theme(...)` (honoring `th.get("journal_spec")` if present)
+    Resolve a complete runtime layout/typography/stroke specification dictionary with strict
+    4-layer precedence (`default < preset < journal_spec < style_overrides`) and `_provenance`.
     """
     spec = copy.deepcopy(UNIFIED_SPEC)
-    if theme_or_name is None:
+    prov: Dict[str, str] = {k: "default" for k in spec.keys()}
+    if theme_or_name is None and not style_overrides and not journal_spec:
+        spec["_provenance"] = prov
         return spec
-    th = theme_or_name if isinstance(theme_or_name, dict) else load_theme(theme_or_name)
-    if th.get("journal_spec"):
-        th = apply_journal_spec(th, th.get("journal_spec"))
+
+    th = (
+        copy.deepcopy(theme_or_name)
+        if isinstance(theme_or_name, dict)
+        else load_theme(theme_or_name)
+    )
+    preset_id = str(th.get("preset_id") or DEFAULT_STYLE_PRESET)
+    preset_tag = f"preset:{preset_id}"
+
+    eff_js = journal_spec if journal_spec else th.get("journal_spec")
+    if eff_js and th.get("_journal_spec_applied") != eff_js:
+        th = apply_journal_spec(th, eff_js)
+    applied_js = str(th.get("_journal_spec_applied") or th.get("journal_spec") or "")
+
+    # Track preset-sourced keys
     on = th.get("origin_native") or {}
+    if th.get("font_family"):
+        prov["font_family"] = preset_tag
+    if th.get("font_weight") is not None:
+        prov["bold"] = preset_tag
+        prov["bold_int"] = preset_tag
+    if th.get("figure_box_linewidth") is not None or "box_linewidth_pt" in on:
+        prov["box_lw_pt"] = preset_tag
+    if th.get("curve_linewidth") is not None or "curve_w" in on:
+        prov["curve_lw_pt"] = preset_tag
+        prov["curve_w_units"] = preset_tag
+    if th.get("guide_linewidth") is not None or "component_w" in on:
+        prov["sub_lw_pt"] = preset_tag
+        prov["sub_w_units"] = preset_tag
+    if th.get("inset_box_linewidth") is not None or "inset_box_linewidth_pt" in on:
+        prov["inset_box_lw_pt"] = preset_tag
+    for th_k, sp_k in (
+        ("axis_label_size", "axis_title_pt"),
+        ("tick_label_size", "tick_label_pt"),
+        ("title_annot_size", "legend_pt"),
+        ("callout_font_size", "callout_pt"),
+    ):
+        if th_k in th:
+            prov[sp_k] = preset_tag
+    for on_k, sp_k in (
+        ("bar_border_linewidth_pt", "bar_border_lw_pt"),
+        ("inset_tick_label_pt", "inset_tick_pt"),
+        ("inset_title_pt", "inset_title_pt"),
+        ("marker_size_pt", "marker_size_pt"),
+        ("inset_marker_size_pt", "inset_marker_size_pt"),
+        ("page_rect_w_in", "page_rect_w_in"),
+        ("page_rect_h_in", "page_rect_h_in"),
+        ("box_rect_left_in", "box_rect_left_in"),
+        ("box_rect_top_in", "box_rect_top_in"),
+        ("box_rect_w_in", "box_rect_w_in"),
+        ("box_rect_h_in", "box_rect_h_in"),
+        ("page_sq_w_in", "page_sq_w_in"),
+        ("page_sq_h_in", "page_sq_h_in"),
+        ("box_sq_left_in", "box_sq_left_in"),
+        ("box_sq_top_in", "box_sq_top_in"),
+        ("box_sq_side_in", "box_sq_side_in"),
+    ):
+        if on_k in on:
+            prov[sp_k] = preset_tag
+    for ax_k in ("axis_frame", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color"):
+        if ax_k in th:
+            prov[ax_k] = preset_tag
+
+    if applied_js and applied_js != "presentation_4_3":
+        js_tag = f"journal_spec:{applied_js}"
+        for jk in (
+            "journal_spec",
+            "panel_tag_case",
+            "box_lw_pt",
+            "curve_lw_pt",
+            "curve_w_units",
+            "sub_lw_pt",
+            "sub_w_units",
+            "inset_box_lw_pt",
+            "bar_border_lw_pt",
+            "axis_title_pt",
+            "tick_label_pt",
+            "legend_pt",
+            "callout_pt",
+            "inset_tick_pt",
+            "inset_title_pt",
+            "page_rect_w_in",
+            "page_rect_h_in",
+            "box_rect_left_in",
+            "box_rect_top_in",
+            "box_rect_w_in",
+            "box_rect_h_in",
+            "page_sq_w_in",
+            "page_sq_h_in",
+            "box_sq_left_in",
+            "box_sq_top_in",
+            "box_sq_side_in",
+            "bode_top_in",
+            "bode_gap_in",
+            "bode_sub_h_in",
+            "marker_size_pt",
+            "inset_marker_size_pt",
+        ):
+            prov[jk] = js_tag
 
     fam = str(th.get("font_family") or spec["font_family"]).strip()
     wt = str(th.get("font_weight") or "bold").strip().lower()
@@ -812,7 +1107,7 @@ def resolve_runtime_spec(theme_or_name: Optional[Dict[str, Any] | str | Path] = 
 
     spec.update(
         {
-            "preset_id": str(th.get("preset_id") or DEFAULT_STYLE_PRESET),
+            "preset_id": preset_id,
             "journal_spec": th.get("journal_spec"),
             "panel_tag_case": str(th.get("panel_tag_case") or "lower_bold"),
             "font_family": fam,
@@ -847,8 +1142,42 @@ def resolve_runtime_spec(theme_or_name: Optional[Dict[str, Any] | str | Path] = 
             "bode_sub_h_in": round(0.5 * max(0.4, box_rect_h - 0.36 * sy_scale), 4),
             "marker_size_pt": float(on.get("marker_size_pt", spec["marker_size_pt"])),
             "inset_marker_size_pt": float(on.get("inset_marker_size_pt", spec["inset_marker_size_pt"])),
+            "axis_frame": str(th.get("axis_frame") or spec["axis_frame"]),
+            "mirror_ticks": bool(th.get("mirror_ticks", spec["mirror_ticks"])),
+            "minor_ticks_linear": int(th.get("minor_ticks_linear", spec["minor_ticks_linear"])),
+            "minor_ticks_log": int(th.get("minor_ticks_log", spec["minor_ticks_log"])),
+            "ink_color": str(th.get("ink_color") or spec["ink_color"]),
+            "series_palette": list(th["series_palette"]) if isinstance(th.get("series_palette"), list) else None,
         }
     )
+    if th.get("style_overrides") and isinstance(th.get("series_palette"), list):
+        prov["series_palette"] = "override"
+    elif isinstance(th.get("series_palette"), list):
+        prov["series_palette"] = preset_tag
+
+    # Layer L3: explicit style_overrides (from theme dict first, then explicit kwarg)
+    merged_ov_flat: Dict[str, Any] = {}
+    if isinstance(th.get("style_overrides"), dict):
+        merged_ov_flat.update(_extract_flat_style_overrides(th["style_overrides"]))
+    if isinstance(style_overrides, dict):
+        merged_ov_flat.update(_extract_flat_style_overrides(style_overrides))
+
+    for ok, ov in merged_ov_flat.items():
+        if ok == "font_weight":
+            continue
+        spec[ok] = ov
+        prov[ok] = "override"
+        if ok == "bold":
+            spec["bold_int"] = 1 if bool(ov) else 0
+            prov["bold_int"] = "override"
+        elif ok == "curve_lw_pt":
+            spec["curve_w_units"] = int(round(float(ov) * 500.0))
+            prov["curve_w_units"] = "override"
+        elif ok == "sub_lw_pt":
+            spec["sub_w_units"] = int(round(float(ov) * 500.0))
+            prov["sub_w_units"] = "override"
+
+    spec["_provenance"] = prov
     return spec
 
 
@@ -1425,6 +1754,7 @@ def audit_axis_range(
     data_max: Optional[float] = None,
     *,
     scale: str = "linear",
+    invert: bool = False,
     is_categorical: bool = False,
     is_100pct_stacked: bool = False,
     has_top_legend: bool = False,
@@ -1446,9 +1776,13 @@ def audit_axis_range(
             issues.append(
                 f"Log10 axis [{f_val:g}, {t_val:g}] has non-positive bound; log10 bounds must be > 0."
             )
-        if f_val >= t_val:
+        if f_val == t_val:
             issues.append(
-                f"Log10 axis [{f_val:g}, {t_val:g}] is inverted or degenerate (from >= to); enforce ascending order."
+                f"Log10 axis [{f_val:g}, {t_val:g}] is degenerate (from == to)."
+            )
+        elif f_val > t_val and not invert:
+            issues.append(
+                f"Log10 axis [{f_val:g}, {t_val:g}] is inverted (from > to) without invert=True; enforce ascending order or set invert=True."
             )
     else:
         if inc_val == 0.0:
@@ -1939,3 +2273,122 @@ def load_theme(preset_name_or_path: Optional[str | Path] = None) -> Dict[str, An
 
 # Alias for drop-in compatibility with existing pipeline callers
 load_style = load_theme
+
+
+_EXPORT_CROP_TO_MARGIN: Dict[str, int] = {
+    "page": 0,
+    "tight": 1,
+    "border": 2,
+    "tight_in_page": 3,
+}
+_EXPORT_MARGIN_TO_CROP: Dict[int, str] = {v: k for k, v in _EXPORT_CROP_TO_MARGIN.items()}
+
+
+def resolve_export_spec(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    journal_spec: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve independent publication export contract (`formats`, `dpi`, `compression`,
+    `crop`/`margin_mode`, `target_width_mm`, `build_opju`, `make_qa_preview`) while maintaining
+    100% backward compatibility with legacy top-level keys (`export_pdf`, `export_png`,
+    `build_opju`, `tif_dpi`, `margin_mode`).
+    """
+    c = dict(cfg) if isinstance(cfg, dict) else {}
+    nested = c.get("export") if isinstance(c.get("export"), dict) else (
+        c.get("export_spec") if isinstance(c.get("export_spec"), dict) else {}
+    )
+    # Also support passing an already-normalized export_spec dict cleanly
+    if not nested and any(k in c for k in ("formats", "dpi", "crop", "compression")):
+        nested = c
+
+    raw_fmts = nested.get("formats")
+    if isinstance(raw_fmts, str):
+        raw_fmts = [raw_fmts]
+    formats: List[str] = []
+    if isinstance(raw_fmts, (list, tuple)):
+        for f in raw_fmts:
+            tok = str(f or "").strip().lower()
+            if tok == "tiff":
+                tok = "tif"
+            if tok in ("tif", "png", "pdf") and tok not in formats:
+                formats.append(tok)
+    if not formats:
+        formats = ["tif"]
+
+    leg_pdf = c.get("export_pdf")
+    leg_png = c.get("export_png")
+    if bool(leg_pdf) and "pdf" not in formats:
+        formats.append("pdf")
+    if bool(leg_png) and "png" not in formats:
+        formats.append("png")
+
+    export_tif = "tif" in formats
+    export_png = ("png" in formats) or bool(nested.get("export_png", False)) or bool(leg_png)
+    export_pdf = ("pdf" in formats) or bool(nested.get("export_pdf", False)) or bool(leg_pdf)
+    if export_png and "png" not in formats:
+        formats.append("png")
+    if export_pdf and "pdf" not in formats:
+        formats.append("pdf")
+
+    raw_dpi = nested.get("dpi", c.get("tif_dpi", 300))
+    dpi = max(72, int(raw_dpi if raw_dpi is not None else 300))
+    compression = str(nested.get("compression", c.get("compression", "lzw")) or "lzw").strip().lower()
+
+    raw_crop = nested.get("crop")
+    raw_margin = nested.get("margin_mode", c.get("margin_mode"))
+    if raw_crop is not None:
+        crop_key = str(raw_crop).strip().lower().replace("-", "_")
+        if crop_key not in _EXPORT_CROP_TO_MARGIN:
+            raise ValueError(
+                f"Unsupported export crop mode {raw_crop!r}; expected one of {tuple(_EXPORT_CROP_TO_MARGIN.keys())}."
+            )
+        margin_mode = _EXPORT_CROP_TO_MARGIN[crop_key]
+    elif raw_margin is not None:
+        margin_mode = int(raw_margin)
+        crop_key = _EXPORT_MARGIN_TO_CROP.get(margin_mode, "tight_in_page")
+    else:
+        margin_mode = 3
+        crop_key = "tight_in_page"
+
+    raw_build = nested.get("build_opju", c.get("build_opju", True))
+    build_opju = True if raw_build is None else bool(raw_build)
+    raw_qa = nested.get("make_qa_preview", c.get("make_qa_preview", True))
+    make_qa_preview = True if raw_qa is None else bool(raw_qa)
+
+    tw_mm_raw = nested.get("target_width_mm", c.get("target_width_mm"))
+    target_width_mm: Optional[float] = None
+    target_width_in: float = 0.0
+    if tw_mm_raw is not None:
+        tw_val = float(tw_mm_raw)
+        if tw_val > 0.0:
+            target_width_mm = round(tw_val, 3)
+            target_width_in = round(tw_val / 25.4, 4)
+
+    advisories: List[str] = []
+    if target_width_mm is not None and margin_mode in (1, 3):
+        advisories.append(
+            f"target_width_mm={target_width_mm:g}mm combined with tight crop (margin_mode={margin_mode}, '{crop_key}') "
+            "crops outer whitespace; set crop='page' (margin_mode=0) when exact outer canvas width is required."
+        )
+    if journal_spec and target_width_mm is not None:
+        advisories.append(
+            f"Explicit export target_width_mm={target_width_mm:g}mm overrides journal_spec={journal_spec!r} export width."
+        )
+
+    return {
+        "formats": formats,
+        "dpi": dpi,
+        "compression": compression,
+        "crop": crop_key,
+        "margin_mode": margin_mode,
+        "build_opju": build_opju,
+        "make_qa_preview": make_qa_preview,
+        "export_tif": export_tif,
+        "export_png": export_png,
+        "export_pdf": export_pdf,
+        "target_width_mm": target_width_mm,
+        "target_width_in": target_width_in,
+        "advisories": advisories,
+    }

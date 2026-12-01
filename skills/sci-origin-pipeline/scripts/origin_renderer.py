@@ -41,6 +41,8 @@ def export_origin_publication_figures(
     *,
     tif_dpi: int = 300,
     margin_mode: int = 3,
+    export_tif: bool = True,
+    tif_compression: str = "lzw",
     export_png: bool = False,
 ) -> Dict[str, str]:
     """
@@ -57,6 +59,8 @@ def export_origin_publication_figures(
         make_qa_preview=make_qa_preview,
         tif_dpi=tif_dpi,
         margin_mode=margin_mode,
+        export_tif=export_tif,
+        tif_compression=tif_compression,
         export_png=export_png,
     )
     if export_pdf:
@@ -2428,7 +2432,8 @@ def _apply_single_axis_layer_style(
 
     x_ax = panel.x_axis
     y_ax = panel.y1_axis
-    ink_int = ot.hex_to_origin_rgb_int(y_ax.color or "#111111")
+    ax_ink = y_ax.color if (y_ax.color and y_ax.color.upper() != "#111111") else str(spec.get("ink_color") or "#111111")
+    ink_int = ot.hex_to_origin_rgb_int(ax_ink)
     f_id = ob.get_font_id(op)
     font_clause = f"layer.x.label.font={f_id}; layer.y.label.font={f_id}; " if f_id > 0 else ""
 
@@ -2451,12 +2456,20 @@ def _apply_single_axis_layer_style(
     y_is_100 = any(ly.mark == "bar_stacked_100pct" for ly in panel.layers if ly.y_axis == "y1")
 
     has_linked_top_x = bool(getattr(x_ax, "linked_top", None))
-    x_show_axes = 1 if has_linked_top_x else 3
+    axis_frame = str(spec.get("axis_frame", "box")).strip().lower()
+    is_open_l = axis_frame in ("open_l", "l_frame", "open")
+    x_show_axes = 1 if (has_linked_top_x or is_open_l) else 3
+    y_show_axes = 1 if is_open_l else 3
+    mirror_ticks = bool(spec.get("mirror_ticks", False))
+    x2_ticks = x_ticks if (mirror_ticks and x_show_axes == 3) else 0
+    y2_ticks = y_ticks if (mirror_ticks and y_show_axes == 3 and y_labels) else 0
+    minor_lin = max(0, int(spec.get("minor_ticks_linear", 1)))
+    minor_log = max(0, int(spec.get("minor_ticks_log", 8)))
 
     gl.lt_exec(
         f"layer.x.grid.show=0; layer.y.grid.show=0; "
         f"layer.x.type={x_type}; layer.y.type={y_type}; "
-        f"layer.x.showAxes={x_show_axes}; layer.y.showAxes=3; "
+        f"layer.x.showAxes={x_show_axes}; layer.y.showAxes={y_show_axes}; "
         f"layer.x.thickness={bt}; layer.y.thickness={bt}; "
         f"layer.x2.thickness={bt}; layer.y2.thickness={bt}; "
         f"layer.x.color={ink_int}; layer.y.color={ink_int}; "
@@ -2464,19 +2477,19 @@ def _apply_single_axis_layer_style(
         f"layer.x.label.color={ink_int}; layer.y.label.color={ink_int}; "
         f"layer.x.ticks={x_ticks}; "
         f"layer.y.ticks={y_ticks}; layer.y.showLabels={y_labels}; "
-        f"layer.x2.ticks=0; layer.y2.ticks=0; "
+        f"layer.x2.ticks={x2_ticks}; layer.y2.ticks={y2_ticks}; "
         f"{font_clause}"
         f"layer.x.label.pt={comp_tick_pt}; layer.y.label.pt={comp_tick_pt}; "
         f"layer.x.label.bold={bold_i}; layer.y.label.bold={bold_i};"
     )
     if x_is_log:
-        gl.lt_exec("layer.x.ticks=5; layer.x.minorTicks=8; layer.x.label.numFormat=2;")
+        gl.lt_exec(f"layer.x.ticks=5; layer.x.minorTicks={minor_log}; layer.x.label.numFormat=2;")
     elif not is_cat_x and not has_2d_mat:
-        gl.lt_exec("layer.x.ticks=5; layer.x.minorTicks=1;")
+        gl.lt_exec(f"layer.x.ticks=5; layer.x.minorTicks={minor_lin};")
     if y_is_log and y_labels:
-        gl.lt_exec("layer.y.ticks=5; layer.y.minorTicks=8; layer.y.label.numFormat=2;")
+        gl.lt_exec(f"layer.y.ticks=5; layer.y.minorTicks={minor_log}; layer.y.label.numFormat=2;")
     elif y_labels and not has_2d_mat and not is_cat_y and not y_is_100:
-        gl.lt_exec("layer.y.ticks=5; layer.y.minorTicks=1;")
+        gl.lt_exec(f"layer.y.ticks=5; layer.y.minorTicks={minor_lin};")
 
     gl.rescale()
     x_bounds, y_bounds = _infer_panel_xy_bounds(
@@ -5758,10 +5771,29 @@ def render_figure_spec_origin(
       via `export_origin_publication_figures` strictly AFTER all styling/Theme/Overlay commits finish.
     """
     spec = fig_spec if isinstance(fig_spec, cg.FigureSpec) else cg.FigureSpec.from_dict(fig_spec)
-    ob.set_active_style(spec.theme if spec.theme else spec.style_preset)
+    style_ov = (spec.theme or {}).get("style_overrides") if isinstance(spec.theme, dict) else None
+    ob.set_active_style(
+        spec.theme if spec.theme else spec.style_preset,
+        style_overrides=style_ov,
+        journal_spec=spec.journal_spec,
+    )
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
-    want_pdf = bool(export_pdf) if export_pdf is not None else bool(spec.meta.get("export_pdf", False))
+    exp_spec = ot.resolve_export_spec(
+        spec.meta.get("export_spec") or spec.meta,
+        journal_spec=spec.journal_spec,
+    )
+    want_pdf = bool(export_pdf) if export_pdf is not None else bool(exp_spec["export_pdf"])
+    exp_kw: Dict[str, Any] = {
+        "width_in": float(exp_spec["target_width_in"]),
+        "make_qa_preview": bool(exp_spec["make_qa_preview"]),
+        "export_pdf": want_pdf,
+        "tif_dpi": int(exp_spec["dpi"]),
+        "margin_mode": int(exp_spec["margin_mode"]),
+        "export_tif": bool(exp_spec["export_tif"]),
+        "tif_compression": str(exp_spec["compression"]),
+        "export_png": bool(exp_spec["export_png"]),
+    }
 
     stem = _sanitize_file_stem(spec.title, default=f"SciOrigin_{spec.mode}")
     opju_target = Path(out_opju).resolve() if out_opju is not None else (out_p / f"{stem}.opju")
@@ -5808,7 +5840,7 @@ def render_figure_spec_origin(
 
                 primary_figures: Dict[str, str] = {}
                 if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, export_pdf=want_pdf)
+                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
                     all_exported_files.extend(primary_figures.values())
 
             elif is_xy_fit_band and len(spec.panels) >= 1:
@@ -5817,7 +5849,7 @@ def render_figure_spec_origin(
 
                 primary_figures = {}
                 if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, export_pdf=want_pdf)
+                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
                     all_exported_files.extend(primary_figures.values())
 
             elif is_bode_dual and len(spec.panels) >= 2:
@@ -5826,7 +5858,7 @@ def render_figure_spec_origin(
 
                 primary_figures = {}
                 if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, export_pdf=want_pdf)
+                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
                     all_exported_files.extend(primary_figures.values())
 
             elif is_multi_track and len(spec.panels) >= 1:
@@ -5835,7 +5867,7 @@ def render_figure_spec_origin(
 
                 primary_figures = {}
                 if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, export_pdf=want_pdf)
+                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
                     all_exported_files.extend(primary_figures.values())
 
             elif len(spec.panels) == 1:
@@ -5844,7 +5876,7 @@ def render_figure_spec_origin(
 
                 primary_figures = {}
                 if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, export_pdf=want_pdf)
+                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
                     all_exported_files.extend(primary_figures.values())
 
             else:
@@ -5874,10 +5906,10 @@ def render_figure_spec_origin(
 
                 primary_figures = {}
                 if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, export_pdf=want_pdf)
+                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
                     all_exported_files.extend(primary_figures.values())
                     for pid, sub_stem, gp_sub in standalone_pages:
-                        p_figs = export_origin_publication_figures(op, gp_sub, out_p, sub_stem, export_pdf=want_pdf)
+                        p_figs = export_origin_publication_figures(op, gp_sub, out_p, sub_stem, **exp_kw)
                         panel_figures[pid] = p_figs
                         all_exported_files.extend(p_figs.values())
 
@@ -5892,6 +5924,8 @@ def render_figure_spec_origin(
         "panel_figures": panel_figures,
         "all_exported_files": all_exported_files,
         "graph_pages": graph_names,
+        "style_provenance": ob.get_active_spec().get("_provenance", {}),
+        "export_spec": exp_spec,
         "origin_compat": {
             **caps_final.to_dict(),
             "warnings": compat_warns,

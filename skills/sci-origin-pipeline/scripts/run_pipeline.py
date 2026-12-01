@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import json
 import re
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -17,16 +18,158 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import chart_grammar
-import electrochem_transforms
 import excel_exporter
-import fitting
 import origin_builder
 import origin_compat
 import origin_renderer
 import origin_theme
-import packs
-import parsers
 import validator
+
+
+def _get_electrochem_transforms() -> Any:
+    import electrochem_transforms
+
+    return electrochem_transforms
+
+
+def _get_fitting() -> Any:
+    import fitting
+
+    return fitting
+
+
+def _get_packs() -> Any:
+    import packs
+
+    return packs
+
+
+def _get_parsers() -> Any:
+    import parsers
+
+    return parsers
+
+
+def _resolve_df_col_name(df: Any, col_ref: int | str) -> Any:
+    """Resolve DataFrame column by integer positional index or exact/trimmed name (zero heavy imports)."""
+    import numpy as np
+
+    if isinstance(col_ref, (int, np.integer)) and not isinstance(col_ref, bool):
+        idx = int(col_ref)
+        if idx < 0 or idx >= len(df.columns):
+            raise IndexError(f"Column index {idx} out of bounds for DataFrame with {len(df.columns)} columns.")
+        return df.columns[idx]
+    target = str(col_ref).strip()
+    if col_ref in df.columns:
+        return col_ref
+    if target in df.columns:
+        return target
+    for c in df.columns:
+        if str(c).strip().lower() == target.lower():
+            return c
+    raise KeyError(f"Column '{col_ref}' not found in DataFrame columns: {list(df.columns)}")
+
+
+def _read_text_auto_plain(path: Path) -> str:
+    """Decode text file across UTF-8 BOM, UTF-8, GB18030, and Latin-1 without importing `parsers`."""
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "latin1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin1", errors="ignore")
+
+
+def _dedup_stripped_columns_plain(raw_cols: Sequence[Any]) -> List[str]:
+    """Strip whitespace from column names while keeping blank (`Unnamed: i`) and duplicate names unique."""
+    cleaned: List[str] = []
+    seen: Dict[str, int] = {}
+    for idx, c in enumerate(raw_cols):
+        if c is None or (isinstance(c, float) and np.isnan(c)):
+            base = f"Unnamed: {idx}"
+        else:
+            s = str(c).strip()
+            base = s if s else f"Unnamed: {idx}"
+        if base in seen:
+            seen[base] += 1
+            cleaned.append(f"{base}_{seen[base]}")
+        else:
+            seen[base] = 0
+            cleaned.append(base)
+    return cleaned
+
+
+def _drop_empty_unnamed_columns_plain(df: Any) -> Any:
+    """Drop columns that are both auto-named `Unnamed:*` and 100% NaN/empty."""
+    keep_cols: List[Any] = []
+    for col in df.columns:
+        col_str = str(col)
+        if col_str.startswith("Unnamed:"):
+            s = df[col]
+            is_all_empty = bool(s.isna().all() or s.astype(str).str.strip().replace("nan", "").eq("").all())
+            if is_all_empty:
+                continue
+        keep_cols.append(col)
+    return df.loc[:, keep_cols]
+
+
+def _load_plain_tabular_sheet(
+    file_path: str | Path,
+    sheet: int | str = 0,
+    header_row: Optional[int] = 0,
+) -> Any:
+    """
+    Lightweight read-only loader for `.csv`/`.tsv`/`.xlsx`/`.xlsm` with full encoding fallback,
+    case-insensitive Excel sheet matching, column dedup, and empty-Unnamed stripping without
+    importing discipline packs. Falls back to `electrochem_transforms.load_tabular_sheet` for `.xls`/`.txt`/`.dat`.
+    """
+    import pandas as pd
+
+    p = Path(file_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Tabular file not found: {p}")
+    ext = p.suffix.lower()
+    if ext == ".csv":
+        txt = _read_text_auto_plain(p)
+        df = pd.read_csv(io.StringIO(txt), header=header_row, low_memory=False)
+    elif ext == ".tsv":
+        txt = _read_text_auto_plain(p)
+        df = pd.read_csv(io.StringIO(txt), sep="\t", header=header_row, low_memory=False)
+    elif ext in (".xlsx", ".xlsm"):
+        import openpyxl
+
+        wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
+        try:
+            sheet_names = list(wb.sheetnames)
+        finally:
+            wb.close()
+
+        if isinstance(sheet, int):
+            if sheet < 0 or sheet >= len(sheet_names):
+                raise IndexError(f"Sheet index {sheet} out of range for {p.name} (sheets: {sheet_names})")
+            target_sheet: int | str = sheet_names[sheet]
+        else:
+            s_req = str(sheet).strip()
+            if sheet in sheet_names:
+                target_sheet = sheet
+            elif s_req in sheet_names:
+                target_sheet = s_req
+            else:
+                matched = next((sn for sn in sheet_names if sn.strip().lower() == s_req.lower()), None)
+                if matched is None:
+                    raise KeyError(f"Sheet '{sheet}' not found in {p.name}; available sheets: {sheet_names}")
+                target_sheet = matched
+
+        df = pd.read_excel(p, sheet_name=target_sheet, header=header_row, engine="openpyxl")
+    else:
+        return _get_electrochem_transforms().load_tabular_sheet(p, sheet=sheet, header_row=header_row)
+
+    df = df.dropna(how="all").reset_index(drop=True)
+    if header_row is not None and len(df.columns) > 0:
+        df.columns = _dedup_stripped_columns_plain(list(df.columns))
+        df = _drop_empty_unnamed_columns_plain(df)
+    return df
 
 
 def _get_plotter() -> Any:
@@ -494,11 +637,11 @@ ALL_INIT_TEMPLATE_MODES = sorted(
 
 
 def cmd_scan(args: argparse.Namespace) -> Dict[str, Any]:
-    return parsers.scan_directory(args.target)
+    return _get_parsers().scan_directory(args.target)
 
 
 def cmd_inspect(args: argparse.Namespace) -> Dict[str, Any]:
-    return parsers.inspect_data_file(args.target)
+    return _get_parsers().inspect_data_file(args.target)
 
 
 def _normalize_with_exclusions(
@@ -622,10 +765,10 @@ def _resolve_xps_charge_referencing(
         findings.append({"level": "WARN_CHARGE_REF_UNCONFIRMED", "region": finding_region, "detail": note})
         return manual_val, note, None
 
-    anc_raw = parsers.parse_xps_avantage(input_path, anchor_cfg["region"])
+    anc_raw = _get_parsers().parse_xps_avantage(input_path, anchor_cfg["region"])
     fb_ev = anchor_cfg.get("fallback_target_eV")
     fb_win = tuple(anchor_cfg.get("fallback_window_eV", [286.8, 293.5]))
-    shift, raw_note = fitting.auto_estimate_xps_charge_shift(
+    shift, raw_note = _get_fitting().auto_estimate_xps_charge_shift(
         anc_raw["x"],
         anc_raw["y"],
         target_eV=float(anchor_cfg["target_eV"]),
@@ -720,22 +863,22 @@ def _extract_1d_xy_from_file_item(item: Dict[str, Any], parent_block: Dict[str, 
     ext = fpath.suffix.lower()
 
     if modality == "EIS":
-        pr = parsers.parse_eis(fpath)
+        pr = _get_parsers().parse_eis(fpath)
         return pr["z_real"].tolist(), pr["neg_z_imag"].tolist()
     if modality == "XRD":
-        pr = parsers.parse_xrd(fpath)
+        pr = _get_parsers().parse_xrd(fpath)
         return pr["x"].tolist(), pr["y"].tolist()
     if modality == "FTIR":
-        pr = parsers.parse_ftir(fpath)
+        pr = _get_parsers().parse_ftir(fpath)
         return pr["x"].tolist(), pr["y"].tolist()
     if ext == ".ndax":
-        nd = parsers.parse_neware_auto(fpath, mass_mg_override=item.get("mass_mg"))
-        dc = parsers.extract_primary_discharge_curve(nd, voltage_cutoff=item.get("voltage_cutoff"))
+        nd = _get_parsers().parse_neware_auto(fpath, mass_mg_override=item.get("mass_mg"))
+        dc = _get_parsers().extract_primary_discharge_curve(nd, voltage_cutoff=item.get("voltage_cutoff"))
         qk = "specific_capacity_mAh_g" if dc.get("has_active_mass") else "capacity_mAh"
         return dc[qk].tolist(), dc["voltage_V"].tolist()
 
     if ext in (".jdx", ".dx", ".jcamp", ".s1p", ".s2p", ".jsonl"):
-        dp = packs.parse_domain_file(fpath)
+        dp = _get_packs().parse_domain_file(fpath)
         if "x" in dp and "y" in dp:
             return [float(v) for v in dp["x"]], [float(v) for v in dp["y"]]
         if "freq_hz" in dp:
@@ -749,21 +892,21 @@ def _extract_1d_xy_from_file_item(item: Dict[str, Any], parent_block: Dict[str, 
             return [float(v) for v in dp["steps"]], [float(v) for v in yv_m]
 
     if ext in (".xlsx", ".xlsm", ".xls", ".csv", ".tsv"):
-        df = electrochem_transforms.load_tabular_sheet(
+        df = _load_plain_tabular_sheet(
             fpath,
             sheet=item.get("sheet", parent_block.get("sheet", 0)),
             header_row=item.get("header_row", parent_block.get("header_row", 0)),
         )
         xc_ref = item.get("x_col", parent_block.get("x_col", 0))
         yc_ref = item.get("y_col", parent_block.get("y_col", 1))
-        xc = electrochem_transforms._resolve_col_name(df, xc_ref)
-        yc = electrochem_transforms._resolve_col_name(df, yc_ref)
+        xc = _resolve_df_col_name(df, xc_ref)
+        yc = _resolve_df_col_name(df, yc_ref)
         xv = pd.to_numeric(df[xc], errors="coerce").to_numpy(dtype=float)
         yv = pd.to_numeric(df[yc], errors="coerce").to_numpy(dtype=float)
         m = np.isfinite(xv) & np.isfinite(yv)
         return xv[m].tolist(), yv[m].tolist()
 
-    pr_xy = parsers.parse_xy_text(
+    pr_xy = _get_parsers().parse_xy_text(
         fpath,
         despike=bool(item.get("despike", False)),
         x_col=int(item.get("x_col", parent_block.get("x_col", 0))),
@@ -783,7 +926,7 @@ def _apply_tabular_series_extraction(
     inp = block.get("input_file")
     if not inp:
         return
-    df = electrochem_transforms.load_tabular_sheet(
+    df = _load_plain_tabular_sheet(
         inp,
         sheet=block.get("sheet", 0),
         header_row=block.get("header_row", 0),
@@ -813,7 +956,7 @@ def _apply_tabular_series_extraction(
         specs_for_ext.append(sp)
 
     norm_flag = bool(force_100 or block.get("normalize_100", False))
-    ext = electrochem_transforms.extract_table_series(
+    ext = _get_electrochem_transforms().extract_table_series(
         df,
         x_col=block["x_col"],
         series_specs=specs_for_ext,
@@ -843,10 +986,90 @@ def _preload_grammar_config_data(
     import pandas as pd
 
     work_cfg = copy.deepcopy(cfg)
+    if not work_cfg.get("mode") and (isinstance(work_cfg.get("data"), dict) or work_cfg.get("panels")):
+        work_cfg["mode"] = "chart_grammar"
     mode = str(work_cfg["mode"]).strip()
     loaded_tables: Dict[str, Any] = {}
     summary_tables: Dict[str, Any] = {}
     audit_notes: List[str] = list(work_cfg.get("audit_notes", []))
+
+    # 0. Lightweight declarative `data` contract loader (strict read-only; zero discipline imports)
+    data_blk = work_cfg.get("data")
+    if isinstance(data_blk, dict) and data_blk.get("source") and not work_cfg.get("series"):
+        src_p = Path(data_blk["source"])
+        df_d = _load_plain_tabular_sheet(
+            src_p,
+            sheet=data_blk.get("sheet", 0),
+            header_row=data_blk.get("header_row", 0),
+        )
+        loaded_tables["main"] = df_d
+        loaded_tables[str(src_p)] = df_d
+        xc = _resolve_df_col_name(df_d, data_blk["x"])
+        yc = _resolve_df_col_name(df_d, data_blk["y"])
+        err_c = _resolve_df_col_name(df_d, data_blk["y_error"]) if data_blk.get("y_error") is not None else None
+        grp_c = _resolve_df_col_name(df_d, data_blk["group"]) if data_blk.get("group") is not None else None
+        err_type = str(data_blk.get("error_type") or "").strip()
+        if err_type:
+            work_cfg.setdefault("meta", {})["error_type"] = err_type
+
+        def _extract_contract_series(sub_df: Any, s_name: str) -> Dict[str, Any]:
+            xv = pd.to_numeric(sub_df[xc], errors="coerce")
+            yv = pd.to_numeric(sub_df[yc], errors="coerce")
+            mask = xv.notna() & yv.notna()
+            n_dropped = int((~mask).sum())
+            if n_dropped > 0:
+                msg = f"Excluded {n_dropped} row(s) with non-numeric/missing x or y values from '{src_p.name}'."
+                findings.append(
+                    {
+                        "level": "WARN_CONTRACT_DROPPED_NONNUMERIC_ROWS",
+                        "region": f"data[{s_name}]",
+                        "detail": msg,
+                    }
+                )
+                audit_notes.append(msg)
+            s_entry: Dict[str, Any] = {
+                "name": s_name,
+                "x": xv[mask].astype(float).tolist(),
+                "y": yv[mask].astype(float).tolist(),
+            }
+            if err_c is not None:
+                ev = pd.to_numeric(sub_df[err_c], errors="coerce")
+                s_entry["y_err"] = [float(v) if pd.notna(v) else float("nan") for v in ev[mask]]
+            if err_type:
+                s_entry.setdefault("meta", {})["error_type"] = err_type
+            if data_blk.get("x_unit"):
+                s_entry["x_unit"] = str(data_blk["x_unit"])
+            if data_blk.get("y_unit"):
+                s_entry["y_unit"] = str(data_blk["y_unit"])
+            return s_entry
+
+        built_series: List[Dict[str, Any]] = []
+        if grp_c is not None:
+            for grp_val, sub_df in df_d.groupby(grp_c, sort=False):
+                built_series.append(_extract_contract_series(sub_df, str(grp_val)))
+        else:
+            built_series.append(_extract_contract_series(df_d, str(data_blk.get("name") or src_p.stem)))
+        if mode == "chart_grammar" and not work_cfg.get("panels"):
+            x_lbl = work_cfg.get("x_label") or str(xc)
+            y_lbl = work_cfg.get("y_label") or str(yc)
+            x_unit = str(data_blk.get("x_unit") or "")
+            y_unit = str(data_blk.get("y_unit") or "")
+            panel_entry: Dict[str, Any] = {
+                "panel_id": "panel_a",
+                "x_axis": {"label": x_lbl, "unit": x_unit},
+                "y1_axis": {"label": y_lbl, "unit": y_unit},
+                "layers": [
+                    {
+                        "mark": str(data_blk.get("mark") or work_cfg.get("mark") or "line_scatter"),
+                        "series": built_series,
+                    }
+                ],
+            }
+            if err_type:
+                panel_entry["meta"] = {"error_type": err_type}
+            work_cfg["panels"] = [panel_entry]
+        else:
+            work_cfg["series"] = built_series
 
     # 1. 2D Contour / Pseudocolor Matrix
     if mode == "contour_pseudocolor_2d":
@@ -860,7 +1083,7 @@ def _preload_grammar_config_data(
                 mat_in["mode"] = work_cfg["matrix_mode"]
             if work_cfg.get("matrix_file") and not mat_in.get("file_path"):
                 mat_in["file_path"] = work_cfg["matrix_file"]
-            mat_res = electrochem_transforms.load_2d_field_matrix(mat_in)
+            mat_res = _get_electrochem_transforms().load_2d_field_matrix(mat_in)
             loaded_tables["main"] = mat_res
             loaded_tables["matrix"] = mat_res
             if work_cfg.get("input_file"):
@@ -939,7 +1162,7 @@ def _preload_grammar_config_data(
                     tx, vy = _extract_1d_xy_from_file_item(c_it, work_cfg)
                     t_scale = float(c_it.get("time_scale", work_cfg.get("time_scale", 1.0)))
                     tx = [v * t_scale for v in tx]
-                    decomp = electrochem_transforms.align_and_decompose_pulse(
+                    decomp = _get_electrochem_transforms().align_and_decompose_pulse(
                         tx,
                         vy,
                         t_pulse_start=c_it.get("t_pulse_start", work_cfg.get("t_pulse_start")),
@@ -969,7 +1192,7 @@ def _preload_grammar_config_data(
                     if idx == 0 or c_it.get("primary_decomposition"):
                         loaded_tables["pulse_decomposition"] = decomp
                 elif bool(c_it.get("decompose", work_cfg.get("auto_decompose", False))) and c_it.get("x") and c_it.get("y"):
-                    decomp = electrochem_transforms.align_and_decompose_pulse(
+                    decomp = _get_electrochem_transforms().align_and_decompose_pulse(
                         c_it["x"],
                         c_it["y"],
                         t_pulse_start=c_it.get("t_pulse_start", work_cfg.get("t_pulse_start")),
@@ -996,7 +1219,7 @@ def _preload_grammar_config_data(
                     c_it["x"] = qx
                     c_it["y"] = vy
                 if not work_cfg.get("dqdv_series") and c_it.get("x") is not None and c_it.get("y") is not None and len(c_it["x"]) >= 6:
-                    dq_res = electrochem_transforms.compute_dq_dv(
+                    dq_res = _get_electrochem_transforms().compute_dq_dv(
                         voltage=c_it["y"],
                         capacity=c_it["x"],
                         smooth_window=int(work_cfg.get("smooth_window", 11)),
@@ -1090,7 +1313,7 @@ def _preload_grammar_config_data(
                             force_100=(mk == "bar_stacked_100pct"),
                         )
                     elif mk == "contour_pseudocolor" and l_cfg.get("matrix_z") is None and l_cfg.get("input_file"):
-                        m_res = electrochem_transforms.load_2d_field_matrix(l_cfg)
+                        m_res = _get_electrochem_transforms().load_2d_field_matrix(l_cfg)
                         l_cfg["matrix_x"] = m_res["matrix_x"]
                         l_cfg["matrix_y"] = m_res["matrix_y"]
                         l_cfg["matrix_z"] = m_res["matrix_z"]
@@ -1129,7 +1352,7 @@ def _preload_grammar_config_data(
                 try:
                     fpath = Path(fpath_raw)
                     if fpath.suffix.lower() in (".bin", ".txt", ".csv", ".mpt", ".dta"):
-                        pr = parsers.parse_eis(fpath)
+                        pr = _get_parsers().parse_eis(fpath)
                         s_it["freq_Hz"] = pr["freq_Hz"].tolist() if hasattr(pr["freq_Hz"], "tolist") else list(pr["freq_Hz"])
                         s_it["z_mod"] = pr["z_mod"].tolist() if hasattr(pr["z_mod"], "tolist") else list(pr["z_mod"])
                         s_it["phase_deg"] = pr["phase_deg"].tolist() if hasattr(pr["phase_deg"], "tolist") else list(pr["phase_deg"])
@@ -1145,7 +1368,7 @@ def _preload_grammar_config_data(
         inp = work_cfg.get("input_file")
         if inp:
             try:
-                df_stat = electrochem_transforms.load_tabular_sheet(
+                df_stat = _load_plain_tabular_sheet(
                     inp,
                     sheet=work_cfg.get("sheet", 0),
                     header_row=work_cfg.get("header_row", 0),
@@ -1195,7 +1418,7 @@ def _preload_grammar_config_data(
     if mode == "matrix_heatmap":
         if work_cfg.get("matrix_z") is None:
             try:
-                load_fn = getattr(electrochem_transforms, "load_2d_field_matrix", None)
+                load_fn = getattr(_get_electrochem_transforms(), "load_2d_field_matrix", None)
                 if load_fn is not None:
                     m_res = load_fn(work_cfg)
                     _mx = m_res.get("matrix_x")
@@ -1214,7 +1437,7 @@ def _preload_grammar_config_data(
                     import pandas as pd
                     inp = work_cfg.get("input_file")
                     if inp:
-                        df_m = electrochem_transforms.load_tabular_sheet(inp, sheet=work_cfg.get("sheet", 0))
+                        df_m = _load_plain_tabular_sheet(inp, sheet=work_cfg.get("sheet", 0))
                         loaded_tables[str(inp)] = df_m
                         z_arr = df_m.to_numpy(dtype=float)
                         work_cfg["matrix_z"] = z_arr.tolist()
@@ -1268,7 +1491,7 @@ def _preload_grammar_config_data(
                     if not work_cfg.get("series"):
                         work_cfg["series"] = [{"name": work_cfg.get("sample_name", inp_p.stem), "x": sx_d, "y": sy_d}]
                 else:
-                    df_cs = electrochem_transforms.load_tabular_sheet(
+                    df_cs = _load_plain_tabular_sheet(
                         inp,
                         sheet=work_cfg.get("sheet", 0),
                         header_row=work_cfg.get("header_row", 0),
@@ -1282,14 +1505,14 @@ def _preload_grammar_config_data(
         for s_it in work_cfg.get("series", work_cfg.get("curves", [])):
             if isinstance(s_it, dict) and s_it.get("file"):
                 if mode == "ternary_diagram" and s_it.get("a") is None:
-                    df_t = electrochem_transforms.load_tabular_sheet(
+                    df_t = _load_plain_tabular_sheet(
                         s_it["file"],
                         sheet=s_it.get("sheet", work_cfg.get("sheet", 0)),
                         header_row=s_it.get("header_row", work_cfg.get("header_row", 0)),
                     )
-                    ac = electrochem_transforms._resolve_col_name(df_t, s_it.get("a_col", work_cfg.get("a_col", 0)))
-                    bc = electrochem_transforms._resolve_col_name(df_t, s_it.get("b_col", work_cfg.get("b_col", 1)))
-                    cc = electrochem_transforms._resolve_col_name(df_t, s_it.get("c_col", work_cfg.get("c_col", 2)))
+                    ac = _resolve_df_col_name(df_t, s_it.get("a_col", work_cfg.get("a_col", 0)))
+                    bc = _resolve_df_col_name(df_t, s_it.get("b_col", work_cfg.get("b_col", 1)))
+                    cc = _resolve_df_col_name(df_t, s_it.get("c_col", work_cfg.get("c_col", 2)))
                     s_it["a"] = pd.to_numeric(df_t[ac], errors="coerce").dropna().tolist()
                     s_it["b"] = pd.to_numeric(df_t[bc], errors="coerce").dropna().tolist()
                     s_it["c"] = pd.to_numeric(df_t[cc], errors="coerce").dropna().tolist()
@@ -1353,9 +1576,9 @@ def _preload_grammar_config_data(
                 if models_ext:
                     work_cfg["models"] = models_ext
             elif mode == "ternary_diagram" and not work_cfg.get("series"):
-                ac = electrochem_transforms._resolve_col_name(df_cs, work_cfg.get("a_col", 0))
-                bc = electrochem_transforms._resolve_col_name(df_cs, work_cfg.get("b_col", 1))
-                cc = electrochem_transforms._resolve_col_name(df_cs, work_cfg.get("c_col", 2))
+                ac = _resolve_df_col_name(df_cs, work_cfg.get("a_col", 0))
+                bc = _resolve_df_col_name(df_cs, work_cfg.get("b_col", 1))
+                cc = _resolve_df_col_name(df_cs, work_cfg.get("c_col", 2))
                 g_col = work_cfg.get("group_col") or next((cols_lower[k] for k in ("group", "phase", "series", "class") if k in cols_lower and cols_lower[k] not in (ac, bc, cc)), None)
                 if not work_cfg.get("component_labels"):
                     work_cfg["component_labels"] = [str(ac), str(bc), str(cc)]
@@ -1407,10 +1630,10 @@ def _preload_grammar_config_data(
                 if tracks_ext:
                     work_cfg["tracks"] = tracks_ext
             elif mode == "vector_quiver_field" and work_cfg.get("x") is None:
-                xc = electrochem_transforms._resolve_col_name(df_cs, work_cfg.get("x_col", cols_lower.get("x", 0)))
-                yc = electrochem_transforms._resolve_col_name(df_cs, work_cfg.get("y_col", cols_lower.get("y", 1)))
-                uc = electrochem_transforms._resolve_col_name(df_cs, work_cfg.get("u_col", cols_lower.get("u", 2)))
-                vc = electrochem_transforms._resolve_col_name(df_cs, work_cfg.get("v_col", cols_lower.get("v", 3)))
+                xc = _resolve_df_col_name(df_cs, work_cfg.get("x_col", cols_lower.get("x", 0)))
+                yc = _resolve_df_col_name(df_cs, work_cfg.get("y_col", cols_lower.get("y", 1)))
+                uc = _resolve_df_col_name(df_cs, work_cfg.get("u_col", cols_lower.get("u", 2)))
+                vc = _resolve_df_col_name(df_cs, work_cfg.get("v_col", cols_lower.get("v", 3)))
                 work_cfg["x"] = pd.to_numeric(df_cs[xc], errors="coerce").dropna().tolist()
                 work_cfg["y"] = pd.to_numeric(df_cs[yc], errors="coerce").dropna().tolist()
                 work_cfg["u"] = pd.to_numeric(df_cs[uc], errors="coerce").dropna().tolist()
@@ -1444,25 +1667,41 @@ def _run_grammar_mode(
     apply_js_fn = getattr(origin_theme, "apply_journal_spec", None)
     if js_name and callable(apply_js_fn):
         style_g = apply_js_fn(style_g, js_name)
+    if isinstance(cfg.get("style_overrides"), dict) and cfg["style_overrides"]:
+        style_g = origin_theme.apply_style_overrides_to_theme(style_g, cfg["style_overrides"])
     origin_builder.set_active_style(style_g)
     work_cfg, loaded_tables, summary_tables, audit_notes = _preload_grammar_config_data(cfg, findings)
     if js_name and not work_cfg.get("journal_spec"):
         work_cfg["journal_spec"] = js_name
     fig_spec = chart_grammar.compile_config_to_figure_spec(work_cfg, loaded_tables=loaded_tables)
 
-    if cfg.get("export_pdf"):
-        fig_spec.meta["export_pdf"] = True
+    exp_spec = origin_theme.resolve_export_spec(cfg, journal_spec=js_name)
+    fig_spec.build_opju = bool(exp_spec["build_opju"])
+    fig_spec.meta["export_spec"] = exp_spec
+    fig_spec.meta["export_pdf"] = bool(exp_spec["export_pdf"])
+    for adv in exp_spec.get("advisories") or []:
+        findings.append({"level": "INFO_EXPORT_SPEC", "region": "Export_Spec", "detail": str(adv)})
+        audit_notes.append(str(adv))
     if cfg.get("locale"):
         fig_spec.meta["locale"] = str(cfg["locale"])
     if js_name:
         fig_spec.meta["journal_spec"] = str(js_name)
 
-    for audit_attr in ("audit_statistical_rigor", "audit_survival_and_roc", "audit_figure_axes"):
+    for audit_attr in (
+        "validate_plot_data_contract",
+        "audit_statistical_rigor",
+        "audit_survival_and_roc",
+        "audit_figure_axes",
+    ):
         stat_audit_fn = getattr(validator, audit_attr, None)
         if callable(stat_audit_fn):
             try:
-                target_arg = work_cfg if audit_attr == "audit_survival_and_roc" else fig_spec
-                stat_findings = stat_audit_fn(target_arg)
+                if audit_attr == "validate_plot_data_contract":
+                    stat_findings = stat_audit_fn(work_cfg, fig_spec)
+                elif audit_attr == "audit_survival_and_roc":
+                    stat_findings = stat_audit_fn(work_cfg)
+                else:
+                    stat_findings = stat_audit_fn(fig_spec)
                 if isinstance(stat_findings, list):
                     for sf in stat_findings:
                         if isinstance(sf, dict):
@@ -1523,6 +1762,7 @@ def _run_grammar_mode(
         "opju": opju_path,
         "figures": figures_payload,
         "metrics": fig_spec.summary_metrics,
+        "export_spec": exp_spec,
     }
     if origin_compat_info is not None:
         payload["origin_compat"] = origin_compat_info
@@ -1538,6 +1778,8 @@ def cmd_run_config(
     cfg = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
     if journal_spec:
         cfg["journal_spec"] = str(journal_spec).strip()
+    if not cfg.get("mode") and (isinstance(cfg.get("data"), dict) or cfg.get("panels")):
+        cfg["mode"] = "chart_grammar"
     mode = str(cfg["mode"]).strip()
 
     out_dir = Path(cfg["output_dir"]).resolve()
@@ -1591,9 +1833,9 @@ def cmd_run_config(
 
         for reg in regions_to_run:
             reg_cfg = merged_regions[reg]
-            parsed = parsers.parse_xps_avantage(input_path, reg) if modality == "XPS" else parsers.parse_xy_text(input_path, despike=True)
+            parsed = _get_parsers().parse_xps_avantage(input_path, reg) if modality == "XPS" else _get_parsers().parse_xy_text(input_path, despike=True)
             shift_use = charge_shift if modality == "XPS" else 0.0
-            fit_res = fitting.deconvolve_spectrum(
+            fit_res = _get_fitting().deconvolve_spectrum(
                 parsed["x"],
                 parsed["y"],
                 reg_cfg,
@@ -1694,12 +1936,12 @@ def cmd_run_config(
                     shift, anc_note, _ = _resolve_xps_charge_referencing(
                         rf_p, cfg, preset_data, findings, finding_region=f"{sid}:C1s", override_manual_shift=s_spec.get("charge_shift_eV")
                     )
-                    parsed = parsers.parse_xps_avantage(rf_p, reg_name)
+                    parsed = _get_parsers().parse_xps_avantage(rf_p, reg_name)
                 else:
                     shift, anc_note = 0.0, "non_xps"
-                    parsed = parsers.parse_xy_text(rf_p, despike=True)
+                    parsed = _get_parsers().parse_xy_text(rf_p, despike=True)
 
-                f_res = fitting.deconvolve_spectrum(parsed["x"], parsed["y"], reg_cfg, charge_shift_eV=shift, laser_nm=laser_nm)
+                f_res = _get_fitting().deconvolve_spectrum(parsed["x"], parsed["y"], reg_cfg, charge_shift_eV=shift, laser_nm=laser_nm)
                 f_res["charge_anchor_note"] = anc_note
                 findings.extend(validator.audit_deconv_region(f"{sid}:{rf_p.name}", f_res, reg_cfg))
                 rep_fits.append((str(rf_p), f_res))
@@ -1719,7 +1961,7 @@ def cmd_run_config(
                     ind_row[f"{m['name']}_AreaPct"] = round(m["area_pct"], 3)
                 all_individual_rows.append(ind_row)
 
-            agg = fitting.aggregate_replicate_deconvolutions(rep_fits)
+            agg = _get_fitting().aggregate_replicate_deconvolutions(rep_fits)
             cohort_aggregates.append({"id": sid, "name": sname, "agg": agg})
             panel_items.append({"name": sname, "fit": agg["representative_fit"]})
 
@@ -1818,14 +2060,14 @@ def cmd_run_config(
         for s_item in cfg["series"]:
             fp = Path(s_item["file"])
             if modality == "XRD":
-                parsed = parsers.parse_xrd(fp)
+                parsed = _get_parsers().parse_xrd(fp)
                 if markers:
-                    for ft in fitting.analyze_xrd_features(parsed["x"], parsed["y"], markers):
+                    for ft in _get_fitting().analyze_xrd_features(parsed["x"], parsed["y"], markers):
                         feature_rows.append({"Sample": s_item["name"], **ft})
             elif modality == "FTIR":
-                parsed = parsers.parse_ftir(fp)
+                parsed = _get_parsers().parse_ftir(fp)
             else:
-                parsed = parsers.parse_xy_text(fp)
+                parsed = _get_parsers().parse_xy_text(fp)
             raw_series.append({"name": s_item["name"], "x": parsed["x"], "y": parsed["y"], "color": s_item.get("color")})
 
         if use_origin_native:
@@ -1894,7 +2136,7 @@ def cmd_run_config(
         add_inset = bool(cfg.get("add_hf_inset", True))
         eis_series = []
         for idx, s_item in enumerate(cfg["series"]):
-            parsed = parsers.parse_eis(s_item["file"])
+            parsed = _get_parsers().parse_eis(s_item["file"])
             eis_series.append({"name": s_item["name"], "color": s_item.get("color") or pal[idx % len(pal)], **parsed})
 
         xlsx_path = excel_exporter.export_nyquist_workbook(eis_series, raw_out_dir / f"{title}_阻抗数据汇总.xlsx")
@@ -1928,8 +2170,8 @@ def cmd_run_config(
 
     if mode == "bet_porosity":
         title = cfg.get("title", "BET_Porosity")
-        iso = parsers.parse_bet_isotherm(cfg["isotherm_file"])
-        psd = parsers.parse_bet_psd(cfg["psd_file"])
+        iso = _get_parsers().parse_bet_isotherm(cfg["isotherm_file"])
+        psd = _get_parsers().parse_bet_psd(cfg["psd_file"])
         bet_sa = cfg.get("bet_surface_area_m2_g")
         xlsx_path = excel_exporter.export_bet_workbook(iso, psd, raw_out_dir / f"{title}_吸脱附与孔径汇总.xlsx", bet_area=bet_sa)
 
@@ -1965,7 +2207,7 @@ def cmd_run_config(
     if mode == "particle_size":
         title = cfg.get("title", "Particle_Size_Distribution")
         sample_name = cfg.get("sample_name", "Sample")
-        ps = parsers.parse_mastersizer_xls(cfg["input_file"])
+        ps = _get_parsers().parse_mastersizer_xls(cfg["input_file"])
         xlims = tuple(cfg["x_limits"]) if "x_limits" in cfg else None
         xlsx_path = excel_exporter.export_particle_size_workbook(ps, raw_out_dir / f"{title}_粒度分布汇总.xlsx", sample_name=sample_name)
 
@@ -2002,8 +2244,8 @@ def cmd_run_config(
     if mode == "epr_spectrum":
         title = cfg.get("title", "EPR_Derivative")
         sample_name = cfg.get("sample_name", "Sample")
-        parsed = parsers.parse_epr(cfg["input_file"])
-        epr_m = fitting.analyze_epr_derivative(parsed["x"], parsed["y"])
+        parsed = _get_parsers().parse_epr(cfg["input_file"])
+        epr_m = _get_fitting().analyze_epr_derivative(parsed["x"], parsed["y"])
         xlsx_path = excel_exporter.export_epr_workbook(
             parsed["x"], parsed["y"], epr_m, raw_out_dir / f"{title}_顺磁数据汇总.xlsx", x_label=parsed.get("x_label", "g-factor").replace("$", "")
         )
@@ -2051,7 +2293,7 @@ def cmd_run_config(
         title = cfg.get("title", "Powder_Conductivity")
         sample_name = cfg.get("sample_name", "Sample")
         log_cond = bool(cfg.get("log_conductivity", True))
-        cond = parsers.parse_conductivity_xlsx(cfg["input_file"])
+        cond = _get_parsers().parse_conductivity_xlsx(cfg["input_file"])
         xlsx_path = excel_exporter.export_conductivity_workbook(cond, raw_out_dir / f"{title}_电导与压实汇总.xlsx")
 
         if use_origin_native:
@@ -2102,17 +2344,17 @@ def cmd_run_config(
             xc = s_spec.get("x_col", 0)
             yc = s_spec.get("y_col", 1)
             if fp.suffix.lower() in (".xlsx", ".xlsm", ".xls", ".csv", ".tsv"):
-                df = electrochem_transforms.load_tabular_sheet(
+                df = _load_plain_tabular_sheet(
                     fp, sheet=s_spec.get("sheet", 0), header_row=s_spec.get("header", 0 if isinstance(xc, str) else None)
                 )
-                xc_n = electrochem_transforms._resolve_col_name(df, xc)
-                yc_n = electrochem_transforms._resolve_col_name(df, yc)
+                xc_n = _resolve_df_col_name(df, xc)
+                yc_n = _resolve_df_col_name(df, yc)
                 xv = pd.to_numeric(df[xc_n], errors="coerce").to_numpy(dtype=float)
                 yv = pd.to_numeric(df[yc_n], errors="coerce").to_numpy(dtype=float)
                 mask = np.isfinite(xv) & np.isfinite(yv)
                 xv, yv = xv[mask], yv[mask]
             else:
-                parsed = parsers.parse_xy_text(fp, despike=False, x_col=int(xc), y_col=int(yc))
+                parsed = _get_parsers().parse_xy_text(fp, despike=False, x_col=int(xc), y_col=int(yc))
                 xv, yv = parsed["x"], parsed["y"]
             series_list.append(
                 {
@@ -2176,8 +2418,8 @@ def cmd_run_config(
         rate_items: List[Dict[str, Any]] = []
         for idx, s_spec in enumerate(cfg["series"]):
             fp = Path(s_spec["file"])
-            nd = parsers.parse_neware_auto(fp, mass_mg_override=s_spec.get("mass_mg"))
-            dc = parsers.extract_primary_discharge_curve(nd, voltage_cutoff=v_cut)
+            nd = _get_parsers().parse_neware_auto(fp, mass_mg_override=s_spec.get("mass_mg"))
+            dc = _get_parsers().extract_primary_discharge_curve(nd, voltage_cutoff=v_cut)
             col = s_spec.get("color") or pal[idx % len(pal)]
             rate_items.append({"name": re.sub(r'\.(ndax|nda|bin|mpt|dta)$', '', s_spec["name"], flags=re.IGNORECASE), "color": col, "source_file": fp.name, **dc})
 
@@ -2279,7 +2521,7 @@ def cmd_run_config(
         fig_outputs: Dict[str, Dict[str, str]] = {}
         preview_metrics: Dict[str, Any] = {}
         for reg in regions:
-            parsed = parsers.parse_xps_avantage(input_path, reg) if modality == "XPS" else parsers.parse_xy_text(input_path, despike=True)
+            parsed = _get_parsers().parse_xps_avantage(input_path, reg) if modality == "XPS" else _get_parsers().parse_xy_text(input_path, despike=True)
             xv = parsed["x"] + (shift_use if modality == "XPS" else 0.0)
             yv = parsed["y"]
             if "x_window" in cfg:
@@ -2287,8 +2529,8 @@ def cmd_run_config(
                 m = (xv >= wlo) & (xv <= whi)
                 if np.sum(m) >= 5:
                     xv, yv = xv[m], yv[m]
-            snr_val = parsers._estimate_snr_quick(yv)
-            pk_x = float(xv[int(np.argmax(yv - fitting.linear_baseline(xv, yv)))])
+            snr_val = _get_parsers()._estimate_snr_quick(yv)
+            pk_x = float(xv[int(np.argmax(yv - _get_fitting().linear_baseline(xv, yv)))])
             inv_x = bool(cfg.get("invert_x", modality in ("XPS", "FTIR")))
             xl = cfg.get("x_label", "Binding Energy (eV)" if modality == "XPS" else "Wavenumber (cm$^{-1}$)")
             yl = cfg.get("y_label", "Intensity (Counts / s)" if modality == "XPS" else "Intensity (a.u.)")
@@ -2372,7 +2614,7 @@ def cmd_run_config(
             if modality == "XPS"
             else (0.0, "non_xps", None)
         )
-        parsed = parsers.parse_xps_avantage(input_path, reg_name) if modality == "XPS" else parsers.parse_xy_text(input_path, despike=True)
+        parsed = _get_parsers().parse_xps_avantage(input_path, reg_name) if modality == "XPS" else _get_parsers().parse_xy_text(input_path, despike=True)
 
         panel_items: List[Dict[str, Any]] = []
         model_rows: List[Dict[str, Any]] = []
@@ -2380,7 +2622,7 @@ def cmd_run_config(
         model_summaries: Dict[str, Any] = {}
 
         for mid, rcfg in cand_models.items():
-            f_res = fitting.deconvolve_spectrum(parsed["x"], parsed["y"], rcfg, charge_shift_eV=shift_use)
+            f_res = _get_fitting().deconvolve_spectrum(parsed["x"], parsed["y"], rcfg, charge_shift_eV=shift_use)
             f_res["charge_anchor_note"] = shift_note
             findings.extend(validator.audit_deconv_region(f"{reg_name}:{mid}", f_res, rcfg))
             panel_items.append({"name": mid, "fit": f_res})
@@ -2498,7 +2740,7 @@ def cmd_run_config(
         replot_digest: Dict[str, Any] = {}
 
         for sh_name in sheets:
-            fit_res = parsers.parse_fitted_deconv_excel(input_path, sh_name, palette=pal, invert_x=cfg.get("invert_x"))
+            fit_res = _get_parsers().parse_fitted_deconv_excel(input_path, sh_name, palette=pal, invert_x=cfg.get("invert_x"))
             regions_results[sh_name] = fit_res
             replot_digest[sh_name] = {
                 "nrmse_pct": round(fit_res["nrmse_pct"], 4),
@@ -2567,8 +2809,8 @@ def cmd_run_config(
                     shift, shift_note, _ = _resolve_xps_charge_referencing(inp, p_cfg, pdata, findings, finding_region=f"{pid}:{reg}")
                 else:
                     shift, shift_note = 0.0, "non_xps"
-                parsed = parsers.parse_xps_avantage(inp, reg) if mod == "XPS" else parsers.parse_xy_text(inp, despike=True)
-                f_res = fitting.deconvolve_spectrum(
+                parsed = _get_parsers().parse_xps_avantage(inp, reg) if mod == "XPS" else _get_parsers().parse_xy_text(inp, despike=True)
+                f_res = _get_fitting().deconvolve_spectrum(
                     parsed["x"],
                     parsed["y"],
                     rcfg,
@@ -2593,7 +2835,7 @@ def cmd_run_config(
                 proc_c = []
                 for s_i, s_it in enumerate(p_cfg["series"]):
                     fp = Path(s_it["file"])
-                    pr = parsers.parse_xrd(fp) if mod == "XRD" else (parsers.parse_ftir(fp) if mod == "FTIR" else parsers.parse_xy_text(fp))
+                    pr = _get_parsers().parse_xrd(fp) if mod == "XRD" else (_get_parsers().parse_ftir(fp) if mod == "FTIR" else _get_parsers().parse_xy_text(fp))
                     xv, yv = pr["x"], pr["y"]
                     if x_win is not None:
                         m = (xv >= min(x_win)) & (xv <= max(x_win))
@@ -2623,7 +2865,7 @@ def cmd_run_config(
             elif ptype == "nyquist":
                 eis_s = []
                 for s_i, s_it in enumerate(p_cfg["series"]):
-                    pr = parsers.parse_eis(s_it["file"])
+                    pr = _get_parsers().parse_eis(s_it["file"])
                     eis_s.append({"name": s_it["name"], "color": s_it.get("color") or pal[s_i % len(pal)], **pr})
                 panels_rendered.append({"panel_id": pid, "panel_title": ptitle, "panel_type": "nyquist", "eis_series": eis_s, "add_hf_inset": bool(p_cfg.get("add_hf_inset", True))})
 
@@ -2632,8 +2874,8 @@ def cmd_run_config(
                 dcs = []
                 v_cut = p_cfg.get("voltage_cutoff")
                 for s_i, s_it in enumerate(p_cfg["series"]):
-                    nd = parsers.parse_neware_auto(s_it["file"], mass_mg_override=s_it.get("mass_mg"))
-                    dc = parsers.extract_primary_discharge_curve(nd, voltage_cutoff=v_cut)
+                    nd = _get_parsers().parse_neware_auto(s_it["file"], mass_mg_override=s_it.get("mass_mg"))
+                    dc = _get_parsers().extract_primary_discharge_curve(nd, voltage_cutoff=v_cut)
                     dcs.append((s_i, s_it, dc))
                 all_m = all(dc["has_active_mass"] for _, _, dc in dcs)
                 q_k = "specific_capacity_mAh_g" if all_m else "capacity_mAh"
@@ -2745,7 +2987,7 @@ def main() -> None:
             "journal_specs": js_valid,
         }
     elif args.cmd == "list-packs":
-        out = {"domain_packs": packs.list_domain_packs()}
+        out = {"domain_packs": _get_packs().list_domain_packs()}
     elif args.cmd == "init-template":
         alias_map = {
             "polar_plot": "polar_radar_plot",

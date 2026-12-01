@@ -142,6 +142,7 @@ class OriginCapabilities:
     tier: str
     preferred_project_ext: str
     supports_opju: bool
+    supports_save_opj: bool
     supports_originpro_native: bool
     supports_tight_in_page_margin: bool
     default_expgraph_margin: int
@@ -159,6 +160,7 @@ class OriginCapabilities:
     com_exe: str = ""
     ui_language: str = ""
     detected_via: str = "default"
+    verification_status: str = "unknown"
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -176,6 +178,7 @@ def build_capabilities(
     com_exe: str = "",
     ui_language: str = "",
     detected_via: str = "default",
+    verification_status: Optional[str] = None,
 ) -> OriginCapabilities:
     """Build version-gated Origin capability matrix across 9.0–2026+."""
     vf = float(version_float) if (version_float and math.isfinite(float(version_float))) else 0.0
@@ -190,6 +193,17 @@ def build_capabilities(
     else:
         tier = "legacy_opj"
 
+    if verification_status is not None:
+        v_status = str(verification_status)
+    elif vf <= 0.0:
+        v_status = "unknown"
+    elif abs(vf - 10.1) < 0.025:
+        v_status = "live_verified"
+    elif vf >= 9.8:
+        v_status = "docs_inferred"
+    else:
+        v_status = "unverified_legacy"
+
     is_modern = vf <= 0.0 or vf >= 9.8
     return OriginCapabilities(
         version_float=round(vf, 4) if vf > 0.0 else 0.0,
@@ -197,6 +211,7 @@ def build_capabilities(
         tier=tier,
         preferred_project_ext=".opju" if (vf >= 9.5 or vf <= 0.0) else ".opj",
         supports_opju=(vf >= 9.5 or vf <= 0.0),
+        supports_save_opj=(0.0 < vf < 10.0),
         supports_originpro_native=is_modern,
         supports_tight_in_page_margin=is_modern,
         default_expgraph_margin=3 if is_modern else 1,
@@ -214,6 +229,7 @@ def build_capabilities(
         com_exe=str(com_exe or ""),
         ui_language=str(ui_language or ""),
         detected_via=str(detected_via or "default"),
+        verification_status=v_status,
     )
 
 
@@ -600,23 +616,33 @@ def safe_set_page_inches(gp: Any, width_in: float, height_in: float) -> None:
 
 def _export_via_save_fig_and_pillow(
     gp: Any,
-    tif_path: Path,
+    tif_path: Optional[Path],
     png_path: Optional[Path],
     tif_dpi: int,
+    tif_compression: str = "lzw",
 ) -> None:
-    """Universal legacy fallback: render high-res PNG via `gp.save_fig` and convert to lossless LZW RGB TIFF."""
+    """Universal legacy fallback: render high-res PNG via `gp.save_fig` and convert to RGB TIFF/PNG."""
     from PIL import Image
 
-    tmp_png = tif_path.parent / f"__compat_tmp_{tif_path.stem}.png"
+    anchor_p = tif_path if tif_path is not None else png_path
+    if anchor_p is None:
+        return
+    tmp_png = anchor_p.parent / f"__compat_tmp_{anchor_p.stem}.png"
     target_px = max(1800, int(round(float(tif_dpi) * 8.0)))
     res_p = gp.save_fig(str(tmp_png), width=target_px)
     src_png = Path(res_p) if (res_p and Path(res_p).exists()) else tmp_png
     if not src_png.exists() or src_png.stat().st_size == 0:
         raise RuntimeError(f"Legacy gp.save_fig fallback failed to create non-empty PNG at {tmp_png}")
 
+    comp_map = {"lzw": "tiff_lzw", "packbits": "packbits", "none": None, "uncompressed": None}
+    pil_comp = comp_map.get(str(tif_compression or "lzw").strip().lower(), "tiff_lzw")
     with Image.open(src_png) as im:
         im_rgb = im.convert("RGB")
-        im_rgb.save(tif_path, format="TIFF", compression="tiff_lzw", dpi=(int(tif_dpi), int(tif_dpi)))
+        if tif_path is not None:
+            save_kw: Dict[str, Any] = {"format": "TIFF", "dpi": (int(tif_dpi), int(tif_dpi))}
+            if pil_comp is not None:
+                save_kw["compression"] = pil_comp
+            im_rgb.save(tif_path, **save_kw)
         if png_path is not None:
             im_rgb.save(png_path, format="PNG", dpi=(int(tif_dpi), int(tif_dpi)))
     try:
@@ -635,13 +661,15 @@ def safe_expgraph_tif_and_png(
     width_in: float = 0.0,
     tif_dpi: int = 300,
     margin_mode: Optional[int] = None,
+    export_tif: bool = True,
+    tif_compression: str = "lzw",
     export_png: bool = False,
     caps: Optional[OriginCapabilities] = None,
 ) -> Dict[str, str]:
     """
-    Export 300 DPI lossless LZW RGB `.tif` (and optional `.png`) across Origin 9.0–2026+
+    Export DPI-controlled RGB `.tif` (and/or `.png`) across Origin 9.0–2026+
     using margin cascade (`3 -> 1 -> 0 -> 2` or `1 -> 0 -> 2`), `overwrite` fallback,
-    and `gp.save_fig` + Pillow LZW conversion if `expGraph` fails on older Origin releases.
+    and `gp.save_fig` + Pillow conversion if `expGraph` fails on older Origin releases.
     """
     from PIL import Image
 
@@ -668,53 +696,64 @@ def safe_expgraph_tif_and_png(
     tif_path = out_p / f"{stem}.tif"
     png_path = out_p / f"{stem}.png"
 
-    exported_tif: Optional[Path] = None
-    lzw_clauses = ("tr2.TIF.compression:=LZW ", "") if c.supports_tif_lzw_str else ("",)
+    res: Dict[str, str] = {}
 
-    for m_val in margins:
-        for ow_val in ("replace", "1"):
-            for lzw_cl in lzw_clauses:
-                try:
-                    if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
-                        op.po.LT_set_str("__LASTEXP", "")
-                    op.lt_exec(
-                        f'expGraph type:=tif filename:="{stem}" path:="{out_p}" overwrite:={ow_val} '
-                        f"tr.Margin:={m_val} {size_clause}"
-                        f"tr2.TIF.dotsperinch:={dpi_val} tr2.TIF.BitsPerPixel:=24 {lzw_cl}-sw;"
-                    )
-                    last_exp = op.po.LT_get_str("__LASTEXP") if (hasattr(op, "po") and hasattr(op.po, "LT_get_str")) else ""
-                    cand = Path(last_exp) if last_exp else tif_path
-                    if not cand.exists() or cand.stat().st_size == 0:
-                        cand = tif_path
-                    if cand.exists() and cand.stat().st_size > 0:
-                        with Image.open(cand) as it:
-                            tw, th = it.size
-                        if max(tw, th) <= 12000:
-                            exported_tif = cand.resolve()
-                            if m_val != (margin_mode if margin_mode is not None else c.default_expgraph_margin):
-                                record_compat_warning(
-                                    f"expGraph TIFF fell back to tr.Margin:={m_val} (overwrite:={ow_val}) on {c.release_name}."
-                                )
-                            break
-                except Exception:
-                    continue
+    if export_tif:
+        comp_key = str(tif_compression or "lzw").strip().lower()
+        if comp_key in ("none", "uncompressed"):
+            comp_clauses = ("tr2.TIF.compression:=None ", "")
+        elif comp_key == "packbits":
+            comp_clauses = ("tr2.TIF.compression:=PackBits ", "")
+        else:
+            comp_clauses = ("tr2.TIF.compression:=LZW ", "") if c.supports_tif_lzw_str else ("",)
+
+        exported_tif: Optional[Path] = None
+        for m_val in margins:
+            for ow_val in ("replace", "1"):
+                for lzw_cl in comp_clauses:
+                    try:
+                        if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
+                            op.po.LT_set_str("__LASTEXP", "")
+                        op.lt_exec(
+                            f'expGraph type:=tif filename:="{stem}" path:="{out_p}" overwrite:={ow_val} '
+                            f"tr.Margin:={m_val} {size_clause}"
+                            f"tr2.TIF.dotsperinch:={dpi_val} tr2.TIF.BitsPerPixel:=24 {lzw_cl}-sw;"
+                        )
+                        last_exp = op.po.LT_get_str("__LASTEXP") if (hasattr(op, "po") and hasattr(op.po, "LT_get_str")) else ""
+                        cand = Path(last_exp) if last_exp else tif_path
+                        if not cand.exists() or cand.stat().st_size == 0:
+                            cand = tif_path
+                        if cand.exists() and cand.stat().st_size > 0:
+                            with Image.open(cand) as it:
+                                tw, th = it.size
+                            if max(tw, th) <= 12000:
+                                exported_tif = cand.resolve()
+                                if m_val != (margin_mode if margin_mode is not None else c.default_expgraph_margin):
+                                    record_compat_warning(
+                                        f"expGraph TIFF fell back to tr.Margin:={m_val} (overwrite:={ow_val}) on {c.release_name}."
+                                    )
+                                break
+                    except Exception:
+                        continue
+                if exported_tif is not None:
+                    break
             if exported_tif is not None:
                 break
-        if exported_tif is not None:
-            break
 
-    if exported_tif is None:
-        _export_via_save_fig_and_pillow(gp, tif_path, png_path if export_png else None, dpi_val)
-        exported_tif = tif_path.resolve()
-        record_compat_warning(
-            f"expGraph TIFF unavailable on {c.release_name}; used gp.save_fig + Pillow LZW fallback."
-        )
+        if exported_tif is None:
+            _export_via_save_fig_and_pillow(
+                gp, tif_path, png_path if export_png else None, dpi_val, tif_compression=comp_key
+            )
+            exported_tif = tif_path.resolve()
+            record_compat_warning(
+                f"expGraph TIFF unavailable on {c.release_name}; used gp.save_fig + Pillow {comp_key} fallback."
+            )
 
-    with Image.open(exported_tif) as it_final:
-        fw, fh = it_final.size
-        assert max(fw, fh) <= 12000, f"Exported TIFF dimensions exploded unexpectedly ({fw}x{fh}); check off-canvas objects!"
+        with Image.open(exported_tif) as it_final:
+            fw, fh = it_final.size
+            assert max(fw, fh) <= 12000, f"Exported TIFF dimensions exploded unexpectedly ({fw}x{fh}); check off-canvas objects!"
 
-    res: Dict[str, str] = {"tif": str(exported_tif)}
+        res["tif"] = str(exported_tif)
 
     if export_png:
         exported_png: Optional[Path] = png_path.resolve() if (png_path.exists() and png_path.stat().st_size > 0) else None

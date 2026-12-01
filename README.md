@@ -2,15 +2,15 @@
   <img src="./assets/logo.svg" width="88" height="88" alt="SciOrigin Logo"/>
 </p>
 
-<h1 align="center">Origin-Sci-Pipeline-Skills · SciOrigin v8.3</h1>
+<h1 align="center">Origin-Sci-Pipeline-Skills · SciOrigin v8.4</h1>
 
 <p align="center">
-  <strong>全科研领域数据分析、统计严谨性审计与 Origin 全版本原生无头出图 Agent Skill 套件</strong><br/>
-  <em>All-Science Universal Analytics, Statistical Rigor &amp; Universal OriginPro (2018–2026+) Native Publication Suite</em>
+  <strong>可组合 OriginPro 原生出图引擎与按需懒加载全科研工具箱</strong><br/>
+  <em>Composable OriginPro Native Rendering, L0–L3 Style Resolver &amp; Lazy Optional Analytics Suite</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-8.3.0-2B6CB0?style=flat-square" alt="Version 8.3.0"/>
+  <img src="https://img.shields.io/badge/Version-8.4.0-2B6CB0?style=flat-square" alt="Version 8.4.0"/>
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20Universal-D84B5C?style=flat-square" alt="OriginPro 2018-2026+ Universal"/>
   <img src="https://img.shields.io/badge/Domain_Packs-6%20All--Science%20Packs-009E73?style=flat-square" alt="6 All-Science Domain Packs"/>
   <img src="https://img.shields.io/badge/Modes-41%20Modes%20%2F%2043%20Live%20Demos-3E86DE?style=flat-square" alt="41 Modes / 43 Live Demos"/>
@@ -61,9 +61,9 @@
 
 | 支柱 | 工程与科研审计机制 |
 | :--- | :--- |
-| **1. 6 大可插拔全科研领域包**<br/><sub>6 Pluggable Domain Packs</sub> | 统一覆盖**材料与电化学**（`.xls/.vms/.rasx/.ndax/.z60`）、**生物医学与多组学**（`.fcs/.mzml/.h5ad`）、**化学谱学与催化**（`.jdx/.dx/.jcamp`）、**物理光学与射频力学**（`.s1p/.s2p`）、**地球海洋环境**与 **AI4Science 模型评测**（`.jsonl`），自动完成格式嗅探、物理单位核验与领域审计。 |
-| **2. Origin 全版本笛卡尔 + 非笛卡尔原生直出**<br/><sub>Universal Origin 2018–2026+ &amp; 6 Axis Rules</sub> | 内置 [`origin_compat.py`](./skills/sci-origin-pipeline/scripts/origin_compat.py) 三档适配层（`2021–2026+` 全功能 `.opju`、`2018–2020b` 模板/边距/实色自动降级、`<2018` `.opj` + `save_fig` 兜底）与 6 条坐标轴适宜取值法则（`compute_nice_axis_range` + `audit_figure_axes`，支持 `CF\-(\i(x))` 斜体下标与连续线性 1 格朝内次刻度）；导出前自动 `label -r` 清零隐藏 `XT/YR`，经 `expGraph`（`tr.Margin:=3` 级联 `1→0→2`）直出 **`300 DPI` 紧凑 LZW `.tif`**（可选 `600 DPI`/`.png`/`.pdf`）。 |
-| **3. 双套签名出版预设 × 9 种顶刊物理栏宽规格**<br/><sub>Dual Themes × 9 Journal Specs</sub> | 默认 [`style_publication_minimal`](./skills/sci-origin-pipeline/presets/style_publication_minimal.json)（`Times New Roman Bold`，`3.0 pt` 框/线）与轻量 [`style_arial_clean`](./skills/sci-origin-pipeline/presets/style_arial_clean.json)（`Arial Regular`，`1.5 pt` 细框 / `2.0 pt` 主线）一键切换；叠加 [`journal_specs.json`](./skills/sci-origin-pipeline/presets/journal_specs.json) 精确映射 `Nature`（`89/183 mm`）、`Science`（`55/184 mm`）、`Cell`（`85/174 mm`）、`ACS`（`3.25 in`）与 `IEEE`（`3.5 in`）印刷栏宽、字号层级与子图角标格式。 |
+| **1. 可选 6 大全科研领域包（Lazy Optional）**<br/><sub>6 Pluggable Domain Packs</sub> | 支持轻量只读 `data` 契约零依赖出图（普通 CSV 不加载任何学科模块）；按需懒加载覆盖**材料与电化学**（`.xls/.vms/.rasx/.ndax/.z60`）、**生物医学与多组学**（`.fcs/.mzml/.h5ad`）、**化学谱学与催化**（`.jdx/.dx/.jcamp`）、**物理光学与射频力学**（`.s1p/.s2p`）、**地球海洋环境**与 **AI4Science 模型评测**（`.jsonl`）。 |
+| **2. Origin 全版本笛卡尔 + 非笛卡尔原生直出**<br/><sub>Universal Origin 9.0–2026+ &amp; Independent Export</sub> | 内置 [`origin_compat.py`](./skills/sci-origin-pipeline/scripts/origin_compat.py) 三档适配层与 `verification_status` 诚实分级（Origin 2024 `live_verified`，2023+ `supports_save_opj=False` 仅存 `.opju`，早期版本降级 `.opj` + `save_fig` 兜底）；独立 `export` 导出契约精确控制格式（`.tif`/`.png`/`.pdf`）、DPI、压缩与裁剪模式。 |
+| **3. L0–L3 四层样式解析 × 双预设 × 9 种顶刊栏宽**<br/><sub>L0–L3 Composable Style Resolver</sub> | 默认 [`style_publication_minimal`](./skills/sci-origin-pipeline/presets/style_publication_minimal.json)（`Times New Roman Bold`，`3.0 pt` 框/线）与轻量 [`style_arial_clean`](./skills/sci-origin-pipeline/presets/style_arial_clean.json)（`Arial Regular`，`1.5 pt` 细框 / `2.0 pt` 主线），叠加 [`journal_specs.json`](./skills/sci-origin-pipeline/presets/journal_specs.json) 9 种顶刊栏宽与 `style_overrides`（支持自定义字体、配色、`open_l`/`box` 轴框、镜像刻度与次刻度，无需改动渲染器并输出 `_provenance`）。 |
 | **4. 像素锁定画布与 `4:3` 等比例 / `1:1` 矩阵几何对齐**<br/><sub>Pixel-Locked Canvas Geometry</sub> | 默认汇报画幅统一锁定 **`10.40 × 7.80 in`**（标准 `4:3` 外轮廓）：常规 1D 图表与 **EIS Nyquist 阻抗谱**统一采用 **`6.40 × 4.80 in`（`4:3`）标准矩形内框**（Nyquist 按 `ΔZ' : Δ(-Z'') = 4 : 3` 锁定 `1 Ω = 1 Ω` 等比例物理正圆弧，与常规 1D 图 0 像素框线偏差）；**二维连续云图、矢量场底图与相关性矩阵热力图**居中锁定 **`4.80 × 4.80 in` 严格 `1:1` 正方内框** + 右侧等高色标尺，上下黑框边沿（`0.95..5.75 in`）零像素错位。 |
 | **5. 自动化假设检验、生存/ROC 与通用曲线拟合引擎**<br/><sub>Statistical &amp; Curve Rigor</sub> | 内置 [`stat_engine.py`](./skills/sci-origin-pipeline/scripts/stat_engine.py)（Shapiro-Wilk 正态性 + Levene 方差齐性自动路由 ANOVA/Tukey、Welch、Kruskal-Wallis/Mann-Whitney U + BH-FDR 多重校正，防碰撞分层显著性横杠，Kaplan-Meier Greenwood `cloglog` 置信带 + Mantel-Cox Log-rank / HR + 风险人数表，Hanley-McNeil AUROC 95% CI + Youden 最优截断点）与 [`curve_models.py`](./skills/sci-origin-pipeline/scripts/curve_models.py)（9 类模型含 4PL `IC50`、Michaelis-Menten、Arrhenius、Langmuir 及 Jacobian Delta-Method 95% 置信带 + `AIC/BIC`）。 |
 | **6. 色盲安全/感知均匀色板与中英双语顶刊 Source Data**<br/><sub>Accessible Palettes &amp; EN/ZH XLSX</sub> | 除经典蓝红成对语义色板外，原生生成 **1052 字节 Microsoft RIFF `.pal`** 注入 `okabe_ito`（8 色色盲安全）、`tol_muted`（10 色多簇）与 `viridis` / `cividis` / `batlow` / `vik` 感知均匀色阶；同源导出符合 `Nature`/`Science`/`Cell` 投稿规范的英文或中文 **`Source_Data.xlsx`**（含 `Raw_Data`、`Summary_Statistics`、`Statistical_Tests` 精确 `p_raw/p_adj`、`Curve_Fit_Summary` 与 `Figure_Manifest`）。 |
@@ -322,7 +322,7 @@ python .\examples\generate_synthetic_gallery.py --part 5   # Part 5: 10 张临�
 
 ```text
 Origin-Sci-pipeline-Skills/
-├── plugin.json                                     # Agent 插件清单 (v8.3.0)
+├── plugin.json                                     # Agent 插件清单 (v8.4.0)
 ├── install_skill.ps1                               # 工作区 / 全局插件一键递归同步脚本 (纯 ASCII)
 ├── assets/
 │   ├── logo.svg                                    # 套件矢量徽标

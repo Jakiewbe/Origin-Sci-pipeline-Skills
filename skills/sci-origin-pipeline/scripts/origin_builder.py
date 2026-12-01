@@ -37,16 +37,30 @@ _CUSTOM_Y_LABEL_LAYERS: Dict[Tuple[str, int], float] = {}
 _FLUSHED_PAGES: set[str] = set()
 
 
-def set_active_style(theme_or_name: Optional[Dict[str, Any] | str | Path] = None) -> Dict[str, Any]:
-    """Set the active style preset (`style_publication_minimal` TNR Bold or `style_arial_clean` Arial Regular)."""
+def set_active_style(
+    theme_or_name: Optional[Dict[str, Any] | str | Path] = None,
+    *,
+    style_overrides: Optional[Dict[str, Any]] = None,
+    journal_spec: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Set the active style preset (`style_publication_minimal` TNR Bold or `style_arial_clean` Arial Regular) with optional L2/L3 overrides."""
     global _ACTIVE_SPEC
-    _ACTIVE_SPEC = ot.resolve_runtime_spec(theme_or_name)
+    _ACTIVE_SPEC = ot.resolve_runtime_spec(
+        theme_or_name,
+        style_overrides=style_overrides,
+        journal_spec=journal_spec,
+    )
     return _ACTIVE_SPEC
 
 
 def get_active_spec() -> Dict[str, Any]:
     """Return the active resolved runtime layout, stroke, and font specification."""
     return _ACTIVE_SPEC
+
+
+def _active_ink_int() -> int:
+    """Return the active Origin RGB integer for ink text/axis elements."""
+    return ot.hex_to_origin_rgb_int(str(_ACTIVE_SPEC.get("ink_color") or "#111111"))
 
 
 def _origin_units_per_inch(spec: Optional[Dict[str, Any]] = None) -> float:
@@ -444,7 +458,7 @@ def render_categorical_x_labels_clean(
         return False
     spec = get_active_spec()
     x_hi = float(xlim_hi) if xlim_hi is not None else (float(n_cats) + 0.6)
-    c_use = int(color_int) if color_int is not None else ot.hex_to_origin_rgb_int("#111111")
+    c_use = int(color_int) if color_int is not None else _active_ink_int()
     pt_full = float(spec["tick_label_pt"] if tick_label_pt is None else tick_label_pt)
 
     activate_layer(op, gp, layer_num_1based)
@@ -537,7 +551,7 @@ def add_page_text_label(
     txt = str(rich_text or "").strip()
     if not txt:
         return
-    c_use = int(color_int) if color_int is not None else ot.hex_to_origin_rgb_int("#111111")
+    c_use = int(color_int) if color_int is not None else _active_ink_int()
     _PENDING_TEXT_ITEMS.setdefault(gp.name, []).append(
         {
             "x_pct": float(x_page_pct),
@@ -579,7 +593,7 @@ def queue_overlay_data_text(
     txt = str(rich_text or "").strip()
     if not txt:
         return
-    c_use = int(color_int) if color_int is not None else ot.hex_to_origin_rgb_int("#111111")
+    c_use = int(color_int) if color_int is not None else _active_ink_int()
     _PENDING_DATA_TEXT_ITEMS.setdefault(gp.name, []).append(
         {
             "layer_num": int(layer_num_1based),
@@ -743,7 +757,7 @@ def style_origin_native_axis_title(
     if not clean_txt or gp is None:
         return False
 
-    c_use = int(color_int) if color_int is not None else ot.hex_to_origin_rgb_int("#111111")
+    c_use = int(color_int) if color_int is not None else _active_ink_int()
     lay_n = int(layer_num_1based or 1)
 
     # Deduplicate if called multiple times for the same (layer_num, obj_name)
@@ -1048,7 +1062,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         final_texts.append((c_it[0], 100.0 - c_it[1], c_it[2], c_it[3], c_it[4], c_it[5], c_it[6]))
 
     # 4. Resolve Custom Vector-Swatch Legends (100% Inside Box on Single Panels; Grid Header Only on `above_frame_grid`)
-    ink_int = ot.hex_to_origin_rgb_int("#111111")
+    ink_int = _active_ink_int()
     last_interior_y_by_layer: Dict[int, float] = {}
     for lg in leg_items:
         ln = lg["layer_num"]
@@ -1483,6 +1497,11 @@ def _safe_save_opju(op: Any, out_p: Path) -> str:
         oc.record_compat_warning(
             f"{caps.release_name} (< 9.5) does not support .opju; saved legacy .opj at {out_p.name}."
         )
+    elif not caps.supports_save_opj and out_p.suffix.lower() == ".opj":
+        out_p = out_p.with_suffix(".opju")
+        oc.record_compat_warning(
+            f"{caps.release_name} (>= 2023) does not support saving legacy .opj; redirected to {out_p.name}."
+        )
     out_p.parent.mkdir(parents=True, exist_ok=True)
     if out_p.exists():
         try:
@@ -1611,6 +1630,8 @@ def export_origin_publication_figures(
     *,
     tif_dpi: int = 300,
     margin_mode: int = 3,
+    export_tif: bool = True,
+    tif_compression: str = "lzw",
     export_png: bool = False,
 ) -> Dict[str, str]:
     """
@@ -1650,14 +1671,17 @@ def export_origin_publication_figures(
         width_in=width_in,
         tif_dpi=tif_dpi,
         margin_mode=margin_mode,
+        export_tif=export_tif,
+        tif_compression=tif_compression,
         export_png=export_png,
         caps=oc.get_session_capabilities(),
     )
 
     from PIL import Image
-    qa_src_path = Path(res.get("png") or res["tif"])
+    qa_src_raw = res.get("png") or res.get("tif")
 
-    if make_qa_preview:
+    if make_qa_preview and qa_src_raw:
+        qa_src_path = Path(qa_src_raw)
         qa_dir = out_p / "_qa_previews"
         qa_dir.mkdir(parents=True, exist_ok=True)
         qa_path = qa_dir / f"{stem}_preview.jpg"

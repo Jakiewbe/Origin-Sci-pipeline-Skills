@@ -4,14 +4,16 @@
 
 ---
 
-## 0. Origin 全版本适配矩阵（`origin_compat.py`）
+## 0. Origin 版本适配矩阵与实测边界（`origin_compat.py`）
 
-| 版本区间 | `@V` 数值 | 能力档位 (`tier`) | 工程格式 | 关键自动适配机制 |
-| :--- | :---: | :---: | :---: | :--- |
-| **Origin 2021–2026+** | `>= 9.8` | `full_native` | `.opju` | 全功能原生：`tr.Margin:=3`、`Theme.TreeNode` 两步渐变、`ViolinBox`、`Heat_Map_With_Labels`、`layer.unit=7` |
-| **Origin 2018–2020b** | `9.5–9.75` | `compat_native` | `.opju` | 模板降级链（`ViolinBox→BOX+DATA+OVERLAP`、`Heat_Map_With_Labels→HeatMap→CONTOUR`）、`expGraph` `1→0→2` 级联、柱体实色 LabTalk 回退、`layer.unit=7` 转页百分比 `unit=1`（`< 9.6`） |
-| **Origin 9.0–2017** | `< 9.5` | `legacy_opj` | `.opj` | 自动改存 `.opj`（`validator` 校验 `CPY` 头）、`page.unit=0` LabTalk 尺寸回退、`gp.save_fig` + Pillow 300 DPI LZW `.tif` 兜底 |
-| **无 Origin 环境** | `—` | `--skip-origin` | `—` | 仅输出 `Source_Data_*.xlsx` 与 `pubstyle`/`plotter` 离线预览 |
+| 版本区间 | `@V` 数值 | 能力档位 (`tier`) | 验证状态 (`verification_status`) | 工程保存 (`opju` / `opj`) | 关键自动适配机制 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Origin 2024** | `10.1` | `full_native` | `live_verified`（本机实测） | 仅 `.opju`（`supports_save_opj=False`） | 全功能原生：`tr.Margin:=3`、`Theme.TreeNode` 两步渐变、`ViolinBox`、`Heat_Map_With_Labels`、`layer.unit=7` |
+| **Origin 2023 / 2025–2026+** | `>= 10.0`（非 `10.1`） | `full_native` | `docs_inferred`（官方文档推断） | 仅 `.opju`（2023 起移除 `.opj` 保存） | 同 `full_native` 能力矩阵；以目标机 `doctor` 实测为准 |
+| **Origin 2021–2022b** | `9.8–9.95` | `full_native` | `docs_inferred`（官方文档推断） | `.opju`（`supports_save_opj=True`） | `originpro` 官方最低要求 2021+；支持 `.opju` 与旧式 `.opj` 保存 |
+| **Origin 2018–2020b** | `9.5–9.75` | `compat_native` | `unverified_legacy`（未在本机实测） | `.opju` / `.opj` | 模板降级链（`ViolinBox→BOX+DATA+OVERLAP`、`Heat_Map_With_Labels→HeatMap→CONTOUR`）、`expGraph` `1→0→2` 级联、柱体实色 LabTalk 回退、`layer.unit=7` 转页百分比 `unit=1`（`< 9.6`） |
+| **Origin 9.0–2017** | `< 9.5` | `legacy_opj` | `unverified_legacy`（未在本机实测） | 仅 `.opj`（`supports_opju=False`） | 自动改存 `.opj`（`validator` 校验 `CPY` 头）、`page.unit=0` LabTalk 尺寸回退、`gp.save_fig` + Pillow 300 DPI LZW `.tif` 兜底（需经 `OriginExt`/LabTalk 降级） |
+| **无 Origin 环境** | `—` | `--skip-origin` | `offline_verified` | `—` | 仅输出 `Source_Data_*.xlsx` 与 `pubstyle`/`plotter` 离线预览 |
 
 - **零弹窗版本诊断**：运行 `invoke_sciorigin.ps1 doctor`（或 `check-origin`）只读检查注册表 `HKCR\Origin.ApplicationSI\CLSID`、`Program Files\OriginLab` 安装目录、`originpro`/`OriginExt` 元数据与能力档位，**不会拉起 `Origin64.exe`**。
 - **多版本切换 COM 绑定**：若本机装有多个 Origin，按提示以管理员运行 `"<目标Origin目录>\Origin64.exe" /regserver` 即可切换主 COM 服务。
