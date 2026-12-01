@@ -952,9 +952,9 @@ def resolve_axis_tick_policy(
 ) -> Dict[str, Any]:
     """
     Enforce the publication-minimal axis tick decision matrix:
-      - `intensity_arbitrary`: turn OFF left-Y ticks & tick labels; keep inward bottom-X major ticks.
-      - `categorical`: turn OFF bottom-X tick lines (keep semantic labels); turn ON inward left-Y major ticks.
-      - `quantitative`: turn ON inward bottom-X & left-Y major ticks; enable inward minor ticks ONLY when `scale == "log10"`.
+      - `intensity_arbitrary`: turn OFF left-Y ticks & tick labels; keep inward bottom-X major ticks (+ 1 inward minor tick for continuous linear spectra, 8 for log10).
+      - `categorical`: turn OFF bottom-X tick lines & minor ticks (keep semantic labels); turn ON inward left-Y major ticks (0 minor ticks).
+      - `quantitative`: turn ON inward bottom-X & left-Y major ticks; enable 1 inward minor tick on continuous linear axes (`ticks=5; minorTicks=1;`), and 8 inward minor ticks on `log10` axes (`ticks=5; minorTicks=8;`).
       - `dual_y_left` / `dual_y_right`: turn ON inward major ticks on both left & right Y, turn OFF minor ticks,
         suppress overlapping right spine on layer 1 (`y.showAxes=1`), and bind right-Y axis/label color.
       - `inset`: sparse inward major ticks (`max_major_ticks=4`) + `1.6pt` closed frame + opaque `#FFFFFF` fill.
@@ -976,30 +976,34 @@ def resolve_axis_tick_policy(
 
     if kind == "intensity_arbitrary":
         bt = float(box_linewidth_pt)
-        minor_flag = 1 if is_log else 0
+        x_minor_cnt = 8 if is_log else 1
         return {
             "axis_kind": kind,
             "scale": sc,
             "box_linewidth_pt": bt,
             "tick_direction": "in",
             "x_major_ticks": "in",
-            "x_minor_ticks": is_log,
+            "x_minor_ticks": True,
+            "x_minor_count": x_minor_cnt,
             "x_tick_labels": True,
             "y_major_ticks": "none",
             "y_minor_ticks": False,
+            "y_minor_count": 0,
             "y_tick_labels": False,
             "top_ticks": False,
             "right_ticks": False,
-            "show_minor_ticks": is_log,
+            "show_minor_ticks": True,
             "axis_color": left_hex,
             "axis_color_origin_int": hex_to_origin_rgb_int(left_hex),
             "origin": {
                 "x_show_axes": 3,
                 "y_show_axes": 3,
-                "x_ticks": 1,
-                "x_show_minor": minor_flag,
+                "x_ticks": 5,
+                "x_minor_ticks": x_minor_cnt,
+                "x_show_minor": 1,
                 "x_show_labels": 1,
                 "y_ticks": 0,
+                "y_minor_ticks": 0,
                 "y_show_minor": 0,
                 "y_show_labels": 0,
                 "x2_ticks": 0,
@@ -1009,7 +1013,7 @@ def resolve_axis_tick_policy(
                     f"layer.x.showAxes=3; layer.y.showAxes=3; "
                     f"layer.x.thickness={bt}; layer.y.thickness={bt}; "
                     f"layer.x2.thickness={bt}; layer.y2.thickness={bt}; "
-                    f"layer.x.ticks=1; layer.x.showMinorTicks={minor_flag}; "
+                    f"layer.x.ticks=5; layer.x.minorTicks={x_minor_cnt}; "
                     f"layer.y.ticks=0; layer.y.showMinorTicks=0; layer.y.showLabels=0; "
                     f"layer.x2.ticks=0; layer.y2.ticks=0;"
                 ),
@@ -1019,6 +1023,8 @@ def resolve_axis_tick_policy(
     if kind == "categorical":
         bt = float(box_linewidth_pt)
         y_minor_flag = 1 if is_log else 0
+        y_minor_cnt = 8 if is_log else 0
+        y_ticks_code = 5 if is_log else 1
         return {
             "axis_kind": kind,
             "scale": sc,
@@ -1026,9 +1032,11 @@ def resolve_axis_tick_policy(
             "tick_direction": "in",
             "x_major_ticks": "none",
             "x_minor_ticks": False,
+            "x_minor_count": 0,
             "x_tick_labels": True,
             "y_major_ticks": "in",
             "y_minor_ticks": is_log,
+            "y_minor_count": y_minor_cnt,
             "y_tick_labels": True,
             "top_ticks": False,
             "right_ticks": False,
@@ -1039,9 +1047,11 @@ def resolve_axis_tick_policy(
                 "x_show_axes": 3,
                 "y_show_axes": 3,
                 "x_ticks": 0,
+                "x_minor_ticks": 0,
                 "x_show_minor": 0,
                 "x_show_labels": 1,
-                "y_ticks": 1,
+                "y_ticks": y_ticks_code,
+                "y_minor_ticks": y_minor_cnt,
                 "y_show_minor": y_minor_flag,
                 "y_show_labels": 1,
                 "x2_ticks": 0,
@@ -1052,7 +1062,7 @@ def resolve_axis_tick_policy(
                     f"layer.x.thickness={bt}; layer.y.thickness={bt}; "
                     f"layer.x2.thickness={bt}; layer.y2.thickness={bt}; "
                     f"layer.x.ticks=0; layer.x.showMinorTicks=0; "
-                    f"layer.y.ticks=1; layer.y.showMinorTicks={y_minor_flag}; layer.y.showLabels=1; "
+                    f"layer.y.ticks={y_ticks_code}; layer.y.minorTicks={y_minor_cnt}; layer.y.showLabels=1; "
                     f"layer.x2.ticks=0; layer.y2.ticks=0;"
                 ),
             },
@@ -1060,31 +1070,35 @@ def resolve_axis_tick_policy(
 
     if kind == "quantitative":
         bt = float(box_linewidth_pt)
-        minor_flag = 1 if is_log else 0
+        minor_cnt = 8 if is_log else 1
         return {
             "axis_kind": kind,
             "scale": sc,
             "box_linewidth_pt": bt,
             "tick_direction": "in",
             "x_major_ticks": "in",
-            "x_minor_ticks": is_log,
+            "x_minor_ticks": True,
+            "x_minor_count": minor_cnt,
             "x_tick_labels": True,
             "y_major_ticks": "in",
-            "y_minor_ticks": is_log,
+            "y_minor_ticks": True,
+            "y_minor_count": minor_cnt,
             "y_tick_labels": True,
             "top_ticks": False,
             "right_ticks": False,
-            "show_minor_ticks": is_log,
+            "show_minor_ticks": True,
             "axis_color": left_hex,
             "axis_color_origin_int": hex_to_origin_rgb_int(left_hex),
             "origin": {
                 "x_show_axes": 3,
                 "y_show_axes": 3,
-                "x_ticks": 1,
-                "x_show_minor": minor_flag,
+                "x_ticks": 5,
+                "x_minor_ticks": minor_cnt,
+                "x_show_minor": 1,
                 "x_show_labels": 1,
-                "y_ticks": 1,
-                "y_show_minor": minor_flag,
+                "y_ticks": 5,
+                "y_minor_ticks": minor_cnt,
+                "y_show_minor": 1,
                 "y_show_labels": 1,
                 "x2_ticks": 0,
                 "y2_ticks": 0,
@@ -1093,8 +1107,8 @@ def resolve_axis_tick_policy(
                     f"layer.x.showAxes=3; layer.y.showAxes=3; "
                     f"layer.x.thickness={bt}; layer.y.thickness={bt}; "
                     f"layer.x2.thickness={bt}; layer.y2.thickness={bt}; "
-                    f"layer.x.ticks=1; layer.x.showMinorTicks={minor_flag}; "
-                    f"layer.y.ticks=1; layer.y.showMinorTicks={minor_flag}; "
+                    f"layer.x.ticks=5; layer.x.minorTicks={minor_cnt}; "
+                    f"layer.y.ticks=5; layer.y.minorTicks={minor_cnt}; "
                     f"layer.x2.ticks=0; layer.y2.ticks=0;"
                 ),
             },
@@ -1234,6 +1248,260 @@ def resolve_axis_tick_policy(
             ),
         },
     }
+
+
+def _snap_dec_places(inc: float) -> int:
+    """Return minimal clean decimal places matching tick increment magnitude."""
+    a = abs(float(inc))
+    if a <= 0.0:
+        return 1
+    if abs(a - round(a)) <= 1e-6:
+        return 0
+    for dp in (1, 2, 3, 4):
+        scaled = a * (10 ** dp)
+        if abs(scaled - round(scaled)) <= 1e-4:
+            return dp
+    return 2
+
+
+def compute_nice_axis_range(
+    data_min: float,
+    data_max: float,
+    *,
+    axis_kind: str = "quantitative",
+    reversed_axis: bool = False,
+    zero_anchor: bool = False,
+    zero_breath_frac: float = 0.05,
+    is_100pct_stacked: bool = False,
+    top_legend_headroom: bool = False,
+    target_ticks: Tuple[int, int] = (5, 8),
+    discrete_step: Optional[float] = None,
+    n_categories: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Compute clean, publication-grade Origin axis bounds (`from`, `to`, `inc`, `minor_ticks`, `dec_places`)
+    following the 6 empirical axis rules:
+    1) Zero ragged tail endpoints: bounds snap to clean multiples of `inc` (or `0.5 * inc`);
+    2) Symmetric whole/half-step framing for discrete/categorical X axes (`[0.5, N+0.5]` if N<=6 else `[0, N+1]`);
+    3) Tight framing for narrow-range non-zero trends (e.g., 93-98% retention -> ~45-70% fill);
+    4) Reversed spectroscopy axes enforce `from > to` AND `inc < 0`;
+    5) Clean negative breathing room when zero-touching curves/points sit on the frame;
+       100% stacked bars reserve `[0, 130, inc=20]` when `top_legend_headroom=True`;
+    6) Restrained tick density (5-8 major steps) and decimal precision without trailing `.0` clutter.
+    """
+    kind = str(axis_kind or "quantitative").strip().lower()
+
+    if kind == "categorical":
+        n_cat = int(n_categories if n_categories is not None else max(round(data_max), 1))
+        if n_cat <= 6:
+            ax_from, ax_to = 0.5, float(n_cat) + 0.5
+        else:
+            ax_from, ax_to = 0.0, float(n_cat) + 1.0
+        return {
+            "from": ax_from,
+            "to": ax_to,
+            "inc": 1.0,
+            "minor_ticks": 0,
+            "dec_places": 0,
+        }
+
+    if is_100pct_stacked:
+        ax_to = 130.0 if top_legend_headroom else 100.0
+        return {
+            "from": 0.0,
+            "to": ax_to,
+            "inc": 20.0,
+            "minor_ticks": 0,
+            "dec_places": 0,
+        }
+
+    lo = float(min(data_min, data_max))
+    hi = float(max(data_min, data_max))
+    if math.isclose(lo, hi, rel_tol=1e-9, abs_tol=1e-12):
+        pad = max(abs(lo) * 0.1, 1.0)
+        lo -= pad
+        hi += pad
+
+    if discrete_step is not None and float(discrete_step) > 0.0:
+        step = float(discrete_step)
+        ax_from = math.floor((lo - 0.5 * step) / step + 1e-9) * step
+        if lo - ax_from < 0.35 * step:
+            ax_from -= step
+        ax_to = math.ceil((hi + 0.5 * step) / step - 1e-9) * step
+        if ax_to - hi < 0.35 * step:
+            ax_to += step
+        dp = _snap_dec_places(step)
+        return {
+            "from": round(ax_from, dp + 2),
+            "to": round(ax_to, dp + 2),
+            "inc": -step if reversed_axis else step,
+            "minor_ticks": 0,
+            "dec_places": dp,
+        }
+
+    span_raw = hi - lo
+    # Frame narrow non-zero trends tightly so data occupies ~45-70% of axis height
+    work_lo = 0.0 if (zero_anchor and lo >= 0.0) else lo
+    work_hi = hi + (0.28 * span_raw if top_legend_headroom else 0.10 * span_raw)
+    if not zero_anchor and lo > 0.0 and span_raw < 0.35 * hi:
+        work_lo = max(0.0, lo - 0.18 * span_raw)
+        work_hi = hi + (0.28 * span_raw if top_legend_headroom else 0.15 * span_raw)
+
+    work_span = max(work_hi - work_lo, 1e-9)
+    min_ticks, max_ticks = max(int(target_ticks[0]), 2), max(int(target_ticks[1]), 4)
+    mid_ticks = 0.5 * (min_ticks + max_ticks)
+
+    nice_mults = (1.0, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0)
+    raw_step = work_span / mid_ticks
+    exp = math.floor(math.log10(raw_step))
+    cands: List[float] = []
+    for e in (exp - 1, exp, exp + 1):
+        scale = 10.0 ** e
+        for m in nice_mults:
+            cands.append(m * scale)
+
+    best_score = float("inf")
+    best_inc = cands[0]
+    best_from = work_lo
+    best_to = work_hi
+
+    for inc in cands:
+        half_inc = 0.5 * inc
+        cand_from = 0.0 if (zero_anchor and lo >= 0.0) else math.floor(work_lo / inc + 1e-9) * inc
+        # Snap top to full `inc` first, or half-step `0.5 * inc` if full `inc` overshoots too much
+        cand_to_full = math.ceil(work_hi / inc - 1e-9) * inc
+        cand_to_half = math.ceil(work_hi / half_inc - 1e-9) * half_inc
+        cand_to = cand_to_half if (cand_to_full - work_hi > 0.45 * inc) else cand_to_full
+
+        if zero_anchor and lo >= 0.0 and lo <= 0.05 * work_span and zero_breath_frac > 0.0:
+            breath = max(zero_breath_frac * (cand_to - 0.0), half_inc * 0.25)
+            # Round breathing margin to a clean 0.1*inc or 0.5*inc grid
+            grid = min(half_inc, 10.0 ** math.floor(math.log10(max(breath, 1e-9))))
+            cand_from = -math.ceil(breath / grid - 1e-9) * grid
+
+        n_steps = (cand_to - cand_from) / inc
+        if not (min_ticks - 0.5 <= n_steps <= max_ticks + 1.5):
+            continue
+        fill_ratio = span_raw / max(cand_to - cand_from, 1e-9)
+        pen = abs(n_steps - mid_ticks) + (2.0 if fill_ratio < 0.35 else 0.0) + (0.2 if abs(cand_to - cand_to_full) > 1e-6 else 0.0)
+        if pen < best_score:
+            best_score = pen
+            best_inc = inc
+            best_from = cand_from
+            best_to = cand_to
+
+    dp = _snap_dec_places(best_inc)
+    # Include precision needed if breathing bottom or half-step top uses one extra digit
+    dp_from = _snap_dec_places(best_from)
+    dp_to = _snap_dec_places(best_to)
+    dec_places = min(max(dp, dp_from if best_from != 0.0 else 0, dp_to if best_to != 0.0 else 0), 3)
+
+    best_from_r = round(best_from, dec_places + 2)
+    best_to_r = round(best_to, dec_places + 2)
+    best_inc_r = round(best_inc, dp + 2)
+
+    if reversed_axis:
+        return {
+            "from": best_to_r,
+            "to": best_from_r,
+            "inc": -abs(best_inc_r),
+            "minor_ticks": 1,
+            "dec_places": dec_places,
+        }
+    return {
+        "from": best_from_r,
+        "to": best_to_r,
+        "inc": abs(best_inc_r),
+        "minor_ticks": 1,
+        "dec_places": dec_places,
+    }
+
+
+def audit_axis_range(
+    ax_from: float,
+    ax_to: float,
+    ax_inc: float,
+    data_min: Optional[float] = None,
+    data_max: Optional[float] = None,
+    *,
+    scale: str = "linear",
+    is_categorical: bool = False,
+    is_100pct_stacked: bool = False,
+    has_top_legend: bool = False,
+) -> List[str]:
+    """
+    Audit an axis specification against the 6 empirical axis rules (plus log10 monotonicity)
+    and return concrete warning messages.
+    """
+    issues: List[str] = []
+    f_val = float(ax_from)
+    t_val = float(ax_to)
+    inc_val = float(ax_inc)
+    sc = str(scale or "linear").strip().lower()
+    if sc == "log":
+        sc = "log10"
+
+    if sc == "log10":
+        if f_val <= 0.0 or t_val <= 0.0:
+            issues.append(
+                f"Log10 axis [{f_val:g}, {t_val:g}] has non-positive bound; log10 bounds must be > 0."
+            )
+        if f_val >= t_val:
+            issues.append(
+                f"Log10 axis [{f_val:g}, {t_val:g}] is inverted or degenerate (from >= to); enforce ascending order."
+            )
+    else:
+        if inc_val == 0.0:
+            issues.append("Axis increment `inc` must be non-zero.")
+            return issues
+
+        if f_val > t_val and inc_val > 0.0:
+            issues.append(
+                f"Reversed axis [{f_val:g}, {t_val:g}] has positive inc={inc_val:g}; use negative inc={-abs(inc_val):g}."
+            )
+        if f_val < t_val and inc_val < 0.0:
+            issues.append(
+                f"Ascending axis [{f_val:g}, {t_val:g}] has negative inc={inc_val:g}; use positive inc={abs(inc_val):g}."
+            )
+
+        step = abs(inc_val)
+        half_step = 0.5 * step
+        if not is_categorical:
+            rem_to = abs(t_val / half_step - round(t_val / half_step)) * half_step
+            if rem_to > max(1e-4, 0.02 * step):
+                issues.append(
+                    f"Ragged upper bound {t_val:g} is not aligned to inc={step:g} or 0.5*inc={half_step:g}."
+                )
+
+        n_ticks = abs(t_val - f_val) / step
+        if not is_categorical and (n_ticks < 2.5 or n_ticks > 12.5):
+            issues.append(
+                f"Major tick count ({n_ticks:.1f}) outside clean 3..12 range for [{f_val:g}, {t_val:g}, inc={inc_val:g}]."
+            )
+
+    if is_100pct_stacked and has_top_legend and max(f_val, t_val) < 125.0:
+        issues.append(
+            f"100% stacked chart with top legend stops at {max(f_val, t_val):g}%; raise ceiling to 130% to avoid bar-top collision."
+        )
+
+    if data_min is not None and data_max is not None and not is_100pct_stacked:
+        d_lo = float(min(data_min, data_max))
+        d_hi = float(max(data_min, data_max))
+        ax_lo = min(f_val, t_val)
+        ax_hi = max(f_val, t_val)
+        if d_lo < ax_lo - 1e-6 or d_hi > ax_hi + 1e-6:
+            issues.append(
+                f"Data range [{d_lo:g}, {d_hi:g}] exceeds axis bounds [{ax_lo:g}, {ax_hi:g}]."
+            )
+        if sc != "log10":
+            ax_span = max(ax_hi - ax_lo, 1e-9)
+            fill = (d_hi - d_lo) / ax_span
+            if fill < 0.30 and ax_lo > 0.0:
+                issues.append(
+                    f"Narrow non-zero trend fills only {fill*100:.1f}% of axis [{ax_lo:g}, {ax_hi:g}]; tighten window so data spans 45-70%."
+                )
+
+    return issues
 
 
 def get_scheme_color_stops(scheme: str) -> List[str]:
@@ -1587,6 +1855,11 @@ def format_origin_axis_title(label: str, bold: bool = True) -> str:
 
     # Normalize multi-part subscript tokens
     s = s.replace("pulse_end", "pulse,end")
+
+    # Stoichiometric italic variable subscripts (e.g. CFx -> CF\-(\i(x)), Li_x -> Li\-(\i(x)))
+    if r"\-(" not in s:
+        s = re.sub(r"\bCFx\b", r"CF\\-(\\i(x))", s)
+        s = re.sub(r"\b(CF|Li|Na|K|Fe|Co|Ni|Mn|O)_([xyn])\b", r"\1\\-(\\i(\2))", s)
 
     # Superscripts
     s = re.sub(r"\^\{([^{}]+)\}", r"\\+(\1)", s)

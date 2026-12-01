@@ -9,7 +9,7 @@
   "tick_direction": "in",
   "tick_top": false,
   "tick_right": false,
-  "show_minor_ticks": false,
+  "show_minor_ticks": true,
   "minimal_axes": true,
   "major_tick_length": 6.5,
   "minor_tick_length": 0.0,
@@ -31,7 +31,7 @@
   "legend_style": "corner_upper_left",
   "export": {
     "png_dpi": 300,
-    "tif_dpi": 600,
+    "tif_dpi": 300,
     "tif_compression": "tiff_lzw",
     "origin_expgraph_width_px": 1800,
     "qa_preview_max_px": 960,
@@ -135,10 +135,10 @@
     "quantitative": {
       "box_linewidth_pt": 3.0,
       "x_major": "in",
-      "x_minor": "log10_only",
+      "x_minor": "linear_1_or_log10",
       "x_labels": true,
       "y_major": "in",
-      "y_minor": "log10_only",
+      "y_minor": "linear_1_or_log10",
       "y_labels": true,
       "top_ticks": false,
       "right_ticks": false

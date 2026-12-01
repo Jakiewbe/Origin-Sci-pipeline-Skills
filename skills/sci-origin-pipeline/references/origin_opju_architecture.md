@@ -1,6 +1,20 @@
-# OriginPro 2024 (.opju) 无头工程与原生直出架构指南
+# OriginPro 全版本（2018–2026+ & 9.0–2017 降级）无头工程与原生直出架构指南
 
-> **架构铁律**：本管线在默认模式下（`skip_origin=False`）由 **OriginPro 2024 (`10.1.0.178`, `originpro 1.1.15` + `OriginExt 1.2.5`)** 100% 原生构建可编辑 `.opju` 工程，并在同一无头会话末尾通过 `expGraph`（`tr.Margin:=2`）直接导出像素完全同源的 `600 DPI` LZW 无损 `.tif`、`300 DPI .png` 及 `_qa_previews/*_preview.jpg`。
+> **架构铁律**：本管线在默认模式下（`skip_origin=False`）由 **OriginPro 全版本自适应引擎**（[origin_compat.py](../scripts/origin_compat.py) 自动探测 `@V` 版本并切换三档能力）构建可编辑 `.opju`（Origin `< 9.5` 自动改存 `.opj`）工程，并在同一无头会话末尾先 `label -r` 清除无用隐藏轴标题，再通过 `expGraph` 边距级联（默认 `tr.Margin:=3` 级联 `1->0->2` 及 `gp.save_fig`+Pillow LZW 兜底）直出 **`300 DPI` RGB LZW 无损 `.tif`** 与 `_qa_previews/*_preview.jpg`。
+
+---
+
+## 0. Origin 全版本适配矩阵（`origin_compat.py`）
+
+| 版本区间 | `@V` 数值 | 能力档位 (`tier`) | 工程格式 | 关键自动适配机制 |
+| :--- | :---: | :---: | :---: | :--- |
+| **Origin 2021–2026+** | `>= 9.8` | `full_native` | `.opju` | 全功能原生：`tr.Margin:=3`、`Theme.TreeNode` 两步渐变、`ViolinBox`、`Heat_Map_With_Labels`、`layer.unit=7` |
+| **Origin 2018–2020b** | `9.5–9.75` | `compat_native` | `.opju` | 模板降级链（`ViolinBox→BOX+DATA+OVERLAP`、`Heat_Map_With_Labels→HeatMap→CONTOUR`）、`expGraph` `1→0→2` 级联、柱体实色 LabTalk 回退、`layer.unit=7` 转页百分比 `unit=1`（`< 9.6`） |
+| **Origin 9.0–2017** | `< 9.5` | `legacy_opj` | `.opj` | 自动改存 `.opj`（`validator` 校验 `CPY` 头）、`page.unit=0` LabTalk 尺寸回退、`gp.save_fig` + Pillow 300 DPI LZW `.tif` 兜底 |
+| **无 Origin 环境** | `—` | `--skip-origin` | `—` | 仅输出 `Source_Data_*.xlsx` 与 `pubstyle`/`plotter` 离线预览 |
+
+- **零弹窗版本诊断**：运行 `invoke_sciorigin.ps1 doctor`（或 `check-origin`）只读检查注册表 `HKCR\Origin.ApplicationSI\CLSID`、`Program Files\OriginLab` 安装目录、`originpro`/`OriginExt` 元数据与能力档位，**不会拉起 `Origin64.exe`**。
+- **多版本切换 COM 绑定**：若本机装有多个 Origin，按提示以管理员运行 `"<目标Origin目录>\Origin64.exe" /regserver` 即可切换主 COM 服务。
 
 ---
 
@@ -79,28 +93,22 @@
 - **删除默认图例与根除 `Light Grids` 顶部假横线**：
   - 删除或隐藏默认图例一律执行 **`label -r Legend;`** 或 **`Legend.show=0;`**（**严禁调用 `legend -r;`**，`legend -r` 是重建图例！）；
   - 为防止本机 `Origin.ini` 的 `GraphNewGraph=Light Grids` 主题在普通文本对象上方画出多余顶边横线，所有建图页统一对原生轴标题执行 **`YL.frame=0; XB.frame=0; YR.frame=0;`**，自定义图例与标注统一设 **`background=0; frame=0;`**。
+  - 先清理无用隐藏反轴对象防 `Tight` 裁边爆框：`if (exist(XT) && XT.show==0) { label -r XT; }; if (exist(YR) && YR.show==0) { label -r YR; };`。
+  - **导出方式分工边界**：流水线新建 `.opju` 由同一无头 COM 会话末尾 `expGraph`（`tr.Margin:=3` + 全文本 `frame=0`）原生直出；**对纯手改精修 `.opju` 的批量重导**，优先在桌面 OriginPro GUI Script Window 运行 `.ogs`（`tr.Margin:=1`），避免外部 COM 触发文本上方细横线 Bug。
 - **标准无头 `expGraph` 导出命令（`export_origin_publication_figures`）**：
   ```python
   op.lt_exec(f'win -a "{gp.name}";')
   size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if width_in > 0 else ""
 
-  # 1) 600 DPI 24-bit 无损 LZW .tif（compression 必须传字符串 LZW，严禁传 ColorSpace:=0）
+  # 默认：300 DPI 24-bit 无损 RGB LZW .tif + 页面内紧凑裁边 (tr.Margin:=3; GUI 脚本常用 tr.Margin:=1)
   op.po.LT_set_str("__LASTEXP", "")
   op.lt_exec(
       f'expGraph type:=tif filename:="{stem}" path:="{out_dir}" overwrite:=replace '
-      f'tr.Margin:=2 {size_clause}'
-      f'tr2.TIF.dotsperinch:=600 tr2.TIF.BitsPerPixel:=24 tr2.TIF.compression:=LZW -sw;'
+      f'tr.Margin:=3 {size_clause}'
+      f'tr2.TIF.dotsperinch:=300 tr2.TIF.BitsPerPixel:=24 tr2.TIF.compression:=LZW -sw;'
   )
   tif_path = op.po.LT_get_str("__LASTEXP") or str(out_dir / f"{stem}.tif")
-
-  # 2) 300 DPI .png（随后由 PIL.Image 等比缩放到长边 <=960 px 转存 _qa_previews/{stem}_preview.jpg）
-  op.po.LT_set_str("__LASTEXP", "")
-  op.lt_exec(
-      f'expGraph type:=png filename:="{stem}" path:="{out_dir}" overwrite:=replace '
-      f'tr.Margin:=2 {size_clause}'
-      f'tr2.PNG.dotsperinch:=300 -sw;'
-  )
-  png_path = op.po.LT_get_str("__LASTEXP") or str(out_dir / f"{stem}.png")
+  # 校验 PIL 像素 max(w, h) <= 12000，随后直接由 tif_path 等比缩放 <=960 px 生成 _qa_previews/{stem}_preview.jpg
   ```
   完整实战避坑速查表见 [publication_visual_and_origin_craft.md](./publication_visual_and_origin_craft.md)。
 

@@ -16,8 +16,29 @@ if ($env:SCIORIGIN_PYTHON) {
 if ($env:CONDA_PREFIX) {
     $Candidates += (Join-Path $env:CONDA_PREFIX "python.exe")
 }
+if ($env:VIRTUAL_ENV) {
+    $Candidates += (Join-Path $env:VIRTUAL_ENV "Scripts\python.exe")
+}
+
+$CwdDir = (Get-Location).Path
+foreach ($localVenv in @(".venv\Scripts\python.exe", "venv\Scripts\python.exe")) {
+    $vp = Join-Path $CwdDir $localVenv
+    if ((Test-Path $vp) -and ($Candidates -notcontains $vp)) {
+        $Candidates += $vp
+    }
+}
 
 $UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+$PyLocalRoot = Join-Path $UserHome "AppData\Local\Programs\Python"
+if (Test-Path $PyLocalRoot) {
+    Get-ChildItem $PyLocalRoot -Directory -Filter "Python3*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object {
+        $p = Join-Path $_.FullName "python.exe"
+        if ((Test-Path $p) -and ($Candidates -notcontains $p)) {
+            $Candidates += $p
+        }
+    }
+}
+
 $EnvRoots = @(
     (Join-Path $UserHome ".conda\envs"),
     (Join-Path $UserHome "miniconda3\envs"),
@@ -39,6 +60,14 @@ foreach ($root in $EnvRoots) {
                 $Candidates += $p
             }
         }
+    }
+}
+
+$PyLauncher = (Get-Command py -ErrorAction SilentlyContinue)
+if ($PyLauncher) {
+    $Py3Path = & py -3 -c "import sys; print(sys.executable)" 2>$null
+    if ($Py3Path -and (Test-Path $Py3Path) -and ($Candidates -notcontains $Py3Path)) {
+        $Candidates += $Py3Path
     }
 }
 

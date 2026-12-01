@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import origin_theme as ot
 
 
 def audit_deconv_region(
@@ -181,6 +188,10 @@ def verify_deliverable_files(paths_list: List[str]) -> List[Dict[str, str]]:
             head = p.read_bytes()[:8]
             if not head.startswith(b"CPYUA") or sz < 512:
                 issues.append({"level": "ERROR_INVALID_OPJU", "file": str(p), "detail": f"Invalid .opju header/size ({head!r}, {sz} B)."})
+        elif ext == ".opj":
+            head = p.read_bytes()[:8]
+            if not head.startswith(b"CPY") or sz < 512:
+                issues.append({"level": "ERROR_INVALID_OPJ", "file": str(p), "detail": f"Invalid .opj header/size ({head!r}, {sz} B)."})
         elif ext in (".png", ".tif", ".tiff", ".jpg", ".jpeg"):
             try:
                 from PIL import Image
@@ -525,5 +536,122 @@ def audit_survival_and_roc(payload: Any) -> List[Dict[str, str]]:
                     ),
                 }
             )
+
+    return findings
+
+
+def audit_figure_axes(fig_spec_or_dict: Any) -> List[Dict[str, str]]:
+    """
+    Audit FigureSpec panels against the 6 empirical axis rules, log10 monotonicity,
+    and dynamic series/legend label hygiene (no empty placeholders or duplicated series labels).
+    """
+    findings: List[Dict[str, str]] = []
+    if fig_spec_or_dict is None:
+        return findings
+
+    if hasattr(fig_spec_or_dict, "to_dict") and callable(fig_spec_or_dict.to_dict):
+        obj: Dict[str, Any] = fig_spec_or_dict.to_dict()
+    elif isinstance(fig_spec_or_dict, dict):
+        obj = fig_spec_or_dict
+    else:
+        return findings
+
+    panels = obj.get("panels") or []
+    for p_idx, pnl in enumerate(panels):
+        if not isinstance(pnl, dict):
+            continue
+        pid = str(pnl.get("panel_id") or f"panel_{p_idx + 1}")
+        layers = [ly for ly in (pnl.get("layers") or []) if isinstance(ly, dict)]
+        leg_style = str(pnl.get("legend_style") or "corner_upper_left").strip().lower()
+        has_top_leg = leg_style not in ("none", "above_frame", "outside_right")
+        has_100 = any(str(ly.get("mark") or "") == "bar_stacked_100pct" for ly in layers)
+
+        for ax_key in ("x_axis", "y1_axis", "y2_axis"):
+            ax = pnl.get(ax_key)
+            if not isinstance(ax, dict):
+                continue
+            sc = str(ax.get("scale") or "linear").strip().lower()
+            if sc == "log":
+                sc = "log10"
+            inv = bool(ax.get("invert", False))
+            lims = ax.get("limits")
+            step = ax.get("major_step")
+            ax_kind = str(ax.get("axis_kind") or "quantitative").strip().lower()
+            is_cat = ax_kind == "categorical"
+            y_filter = "y2" if ax_key == "y2_axis" else "y1"
+            ax_is_100 = has_100 and ax_key in ("y1_axis", "y2_axis") and any(
+                str(ly.get("mark") or "") == "bar_stacked_100pct" and str(ly.get("y_axis") or "y1") == y_filter
+                for ly in layers
+            )
+
+            if sc == "log10" and inv:
+                findings.append(
+                    {
+                        "level": "WARN_LOG_AXIS_INVERTED",
+                        "region": f"{pid}.{ax_key}",
+                        "detail": f"Log10 axis '{pid}.{ax_key}' has invert=True; verify monotonic ascending direction.",
+                    }
+                )
+
+            if isinstance(lims, (list, tuple)) and len(lims) == 2:
+                lo_raw, hi_raw = float(lims[0]), float(lims[1])
+                if sc == "log10":
+                    for msg in ot.audit_axis_range(lo_raw, hi_raw, 1.0, scale="log10"):
+                        findings.append({"level": "WARN_AXIS_AUDIT", "region": f"{pid}.{ax_key}", "detail": msg})
+                elif step is not None or ax_is_100:
+                    ax_from, ax_to = (max(lo_raw, hi_raw), min(lo_raw, hi_raw)) if inv else (lo_raw, hi_raw)
+                    inc_eff = float(step) if step is not None else (20.0 if ax_is_100 else 1.0)
+                    d_vals: List[float] = []
+                    for ly in layers:
+                        if ax_key != "x_axis" and str(ly.get("y_axis") or "y1") != y_filter:
+                            continue
+                        for s in (ly.get("series") or []):
+                            if not isinstance(s, dict):
+                                continue
+                            seq = s.get("x") if ax_key == "x_axis" else s.get("y")
+                            if isinstance(seq, (list, tuple)):
+                                for v in seq:
+                                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                                        d_vals.append(float(v))
+                    d_min = min(d_vals) if d_vals else None
+                    d_max = max(d_vals) if d_vals else None
+                    for msg in ot.audit_axis_range(
+                        ax_from,
+                        ax_to,
+                        inc_eff,
+                        d_min,
+                        d_max,
+                        scale="linear",
+                        is_categorical=is_cat,
+                        is_100pct_stacked=ax_is_100,
+                        has_top_legend=has_top_leg,
+                    ):
+                        findings.append({"level": "WARN_AXIS_AUDIT", "region": f"{pid}.{ax_key}", "detail": msg})
+
+        for ly in layers:
+            ly_id = str(ly.get("layer_id") or ly.get("mark") or "layer")
+            series_list = [s for s in (ly.get("series") or []) if isinstance(s, dict)]
+            if len(series_list) >= 2:
+                seen_names: Dict[str, int] = {}
+                for s_idx, s in enumerate(series_list):
+                    nm = str(s.get("name") or "").strip()
+                    if not nm or nm.upper() in ("TODO", "TBD", "PLACEHOLDER"):
+                        findings.append(
+                            {
+                                "level": "WARN_SERIES_LABEL_HYGIENE",
+                                "region": f"{pid}.{ly_id}[{s_idx}]",
+                                "detail": f"Series #{s_idx + 1} has empty or placeholder legend name {nm!r}; bind labels dynamically from data.",
+                            }
+                        )
+                    elif nm in seen_names:
+                        findings.append(
+                            {
+                                "level": "WARN_DUPLICATE_SERIES_LABEL",
+                                "region": f"{pid}.{ly_id}",
+                                "detail": f"Duplicate legend label {nm!r} across series #{seen_names[nm] + 1} and #{s_idx + 1}; ensure dynamic per-series naming.",
+                            }
+                        )
+                    else:
+                        seen_names[nm] = s_idx
 
     return findings

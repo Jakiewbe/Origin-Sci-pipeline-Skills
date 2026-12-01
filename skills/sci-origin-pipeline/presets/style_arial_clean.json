@@ -9,7 +9,7 @@
   "tick_direction": "in",
   "tick_top": false,
   "tick_right": false,
-  "show_minor_ticks": false,
+  "show_minor_ticks": true,
   "minimal_axes": true,
   "major_tick_length": 5.5,
   "minor_tick_length": 0.0,

@@ -1,7 +1,7 @@
-# 出版级出图质感规范与 OriginPro 2024 原生渲染实战手册
+# 出版级出图质感规范与 OriginPro 全版本原生渲染实战手册
 
-> **核心定位**：SciOrigin 默认以 **100% OriginPro 2024 原生构建可编辑 `.opju` + 无头 `expGraph`（`tr.Margin:=2`，`600 DPI` LZW `.tif` + `300 DPI .png`）同源直出** 作为正式出版成图流水线；全局默认主题为 [style_publication_minimal.json](../presets/style_publication_minimal.json)。
-> **配套核心模块**：[origin_theme.py](../scripts/origin_theme.py)（语义色板、刻度决策矩阵、1052B RIFF `.pal` 生成器）、[chart_grammar.py](../scripts/chart_grammar.py)（声明式图型语法）、[origin_renderer.py](../scripts/origin_renderer.py) / [origin_builder.py](../scripts/origin_builder.py)（Origin COM 原生渲染引擎）；[pubstyle.py](../scripts/pubstyle.py) 仅作 `--skip-origin` 无 Origin 环境下的离线兜底参考。
+> **核心定位**：SciOrigin 默认以 **OriginPro 全版本原生（2021–2026+ 全功能 / 2018–2020b 自动兼容降级 / `< 2018` `.opj` 兜底）构建可编辑工程 + `expGraph`（`tr.Margin:=3` 级联 `1->0->2` / GUI `tr.Margin:=1`，输出 `300 DPI` RGB 无损 LZW `.tif`）同源直出** 作为正式出版成图流水线；全局默认主题为 [style_publication_minimal.json](../presets/style_publication_minimal.json)。
+> **配套核心模块**：[origin_compat.py](../scripts/origin_compat.py)（全版本探测与降级适配层）、[origin_theme.py](../scripts/origin_theme.py)（语义色板、刻度决策矩阵、1052B RIFF `.pal` 生成器）、[chart_grammar.py](../scripts/chart_grammar.py)（声明式图型语法）、[origin_renderer.py](../scripts/origin_renderer.py) / [origin_builder.py](../scripts/origin_builder.py)（Origin COM 原生渲染引擎）；[pubstyle.py](../scripts/pubstyle.py) 仅作 `--skip-origin` 无 Origin 环境下的离线兜底参考。
 
 ---
 
@@ -15,11 +15,11 @@
   - **所有启用刻度一律朝内**（`ticks=1`）；**顶轴一律无刻度**（`x2.ticks=0`）；非双 Y 图**右轴一律无刻度**（`y2.ticks=0`）；**背景网格线一律关闭**；**删去图内冗余大标题**（不写 `"Raman"`、`"XPS"` 等标题，信息由轴标题与图例承担）；
   - **直接编辑原生坐标轴标题 `XB`、`YL`、`YR`**（如 `go.Text = "\\b(...)"`、`XB.show=1; XB.fsize=28; XB.frame=0;`），**严禁** `label -r XB/YL/YR` 后新建浮动文本 `XBT/YLT/YRT`，以保留随图层缩放自动居中及双击编辑能力。
 - **按物理轴类型的 6 档刻度矩阵（`origin_theme.resolve_axis_tick_policy`）**：
-  1. **无量纲任意强度轴 `intensity_arbitrary`**（Raman / XRD / FTIR / XPS / EPR / 定性 DRT 叠谱）：左 Y 轴主副刻度与刻度数字**全关**（`layer.y.ticks=0; layer.y.showMinorTicks=0; layer.y.showLabels=0;`），仅留轴标题 `Intensity (a.u.)`；底 X 轴保留朝内主刻度（XPS 等连续精细能谱可按需保留 1 个朝内副刻度）。
-  2. **离散分类轴 `categorical`**（分组柱、堆积柱、箱线图的样品组轴）：底 X 分类轴刻度线**全关**（`layer.x.ticks=0;`），直接写清洗后的语义样品名（如 `Pristine`、`1 C 60s`、`100 C 2s`，自动剥离 `A:`、`B:`、`batch1_` 冗余前缀）；左 Y 定量数值轴（如 $I_D/I_G$、压降 `V`、占比 `0–100%`）**保留朝内主刻度与数字，关闭副刻度**。
-  3. **连续物理量定量轴 `quantitative`**（恒流充放电、短脉冲 `t–V`、Nyquist、BET、电导率、`dQ/dV`）：底 X 与左 Y 均开启朝内主刻度与数字；**仅当 `scale == "log10"`（如双对数 Ragone、激光粒度、Bode 频率轴、GITT $D_{\text{Li}^+}$）时开启朝内对数次刻度**（`showMinorTicks=1`），线性坐标轴一律关闭次刻度。
+  1. **无量纲任意强度轴 `intensity_arbitrary`**（Raman / XRD / FTIR / XPS / EPR / 定性 DRT 叠谱）：左 Y 轴主副刻度与刻度数字**全关**（`layer.y.ticks=0; layer.y.showMinorTicks=0; layer.y.showLabels=0;`），仅留轴标题 `Intensity (a.u.)`；底 X 轴保留朝内主刻度，连续线性光谱默认开 1 格朝内次刻度（`layer.x.ticks=5; layer.x.minorTicks=1;`；`log10` 为 `minorTicks=8`）。
+  2. **离散分类轴 `categorical`**（分组柱、堆积柱、箱线图的样品组轴）：底 X 分类轴刻度线**全关**（`layer.x.ticks=0; layer.x.showMinorTicks=0;`），直接写清洗后的语义样品名（如 `Pristine`、`1 C 60s`、`100 C 2s`，自动剥离 `A:`、`B:`、`batch1_` 冗余前缀）；左 Y 定量数值轴（如 $I_D/I_G$、压降 `V`、占比 `0–100%`）**保留朝内主刻度与数字，关闭副刻度**（`minorTicks=0`）。
+  3. **连续物理量定量轴 `quantitative`**（恒流充放电、短脉冲 `t–V`、Nyquist、BET、电导率、`dQ/dV`）：底 X 与左 Y 均开启朝内主刻度与数字；**连续线性轴默认开启 1 格朝内次刻度**（`ticks=5; minorTicks=1;`），**`log10` 轴开启 8 格朝内对数次刻度**（`ticks=5; minorTicks=8;`）；仅分类轴、稀疏离散轴与 100% 堆积柱关次刻度。
   4. **双 Y 轴左轴 `dual_y_left` 与右轴 `dual_y_right`**：左 Y 与右 Y 均保留朝内主刻度与数字（关副刻度），**强制全高同底零点对齐**（`align_zero=True`）；Layer 1 设 `layer.y.showAxes=1`（仅画左轴线，避免右侧黑框与右轴层重影），Layer 2（`gp.add_layer(2)`）设 `layer.x.showAxes=0` 并将右轴线、右轴刻度数字及 `YR` 标题同步染成右轴主数据系的语义色（如 `#3E86DE` 或 `#A02333`），左轴保持碳黑 `#111111`（纯黑安全编码 `(1,1,1)`）。
-  5. **局部放大/子分布内插轴 `inset`**：采用 `gp.add_layer(6)` + `layer.unit=7`（相对父图框内部宽高百分比定位）、`1.6 pt` 四周闭合框、不透明纯白底色 `#FFFFFF` 遮挡背后穿过的主图曲线、保留 `≤4` 个稀疏朝内主刻度（刻度字号约 `15 pt`）；同物理量局部放大（`mode="zoom"`）时**省略重复的横纵轴标题文字**。
+  5. **局部放大/子分布内插轴 `inset`（克制与视觉锚点原则）**：若同页相邻分图已专门放大展示该局部区间，**取消主图内重复 Inset**；确需保留内插窗时，采用 `gp.add_layer(6)` + `layer.unit=7`（相对父图框内部宽高百分比定位）、清晰加粗边框（`1.6–2.0 pt` 以上）、不透明纯白底色 `#FFFFFF`、主图虚线选区框 `Rect` + 指引箭头/连接线，保留 `≤4` 个稀疏朝内主刻度；同物理量局部放大（`mode="zoom"`）时**省略重复的横纵轴标题文字**。
 
 ### 2. 分组渐变柱 vs 堆积三明治平涂白线的分工法则
 - **单组/簇状分组对比柱（`bar_grouped_gradient`）**：
@@ -53,11 +53,23 @@
 - **单向强度云图 `pseudocolor_zero_white`**（原位 DRT $\gamma(\tau)$ 演化云图、原位 XRD/Raman 伪彩图）：延续“做减法留白”原则，**零本底强制设为纯白 `#FFFFFF`**（绝不用深黑或深蓝涂满整幅背景），随信号增强沿 `#FFFFFF → #C5DBF5 → #6579BE → #D84B5C → #A02333` 过渡，并彻底关闭等高线黑线（`ColorMap.LineShow=0`）。
 - **双极发散矩阵 `diverging_blue_white_red`**（残差矩阵、相关性热图）：以 `0` 为纯白中心，沿 `#3E86DE → #C5DBF5 → #FFFFFF → #E8A3AF → #D84B5C → #A02333` 对称展开。
 
-### 6. 贴肩无箭头标注、XPS 单谱细节、阴影误差带与多面板物理字号
+### 6. 贴肩无箭头标注、化学式富文本、图例防溢出与防错红线
 - **贴肩标注与等粗导线**：谱线与贯穿参考虚线等粗（`2.8–3.0 pt`，Origin `-w 1400~1500`），峰位标签（如 `D`/`G` 或 `dQ/dV` 平台峰）贴近峰肩（约 `77%` 高度处）并与导线同色；短脉冲压降分解（$\Delta V_{0,\text{app}}, \Delta V_{\text{slow,app}}$）采用水平特征电位虚线 + 紧凑双端横杠竖向跨度标注（`span_v`）。
+- **化学式斜体下标与文案减法**：`CFx` 等化学式变量下标一律转 Origin 富文本 `CF\-(\i(x))`；柱顶已有数值百分比时图例删去 `; % share`，删去内部批号（如 `(Batch01)`）；多词自明分类柱状图隐藏泛称横轴标题（`XB.show=0`）；并排对比单材料图在左上角空白区加 `22 pt` 加粗材料角标（如 `Sample A`、`CF\-(\i(x))`），全项目材料名统一（禁用临时实验代号或旧名）。
+- **图例空白角定位与 `22 pt` 防溢出**：优先将图例放在大片空白角（如下行曲线放右上角），升至 `22 pt` 后多栏横向图例须向左/向内微调坐标，严禁右侧溢出图框。
 - **XPS/Raman 单谱分峰细节**：`Raw` 原始点用黑色 `(1,1,1)` **3D 高光球形符号**（`-k 20, -z 9`）；`Fitting` 总包络线用**宝石蓝 `#3E86DE`**（`-w 1500`）；子峰锚定基线半透明填充 `p.set_fill_area(above=c, type=9, below=c)`；峰标签到峰顶采用同色**无箭头细实线**（`arrow=0; linewidth=1.8;`）。
 - **均值±SD 半透明误差带**：采用 `2.8–3.2 pt` 均值实线 + 同色 `72%` 透明度平滑 `type=9` 阴影带，自定义图例仅引用均值曲线。
 - **多子图拼版（`a/b/c/d`）物理印刷字号**：按期刊栏宽（单栏 `88 mm` / 一栏半 `140 mm` / 双栏 `180 mm`）锁定字号，框外左上角粗体无括号 `a, b, c, d`（`11.5 pt`），轴标题 `10.0 pt`，刻度/图例 `8.5 pt`，框线与谱线 `1.8 pt`。
+- **防错红线（`validator.audit_figure_axes` 拦截）**：所有图例标签必须由数据字段动态绑定，严禁硬编码复制；`log10` 坐标轴必须保证起止单调递增（`from < to`），严禁倒置。
+
+### 7. 坐标轴适宜取值 6 条黄金法则（`compute_nice_axis_range` / `audit_axis_range`）
+
+1. **消灭碎尾端点，起止值对齐 `inc` 或 `0.5 × inc`**：主轴上界优先落在 `k × inc`（次选 `(k + 0.5) × inc`），如 `[0, 3.0, inc=0.5]`、`[0, 1.6, inc=0.4]`、`[-0.05, 0.90, inc=0.2]`，禁止输出 `1.78`、`3.45`、`119.5`、`128` 等任意碎尾。
+2. **离散/分类 X 轴对称整步长留白**：等间距离散数值 X 轴按 `[x_min - step, x_max + step]` 设整刻度端点（如 `20..100 s` 用 `[0, 120, inc=20]`、`0.5..2.0 s` 用 `[0, 2.5, inc=0.5]`）；多分类柱图 `N > 6` 用 `[0, N+1]`、`N <= 6` 用 `[0.5, N+0.5]`。
+3. **窄动态范围趋势轴（尤指双 Y 副轴）主动收窄窗宽**：当非零基线指标（如恢复率 `93–98%`）变化窄时，禁止盲目从 `0` 或过宽 `[78, 105]` 拉平，应收紧至 `[90, 103.5, inc=3]` 使真实数据占轴高 **`45%–70%`**。
+4. **光谱/物性轴紧裁峰脚与反转负步长**：XRD/Raman/FTIR/XPS 紧裁至最外侧有效峰脚外约 `5%–8%` 后取整；凡反转结合能/波数轴（XPS `from > to`、FTIR `4000 → 500`）必须显式设 **`inc < 0`** 且起止整除 `|inc|`（如 `[-2, -3, -5, -500]`），严禁 `from > to` 却设正 `inc`。
+5. **零点负向呼吸留白 + 100% 堆叠图顶部图例净空**：曲线或散点贴近 `0`（如 Ragone `0.22 kW/kg`、压降 `0.00 V`、瀑布基线 `0`）时，在负侧留 **`3%–6%` 呼吸边距**（如 `[-10, 200]`、`[-0.05, 0.90]`、`Y_from=-0.15`）防嵌框；`100%` 堆叠图顶部需放 `22 pt` 图例时将纵轴抬至 **`[0, 130, inc=20]`**。高亮高值端延伸对比的 Ragone 图默认用线性功率横轴（如 `-10..200`，亦支持传 `x_scale="log10"` / `log_axes=true`）。
+6. **主刻度 `5–8` 格与小数位克制**：全整数刻度不带 `.0`（`dec=0`），常规电压保留 `1` 位小数（仅 `0.25 V` 步长平台图保留 `2` 位），连续线性轴开 1 格次刻度（`minorTicks=1`），`log10` 轴开 8 格次刻度，分类与稀疏离散轴关次刻度。
 
 ---
 
@@ -135,9 +147,12 @@ Origin 内置 `STACKCOLUMN` / `StackColP` / `COLUMN` / `CONTOUR` 模板默认绑
 - **离散色板（堆积柱 / 簇状分组柱）**：`gl.set_str("plot1.colorlist", pal_path); gl.set_int("plot1.cmap.stretchpal", 0); gl.set_int("plot1.colorinc", 1);`（`stretchpal=0` 按槽位逐列取色，不拉伸；堆积柱边界设 `0.8 pt` 纯白 `#FFFFFF`）。
 - **连续色板（2D 伪彩等高线 / 热力图）**：`p.colormap = str(continuous_pal_path)`（自动设 `stretchpal=1`），随后 `tr = p.obj.Theme; tr.ColorMap.SetIntValue(0, "LineShow"); p.obj.Theme = tr` 彻底关闭等高黑线，并对 `GraphObjects("SPECTRUM1")` 色标尺设置粗体字号与标题。
 
-### 3. 无头 `expGraph` 直出 `600 DPI` LZW `.tif` + `300 DPI .png` 精确配方
-- **规避亿级像素裁边炸弹**：在双 Y 轴或隐藏反轴标题（`YR`/`XT` 默认隐藏坐标远在 `x=1040`）的图页上，传 `tr.Margin:=0`（Border）或 `1`（Tight）会把画布外隐藏对象一并框入，导致导出暴涨至 `34536 × 3306 px`！必须建图时显式设定页面物理英寸尺寸（`gp.obj.Units = 0; gp.obj.Width = 8.0; gp.obj.Height = 6.0;`），导出统一固定 **`tr.Margin:=2`（Page 整页物理边界）**。
-- **LZW 与色彩空间参数铁律**：`tr2.TIF.compression:=LZW` **必须传字符串 `LZW`**（传整数 `1..4` 会退化为数十 MB 未压缩裸图）；**严禁传 `tr2.TIF.ColorSpace:=0`**（`ColorSpace` 为字符串节点且默认即为 `RGB`，传整数 `0` 会使 `expGraph` 静默放弃写出文件）；导出路径通过 `op.po.LT_set_str("__LASTEXP", "")` 与 `op.po.LT_get_str("__LASTEXP")` 回读，并用 `PIL.Image` 等比缩放到长边 `<=960 px`（`quality=80`）写出 `_qa_previews/{stem}_preview.jpg`。
+### 3. 无头 `expGraph` 直出 `300 DPI` 紧凑裁剪 LZW `.tif` 精确配方
+- **`tr.Margin` 枚举实测与规避亿级像素裁边炸弹**：Origin 2024 `expGraph` 实测枚举为 `0 = Border`（含 5% 留边）、**`1 = Tight`（紧凑裁边，对应界面`紧凑`）**、`2 = Page`（整页含外框大白边）、**`3 = Tight in Page`（页面内紧凑裁边，与 `1` 像素完全一致且框死不越界）**。此前传 `tr.Margin:=1` 会爆出 `34536 × 3306 px` 巨图，真实根因是对无用的反轴标题 `XT`/`YR` 仅设了 `show=0` 而坐标仍留在画布外（如 `x=1040`）。**正确解法**：建图/导出前在每层执行 `if (exist(XT) && XT.show==0) { label -r XT; }; if (exist(YR) && YR.show==0) { label -r YR; };` 彻底删除隐藏远端对象，随后使用 **`tr.Margin:=3`**（自动化流水线默认）或 **`tr.Margin:=1`**（桌面 GUI 紧凑批量 `.ogs`），并校验 `max(w, h) <= 12000 px`，即可稳定切掉四周大白边、让 PPT 组图有效文字与图框面积放大约 `20%–25%`。
+- **COM 无头流水线 vs 桌面 GUI `.ogs` 导出分工**：
+  - **流水线新建 `.opju`**：由 `origin_builder.export_origin_publication_figures` 在同一无头会话中以 **`tr.Margin:=3`** + 全文本 `frame=0` + `flush_page_overlays` 原生直出（已彻底规避文本上方黑线）。
+  - **纯手改 `.opju` 批量重导**：严禁直接用外部 Python COM 反复打开重导（防止触发 Origin 2024 COM 文本上划线伪影），统一在桌面 OriginPro 2024 Script Window 执行 `.ogs`（`tr.Margin:=1`）。
+- **DPI、LZW 与色彩空间参数铁律**：默认导出 **`300 DPI` RGB 无损 LZW `.tif`**（`tr2.TIF.dotsperinch:=300`；仅投稿刊物明确要求 `600 DPI` 时调高）；`tr2.TIF.compression:=LZW` **必须传字符串 `LZW`**（传整数 `1..4` 会退化为数十 MB 未压缩裸图）；**严禁传 `tr2.TIF.ColorSpace:=0`**（`ColorSpace` 为字符串节点且默认即为 `RGB`，传整数 `0` 会使 `expGraph` 静默放弃写出文件）；可选 `export_png=True` 输出 `.png`，并由 `PIL.Image` 从 `.tif`（或 `.png`）等比缩放到长边 `<=960 px`（`quality=80`）写出 `_qa_previews/{stem}_preview.jpg`。
 
 ### 4. 用户手改 `.opju` 工程保护规范
 - 当基于用户已手工精修的 `.opju` 增量加图或抽取样式时，先完整备份原 `.opju`，再用 COM 只读提取真实属性；对用户点名保留的图严格执行“只读不写”，操作前后通过 `snapshot_origin_graph_state` 断言 `DataPlots` 数、`GraphObjects` 数与 X/Y 轴范围零偏移。
@@ -156,7 +171,7 @@ Origin 内置 `STACKCOLUMN` / `StackColP` / `COLUMN` / `CONTOUR` 模板默认绑
 | 6 | **误用 `legend -r;` 删图例反而重建带框图例** | LabTalk `legend -r` 是 **Reconstruct（重建图例）**！删除/隐藏默认图例必须用 **`label -r Legend;`** 或 **`Legend.show=0;`** |
 | 7 | **导出图上轴标题/文本顶部出现假黑横线** | 根因是系统 `Origin.ini` 的 `GraphNewGraph=Light Grids` 主题给普通 `GraphObject` 加了顶框线；所有建图页统一执行 **`YL.frame=0; XB.frame=0; YR.frame=0;`**，自定义图例设 **`background=0; frame=0;`**（原生柱顶 `tr.Label` 天然无此横线） |
 | 8 | **页面英寸 vs 图层单位混淆导致画布缩成 `7×5 px` 或插图飞出 48 英寸** | **`GraphPage` 设英寸必须用 `gp.obj.Units = 0; gp.obj.Width = 8.0; gp.obj.Height = 6.0;`**（严禁调 `page.unit=2`，Page 的 `2` 是像素！）；而 `GLayer` 中 `layer.unit=1` 为 `% of Page`、`2` 为 `Inch`（用于 Nyquist 正方形锁定）、`7` 为 `% of Linked Parent Layer`（用于内插图） |
-| 9 | **`expGraph` 导出 `34536 × 3306 px` 巨图或 LZW 未压缩** | 统一固定 **`tr.Margin:=2`**（Page 整页边界，免疫画布外远端隐藏 `YR/XT`）；`tr2.TIF.compression:=LZW` 必须传字符串 `LZW`；**严禁传 `tr2.TIF.ColorSpace:=0`** |
+| 9 | **`expGraph` 导出 `34536 × 3306 px` 巨图或带大白边** | 导出前对隐藏反轴执行 `label -r XT; label -r YR;` 彻底清除画布外对象，再固定 **`tr.Margin:=3`（Tight in Page）** 或 GUI **`tr.Margin:=1`（Tight）**；默认 `300 DPI`，`tr2.TIF.compression:=LZW` 必传字符串，**禁传 `ColorSpace:=0`** |
 | 10 | **`layer -g 2;` 假堆叠 Bug** | `layer -g 2` 含义是“从第 2 条曲线起并排成组”而非堆叠！堆积柱必须用 `STACKCOLUMN` / `StackColP` 模板 + **`plotxy ... plot:=213`**（`IDM_PLOT_COLUMN_STACK`），且**严禁事后调用 `gl.group()` / `layer -g`** |
 | 11 | **堆积柱 / 簇状柱 / 伪彩图动态赋色** | 生成 1052B Microsoft RIFF `.pal`：离散柱图赋 `plot1.colorlist` + `plot1.cmap.stretchpal=0` + `plot1.colorinc=1`；连续 2D 伪彩赋 `p.colormap = pal_path` + `tr.ColorMap.SetIntValue(0, "LineShow")` 关等高线 |
 | 12 | **双 Y 轴右框重影与上下框双影** | `gl1` 与 `gl2 = gp.add_layer(2)` 共用相同百分比 `rect`；`gl1` 设 `layer.x.showAxes=3; layer.y.showAxes=1;`（关右黑框），`gl2` 设 `layer.x.link=1; layer.x.showAxes=0; layer.y2.showAxes=2;`，并将右轴线、刻度数字与 `YR` 同染右轴主色 |
@@ -191,6 +206,7 @@ Origin 内置 `STACKCOLUMN` / `StackColP` / `COLUMN` / `CONTOUR` 模板默认绑
 | `origin_theme.resolve_series_colors(n, roles, scheme)` | 解析 `paired_semantic`（成对蓝红）、`sandwich_stack`（三明治平涂堆积）、`sequential_blue_red`（`>5` 曲线渐进）等色列 |
 | `origin_theme.compute_gradient_pair_and_label_color(hex)` | 计算竖向渐变柱 `(top_hex, bottom_hex, label_hex)`，自动加深浅色柱底与柱顶文字 |
 | `origin_theme.resolve_axis_tick_policy(axis_kind, scale, ...)` | 输出 6 类坐标轴刻度矩阵与可直接执行的 Origin LabTalk 样式片段 |
+| `origin_theme.compute_nice_axis_range(...)` / `audit_axis_range(...)` | 按 6 条坐标轴法则自动计算整齐起止/步长/窄趋势窗宽与审计碎尾/反转正步长 |
 | `origin_theme.hex_to_origin_rgb_int(color)` | 转换 `#RRGGBB` / `(r,g,b)` 为 Origin 整数编码，自动将 `(0,0,0)` 安全映射为 `16843009` |
 | `origin_theme.write_discrete_riff_pal` / `write_continuous_riff_pal` | 生成标准 **1052 字节** 256 槽离散或连续插值 Microsoft RIFF `.pal` 色板文件 |
 | `origin_theme.format_origin_axis_title` / `clean_semantic_sample_name` | 转换 `\b(...)`/`\-(...)`/`\+(...)` 原生轴标题富文本；自动剥离 `A:`/`B:` 样品前缀 |
@@ -199,42 +215,40 @@ Origin 内置 `STACKCOLUMN` / `StackColP` / `COLUMN` / `CONTOUR` 模板默认绑
 
 ---
 
-## 六、14–19 号声明式图型精修要点（v5.1 对齐用户 `.opju` 真值）
+## 六、声明式图型统一标准（v8.2 对齐 `/learn` 真值）
 
-### 6.1 字号与图框黄金比例
+### 6.1 字号与图框统一基准
 
-| 参数 | 单面板 | 双 Y 面板 |
+| 参数 | 常规单面板 (`4:3`) | 双 Y 面板 (`4:3`) |
 | :--- | :--- | :--- |
-| 轴标题 `axis_title_pt` | **27.5 pt** | **26.5 pt** |
-| 刻度标签 `tick_label_pt` | **22.0 pt Bold** | **22.0 pt Bold** |
-| 分类 X 标签（≤4 组） | **19.5 pt** | **19.5 pt** |
-| 分类 X 标签（≤6 组） | **18.5 pt** | **18.5 pt** |
-| 分类 X 标签（>6 组） | `max(14.0, min(tick*0.86, 17.5))` | 同左 |
-| 框内图例 | **18.5–20.0 pt** | — |
-| 双 Y 顶部双排图例 | — | **17.5–18.0 pt** |
-| 图框（单面板，常规） | `rect=(17.0, 11.5, 66.0, 71.0)%` | `rect=(16.0, 18.5, 68.0, 66.5)%` |
-| 画布（单面板） | 8.6×6.4 in | 8.6×6.4 in |
+| 轴标题 `axis_title_pt` | **28.0 pt**（全图统一） | **28.0 pt**（`YL` 与 `YR` 一致） |
+| 刻度标签 `tick_label_pt` | **24.0 pt** | **24.0 pt** |
+| 分类 X 标签 | **22.0–24.0 pt**（严禁缩至 `<20 pt`） | **22.0–24.0 pt** |
+| 图例 / 柱顶数值 / 图内标注 | **22.0 pt**（高密度瀑布图图例可放宽至 `14–16 pt`，样品名仍保持 `22 pt`） | **22.0 pt**（多栏横向需同步左移防越界） |
+| 内框物理坐标 (`layer.unit=2`) | `(2.15, 0.95, 6.40, 4.80) in` | `(2.15, 0.95, 6.40, 4.80) in` |
+| 画布物理尺寸 (`gp.obj.Units=0`) | `10.40 × 7.80 in`（1:1 矩阵内框 `(2.80, 0.95, 4.80, 4.80) in`） | `10.40 × 7.80 in` |
 
-### 6.2 渐变柱间距与误差棒（14 号 Raman_GradientBar 等）
+### 6.2 渐变柱间距与误差棒（14 号 `bar_grouped_gradient` 等）
 
 - **单序列自适应 gap**：N≤2 → `gap=50`，N=3 → `38`，N=4 → `28`，N≥5 → `20`
 - **多序列分组柱**：`Overlap=-18`（Theme tree `ShadingMode` 两步提交），`grad_lightness=85`
-- **误差棒**：`set re -w 700`（1.4 pt），颜色 `#222222`
-- **柱顶数字**：`22.0–22.5 pt Bold`，顶框净空 ≥16%
+- **误差棒**：`set re -w 600`（1.2 pt），颜色 `#111111` / `#222222`
+- **柱顶数字**：`22.0 pt Bold`，顶框净空 ≥16%
 
-### 6.3 100% 堆积柱零伪刻度（15 号 `XPS_Stacked100Pct`）
+### 6.3 100% 堆积柱零伪刻度（15 号 `bar_stacked_100pct`）
 
 ```python
 gl.lt_exec("layer.y.inc=20;")
-gl.set_ylim(0.0, 100.0)   # 严格 0–100%，无 120% 伪刻度
-# 图例：pos_mode="above_frame", horizontal=True, t_p=15.5%
+# 框内顶部放 22 pt 图例时采用 [0, 130] 且用 apply_clamped_0_100_y_ticks 截断刻度于 0–100%（不出现 120% 伪刻度）；
+# 无框内图例或图例在框外（none / above_frame / outside_right）时严格用 (0.0, 100.0)
+gl.set_ylim(0.0, 130.0)
 ```
 
-### 6.4 双 Y 100% 堆积 + 折线（16 号 `XPS_DualY_Combo`）
+### 6.4 双 Y 100% 堆积 + 折线（16 号 `dual_y_combo`）
 
-- 画布 `8.6×6.4 in`，图框 `rect=(16.0, 18.5, 68.0, 66.5)%`（`t_p=18.5%` 留顶框正上方双排图例空间）
-- 100% 堆积侧（通常右轴）：`layer.y.inc=20; gl.set_ylim(0.0, 100.0)` — 彻底消灭 120% 伪刻度
-- 两行无框图例排于 `y≈4.5%` 与 `10.5%`（`background=0; frame=0;`）
+- 画布 `10.40 × 7.80 in`，内框 `(2.15, 0.95, 6.40, 4.80) in`（左/右 Y 标题统一 `28.0 pt`）
+- 100% 堆积侧（通常右轴）：`layer.y.inc=20`，有框内顶部图例时设 `ylim_top=130.0`（双排图例 `150.0`）并以 `apply_clamped_0_100_y_ticks` 截断刻度在 `0–100%` — 彻底消灭 `120%` 伪刻度
+- 无框图例（`background=0; frame=0;`）紧凑收纳于图框内上方净空区，多栏向左微调防越界
 
 ### 6.5 EIS Nyquist 局部放大与 Zoom 导引线（17 号 `EIS`）
 

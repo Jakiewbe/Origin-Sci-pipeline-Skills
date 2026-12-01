@@ -32,8 +32,8 @@
   "page_width_cm": 7.2,
   "page_height_cm": 6.1,
   "export": {
-    "png_dpi": 600,
-    "tif_dpi": 600,
+    "png_dpi": 300,
+    "tif_dpi": 300,
     "tif_compression": "tiff_lzw",
     "origin_expgraph_width_px": 850,
     "qa_preview_max_px": 600,

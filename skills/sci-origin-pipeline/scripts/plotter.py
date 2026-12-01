@@ -93,7 +93,7 @@ def save_publication_figure(
     out_stem: str | Path,
     style: Dict[str, Any],
 ) -> Dict[str, str]:
-    """Save 300dpi PNG + 600dpi lossless LZW TIFF + lightweight <=960px JPEG QA preview."""
+    """Save 300dpi PNG + 300dpi lossless LZW TIFF + lightweight <=960px JPEG QA preview."""
     stem = Path(out_stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     qa_dir = stem.parent / "_qa_previews"
@@ -101,7 +101,7 @@ def save_publication_figure(
 
     exp_cfg = style.get("export", {})
     png_dpi = int(exp_cfg.get("png_dpi", 300))
-    tif_dpi = int(exp_cfg.get("tif_dpi", 600))
+    tif_dpi = int(exp_cfg.get("tif_dpi", 300))
     max_px = int(exp_cfg.get("qa_preview_max_px", 960))
     jpg_q = int(exp_cfg.get("qa_preview_jpeg_quality", 82))
 

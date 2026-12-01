@@ -17,7 +17,12 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import origin_compat as oc
 import origin_theme as ot
+
+# Re-export version-compatibility helpers
+safe_new_graph = oc.safe_new_graph
+get_session_capabilities = oc.get_session_capabilities
 
 # Active runtime style specification (Preset 1 TNR Bold by default; switchable to Preset 2 Arial Regular)
 _ACTIVE_SPEC: Dict[str, Any] = ot.resolve_runtime_spec()
@@ -141,6 +146,7 @@ def compute_isometric_4_3_bounds(
 
 
 def _reset_session_overlay_state() -> None:
+    oc.reset_session_compat_state()
     _FONT_FACE_CACHE.clear()
     _PENDING_AXIS_TITLES.clear()
     _PENDING_TEXT_ITEMS.clear()
@@ -204,6 +210,10 @@ def origin_session() -> Iterator[Any]:
             raise RuntimeError(f"Failed to initialize OriginPro COM session after 3 attempts: {last_err}")
 
         try:
+            try:
+                oc.detect_live_session_capabilities(op)
+            except Exception:
+                pass
             yield op
         finally:
             _reset_session_overlay_state()
@@ -361,9 +371,7 @@ def set_graph_page_inches(gp: Any, width_in: float = 8.0, height_in: float = 6.0
     NEVER use `page.unit=2` in LabTalk (which is pixels on Page and shrinks canvas to 7x5 px).
     """
     w_f, h_f = float(width_in), float(height_in)
-    gp.obj.Units = 0
-    gp.obj.Width = w_f
-    gp.obj.Height = h_f
+    oc.safe_set_page_inches(gp, w_f, h_f)
     try:
         _PAGE_TARGET_INCHES[gp.name] = (w_f, h_f)
     except Exception:
@@ -1466,9 +1474,15 @@ def _flush_all_pending_pages(op: Any) -> None:
 
 
 def _safe_save_opju(op: Any, out_p: Path) -> str:
-    """Flush any un-exported graph overlays and save `.opju` safely."""
+    """Flush any un-exported graph overlays and save `.opju` (or `.opj` on Origin < 9.5) safely."""
     _flush_all_pending_pages(op)
     out_p = Path(out_p).resolve()
+    caps = oc.get_session_capabilities()
+    if not caps.supports_opju and out_p.suffix.lower() == ".opju":
+        out_p = out_p.with_suffix(".opj")
+        oc.record_compat_warning(
+            f"{caps.release_name} (< 9.5) does not support .opju; saved legacy .opj at {out_p.name}."
+        )
     out_p.parent.mkdir(parents=True, exist_ok=True)
     if out_p.exists():
         try:
@@ -1506,48 +1520,85 @@ def apply_origin_bar_gradient_and_label(
     soft-white gradient or `ShadingMode=1` lightness gradient) + top bold `Times New Roman` value labels.
     """
     _ = tnr_font_id
-    tr = p.obj.Theme
-    fill = tr.Pattern.Fill
-    fill.SetIntValue(int(c_prim), "FillColor")
-    fill.SetIntValue(int(shading_mode), "ShadingMode")
-    p.obj.Theme = tr
+    caps = oc.get_session_capabilities()
+    if caps.supports_theme_treenode_gradient:
+        try:
+            tr = p.obj.Theme
+            fill = tr.Pattern.Fill
+            fill.SetIntValue(int(c_prim), "FillColor")
+            fill.SetIntValue(int(shading_mode), "ShadingMode")
+            p.obj.Theme = tr
 
-    tr = p.obj.Theme
-    fill = tr.Pattern.Fill
-    fill.SetIntValue(int(c_prim), "FillColor")
-    fill.SetIntValue(int(shading_mode), "ShadingMode")
-    fill.SetIntValue(int(grad_dir), "GradDirection")
-    if shading_mode == 2 and c_bottom is not None:
-        fill.SetIntValue(int(c_bottom), "GradColor")
-    elif shading_mode == 1:
-        fill.SetIntValue(int(grad_lightness), "GradLightness")
+            tr = p.obj.Theme
+            fill = tr.Pattern.Fill
+            fill.SetIntValue(int(c_prim), "FillColor")
+            fill.SetIntValue(int(shading_mode), "ShadingMode")
+            fill.SetIntValue(int(grad_dir), "GradDirection")
+            if shading_mode == 2 and c_bottom is not None:
+                fill.SetIntValue(int(c_bottom), "GradColor")
+            elif shading_mode == 1:
+                fill.SetIntValue(int(grad_lightness), "GradLightness")
 
-    if tr.Pattern.Border is not None:
-        tr.Pattern.Border.SetIntValue(int(border_color), "Color")
-        tr.Pattern.Border.SetDoubleValue(float(border_width), "Width")
-    if tr.Spacing is not None:
-        tr.Spacing.SetIntValue(int(gap), "Gap")
+            if tr.Pattern.Border is not None:
+                tr.Pattern.Border.SetIntValue(int(border_color), "Color")
+                tr.Pattern.Border.SetDoubleValue(float(border_width), "Width")
+            if tr.Spacing is not None:
+                tr.Spacing.SetIntValue(int(gap), "Gap")
 
-    if label_color is not None and tr.Label is not None:
-        lbl = tr.Label
-        lbl.SetIntValue(1, "Enable")
-        lbl.SetIntValue(3, "PosColumn")
-        lbl.SetDoubleValue(float(label_size), "Size")
-        lbl.SetIntValue(int(get_active_spec()["bold_int"]), "Bold")
-        lbl.SetIntValue(int(label_color), "Color")
-        lbl.SetIntValue(0, "FrameType")
-        lbl.SetIntValue(0, "WhiteOut")
-        lbl.SetIntValue(1, "Form")
-        lbl.SetStrValue(str(label_fmt), "FormatString")
-        lbl.SetIntValue(18 if has_yerr else 8, "YOffset")
-        if tnr_face_dword:
-            lbl.SetIntValue(int(tnr_face_dword), "Face")
+            if label_color is not None and tr.Label is not None:
+                lbl = tr.Label
+                lbl.SetIntValue(1, "Enable")
+                lbl.SetIntValue(3, "PosColumn")
+                lbl.SetDoubleValue(float(label_size), "Size")
+                lbl.SetIntValue(int(get_active_spec()["bold_int"]), "Bold")
+                lbl.SetIntValue(int(label_color), "Color")
+                lbl.SetIntValue(0, "FrameType")
+                lbl.SetIntValue(0, "WhiteOut")
+                lbl.SetIntValue(1, "Form")
+                lbl.SetStrValue(str(label_fmt), "FormatString")
+                lbl.SetIntValue(18 if has_yerr else 8, "YOffset")
+                if tnr_face_dword:
+                    lbl.SetIntValue(int(tnr_face_dword), "Face")
 
-    p.obj.Theme = tr
-    if gl is not None and plot_idx_1based is not None:
-        gl.lt_exec(f"range rr = !{int(plot_idx_1based)}; set rr -pbc {int(border_color)};")
+            p.obj.Theme = tr
+            if gl is not None and plot_idx_1based is not None:
+                gl.lt_exec(f"range rr = !{int(plot_idx_1based)}; set rr -pbc {int(border_color)};")
+            else:
+                p.set_cmd(f"-pbc {int(border_color)}")
+            return
+        except (AttributeError, TypeError, RuntimeError) as exc:
+            oc.record_compat_warning(
+                f"Bar Theme TreeNode gradient unavailable on {caps.release_name} ({exc}); applied solid fill fallback."
+            )
     else:
+        oc.record_compat_warning(
+            f"Bar Theme TreeNode gradient skipped on {caps.release_name} (< 9.8); applied LabTalk solid fill fallback."
+        )
+
+    if gl is not None and plot_idx_1based is not None:
+        gl.lt_exec(
+            f"range rr = !{int(plot_idx_1based)}; set rr -pf 1; set rr -pfb {int(c_prim)}; set rr -pbc {int(border_color)};"
+        )
+    else:
+        p.set_cmd(f"-pf 1")
+        p.set_cmd(f"-pfb {int(c_prim)}")
         p.set_cmd(f"-pbc {int(border_color)}")
+
+
+def _strip_hidden_offcanvas_axis_titles(gp: Any) -> None:
+    """
+    Delete unused hidden axis titles (`XT`, `YR`, etc.) with `label -r` BEFORE `expGraph`
+    so Tight / Tight-in-Page cropping (`tr.Margin:=1` or `3`) never expands to off-canvas coordinates.
+    """
+    try:
+        for ly in gp:
+            ly.activate()
+            ly.lt_exec(
+                "if (exist(XT) && XT.show==0) { label -r XT; }; "
+                "if (exist(YR) && YR.show==0) { label -r YR; };"
+            )
+    except Exception:
+        pass
 
 
 def export_origin_publication_figures(
@@ -1557,11 +1608,16 @@ def export_origin_publication_figures(
     stem: str,
     width_in: float = 0.0,
     make_qa_preview: bool = True,
+    *,
+    tif_dpi: int = 300,
+    margin_mode: int = 3,
+    export_png: bool = False,
 ) -> Dict[str, str]:
     """
-    Flush zero-overline typography overlays, then export publication-grade 600 DPI lossless LZW `.tif`
-    + 300 DPI `.png` directly from OriginPro via headless `expGraph` (`tr.Margin:=2` page bounds),
-    plus `<=960 px` JPEG `quality=80` QA preview.
+    Flush zero-overline typography overlays, strip unused hidden axis titles, then export
+    publication-grade 300 DPI lossless LZW RGB `.tif` via native `expGraph`
+    (`tr.Margin:=3` Tight-in-Page by default, matching GUI `Tight` without off-canvas blow-up),
+    optional `.png`, plus `<=960 px` JPEG `quality=80` QA preview.
     """
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
@@ -1578,62 +1634,34 @@ def export_origin_publication_figures(
             gp.obj.Height = h_cur
 
     flush_page_overlays(op, gp)
+    _strip_hidden_offcanvas_axis_titles(gp)
 
     # Re-assert exact target physical canvas dimensions AFTER `flush_page_overlays` (`add_layer(0)`)
-    # so `expGraph` (`tr.Margin:=2` = Page bounds) exports 100% pixel-identical dimensions across every figure!
     tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
     if tgt_wh is not None:
-        gp.obj.Units = 0
-        gp.obj.Width = float(tgt_wh[0])
-        gp.obj.Height = float(tgt_wh[1])
+        oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
 
     op.lt_exec(f'win -a "{gp.name}";')
-    size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
-
-    # 1) 600 DPI lossless LZW .tif (never pass ColorSpace:=0!)
-    op.po.LT_set_str("__LASTEXP", "")
-    op.lt_exec(
-        f'expGraph type:=tif filename:="{stem}" path:="{out_p}" overwrite:=replace '
-        f"tr.Margin:=2 {size_clause}"
-        f"tr2.TIF.dotsperinch:=600 tr2.TIF.BitsPerPixel:=24 tr2.TIF.compression:=LZW -sw;"
+    res = oc.safe_expgraph_tif_and_png(
+        op,
+        gp,
+        out_p,
+        stem,
+        width_in=width_in,
+        tif_dpi=tif_dpi,
+        margin_mode=margin_mode,
+        export_png=export_png,
+        caps=oc.get_session_capabilities(),
     )
-    tif_str = op.po.LT_get_str("__LASTEXP") or str(out_p / f"{stem}.tif")
-    tif_path = Path(tif_str)
-    if not tif_path.exists() or tif_path.stat().st_size == 0:
-        fallback_tif = out_p / f"{stem}.tif"
-        if fallback_tif.exists() and fallback_tif.stat().st_size > 0:
-            tif_path = fallback_tif
-        else:
-            raise RuntimeError(f"Origin expGraph failed to export 600 DPI LZW TIFF for '{gp.name}' -> {out_p / (stem + '.tif')}")
 
-    # 2) 300 DPI .png
-    op.po.LT_set_str("__LASTEXP", "")
-    op.lt_exec(
-        f'expGraph type:=png filename:="{stem}" path:="{out_p}" overwrite:=replace '
-        f"tr.Margin:=2 {size_clause}"
-        f"tr2.PNG.dotsperinch:=300 -sw;"
-    )
-    png_str = op.po.LT_get_str("__LASTEXP") or str(out_p / f"{stem}.png")
-    png_path = Path(png_str)
-    if not png_path.exists() or png_path.stat().st_size == 0:
-        fallback_png = out_p / f"{stem}.png"
-        if fallback_png.exists() and fallback_png.stat().st_size > 0:
-            png_path = fallback_png
-        else:
-            raise RuntimeError(f"Origin expGraph failed to export 300 DPI PNG for '{gp.name}' -> {out_p / (stem + '.png')}")
-
-    res: Dict[str, str] = {
-        "png": str(png_path.resolve()),
-        "tif": str(tif_path.resolve()),
-    }
+    from PIL import Image
+    qa_src_path = Path(res.get("png") or res["tif"])
 
     if make_qa_preview:
-        from PIL import Image
-
         qa_dir = out_p / "_qa_previews"
         qa_dir.mkdir(parents=True, exist_ok=True)
         qa_path = qa_dir / f"{stem}_preview.jpg"
-        with Image.open(png_path) as im:
+        with Image.open(qa_src_path) as im:
             im_rgb = im.convert("RGB")
             im_rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
             im_rgb.save(qa_path, format="JPEG", quality=80, optimize=True)
@@ -1891,11 +1919,8 @@ def _populate_deconv_layer(
     top_headroom = 0.32 if is_small_cell else (0.94 if n_comp_vis >= 6 else (0.72 if n_comp_vis >= 4 else 0.56))
     gl.set_ylim(ymin - 0.08 * yspan, ymax + top_headroom * yspan)
     x_min_v, x_max_v = float(np.min(x)), float(np.max(x))
-    x_pad = 0.02 * max(x_max_v - x_min_v, 1e-6)
-    if invert_x:
-        gl.set_xlim(x_max_v + x_pad, x_min_v - x_pad)
-    else:
-        gl.set_xlim(x_min_v - x_pad, x_max_v + x_pad)
+    rx_dec = ot.compute_nice_axis_range(x_min_v, x_max_v, axis_kind="quantitative", reversed_axis=invert_x, zero_anchor=False, zero_breath_frac=0.0)
+    gl.set_xlim(float(rx_dec["from"]), float(rx_dec["to"]))
 
     _style_origin_layer_boxed(
         gl,
@@ -1915,7 +1940,7 @@ def _populate_deconv_layer(
         layer_num_1based=layer_num_1based,
     )
     if not is_small_cell:
-        x_step_dec = compute_nice_linear_step(x_min_v, x_max_v, max_ticks=6)
+        x_step_dec = float(rx_dec["inc"])
         if x_step_dec:
             gl.lt_exec(f"layer.x.inc={x_step_dec};")
 
@@ -2294,7 +2319,7 @@ def build_batch_deconv_opju(
             )
             bar_rect = ot.rect_in_to_page_pct(*box_in, pw, ph)
 
-            gp_bar = op.new_graph(lname=f"{project_title}_StackedColumn", template="STACKCOLUMN")
+            gp_bar = oc.safe_new_graph(op, lname=f"{project_title}_StackedColumn", template="STACKCOLUMN")
             set_graph_page_inches(gp_bar, pw, ph)
             op.lt_exec(f"plotxy iy:={wks_sum.lt_range(False)}!(1,2:{1 + K}) plot:=213 ogl:=[{gp_bar.name}]1!;")
             gl_bar = gp_bar[0]
@@ -2636,7 +2661,8 @@ def build_waterfall_opju(
         )
         x_inc_wf = compute_nice_linear_step(x_lo_all, x_hi_all, max_ticks=6)
         if x_inc_wf:
-            gl.lt_exec(f"layer.x.inc={x_inc_wf};")
+            eff_wf_inc = -abs(float(x_inc_wf)) if invert_x else abs(float(x_inc_wf))
+            gl.lt_exec(f"layer.x.inc={eff_wf_inc};")
 
         if markers:
             x_span_all = max(x_hi_all - x_lo_all, 1e-6)

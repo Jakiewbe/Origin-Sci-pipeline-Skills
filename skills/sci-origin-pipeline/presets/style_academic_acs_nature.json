@@ -14,7 +14,7 @@
   "callout_font_size": 11.5,
   "export": {
     "png_dpi": 300,
-    "tif_dpi": 600,
+    "tif_dpi": 300,
     "tif_compression": "tiff_lzw",
     "qa_preview_max_px": 960,
     "qa_preview_jpeg_quality": 82

@@ -1,9 +1,9 @@
 """
-origin_renderer.py - 100% Pure OriginPro 2024 Native Multi-Chart Rendering & Direct Export Engine.
+origin_renderer.py - Universal OriginPro (2018-2026+ & legacy 9.0-2017 fallback) Native Multi-Chart Rendering Engine.
 
-Renders declarative `chart_grammar.FigureSpec` specifications directly inside headless OriginPro 2024
-and exports publication-ready 600 DPI LZW `.tif`, 300 DPI `.png`, and `<=960 px` QA `.jpg` previews
-via native `expGraph` (`tr.Margin:=2`), with zero dependency on `matplotlib` and zero `GraphObject` overlines.
+Renders declarative `chart_grammar.FigureSpec` specifications directly inside headless OriginPro
+and exports publication-ready 300 DPI lossless LZW RGB `.tif` (plus optional `.png`/`.pdf` and `<=960 px` QA `.jpg` previews)
+via `origin_compat` + native `expGraph`, with zero dependency on `matplotlib` and zero `GraphObject` overlines.
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import chart_grammar as cg
 import origin_builder as ob
+import origin_compat as oc
 import origin_theme as ot
 
 # Re-export bar gradient helper & wrap publication export with vector PDF support
@@ -37,10 +38,15 @@ def export_origin_publication_figures(
     width_in: float = 0.0,
     make_qa_preview: bool = True,
     export_pdf: bool = False,
+    *,
+    tif_dpi: int = 300,
+    margin_mode: int = 3,
+    export_png: bool = False,
 ) -> Dict[str, str]:
     """
-    Export 600 DPI lossless LZW `.tif`, 300 DPI `.png`, `<=960 px` `_qa_previews/*_preview.jpg`,
-    and optional native vector `.pdf` (`export_pdf=True`) via OriginPro `expGraph` (`tr.Margin:=2`).
+    Export 300 DPI lossless LZW RGB `.tif` (`tr.Margin:=3` Tight-in-Page by default),
+    `<=960 px` `_qa_previews/*_preview.jpg`, optional `.png`, and optional native vector `.pdf`
+    (`export_pdf=True`) via OriginPro `expGraph`.
     """
     res = ob.export_origin_publication_figures(
         op,
@@ -49,36 +55,26 @@ def export_origin_publication_figures(
         stem,
         width_in=width_in,
         make_qa_preview=make_qa_preview,
+        tif_dpi=tif_dpi,
+        margin_mode=margin_mode,
+        export_png=export_png,
     )
     if export_pdf:
         out_p = Path(out_dir).resolve()
         out_p.mkdir(parents=True, exist_ok=True)
         tgt_wh = ob._PAGE_TARGET_INCHES.get(gp.name)
         if tgt_wh is not None:
-            gp.obj.Units = 0
-            gp.obj.Width = float(tgt_wh[0])
-            gp.obj.Height = float(tgt_wh[1])
+            oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
         op.lt_exec(f'win -a "{gp.name}";')
-        size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
-        pdf_p = out_p / f"{stem}.pdf"
-        op.po.LT_set_str("__LASTEXP", "")
-        op.lt_exec(
-            f'expGraph type:=pdf filename:="{stem}" path:="{out_p}" overwrite:=replace '
-            f"tr.Margin:=2 {size_clause}-sw;"
+        res["pdf"] = oc.safe_expgraph_pdf(
+            op,
+            gp,
+            out_p,
+            stem,
+            width_in=width_in,
+            margin_mode=margin_mode,
+            caps=oc.get_session_capabilities(),
         )
-        pdf_str = op.po.LT_get_str("__LASTEXP") or str(pdf_p)
-        pdf_cand = Path(pdf_str)
-        if not pdf_cand.exists() or pdf_cand.stat().st_size == 0:
-            op.lt_exec(
-                f'expGraph type:=pdf filename:="{pdf_p.name}" path:="{out_p}" overwrite:=1 tr.margin:=2;'
-            )
-            pdf_cand = pdf_p
-        if not pdf_cand.exists() or pdf_cand.stat().st_size == 0:
-            if pdf_p.exists() and pdf_p.stat().st_size > 0:
-                pdf_cand = pdf_p
-            else:
-                raise RuntimeError(f"Origin expGraph failed to export vector PDF for '{gp.name}' -> {pdf_p}")
-        res["pdf"] = str(pdf_cand.resolve())
     return res
 
 
@@ -189,44 +185,62 @@ def _apply_dp_gradient_and_label_raw(
     tnr_face_dword: int = 1852392883,
 ) -> None:
     bold_i = int(ob.get_active_spec()["bold_int"])
-    tr = dp_obj.Theme
-    fill = tr.Pattern.Fill
-    fill.SetIntValue(int(c_prim), "FillColor")
-    fill.SetIntValue(int(shading_mode), "ShadingMode")
-    dp_obj.Theme = tr
+    caps = oc.get_session_capabilities()
+    if not caps.supports_theme_treenode_gradient:
+        oc.record_compat_warning(
+            f"Bar Theme TreeNode gradient skipped on {caps.release_name} (< 9.8); applied LabTalk solid fill fallback."
+        )
+        dp_obj.set_cmd("-pf 1")
+        dp_obj.set_cmd(f"-pfb {int(c_prim)}")
+        dp_obj.set_cmd(f"-pbc {int(border_color)}")
+        return
 
-    tr = dp_obj.Theme
-    fill = tr.Pattern.Fill
-    fill.SetIntValue(int(c_prim), "FillColor")
-    fill.SetIntValue(int(shading_mode), "ShadingMode")
-    fill.SetIntValue(int(grad_dir), "GradDirection")
-    if shading_mode == 2 and c_bottom is not None:
-        fill.SetIntValue(int(c_bottom), "GradColor")
-    elif shading_mode == 1:
-        fill.SetIntValue(int(grad_lightness), "GradLightness")
+    try:
+        tr = dp_obj.Theme
+        fill = tr.Pattern.Fill
+        fill.SetIntValue(int(c_prim), "FillColor")
+        fill.SetIntValue(int(shading_mode), "ShadingMode")
+        dp_obj.Theme = tr
 
-    if tr.Pattern.Border is not None:
-        tr.Pattern.Border.SetIntValue(int(border_color), "Color")
-        tr.Pattern.Border.SetDoubleValue(float(border_width), "Width")
-    if tr.Spacing is not None:
-        tr.Spacing.SetIntValue(int(gap), "Gap")
+        tr = dp_obj.Theme
+        fill = tr.Pattern.Fill
+        fill.SetIntValue(int(c_prim), "FillColor")
+        fill.SetIntValue(int(shading_mode), "ShadingMode")
+        fill.SetIntValue(int(grad_dir), "GradDirection")
+        if shading_mode == 2 and c_bottom is not None:
+            fill.SetIntValue(int(c_bottom), "GradColor")
+        elif shading_mode == 1:
+            fill.SetIntValue(int(grad_lightness), "GradLightness")
 
-    if label_color is not None and tr.Label is not None:
-        lbl = tr.Label
-        lbl.SetIntValue(1, "Enable")
-        lbl.SetIntValue(3, "PosColumn")
-        lbl.SetDoubleValue(float(label_size), "Size")
-        lbl.SetIntValue(bold_i, "Bold")
-        lbl.SetIntValue(int(label_color), "Color")
-        lbl.SetIntValue(0, "FrameType")
-        lbl.SetIntValue(0, "WhiteOut")
-        lbl.SetIntValue(1, "Form")
-        lbl.SetStrValue(str(label_fmt), "FormatString")
-        lbl.SetIntValue(20 if has_yerr else 10, "YOffset")
-        if tnr_face_dword:
-            lbl.SetIntValue(int(tnr_face_dword), "Face")
+        if tr.Pattern.Border is not None:
+            tr.Pattern.Border.SetIntValue(int(border_color), "Color")
+            tr.Pattern.Border.SetDoubleValue(float(border_width), "Width")
+        if tr.Spacing is not None:
+            tr.Spacing.SetIntValue(int(gap), "Gap")
 
-    dp_obj.Theme = tr
+        if label_color is not None and tr.Label is not None:
+            lbl = tr.Label
+            lbl.SetIntValue(1, "Enable")
+            lbl.SetIntValue(3, "PosColumn")
+            lbl.SetDoubleValue(float(label_size), "Size")
+            lbl.SetIntValue(bold_i, "Bold")
+            lbl.SetIntValue(int(label_color), "Color")
+            lbl.SetIntValue(0, "FrameType")
+            lbl.SetIntValue(0, "WhiteOut")
+            lbl.SetIntValue(1, "Form")
+            lbl.SetStrValue(str(label_fmt), "FormatString")
+            lbl.SetIntValue(20 if has_yerr else 10, "YOffset")
+            if tnr_face_dword:
+                lbl.SetIntValue(int(tnr_face_dword), "Face")
+
+        dp_obj.Theme = tr
+    except (AttributeError, TypeError, RuntimeError) as exc:
+        oc.record_compat_warning(
+            f"Bar Theme TreeNode gradient failed on {caps.release_name} ({exc}); applied solid fill fallback."
+        )
+        dp_obj.set_cmd("-pf 1")
+        dp_obj.set_cmd(f"-pfb {int(c_prim)}")
+        dp_obj.set_cmd(f"-pbc {int(border_color)}")
 
 
 def _resolve_1d_equal_aspect_bounds_and_step(
@@ -505,7 +519,8 @@ def _infer_panel_xy_bounds(
         x_bounds = (float(min(panel.x_axis.limits)), float(max(panel.x_axis.limits)))
     elif (panel.x_axis.axis_kind == "categorical" and panel.x_axis.categories) or has_stat_any:
         n_c = len(panel.x_axis.categories) if panel.x_axis.categories else max((len(ly.series) for ly in panel.layers), default=1)
-        x_bounds = (0.4, float(max(1, n_c)) + 0.6)
+        rc_x = ot.compute_nice_axis_range(1.0, float(max(1, n_c)), axis_kind="categorical", n_categories=max(1, n_c))
+        x_bounds = (float(rc_x["from"]), float(rc_x["to"]))
     elif xs:
         x_lo, x_hi = min(xs), max(xs)
         if x_hi <= x_lo:
@@ -540,12 +555,20 @@ def _infer_panel_xy_bounds(
             r_pad_frac = max(1.26, min(1.62, 0.074 * max_ci_len)) if forest_has_text else 0.10
             x_bounds = (x_lo - 0.10 * x_sp, x_hi + r_pad_frac * x_sp)
         elif not has_2d_mat and not panel.equal_aspect:
-            x_pad_lo = 0.0 if (x_lo == 0.0 and x_hi > 0.0) else 0.05 * x_sp
-            x_lo_cand = x_lo - x_pad_lo
             linked_top_cfg = getattr(panel.x_axis, "linked_top", None)
             if isinstance(linked_top_cfg, dict) and "/" in str(linked_top_cfg.get("formula", "")) and x_lo > 0.0:
-                x_lo_cand = max(x_lo * 0.94, x_lo_cand, 1e-6)
-            x_bounds = (x_lo_cand, x_hi + 0.05 * x_sp)
+                x_lo_cand = max(x_lo * 0.94, x_lo - 0.05 * x_sp, 1e-6)
+                x_bounds = (x_lo_cand, x_hi + 0.05 * x_sp)
+            else:
+                x_touches_zero = (x_lo >= 0.0) and (x_lo <= 0.05 * x_sp)
+                rx = ot.compute_nice_axis_range(
+                    x_lo,
+                    x_hi,
+                    axis_kind="quantitative",
+                    zero_anchor=x_touches_zero,
+                    zero_breath_frac=(0.05 if x_touches_zero else 0.0),
+                )
+                x_bounds = (float(rx["from"]), float(rx["to"]))
         else:
             x_bounds = (x_lo, x_hi)
     else:
@@ -560,7 +583,13 @@ def _infer_panel_xy_bounds(
         y_top_km = 105.0 if (ys and max(ys) > 1.5) else 1.05
         y_bounds = (0.0, y_top_km)
     elif has_100_stack:
-        y_bounds = (0.0, 136.0 if reserve_top_legend_space else 100.0)
+        ry_100 = ot.compute_nice_axis_range(
+            0.0,
+            100.0,
+            is_100pct_stacked=True,
+            top_legend_headroom=reserve_top_legend_space,
+        )
+        y_bounds = (float(ry_100["from"]), float(ry_100["to"]))
     elif ys:
         y_lo, y_hi = min(ys), max(ys)
         if y_hi <= y_lo:
@@ -575,23 +604,33 @@ def _infer_panel_xy_bounds(
             else:
                 y_bounds = (0.1, 10.0)
         elif has_stat_y:
-            y_bounds = (y_lo - 0.10 * span, y_hi + (0.28 if reserve_top_legend_space else 0.14) * span)
-        elif reserve_top_legend_space and (y_lo >= 0.0 or panel.align_zero):
-            y_bounds = (0.0, y_hi * 1.32)
-        elif y_lo >= 0.0 and any("bar" in ly.mark for ly in panel.layers if ly.y_axis == y_axis_filter):
+            ry_st = ot.compute_nice_axis_range(
+                y_lo - 0.04 * span,
+                y_hi,
+                axis_kind="quantitative",
+                zero_anchor=False,
+                zero_breath_frac=0.0,
+                top_legend_headroom=reserve_top_legend_space,
+            )
+            y_bounds = (float(ry_st["from"]), float(ry_st["to"]))
+        else:
+            has_bar_mark = any("bar" in ly.mark for ly in panel.layers if ly.y_axis == y_axis_filter)
             has_lbl = any(
                 (ly.show_value_labels or any(s.show_value_labels for s in ly.series))
                 for ly in panel.layers
                 if ly.y_axis == y_axis_filter
             )
-            pad = 1.30 if has_lbl else (1.08 if sig_bracket_ys else 1.18)
-            y_bounds = (0.0, y_hi * pad)
-        elif panel.align_zero and y_lo >= 0.0:
-            raw_top = y_hi * 1.22
-            step_snap = 10.0 if raw_top >= 25.0 else (5.0 if raw_top >= 10.0 else 1.0)
-            y_bounds = (0.0, math.ceil(raw_top / step_snap) * step_snap)
-        else:
-            y_bounds = (y_lo - 0.07 * span, y_hi + (0.32 if reserve_top_legend_space else 0.18) * span)
+            zero_anchor_y = bool(panel.align_zero or (y_lo >= 0.0 and has_bar_mark))
+            touches_zero = (not has_bar_mark) and (not panel.align_zero) and (y_lo >= 0.0) and (y_lo <= 0.05 * span)
+            ry = ot.compute_nice_axis_range(
+                y_lo,
+                y_hi,
+                axis_kind="quantitative",
+                zero_anchor=bool(zero_anchor_y or touches_zero),
+                zero_breath_frac=(0.05 if touches_zero else 0.0),
+                top_legend_headroom=bool(reserve_top_legend_space or has_lbl),
+            )
+            y_bounds = (float(ry["from"]), float(ry["to"]))
     else:
         y_bounds = (0.0, 1.0)
 
@@ -601,7 +640,15 @@ def _infer_panel_xy_bounds(
         cur_span = max(max_sig_y - y_bounds[0], y_bounds[1] - y_bounds[0], 1e-6)
         req_top = max_sig_y + (0.26 if reserve_top_legend_space else 0.15) * cur_span
         if y_bounds[1] < req_top:
-            y_bounds = (y_bounds[0], req_top)
+            ry_sig = ot.compute_nice_axis_range(
+                y_bounds[0],
+                req_top,
+                axis_kind="quantitative",
+                zero_anchor=(y_bounds[0] == 0.0),
+                zero_breath_frac=0.0,
+                top_legend_headroom=False,
+            )
+            y_bounds = (y_bounds[0], max(float(ry_sig["to"]), req_top))
 
     return x_bounds, y_bounds
 
@@ -2394,13 +2441,14 @@ def _apply_single_axis_layer_style(
     has_forest = any(ly.mark == "forest_ci" for ly in panel.layers)
     is_cat_x = ((x_ax.axis_kind == "categorical") or has_stat) and not has_2d_mat and not has_forest
     is_cat_y = (y_ax.axis_kind == "categorical" or has_forest) and not has_2d_mat
-    x_ticks = 0 if is_cat_x else (5 if x_is_log else 1)
+    x_ticks = 0 if is_cat_x else 5
     if y_ax.axis_kind == "intensity_arbitrary" or hide_y_override or is_cat_y:
         y_ticks = 0
         y_labels = 0
     else:
-        y_ticks = 5 if y_is_log else 1
+        y_ticks = 5
         y_labels = 1
+    y_is_100 = any(ly.mark == "bar_stacked_100pct" for ly in panel.layers if ly.y_axis == "y1")
 
     has_linked_top_x = bool(getattr(x_ax, "linked_top", None))
     x_show_axes = 1 if has_linked_top_x else 3
@@ -2423,8 +2471,12 @@ def _apply_single_axis_layer_style(
     )
     if x_is_log:
         gl.lt_exec("layer.x.ticks=5; layer.x.minorTicks=8; layer.x.label.numFormat=2;")
+    elif not is_cat_x and not has_2d_mat:
+        gl.lt_exec("layer.x.ticks=5; layer.x.minorTicks=1;")
     if y_is_log and y_labels:
         gl.lt_exec("layer.y.ticks=5; layer.y.minorTicks=8; layer.y.label.numFormat=2;")
+    elif y_labels and not has_2d_mat and not is_cat_y and not y_is_100:
+        gl.lt_exec("layer.y.ticks=5; layer.y.minorTicks=1;")
 
     gl.rescale()
     x_bounds, y_bounds = _infer_panel_xy_bounds(
@@ -2453,7 +2505,9 @@ def _apply_single_axis_layer_style(
         gl.set_ylim(y_bounds[0], y_bounds[1])
         gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to}; layer.y.from={y_bounds[0]}; layer.y.to={y_bounds[1]};")
         if eq_step_resolved is not None and eq_step_resolved > 0:
-            gl.lt_exec(f"layer.x.inc={eq_step_resolved}; layer.y.inc={eq_step_resolved};")
+            eq_x_inc = -abs(float(eq_step_resolved)) if x_ax.invert else abs(float(eq_step_resolved))
+            eq_y_inc = -abs(float(eq_step_resolved)) if y_ax.invert else abs(float(eq_step_resolved))
+            gl.lt_exec(f"layer.x.inc={eq_x_inc}; layer.y.inc={eq_y_inc};")
     else:
         if x_ax.limits is not None:
             x0, x1 = float(x_ax.limits[0]), float(x_ax.limits[1])
@@ -2465,7 +2519,8 @@ def _apply_single_axis_layer_style(
             if is_cat_x and cats:
                 gl.lt_exec(f"layer.x.from={x_bounds[0]}; layer.x.to={x_bounds[1]}; layer.x.inc=1;")
         elif is_cat_x and cats:
-            x_bounds = (0.4, float(len(cats)) + 0.6)
+            rc_x = ot.compute_nice_axis_range(1.0, float(len(cats)), axis_kind="categorical", n_categories=len(cats))
+            x_bounds = (float(rc_x["from"]), float(rc_x["to"]))
             gl.set_xlim(x_bounds[0], x_bounds[1])
             gl.lt_exec(f"layer.x.from={x_bounds[0]}; layer.x.to={x_bounds[1]}; layer.x.inc=1;")
         elif x_ax.invert:
@@ -2485,19 +2540,27 @@ def _apply_single_axis_layer_style(
             else (5 if panel.equal_aspect else 6)
         )
         eff_x_tks = int(max_x_ticks_override) if max_x_ticks_override is not None else max_auto_tks
-        if x_ax.major_step is not None and x_ax.major_step > 0:
-            gl.lt_exec(f"layer.x.inc={float(x_ax.major_step)};")
+        step_x_val: Optional[float] = None
+        if x_ax.major_step is not None and abs(float(x_ax.major_step)) > 0:
+            step_x_val = abs(float(x_ax.major_step))
         elif not is_cat_x and not x_is_log and not has_2d_mat:
             auto_xs = ob.compute_nice_linear_step(x_bounds[0], x_bounds[1], max_ticks=eff_x_tks)
             if auto_xs:
-                gl.lt_exec(f"layer.x.inc={auto_xs};")
+                step_x_val = abs(float(auto_xs))
+        if step_x_val is not None and step_x_val > 0:
+            eff_x_inc = -step_x_val if x_ax.invert else step_x_val
+            gl.lt_exec(f"layer.x.inc={eff_x_inc};")
 
-        if y_ax.major_step is not None and y_ax.major_step > 0:
-            gl.lt_exec(f"layer.y.inc={float(y_ax.major_step)};")
+        step_y_val: Optional[float] = None
+        if y_ax.major_step is not None and abs(float(y_ax.major_step)) > 0:
+            step_y_val = abs(float(y_ax.major_step))
         elif y_labels and not y_is_log and not has_2d_mat and not is_cat_y:
             auto_ys = ob.compute_nice_linear_step(y_bounds[0], y_bounds[1], max_ticks=max_auto_tks)
             if auto_ys:
-                gl.lt_exec(f"layer.y.inc={auto_ys};")
+                step_y_val = abs(float(auto_ys))
+        if step_y_val is not None and step_y_val > 0:
+            eff_y_inc = -step_y_val if y_ax.invert else step_y_val
+            gl.lt_exec(f"layer.y.inc={eff_y_inc};")
 
     _apply_axis_breaks_if_any(gl, panel, x_bounds, y_bounds)
 
@@ -2851,9 +2914,30 @@ def _render_insets_for_panel(
         ins_xt = 5 if x_log else 1
         ins_yt = 5 if y_log else 1
 
+        caps_ins = oc.get_session_capabilities()
+        if caps_ins.supports_layer_unit_7:
+            unit_clause = f"layer.unit=7; layer.left={l_p}; layer.top={t_p}; layer.width={w_p}; layer.height={h_p};"
+        else:
+            par_pct = ot.rect_in_to_page_pct(
+                float(spec["box_rect_left_in"]),
+                float(spec["box_rect_top_in"]),
+                par_w_in,
+                par_h_in,
+                pw_in,
+                ph_in,
+            )
+            pg_l = round(par_pct[0] + par_pct[2] * (float(l_p) / 100.0), 3)
+            pg_t = round(par_pct[1] + par_pct[3] * (float(t_p) / 100.0), 3)
+            pg_w = round(par_pct[2] * (float(w_p) / 100.0), 3)
+            pg_h = round(par_pct[3] * (float(h_p) / 100.0), 3)
+            unit_clause = f"layer.unit=1; layer.left={pg_l}; layer.top={pg_t}; layer.width={pg_w}; layer.height={pg_h};"
+            oc.record_compat_warning(
+                f"{caps_ins.release_name} (< 9.6) converted inset positioning from layer.unit=7 to page-% layer.unit=1."
+            )
+
         gl_in.lt_exec(
             f"layer.fsize=1; "
-            f"layer.unit=7; layer.left={l_p}; layer.top={t_p}; layer.width={w_p}; layer.height={h_p}; "
+            f"{unit_clause} "
             f"layer.color={white_int}; "
             f"layer.x.grid.show=0; layer.y.grid.show=0; "
             f"layer.x.type={2 if x_log else 1}; layer.y.type={2 if y_log else 1}; "
@@ -2967,7 +3051,7 @@ def _render_dual_y_panel_page(
         bot_layers, top_layers = y1_layers, y2_layers
 
     bot_template = _resolve_clean_origin_template(bot_layers)
-    gp = op.new_graph(lname=page_lname, template=bot_template) if bot_template else op.new_graph(lname=page_lname)
+    gp = oc.safe_new_graph(op, lname=page_lname, template=bot_template)
     ob.set_graph_page_inches(gp, pw, ph)
 
     gl_bot = gp[0]
@@ -3011,7 +3095,7 @@ def _render_dual_y_panel_page(
 
     has_leg_any = (panel.legend_style != "none") and bool(bot_leg or top_leg)
     has_100_any_panel = any(ly.mark == "bar_stacked_100pct" for ly in panel.layers)
-    top_100_pad_panel = 154.0 if (has_leg_any and bot_leg and top_leg) else (138.0 if has_leg_any else 100.0)
+    top_100_pad_panel = 150.0 if (has_leg_any and bot_leg and top_leg) else (130.0 if has_leg_any else 100.0)
     x_b1, y1_bounds = _infer_panel_xy_bounds(panel, "y1", reserve_top_legend_space=has_leg_any)
     x_b2, y2_bounds = _infer_panel_xy_bounds(panel, "y2", reserve_top_legend_space=has_leg_any)
 
@@ -3022,8 +3106,9 @@ def _render_dual_y_panel_page(
             if ly.series and ly.series[0].y:
                 n_cats = len(ly.series[0].y)
                 break
-    x_lo_use = float(panel.x_axis.limits[0]) if panel.x_axis.limits is not None else (0.4 if is_cat_x else x_b1[0])
-    x_hi_use = float(panel.x_axis.limits[1]) if panel.x_axis.limits is not None else ((float(n_cats) + 0.6) if is_cat_x else x_b1[1])
+    rc_dual_x = ot.compute_nice_axis_range(1.0, float(max(1, n_cats)), axis_kind="categorical", n_categories=max(1, n_cats)) if is_cat_x else None
+    x_lo_use = float(panel.x_axis.limits[0]) if panel.x_axis.limits is not None else (float(rc_dual_x["from"]) if rc_dual_x else x_b1[0])
+    x_hi_use = float(panel.x_axis.limits[1]) if panel.x_axis.limits is not None else (float(rc_dual_x["to"]) if rc_dual_x else x_b1[1])
 
     def _style_dual_half(gl_target: Any, lay_num: int, side: str, is_bottom_layer: bool) -> None:
         nonlocal y1_bounds, y2_bounds
@@ -3351,7 +3436,7 @@ def _render_contour_2d_page(
     except Exception:
         pass
 
-    gp = op.new_graph(lname=page_lname, template=tpl_name)
+    gp = oc.safe_new_graph(op, lname=page_lname, template=tpl_name)
     ob.activate_layer(op, gp, 1)
     gl_c = gp[0]
     p_c = gl_c.add_mplot(ms, 0, type=plot_code)
@@ -3834,7 +3919,7 @@ def _render_ternary_page(
     _ = pal_tmp_dir
     spec = ob.get_active_spec()
     pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
-    gp = op.new_graph(lname=page_lname, template="Ternary")
+    gp = oc.safe_new_graph(op, lname=page_lname, template="Ternary")
     ob.set_graph_page_inches(gp, pw, ph)
     gl = gp[0]
     ob.activate_layer(op, gp, 1)
@@ -4076,7 +4161,7 @@ def _render_polar_radar_page(
     f_id = ob.get_font_id(op)
 
     if coord_mode == "polar":
-        gp = op.new_graph(lname=page_lname, template="Polar")
+        gp = oc.safe_new_graph(op, lname=page_lname, template="Polar")
         ob.set_graph_page_inches(gp, pw, ph)
         gl = gp[0]
         ob.activate_layer(op, gp, 1)
@@ -4639,7 +4724,7 @@ def _render_single_panel_page(
 
     spec = ob.get_active_spec()
     tpl = _resolve_clean_origin_template(panel.layers)
-    gp = op.new_graph(lname=page_lname, template=tpl) if tpl else op.new_graph(lname=page_lname)
+    gp = oc.safe_new_graph(op, lname=page_lname, template=tpl)
 
     pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
     sy_pg = ph / 7.80
@@ -4747,7 +4832,7 @@ def _render_single_panel_page(
     )
 
     if has_stacked_100:
-        top_100 = 138.0 if want_leg else 100.0
+        top_100 = 130.0 if want_leg else 100.0
         ob.apply_clamped_0_100_y_ticks(
             op,
             gp,
@@ -4850,8 +4935,9 @@ def _render_single_panel_page(
             tx1 = _eval_axis_formula(raw_formula, xf0_cur)
             tx2 = _eval_axis_formula(raw_formula, xf1_cur)
             auto_tx_step = linked_top.get("major_step") or ob.compute_nice_linear_step(min(tx1, tx2), max(tx1, tx2), max_ticks=5)
-            if auto_tx_step and float(auto_tx_step) > 0:
-                gl_tx.lt_exec(f"layer.x.inc={float(auto_tx_step)}; layer.x2.inc={float(auto_tx_step)};")
+            if auto_tx_step and abs(float(auto_tx_step)) > 0:
+                tx_inc_val = -abs(float(auto_tx_step)) if tx1 > tx2 else abs(float(auto_tx_step))
+                gl_tx.lt_exec(f"layer.x.inc={tx_inc_val}; layer.x2.inc={tx_inc_val};")
         except Exception:
             pass
         top_lbl = str(linked_top.get("label") or "").strip()
@@ -5666,10 +5752,9 @@ def render_figure_spec_origin(
     export_pdf: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
-    Render a validated `FigureSpec` natively in OriginPro 2024:
-    - Saves full editable `.opju` project (`out_opju` when `fig_spec.build_opju` is True)
-    - Exports 600 DPI lossless LZW `.tif` + 300 DPI `.png` + `<=960 px` `_qa_previews/*_preview.jpg`
-      (and vector `.pdf` when `export_pdf=True` or `spec.meta.get('export_pdf')` is True)
+    Render a validated `FigureSpec` natively in OriginPro (2018-2026+ native & <2018 `.opj` fallback):
+    - Saves full editable `.opju` (or `.opj` on Origin < 9.5) project (`out_opju` when `fig_spec.build_opju` is True)
+    - Exports 300 DPI lossless LZW `.tif` + optional `.png` / vector `.pdf` + `<=960 px` `_qa_previews/*_preview.jpg`
       via `export_origin_publication_figures` strictly AFTER all styling/Theme/Overlay commits finish.
     """
     spec = fig_spec if isinstance(fig_spec, cg.FigureSpec) else cg.FigureSpec.from_dict(fig_spec)
@@ -5798,6 +5883,8 @@ def render_figure_spec_origin(
 
             op.pe.cd(root_pe)
             saved_opju = ob._safe_save_opju(op, opju_target) if spec.build_opju else None
+            caps_final = oc.get_session_capabilities()
+            compat_warns = oc.get_session_compat_warnings()
 
     return {
         "opju": saved_opju,
@@ -5805,4 +5892,8 @@ def render_figure_spec_origin(
         "panel_figures": panel_figures,
         "all_exported_files": all_exported_files,
         "graph_pages": graph_names,
+        "origin_compat": {
+            **caps_final.to_dict(),
+            "warnings": compat_warns,
+        },
     }

@@ -2,20 +2,20 @@
   <img src="./assets/logo.svg" width="88" height="88" alt="SciOrigin Logo"/>
 </p>
 
-<h1 align="center">Origin-Sci-Pipeline-Skills · SciOrigin v8.0</h1>
+<h1 align="center">Origin-Sci-Pipeline-Skills · SciOrigin v8.3</h1>
 
 <p align="center">
-  <strong>全科研领域数据分析、统计严谨性审计与 100% OriginPro 原生无头出图 Agent Skill 套件</strong><br/>
-  <em>All-Science Universal Analytics, Statistical Rigor &amp; Headless OriginPro 2024 Native Publication Suite</em>
+  <strong>全科研领域数据分析、统计严谨性审计与 Origin 全版本原生无头出图 Agent Skill 套件</strong><br/>
+  <em>All-Science Universal Analytics, Statistical Rigor &amp; Universal OriginPro (2018–2026+) Native Publication Suite</em>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-8.0.0-2B6CB0?style=flat-square" alt="Version 8.0.0"/>
-  <img src="https://img.shields.io/badge/OriginPro-2024%2B%20Native%20(.opju)-D84B5C?style=flat-square" alt="OriginPro Native"/>
+  <img src="https://img.shields.io/badge/Version-8.3.0-2B6CB0?style=flat-square" alt="Version 8.3.0"/>
+  <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20Universal-D84B5C?style=flat-square" alt="OriginPro 2018-2026+ Universal"/>
   <img src="https://img.shields.io/badge/Domain_Packs-6%20All--Science%20Packs-009E73?style=flat-square" alt="6 All-Science Domain Packs"/>
   <img src="https://img.shields.io/badge/Modes-41%20Modes%20%2F%2043%20Live%20Demos-3E86DE?style=flat-square" alt="41 Modes / 43 Live Demos"/>
   <img src="https://img.shields.io/badge/Journal_Specs-Nature%20%7C%20Science%20%7C%20Cell%20%7C%20ACS%20%7C%20IEEE-6579BE?style=flat-square" alt="9 Journal Print Specs"/>
-  <img src="https://img.shields.io/badge/Export-600%20DPI%20TIFF%20%2B%20Vector%20PDF%20%2B%20EN%2FZH%20XLSX-A02333?style=flat-square" alt="600 DPI TIFF + Vector PDF + EN/ZH XLSX"/>
+  <img src="https://img.shields.io/badge/Export-300%20DPI%20Tight%20LZW%20TIFF%20%2B%20PDF%20%2B%20XLSX-A02333?style=flat-square" alt="300 DPI Tight LZW TIFF + PDF + XLSX"/>
   <img src="https://img.shields.io/badge/License-MIT-111111?style=flat-square" alt="MIT License"/>
 </p>
 
@@ -41,7 +41,7 @@
 </p>
 
 <p align="center">
-  <sub>固定 <strong>「01 核对数据 → 02 选择方法 → 03 审查结论 → 04 原生交付」</strong> 四张工作卡闭环，串联 <strong>6 大可插拔学科包</strong>、<strong>14 条仪器表征/电化学管线</strong> 与 <strong>27 种声明式全学科图型语法（共 41 种模式）</strong>，由无头 OriginPro 2024 COM 会话同源产出可双击编辑 <code>.opju</code>、<code>600 DPI LZW .tif</code>、<code>300 DPI .png</code>、无损矢量 <code>.pdf</code>、中英双语顶刊规范 <code>Source_Data.xlsx</code> 与 <code>quality_audit.json</code>。</sub>
+  <sub>固定 <strong>「01 核对数据 → 02 选择方法 → 03 审查结论 → 04 原生交付」</strong> 四张工作卡闭环，串联 <strong>6 大可插拔学科包</strong>、<strong>14 条仪器表征/电化学管线</strong> 与 <strong>27 种声明式全学科图型语法（共 41 种模式）</strong>，通过 <code>origin_compat.py</code> 自动适配 Origin 2018–2026+（&lt;2018 自动降级 <code>.opj</code>），无头会话同源产出可双击编辑 <code>.opju/.opj</code>、<code>300 DPI</code> 紧凑裁边 LZW <code>.tif</code>（可选 <code>600 DPI</code> / <code>.png</code> / 无损矢量 <code>.pdf</code>）、中英双语顶刊规范 <code>Source_Data.xlsx</code> 与 <code>quality_audit.json</code>。</sub>
 </p>
 
 ---
@@ -62,7 +62,7 @@
 | 支柱 | 工程与科研审计机制 |
 | :--- | :--- |
 | **1. 6 大可插拔全科研领域包**<br/><sub>6 Pluggable Domain Packs</sub> | 统一覆盖**材料与电化学**（`.xls/.vms/.rasx/.ndax/.z60`）、**生物医学与多组学**（`.fcs/.mzml/.h5ad`）、**化学谱学与催化**（`.jdx/.dx/.jcamp`）、**物理光学与射频力学**（`.s1p/.s2p`）、**地球海洋环境**与 **AI4Science 模型评测**（`.jsonl`），自动完成格式嗅探、物理单位核验与领域审计。 |
-| **2. 100% OriginPro 笛卡尔 + 非笛卡尔原生直出**<br/><sub>Zero-Matplotlib Native COM</sub> | 直接通过 `originpro` + `OriginExt` 无头会话构建 **100% 双击可编辑 `.opju` 工程**（支持常规 XY、双 Y、断轴、非线性公式联动顶轴、三元相图 `Ternary`、极坐标 `Polar`、多轴雷达图、多道地层剖面与二维矢量场箭头），同会话经 `expGraph`（`tr.Margin:=2`）直出 **`600 DPI` LZW `.tif`**、**`300 DPI .png`** 及**无损矢量 `.pdf`**。 |
+| **2. Origin 全版本笛卡尔 + 非笛卡尔原生直出**<br/><sub>Universal Origin 2018–2026+ &amp; 6 Axis Rules</sub> | 内置 [`origin_compat.py`](./skills/sci-origin-pipeline/scripts/origin_compat.py) 三档适配层（`2021–2026+` 全功能 `.opju`、`2018–2020b` 模板/边距/实色自动降级、`<2018` `.opj` + `save_fig` 兜底）与 6 条坐标轴适宜取值法则（`compute_nice_axis_range` + `audit_figure_axes`，支持 `CF\-(\i(x))` 斜体下标与连续线性 1 格朝内次刻度）；导出前自动 `label -r` 清零隐藏 `XT/YR`，经 `expGraph`（`tr.Margin:=3` 级联 `1→0→2`）直出 **`300 DPI` 紧凑 LZW `.tif`**（可选 `600 DPI`/`.png`/`.pdf`）。 |
 | **3. 双套签名出版预设 × 9 种顶刊物理栏宽规格**<br/><sub>Dual Themes × 9 Journal Specs</sub> | 默认 [`style_publication_minimal`](./skills/sci-origin-pipeline/presets/style_publication_minimal.json)（`Times New Roman Bold`，`3.0 pt` 框/线）与轻量 [`style_arial_clean`](./skills/sci-origin-pipeline/presets/style_arial_clean.json)（`Arial Regular`，`1.5 pt` 细框 / `2.0 pt` 主线）一键切换；叠加 [`journal_specs.json`](./skills/sci-origin-pipeline/presets/journal_specs.json) 精确映射 `Nature`（`89/183 mm`）、`Science`（`55/184 mm`）、`Cell`（`85/174 mm`）、`ACS`（`3.25 in`）与 `IEEE`（`3.5 in`）印刷栏宽、字号层级与子图角标格式。 |
 | **4. 像素锁定画布与 `4:3` 等比例 / `1:1` 矩阵几何对齐**<br/><sub>Pixel-Locked Canvas Geometry</sub> | 默认汇报画幅统一锁定 **`10.40 × 7.80 in`**（标准 `4:3` 外轮廓）：常规 1D 图表与 **EIS Nyquist 阻抗谱**统一采用 **`6.40 × 4.80 in`（`4:3`）标准矩形内框**（Nyquist 按 `ΔZ' : Δ(-Z'') = 4 : 3` 锁定 `1 Ω = 1 Ω` 等比例物理正圆弧，与常规 1D 图 0 像素框线偏差）；**二维连续云图、矢量场底图与相关性矩阵热力图**居中锁定 **`4.80 × 4.80 in` 严格 `1:1` 正方内框** + 右侧等高色标尺，上下黑框边沿（`0.95..5.75 in`）零像素错位。 |
 | **5. 自动化假设检验、生存/ROC 与通用曲线拟合引擎**<br/><sub>Statistical &amp; Curve Rigor</sub> | 内置 [`stat_engine.py`](./skills/sci-origin-pipeline/scripts/stat_engine.py)（Shapiro-Wilk 正态性 + Levene 方差齐性自动路由 ANOVA/Tukey、Welch、Kruskal-Wallis/Mann-Whitney U + BH-FDR 多重校正，防碰撞分层显著性横杠，Kaplan-Meier Greenwood `cloglog` 置信带 + Mantel-Cox Log-rank / HR + 风险人数表，Hanley-McNeil AUROC 95% CI + Youden 最优截断点）与 [`curve_models.py`](./skills/sci-origin-pipeline/scripts/curve_models.py)（9 类模型含 4PL `IC50`、Michaelis-Menten、Arrhenius、Langmuir 及 Jacobian Delta-Method 95% 置信带 + `AIC/BIC`）。 |
@@ -275,6 +275,9 @@ powershell -ExecutionPolicy Bypass -File .\install_skill.ps1 -Scope Both
 启动器 [`invoke_sciorigin.ps1`](./skills/sci-origin-pipeline/scripts/invoke_sciorigin.ps1) 会自动探测本机安装有 `originpro` 的 Conda / Python 解释器：
 
 ```powershell
+# 零冷启动诊断本机 Origin 安装版本、COM 绑定与三档兼容能力 (不拉起 Origin64.exe)
+powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 doctor
+
 # 查看全部 41 种支持模式、子类型别名与 9 种期刊栏宽规格，或查看 6 大可插拔学科包
 powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 list-modes
 powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 list-packs
@@ -286,7 +289,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 # [卡二 · 选择方法] 导出任意模式的标准化 JSON 任务配置模板（如 kaplan_meier_plot / nmr_spectrum / dual_y_combo）
 powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 init-template kaplan_meier_plot > task_config.json
 
-# [卡四 · 原生交付] 按配置原生生成 .opju + 600 DPI .tif + 300 DPI .png (+ 可选 export_pdf: true / locale: "en")
+# [卡四 · 原生交付] 按配置原生生成 .opju/.opj + 300 DPI 紧凑 LZW .tif (+ 可选 export_pdf: true / locale: "en")
 powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 run .\task_config.json
 
 # 一键按 Nature 单栏（89 mm）物理印刷规格缩放画布、字号与线宽直出（可在配置内设 "style_preset": "arial" 切换无衬线主题）
@@ -319,12 +322,12 @@ python .\examples\generate_synthetic_gallery.py --part 5   # Part 5: 10 张临�
 
 ```text
 Origin-Sci-pipeline-Skills/
-├── plugin.json                                     # Agent 插件清单 (v8.0.0)
+├── plugin.json                                     # Agent 插件清单 (v8.3.0)
 ├── install_skill.ps1                               # 工作区 / 全局插件一键递归同步脚本 (纯 ASCII)
 ├── assets/
 │   ├── logo.svg                                    # 套件矢量徽标
-│   ├── workflow_banner.svg                         # 四卡审计、6 大学科包与无头 OriginPro 2024 架构横幅
-│   └── gallery/                                    # 43 张无头 OriginPro 2024 实时渲染全学科合成展示图
+│   ├── workflow_banner.svg                         # 四卡审计、6 大学科包与 Origin 全版本适配架构横幅
+│   └── gallery/                                    # 43 张无头 OriginPro 实时渲染全学科合成展示图
 ├── examples/
 │   ├── generate_synthetic_gallery.py               # 合成画廊统一 CLI 入口 (--part 1|2|3|4|5|all / --verify-only)
 │   ├── gallery_part1_characterization.py           # Part 1：9 张仪器表征解析与多模型分峰敏感性生成器
@@ -333,9 +336,9 @@ Origin-Sci-pipeline-Skills/
 │   ├── gallery_part4_cross_science.py              # Part 4：6 张生物统计、组学火山、药理 4PL、催化自由能与消融森林图生成器
 │   └── gallery_part5_hard_and_noncartesian.py      # Part 5：10 张 KM 生存、ROC、核磁、断轴、双 X、三元、极坐标/雷达、多道测井与矢量场生成器
 └── skills/sci-origin-pipeline/
-    ├── SKILL.md                                    # 总控路由、双预设/期刊规格与四张科研工作卡入口
+    ├── SKILL.md                                    # 总控路由、双预设/期刊规格、全版本适配与四张工作卡入口
     ├── presets/
-    │   ├── style_publication_minimal.json          # 默认预设：Times New Roman Bold (3.0/3.0 pt, 28/24/22/22 pt)
+    │   ├── style_publication_minimal.json          # 默认预设：Times New Roman Bold (3.0/3.0 pt, 28/24/22/22 pt, 300 DPI)
     │   ├── style_arial_clean.json                  # 轻量预设：Arial Regular (1.5/2.0 pt, 28/24/22/22 pt)
     │   ├── journal_specs.json                      # 9 种顶刊物理印刷栏宽规格矩阵 (Nature/Science/Cell/ACS/IEEE)
     │   ├── chart_catalog.json                      # 27 种声明式全学科图型语法字段字典与配方目录
@@ -347,21 +350,22 @@ Origin-Sci-pipeline-Skills/
     │   ├── card_02_choose_method.md                # 工作卡二：选择方法（分峰约束、统计检验与曲线模型路由）
     │   ├── card_03_audit_conclusions.md            # 工作卡三：审查结论（触界拦截、多重检验校正与生存/ROC 审计）
     │   ├── card_04_plot_and_deliver.md             # 工作卡四：原生出图、顶刊栏宽、矢量 PDF 与双语 Source Data 交付
-    │   ├── origin_opju_architecture.md             # OriginPro 无头架构与 OriginExt 防崩溃守卫
-    │   ├── publication_visual_and_origin_craft.md  # 零上划线覆盖层、1052B RIFF 色板与 COM 实战手册
+    │   ├── origin_opju_architecture.md             # Origin 全版本适配矩阵、无头架构与 OriginExt 防崩溃守卫
+    │   ├── publication_visual_and_origin_craft.md  # 坐标轴 6 法则、零上划线覆盖层、1052B RIFF 色板与 COM 实战手册
     │   ├── xps_raman_deconvolution_guide.md        # XPS / Raman 物理约束分峰参考
     │   ├── electrochem_and_characterization_guide.md
     │   └── case_cfx_xps_and_f1s_models.md          # 重叠谱峰四组候选模型敏感性决策案例
     └── scripts/
         ├── invoke_sciorigin.ps1                    # Python + originpro 环境自动探测启动器 (纯 ASCII)
-        ├── run_pipeline.py                         # CLI 总控入口 (scan / inspect / list-modes / list-packs / init-template / run)
+        ├── run_pipeline.py                         # CLI 总控入口 (doctor / check-origin / scan / inspect / list-modes / list-packs / init-template / run)
+        ├── origin_compat.py                        # Origin 2018-2026+ 三档能力探测、模板/边距降级与 <2018 .opj 兜底引擎
         ├── packs/                                  # 6 大可插拔学科扩展包 (materials / biomed / chem / physics / geo / ml)
         ├── stat_engine.py                          # 正态/方差齐性假设检验、BH-FDR、Kaplan-Meier 生存与 ROC/PR 引擎
         ├── curve_models.py                         # 9 类科学曲线拟合 (含 4PL IC50 / 米氏 / 阿伦尼乌斯) 与 Delta-Method 置信带
-        ├── origin_theme.py                         # 双预设、9 种期刊栏宽缩放、色盲/感知均匀色板与 RIFF .pal 生成器
+        ├── origin_theme.py                         # 双预设、9 种期刊栏宽缩放、6 条取轴法则、色盲色板与 RIFF .pal 生成器
         ├── chart_grammar.py                        # 27 种声明式笛卡尔/非笛卡尔图型语法编译器
         ├── origin_renderer.py                      # 声明式多图型与非笛卡尔 OriginPro 原生渲染引擎
-        ├── origin_builder.py                       # 表征分峰 .opju 构建器、零上划线排版与 tif/png/pdf 导出器
+        ├── origin_builder.py                       # 表征分峰 .opju/.opj 构建器、零上划线排版与 300 DPI LZW .tif/.pdf 导出器
         ├── electrochem_transforms.py               # 宽表/平行样聚合、dQ/dV 求导、脉冲归零拆解与 2D 矩阵变换
         ├── parsers.py / fitting.py / excel_exporter.py / validator.py
         └── plotter.py / pubstyle.py                # 仅用于 --skip-origin 的离线预览兜底

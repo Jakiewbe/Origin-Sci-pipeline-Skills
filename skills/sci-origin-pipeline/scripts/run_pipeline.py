@@ -21,6 +21,7 @@ import electrochem_transforms
 import excel_exporter
 import fitting
 import origin_builder
+import origin_compat
 import origin_renderer
 import origin_theme
 import packs
@@ -1456,7 +1457,7 @@ def _run_grammar_mode(
     if js_name:
         fig_spec.meta["journal_spec"] = str(js_name)
 
-    for audit_attr in ("audit_statistical_rigor", "audit_survival_and_roc"):
+    for audit_attr in ("audit_statistical_rigor", "audit_survival_and_roc", "audit_figure_axes"):
         stat_audit_fn = getattr(validator, audit_attr, None)
         if callable(stat_audit_fn):
             try:
@@ -1481,6 +1482,7 @@ def _run_grammar_mode(
     )
     expected_files: List[str] = [xlsx_path]
 
+    origin_compat_info: Optional[Dict[str, Any]] = None
     if not skip_origin:
         opju_target = out_dir / f"{stem}.opju"
         render_res = origin_renderer.render_figure_spec_origin(
@@ -1498,6 +1500,13 @@ def _run_grammar_mode(
             if render_res["panel_figures"]
             else render_res["primary_figures"]
         )
+        origin_compat_info = render_res.get("origin_compat")
+        if isinstance(origin_compat_info, dict):
+            for cw in origin_compat_info.get("warnings") or []:
+                cw_str = str(cw).strip()
+                if cw_str:
+                    findings.append({"level": "INFO_ORIGIN_COMPAT", "region": "Origin_Compat", "detail": cw_str})
+                    audit_notes.append(cw_str)
         do_origin_flag = bool(opju_path is not None)
     else:
         opju_path = None
@@ -1515,6 +1524,8 @@ def _run_grammar_mode(
         "figures": figures_payload,
         "metrics": fig_spec.summary_metrics,
     }
+    if origin_compat_info is not None:
+        payload["origin_compat"] = origin_compat_info
     return _finalize_audit(out_dir, payload, expected_files, findings, do_origin=do_origin_flag)
 
 
@@ -2699,6 +2710,8 @@ def main() -> None:
 
     sub.add_parser("list-modes", help="List all supported pipeline & declarative chart grammar modes")
     sub.add_parser("list-packs", help="List pluggable cross-science domain packs and supported extensions")
+    sub.add_parser("doctor", help="Detect installed Origin versions, active COM server, Python runtime, and compatibility tier")
+    sub.add_parser("check-origin", help="Alias for 'doctor': inspect Origin multi-version compatibility")
 
     p_tpl = sub.add_parser("init-template", help="Print a ready-to-fill JSON task config template for a mode")
     p_tpl.add_argument("mode", choices=ALL_INIT_TEMPLATE_MODES, help="Pipeline mode name")
@@ -2718,6 +2731,8 @@ def main() -> None:
         out: Any = cmd_scan(args)
     elif args.cmd == "inspect":
         out = cmd_inspect(args)
+    elif args.cmd in ("doctor", "check-origin"):
+        out = origin_compat.detect_installed_origins()
     elif args.cmd == "list-modes":
         grammar_modes = sorted(set(_GRAMMAR_MODES) | set(chart_grammar.SUPPORTED_GRAMMAR_MODES))
         domain_modes = sorted(set(TEMPLATES.keys()) - set(grammar_modes))

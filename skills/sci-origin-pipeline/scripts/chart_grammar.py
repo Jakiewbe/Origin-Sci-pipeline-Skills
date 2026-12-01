@@ -1378,7 +1378,13 @@ def _compile_bar_stacked(
 ) -> FigureSpec:
     layer, categories = _compile_bar_stacked_layer(cfg, theme, loaded_tables, force_100pct=force_100pct)
     norm_100 = layer.normalize_100
-    default_ylim = (0.0, 100.0) if norm_100 else None
+    leg_style = cfg.get("legend_style", "corner_upper_left")
+    if norm_100:
+        default_ylim: Optional[Tuple[float, float]] = (
+            (0.0, 130.0) if leg_style not in ("none", "above_frame", "outside_right") else (0.0, 100.0)
+        )
+    else:
+        default_ylim = None
     ylim = tuple(cfg["y_limits"]) if cfg.get("y_limits") is not None else default_ylim
 
     x_ax = AxisSpec(
@@ -1394,6 +1400,7 @@ def _compile_bar_stacked(
         axis_kind="quantitative",
         scale=cfg.get("y_scale", "linear"),
         limits=ylim,
+        major_step=float(cfg["y_major_step"]) if cfg.get("y_major_step") is not None else (20.0 if norm_100 else None),
     )
     panel = PanelSpec(
         panel_id="panel_main",
@@ -1401,7 +1408,7 @@ def _compile_bar_stacked(
         y1_axis=y_ax,
         layers=[layer],
         guides=_build_guides_from_cfg(cfg.get("guides", []), theme),
-        legend_style=cfg.get("legend_style", "corner_upper_left"),
+        legend_style=leg_style,
         box_linewidth_pt=float(theme.get("figure_box_linewidth", 3.0)),
     )
     mode_name = "bar_stacked_100pct" if force_100pct else "bar_stacked"
@@ -2095,13 +2102,15 @@ def _compile_electrochem_kinetics(
             summary_metrics={"dq_dv_peaks_V": summary_peaks} if summary_peaks else {},
         )
 
-    # subtype == "ragone" (Double-log10 Energy vs Power density)
+    # subtype == "ragone" (Linear Power by default for high-power extension, or log10 when specified)
     ragone_block = copy.deepcopy(cfg)
     if "marker_style" not in ragone_block:
         ragone_block["marker_style"] = "sphere_3d"
     layer_ragone = _compile_line_scatter_layer(
         ragone_block, theme, loaded_tables, y_axis="y1", layer_id="ragone_curves"
     )
+    rag_x_scale = str(cfg.get("x_scale", "log10" if cfg.get("log_axes") else "linear"))
+    rag_y_scale = str(cfg.get("y_scale", "log10" if cfg.get("log_axes") else "linear"))
     panel_ragone = PanelSpec(
         panel_id="panel_ragone",
         x_axis=AxisSpec(
@@ -2109,7 +2118,7 @@ def _compile_electrochem_kinetics(
             label=cfg.get("x_label", "Power Density (W kg^-1)"),
             unit="W kg^-1",
             axis_kind="quantitative",
-            scale="log10",
+            scale=rag_x_scale,
             limits=tuple(cfg["x_limits"]) if cfg.get("x_limits") is not None else None,
         ),
         y1_axis=AxisSpec(
@@ -2117,7 +2126,7 @@ def _compile_electrochem_kinetics(
             label=cfg.get("y_label", "Energy Density (Wh kg^-1)"),
             unit="Wh kg^-1",
             axis_kind="quantitative",
-            scale="log10",
+            scale=rag_y_scale,
             limits=tuple(cfg["y_limits"]) if cfg.get("y_limits") is not None else None,
         ),
         layers=[layer_ragone],
@@ -6576,6 +6585,8 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "style_preset": "style_publication_minimal",
         "title": "Ragone_Power_vs_Energy_Demo",
         "output_dir": "path/to/new_output_folder",
+        "x_scale": "log10",
+        "y_scale": "log10",
         "x_label": "Power Density (W kg^-1)",
         "y_label": "Energy Density (Wh kg^-1)",
         "series": [
