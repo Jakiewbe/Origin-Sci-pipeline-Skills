@@ -113,7 +113,7 @@ def audit_xps_inter_region_charging(
 ) -> List[Dict[str, str]]:
     """
     Cross-check inter-region BE separation ONLY when a domain-specific cross_check_anchor rule
-    is supplied by the selected preset (prevents hardcoding CFx/LiF rules on unrelated materials).
+    is supplied by the selected preset (prevents hardcoding system-specific chemical rules on unrelated materials).
     """
     findings: List[Dict[str, str]] = []
     if not cross_check_cfg:

@@ -2688,7 +2688,7 @@ def format_origin_axis_title(label: str, bold: bool = True) -> str:
     # Normalize multi-part subscript tokens
     s = s.replace("pulse_end", "pulse,end")
 
-    # Stoichiometric italic variable subscripts (e.g. CFx -> CF\-(\i(x)), Li_x -> Li\-(\i(x)))
+    # Stoichiometric italic variable subscripts (e.g. MO_x -> MO\-(\i(x)), Li_x -> Li\-(\i(x)))
     if r"\-(" not in s:
         s = re.sub(r"\bCFx\b", r"CF\\-(\\i(x))", s)
         s = re.sub(r"\b(CF|Li|Na|K|Fe|Co|Ni|Mn|O)_([xyn])\b", r"\1\\-(\\i(\2))", s)

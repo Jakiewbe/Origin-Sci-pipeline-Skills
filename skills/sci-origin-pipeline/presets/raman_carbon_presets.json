@@ -1,9 +1,9 @@
 {
   "schema_version": "2.0",
   "preset_id": "carbon_first_order_raman",
-  "description": "碳材料与脱氟碳极片 Raman 一阶四峰分峰预设（D*, D, D'', G）",
+  "description": "碳材料 Raman 一阶四峰分峰预设（D*, D, D'', G）",
   "applicable_system": {
-    "material": "具备 850–1950 cm^-1 一阶碳 D/G 带的无定形/石墨化碳及脱氟 CFx",
+    "material": "具备 850–1950 cm^-1 一阶碳 D/G 带的无定形、缺陷态或石墨化碳材料",
     "do_not_use_when": ["无显著 D/G 带的纯无机物/金属氧化物拉曼谱", "仅需看全谱 100–3500 cm^-1 特征峰时（应先用 raw_preview）"]
   },
   "laser_wavelength_nm": 532.0,
@@ -26,7 +26,7 @@
           "eta": 0.0,
           "color": "#C5DBF5",
           "in_subgroup": false,
-          "note": "sp3杂化无定形边缘/C-F畸变碳晶格振动带（纯高斯包络防洛伦兹翼串扰）— 惰性基底 ice"
+          "note": "sp3杂化无定形边缘与晶格畸变振动带（纯高斯包络防洛伦兹翼串扰）— 惰性基底 ice"
         },
         {
           "name": "D",
@@ -50,7 +50,7 @@
           "eta": 0.0,
           "color": "#6579BE",
           "in_subgroup": false,
-          "note": "无定形碳间隙与乱层堆垛贡献（纯高斯包络）— 粘结剂/弱峰 indigo"
+          "note": "无定形碳间隙与乱层堆垛贡献（纯高斯包络）— 弱峰 indigo"
         },
         {
           "name": "G",

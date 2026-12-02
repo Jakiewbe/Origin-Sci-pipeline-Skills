@@ -1,20 +1,21 @@
 """
-generate_synthetic_gallery.py - Unified 100% Synthetic Mathematical Demo Generator for SciOrigin v8.0.
+generate_synthetic_gallery.py - Unified 100% Synthetic Mathematical Demo Generator for SciOrigin v9.0.
 
-Generates all 43 publication-ready showcase figures directly in headless OriginPro 2024 (`skip_origin=False`)
-across five modular showcase suites — zero external or private data files required:
+Generates all 43 base showcase figures plus 6 native `compose_figure` composite plates directly in
+headless OriginPro 2024 (`skip_origin=False`) across six modular showcase suites — zero external
+or private data files required:
   - Part 1 (`gallery_part1_characterization.py`): 9 characterization & deconvolution pipelines
   - Part 2 (`gallery_part2_electrochem.py`): 7 electrochemistry, composite 2x2 & operando 2D pipelines
   - Part 3 (`gallery_part3_declarative.py`): 11 dual-theme, statistical, regression & matrix grammar demos
   - Part 4 (`gallery_part4_cross_science.py`): 6 cross-science (bio/omics/pharma/catalysis/ML) grammar demos
   - Part 5 (`gallery_part5_hard_and_noncartesian.py`): 10 clinical survival/ROC, NMR, broken-axis, dual-X, ternary, polar/radar, multi-track & vector-quiver demos
+  - Part 6 (`gallery_part6_v90_composites.py`): 6 native `compose_figure` LayoutPage plates (4 TNR `(a),(b)` + 2 Arial `A,B`)
 
 Usage:
     python examples/generate_synthetic_gallery.py
-    python examples/generate_synthetic_gallery.py --part 3
-    python examples/generate_synthetic_gallery.py --part 4
-    python examples/generate_synthetic_gallery.py --part 5
+    python examples/generate_synthetic_gallery.py --part 6
     python examples/generate_synthetic_gallery.py --part all
+    python examples/generate_synthetic_gallery.py --verify-only
 """
 from __future__ import annotations
 
@@ -37,6 +38,16 @@ _PART_SPECS = (
     ("3", "gallery_part3_declarative", "generate_part3"),
     ("4", "gallery_part4_cross_science", "generate_part4"),
     ("5", "gallery_part5_hard_and_noncartesian", "generate_part5"),
+    ("6", "gallery_part6_v90_composites", "generate_part6"),
+)
+
+_V90_COMPOSITE_PLATES = (
+    "composite_tnr_characterization.jpg",
+    "composite_tnr_electrochem.jpg",
+    "composite_tnr_stats_bars.jpg",
+    "composite_tnr_chem_optics_physics.jpg",
+    "composite_arial_biomed_ml.jpg",
+    "composite_arial_physics_electrochem.jpg",
 )
 
 
@@ -65,7 +76,7 @@ def run_gallery_parts(part: str = "all", gallery_dir: Path = GALLERY_DIR) -> Lis
 
 
 def audit_gallery_nyquist_and_composite_frames(gallery_dir: Path = GALLERY_DIR) -> None:
-    """Mechanical pixel-frame guard ensuring EIS Nyquist & 2x2 composite panels never regress to 1:1 square boxes."""
+    """Mechanical pixel-frame & v9.0 composite-plate guard on gallery JPEGs."""
     import numpy as np
     from PIL import Image
 
@@ -117,16 +128,27 @@ def audit_gallery_nyquist_and_composite_frames(gallery_dir: Path = GALLERY_DIR) 
                 "Fix: align nyquist panel to c_left_in / rect_c in build_composite_opju."
             )
 
+    for plate_name in _V90_COMPOSITE_PLATES:
+        plate_p = gallery_dir / plate_name
+        if not plate_p.exists():
+            continue
+        with Image.open(plate_p) as im:
+            arr = np.asarray(im.convert("RGB"))
+            if arr.shape[1] < 1200 or arr.shape[0] < 600:
+                raise AssertionError(f"[PlateGuard] Composite plate too small: {plate_name} {arr.shape}")
+            if int(arr.max()) - int(arr.min()) <= 20:
+                raise AssertionError(f"[PlateGuard] Composite plate appears blank: {plate_name}")
+
 
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate 100% synthetic SciOrigin v8.0 showcase figures via headless OriginPro 2024."
+        description="Generate 100% synthetic SciOrigin v9.0 showcase figures and native compose_figure plates via headless OriginPro 2024."
     )
     parser.add_argument(
         "--part",
-        choices=("1", "2", "3", "4", "5", "all"),
+        choices=("1", "2", "3", "4", "5", "6", "all"),
         default="all",
-        help="Which gallery part to render: 1 (characterization), 2 (electrochem), 3 (declarative), 4 (cross-science), 5 (hard & non-Cartesian), or all.",
+        help="Which gallery part to render: 1 (characterization), 2 (electrochem), 3 (declarative), 4 (cross-science), 5 (hard & non-Cartesian), 6 (v9.0 compose_figure plates), or all.",
     )
     parser.add_argument(
         "--gallery-dir",
@@ -137,7 +159,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument(
         "--verify-only",
         action="store_true",
-        help="Run mechanical frame geometry guard on existing gallery JPEGs without launching OriginPro.",
+        help="Run mechanical frame & composite-plate geometry guard on existing gallery JPEGs without launching OriginPro.",
     )
     args = parser.parse_args(argv)
     if not args.verify_only:

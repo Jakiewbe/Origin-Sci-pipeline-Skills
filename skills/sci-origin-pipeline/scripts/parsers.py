@@ -64,7 +64,7 @@ def _load_xls_sheets_via_xlrd_or_bridge(path: Path) -> Dict[str, List[List[Any]]
 
 
 def parse_xps_avantage(path: str | Path, region_hint: str = "C1s") -> Dict[str, Any]:
-    """Parse Thermo Avantage exported .xls / .xlsx spectrum sheet (e.g. 'C1s Scan', 'F1s Scan', 'Li1s Scan')."""
+    """Parse Thermo Avantage exported .xls / .xlsx spectrum sheet (e.g. 'C1s Scan', 'O1s Scan', 'N1s Scan')."""
     p = Path(path)
     ext = p.suffix.lower()
 

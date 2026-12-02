@@ -16,7 +16,7 @@
   <img src="assets/gallery/composite_tnr_characterization.jpg" alt="SciOrigin v9.0 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
-  <sub>由 <code>mode: "compose_figure"</code> 在无头 OriginPro 2024 原生 <code>LayoutPage</code> 中拼合（Times New Roman Bold，子图标注 <code>(a)–(i)</code>，183 × 141 mm）：(a) XPS 分峰、(b) Raman 分峰、(c) XRD 瀑布图、(d) FTIR 瀑布图、(e) BET 吸脱附 + BJH 插图、(f) Log10 粒径双 Y 轴、(g) EPR 一阶导数、(h) 电导率–压实密度双 Y 轴、(i) 多候选模型敏感性审计。</sub>
+  <sub>由 <code>mode: "compose_figure"</code> 在无头 OriginPro 2024 原生 <code>LayoutPage</code> 中按等宽分栏严格对齐拼合（Times New Roman Bold，子图标注 <code>(a)–(i)</code> 纵向与横向精准对齐，<code>183.0 × 158.6 mm</code>，<code>margin/gap = 2.0 mm</code>）：(a) XPS 分峰、(b) Raman 分峰、(c) XRD 瀑布图、(d) FTIR 瀑布图、(e) BET 吸脱附 + BJH 插图、(f) Log10 粒径双 Y 轴、(g) EPR 一阶导数、(h) 电导率–压实密度双 Y 轴、(i) 多候选模型敏感性审计。</sub>
 </p>
 
 <p align="center">
@@ -102,13 +102,13 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
   "title": "Figure1_Composite",
   "output_dir": "./out_compose",
   "journal_spec": "nature_double_183mm",
-  "canvas": { "width_mm": 183.0, "height_mm": 135.0, "margin_mm": 3.0, "gap_mm": 3.0 },
+  "canvas": { "width_mm": 183.0, "height_mm": 135.0, "margin_mm": 2.0, "gap_mm": 2.0 },
   "layout": {
     "type": "rows",
     "rows": [{ "cols": 2 }, { "cols": 2, "col_ratios": [1.25, 0.75] }],
     "row_ratios": [1.0, 1.0]
   },
-  "panel_tags": { "enabled": true, "auto": true, "style": "lower", "bold": true },
+  "panel_tags": { "enabled": true, "auto": true, "style": "paren_lower", "font": "Times New Roman", "bold": true },
   "panels": [
     { "panel_id": "a", "kind": "opju_graph", "source_opju": "./figA.opju", "graph_name": "Graph1", "row": 0 },
     { "panel_id": "b", "kind": "opju_graph", "source_opju": "./figB.opju", "graph_index": 0, "row": 0 },
@@ -136,7 +136,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ## 实机出图样例（OriginPro 2024 · `compose_figure` 合集）
 
-全部 42 幅独立学科合成样图均由无头 OriginPro 2024 渲染，并按字体预设分为 **Times New Roman（`(a), (b), ...`）** 与 **Arial（`A, B, ...`）** 两组，经 `mode: "compose_figure"` 原生 `LayoutPage` 拼合且通过 `audit_rendered_deliverables` 检验（含文首材料表征与谱学 `(a)–(i)` 共 6 组拼版）：
+全部 42 幅独立学科合成样图均由无头 OriginPro 2024 渲染，并按字体预设分为 **Times New Roman（`(a), (b), ...` 加粗）** 与 **Arial（`A, B, ...` 大写不加粗）** 两组，经 `mode: "compose_figure"` 原生 `LayoutPage` 按等宽分栏与统一槽位基线拼合（`margin/gap = 2.0 mm`，同栏编号与同行图框上下左右精准对齐，零重复内标）且通过 `audit_rendered_deliverables` 检验（含文首材料表征与谱学 `(a)–(i)` 共 6 组拼版）：
 
 ### Times New Roman 预设合集（`style_publication_minimal` · `(a), (b), ...`）
 
@@ -144,37 +144,37 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
   <img src="assets/gallery/composite_tnr_electrochem.jpg" alt="Times New Roman electrochemistry and operando 2D composite plate (a)-(h)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>电化学动力学与原位二维场</strong>（不等列 <code>rows</code> <code>[3, 3, 2]</code>，底行 <code>col_ratios: [2.07, 1.65]</code> 精确匹配宽幅子图）：(a) 0.1C–10C 倍率充放电、(b) 脉冲弛豫对齐与极化拆解、(c) Ragone 双对数图、(d) Bode 双层阻抗、(e) Nyquist 1:1 等比阻抗 + 高频插图、(f) DRT 二维云图、(g) 充放电–dQ/dV 横向耦合、(h) 原位二维云图与状态曲线联动。</sub>
+  <sub><strong>电化学动力学与原位二维场</strong>（等宽分栏 <code>[3, 3, 2]</code>，第 1–2 栏三等分严格对齐、第 3 栏两等分居中对齐，<code>183.0 × 151.6 mm</code>）：(a) 0.1C–10C 倍率充放电、(b) 脉冲弛豫对齐与极化拆解、(c) Ragone 双对数图、(d) Bode 双层阻抗、(e) Nyquist 1:1 等比阻抗 + 高频插图、(f) DRT 二维云图、(g) 充放电–dQ/dV 横向耦合、(h) 原位二维云图与状态曲线联动。</sub>
 </p>
 
 <p align="center">
   <img src="assets/gallery/composite_tnr_stats_bars.jpg" alt="Times New Roman statistical grammar, bar charts, regression and heatmap composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>统计语法、柱线组合与矩阵热图</strong>（3×3 网格，<code>(a)–(i)</code>）：(a) 分组柱状图 + SD、(b) 绝对值堆积柱、(c) 100% 堆积柱、(d) 双 Y 轴堆积柱与趋势线、(e) 箱线与对称抖动散点、(f) 线性回归与 95% 置信带、(g) 相关性矩阵热力图、(h) ANOVA / Tukey 柱点显著性、(i) 药理 4PL IC<sub>50</sub> 剂量响应曲线。</sub>
+  <sub><strong>统计语法、柱线组合与矩阵热图</strong>（等宽 3×3 网格，<code>(a)–(i)</code> 纵横精准对齐，<code>183.0 × 155.6 mm</code>）：(a) 分组柱状图 + SD、(b) 绝对值堆积柱、(c) 100% 堆积柱、(d) 双 Y 轴堆积柱与趋势线、(e) 箱线与对称抖动散点、(f) 线性回归与 95% 置信带、(g) 相关性矩阵热力图、(h) ANOVA / Tukey 柱点显著性、(i) 药理 4PL IC<sub>50</sub> 剂量响应曲线。</sub>
 </p>
 
 <p align="center">
   <img src="assets/gallery/composite_tnr_chem_optics_physics.jpg" alt="Times New Roman chemistry, optics, fluid physics and ROC composite plate (a)-(f)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>化学催化、光学双轴、二维矢量场与 ROC</strong>（2×3 网格，<code>(a)–(f)</code>）：(a) 催化自由能阶梯图、(b) <sup>1</sup>H NMR 反演化学位移与积分、(c) 原生三元相图、(d) UV-Vis/PL 波长–光子能量公式双 X 轴（<code>1239.84/x</code> eV）、(e) 二维涡旋速度矢量场 + <code>viridis</code>（1052 B RIFF <code>.pal</code>）、(f) 多模型 ROC 曲线与 AUC 对照。</sub>
+  <sub><strong>化学催化、光学双轴、二维矢量场与 ROC</strong>（等宽 2×3 网格，<code>(a)–(f)</code> 纵横精准对齐，<code>183.0 × 107.4 mm</code>）：(a) 催化自由能阶梯图、(b) <sup>1</sup>H NMR 反演化学位移与积分、(c) 原生三元相图、(d) UV-Vis/PL 波长–光子能量公式双 X 轴（<code>1239.84/x</code> eV）、(e) 二维涡旋速度矢量场 + <code>viridis</code>（1052 B RIFF <code>.pal</code>）、(f) 多模型 ROC 曲线与 AUC 对照。</sub>
 </p>
 
-### Arial 预设合集（`style_arial_clean` · `A, B, ...`）
+### Arial 预设合集（`style_arial_clean` · `A, B, ...` 不加粗）
 
 <p align="center">
   <img src="assets/gallery/composite_arial_biomed_ml.jpg" alt="Arial biomedical, omics, ML and earth science composite plate A-F" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>临床生存、生物医学、机器学习与多道剖面</strong>（2×3 网格，Arial Bold <code>A–F</code>）：A. Kaplan–Meier 生存曲线与对齐风险表、B. 小提琴 KDE + Okabe-Ito 显著性、C. 组学差异表达火山图、D. 消融实验森林图、E. 多指标雷达评测图、F. 多道水柱/测井深度剖面。</sub>
+  <sub><strong>临床生存、生物医学、机器学习与多道剖面</strong>（等宽 2×3 网格，Arial <code>A–F</code> 大写不加粗且纵横精准对齐，<code>183.0 × 100.4 mm</code>）：A. Kaplan–Meier 生存曲线与对齐风险表、B. 小提琴 KDE + Okabe-Ito 显著性、C. 组学差异表达火山图、D. 消融实验森林图、E. 多指标雷达评测图、F. 多道水柱/测井深度剖面。</sub>
 </p>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_physics_electrochem.jpg" alt="Arial ultrafast physics, polar optics and electrochemistry composite plate A-D" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>超快光谱、极坐标辐射与电化学对照</strong>（2×2 网格，Arial Bold <code>A–D</code>）：A. 超快瞬态吸收断轴动力学、B. 原生 0–360° 极坐标辐射方向图、C. Nyquist 1:1 等比阻抗 + 高频插图（Arial 预设）、D. 双 Y 轴堆积柱与趋势线（Arial 预设）。</sub>
+  <sub><strong>超快光谱、极坐标辐射与电化学对照</strong>（等宽 2×2 网格，Arial <code>A–D</code> 大写不加粗且纵横精准对齐，<code>183.0 × 144.9 mm</code>）：A. 超快瞬态吸收断轴动力学、B. 原生 0–360° 极坐标辐射方向图、C. Nyquist 1:1 等比阻抗 + 高频插图（Arial 预设）、D. 双 Y 轴堆积柱与趋势线（Arial 预设）。</sub>
 </p>
 
 <details>
@@ -195,19 +195,21 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ### 9 种顶刊物理版面规格（[`journal_specs.json`](./skills/sci-origin-pipeline/presets/journal_specs.json)）
 
-| `journal_spec` | 对应规范 | 宽 × 高（mm） | 标题 / 刻度 / 图例（pt） | 子图标注 |
-| :--- | :--- | :---: | :---: | :---: |
-| `presentation_4_3` | 默认 4:3 汇报规格 | `264.2 × 198.1` | `28 / 24 / 22` | **a, b, c** |
-| `nature_single_89mm` | Nature 单栏 | `89.0 × 66.8` | `8.0 / 7.0 / 6.5` | **a, b, c** |
-| `nature_double_183mm` | Nature 双栏 | `183.0 × 122.0` | `8.5 / 7.5 / 7.0` | **a, b, c** |
-| `science_single_55mm` | Science 单栏 | `55.0 × 44.0` | `7.5 / 6.5 / 6.0` | **A, B, C** |
-| `science_double_184mm` | Science 双栏 | `184.0 × 124.0` | `8.5 / 7.5 / 7.0` | **A, B, C** |
-| `cell_single_85mm` | Cell 单栏 | `85.0 × 64.0` | `8.0 / 7.0 / 6.5` | **A, B, C** |
-| `cell_double_174mm` | Cell 双栏 | `174.0 × 118.0` | `8.5 / 7.5 / 7.0` | **A, B, C** |
-| `acs_single_3.25in` | ACS 单栏（3.25 in） | `82.6 × 61.9` | `8.5 / 7.5 / 7.0` | **a, b, c** |
-| `ieee_single_3.5in` | IEEE 单栏（3.50 in） | `88.9 × 66.7` | `8.5 / 7.5 / 7.0` | **(a), (b), (c)** |
+> 注：画廊与组图示例中已统一按字体成对规范渲染——**Times New Roman 配小写加括号 `(a), (b), (c)`（加粗）**，**Arial 配大写 `A, B, C`（不加粗）**；下表为 `journal_specs.json` 内置的期刊原始默认字号与预设标记。
 
-在 GitHub 独立仓库中可运行 `python .\examples\generate_synthetic_gallery.py --part all` 本地复现全部扩展合成示例图（`assets/gallery/demo_*.jpg`）。
+| `journal_spec` | 对应规范 | 宽 × 高（mm） | 标题 / 刻度 / 图例（pt） | 预设标注 |
+| :--- | :--- | :---: | :---: | :---: |
+| `presentation_4_3` | 默认 4:3 汇报规格 | `264.2 × 198.1` | `28 / 24 / 22` | a, b, c |
+| `nature_single_89mm` | Nature 单栏 | `89.0 × 66.8` | `8.0 / 7.0 / 6.5` | a, b, c |
+| `nature_double_183mm` | Nature 双栏 | `183.0 × 122.0` | `8.5 / 7.5 / 7.0` | a, b, c |
+| `science_single_55mm` | Science 单栏 | `55.0 × 44.0` | `7.5 / 6.5 / 6.0` | A, B, C |
+| `science_double_184mm` | Science 双栏 | `184.0 × 124.0` | `8.5 / 7.5 / 7.0` | A, B, C |
+| `cell_single_85mm` | Cell 单栏 | `85.0 × 64.0` | `8.0 / 7.0 / 6.5` | A, B, C |
+| `cell_double_174mm` | Cell 双栏 | `174.0 × 118.0` | `8.5 / 7.5 / 7.0` | A, B, C |
+| `acs_single_3.25in` | ACS 单栏（3.25 in） | `82.6 × 61.9` | `8.5 / 7.5 / 7.0` | a, b, c |
+| `ieee_single_3.5in` | IEEE 单栏（3.50 in） | `88.9 × 66.7` | `8.5 / 7.5 / 7.0` | (a), (b), (c) |
+
+在 GitHub 独立仓库中可运行 `python .\examples\generate_synthetic_gallery.py --part all` 本地复现全部 43 张 `assets/gallery/demo_*.jpg`（其中 42 幅独立单图由 `--part 6` 拼合为上述 6 张 v9.0 `compose_figure` 组合板）。
 
 </details>
 

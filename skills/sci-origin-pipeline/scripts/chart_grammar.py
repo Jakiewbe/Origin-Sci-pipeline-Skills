@@ -8818,7 +8818,7 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "y_label": "I_D / I_G",
         "color_scheme": "paired_semantic",
         "show_value_labels": True,
-        "categories": ["Pristine", "1 C 60s", "100 C 2s", "225 C 2s"],
+        "categories": ["Control", "Stage 1", "Stage 2", "Stage 3"],
         "series": [
             {
                 "name": "I_D / I_G",
@@ -8831,13 +8831,13 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "bar_stacked": {
         "mode": "bar_stacked",
         "style_preset": "style_publication_minimal",
-        "title": "Pulse_Vdrop_Component_Stack",
+        "title": "Overpotential_Component_Stack",
         "output_dir": "path/to/new_output_folder",
         "x_label": "",
         "y_label": "Voltage Drop (V)",
         "color_scheme": "sandwich_stack",
         "normalize_100": False,
-        "categories": ["100 C", "150 C", "200 C", "225 C"],
+        "categories": ["1 C", "2 C", "5 C", "10 C"],
         "stacks": [
             {"name": "Delta E_0", "role": "inert", "values": [0.08, 0.11, 0.14, 0.16]},
             {"name": "Delta E_slow", "role": "control", "values": [0.12, 0.16, 0.21, 0.24]},
@@ -8853,13 +8853,12 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "x_label": "",
         "y_label": "Area Fraction (%)",
         "color_scheme": "sandwich_stack",
-        "categories": ["Pristine", "1 C 60s", "100 C 2s", "Discharged"],
+        "categories": ["Control", "Stage 1", "Stage 2", "Stage 3"],
         "stacks": [
-            {"name": "C-C / C=C", "role": "inert", "values": [28.4, 34.1, 41.5, 58.2]},
-            {"name": "C-CF", "role": "baseline", "values": [14.2, 13.8, 12.6, 10.4]},
-            {"name": "Semi-ionic C-F", "role": "control", "values": [24.6, 22.5, 19.8, 13.9]},
-            {"name": "Covalent C-F", "role": "pulse", "values": [26.8, 24.2, 21.1, 13.5]},
-            {"name": "-CF2 / -CF3", "role": "pulse_strong", "values": [6.0, 5.4, 5.0, 4.0]},
+            {"name": "C-C / C=C", "role": "inert", "values": [38.4, 44.1, 51.5, 62.2]},
+            {"name": "C-O", "role": "control", "values": [28.6, 25.5, 22.8, 17.9]},
+            {"name": "C=O", "role": "pulse", "values": [22.0, 20.0, 17.7, 13.9]},
+            {"name": "O-C=O", "role": "pulse_strong", "values": [11.0, 10.4, 8.0, 6.0]},
         ],
     },
     "dual_y_combo": {
@@ -8868,15 +8867,15 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "title": "XPS_Elemental_Line_and_Group_Stack_DualY",
         "output_dir": "path/to/new_output_folder",
         "align_zero": True,
-        "categories": ["Pristine", "1 C 60s", "100 C 2s", "Discharged"],
+        "categories": ["Control", "Stage 1", "Stage 2", "Stage 3"],
         "left_y": {
             "label": "Elemental Content (at.%)",
             "unit": "at.%",
             "geom": "line_scatter",
-            "relevant_elements": ["F", "C"],
+            "relevant_elements": ["O", "C"],
             "series": [
-                {"name": "F (at.%)", "element": "F", "y": [51.2, 46.8, 41.3, 24.5], "color": "#A02333"},
-                {"name": "C (at.%)", "element": "C", "y": [46.5, 50.1, 54.9, 69.8], "color": "#111111"},
+                {"name": "O (at.%)", "element": "O", "y": [31.2, 26.8, 21.3, 14.5], "color": "#A02333"},
+                {"name": "C (at.%)", "element": "C", "y": [66.5, 70.1, 74.9, 82.8], "color": "#111111"},
             ],
         },
         "right_y": {
@@ -8886,8 +8885,8 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
             "axis_color": "#3E86DE",
             "stacks": [
                 {"name": "C-C / C=C", "role": "inert", "values": [28.4, 34.1, 41.5, 58.2]},
-                {"name": "Semi-ionic C-F", "role": "control", "values": [38.8, 36.3, 32.4, 24.3]},
-                {"name": "Covalent C-F_x", "role": "pulse", "values": [32.8, 29.6, 26.1, 17.5]},
+                {"name": "C-O", "role": "control", "values": [38.8, 36.3, 32.4, 24.3]},
+                {"name": "C=O / O-C=O", "role": "pulse", "values": [32.8, 29.6, 26.1, 17.5]},
             ],
         },
     },
@@ -8900,8 +8899,8 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "y_label": "-Z'' (Ohm)",
         "equal_aspect": True,
         "series": [
-            {"name": "1 C 60s", "role": "control", "x": [2.1, 4.5, 9.8, 22.0, 48.0], "y": [0.2, 3.8, 7.2, 12.5, 28.0]},
-            {"name": "100 C 2s Pulse", "role": "pulse", "x": [1.8, 3.2, 6.1, 14.0, 31.0], "y": [0.15, 2.4, 4.3, 8.2, 19.5]},
+            {"name": "Baseline", "role": "control", "x": [2.1, 4.5, 9.8, 22.0, 48.0], "y": [0.2, 3.8, 7.2, 12.5, 28.0]},
+            {"name": "Modified", "role": "pulse", "x": [1.8, 3.2, 6.1, 14.0, 31.0], "y": [0.15, 2.4, 4.3, 8.2, 19.5]},
         ],
         "insets": [
             {
@@ -8924,8 +8923,8 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "x_label": "Time (s)",
         "y_label": "Voltage (V)",
         "series": [
-            {"name": "100 C 2s", "role": "control", "x": [-0.5, 0.0, 0.02, 1.0, 2.0, 3.0], "y": [2.82, 2.82, 2.38, 2.24, 2.18, 2.66]},
-            {"name": "225 C 2s", "role": "pulse_strong", "x": [-0.5, 0.0, 0.02, 1.0, 2.0, 3.0], "y": [2.82, 2.82, 1.96, 1.74, 1.62, 2.54]},
+            {"name": "5 C Pulse", "role": "control", "x": [-0.5, 0.0, 0.02, 1.0, 2.0, 3.0], "y": [2.82, 2.82, 2.38, 2.24, 2.18, 2.66]},
+            {"name": "15 C Pulse", "role": "pulse_strong", "x": [-0.5, 0.0, 0.02, 1.0, 2.0, 3.0], "y": [2.82, 2.82, 1.96, 1.74, 1.62, 2.54]},
         ],
         "guides": [
             {"kind": "hline", "value": 2.82, "label": "V_before", "color": "#6579BE"},
@@ -9005,7 +9004,7 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
                 "tag": "a",
                 "panel_mode": "bar_grouped_gradient",
                 "y_label": "I_D / I_G",
-                "categories": ["Pristine", "1 C 60s", "100 C 2s"],
+                "categories": ["Control", "Stage 1", "Stage 2"],
                 "series": [{"name": "I_D / I_G", "values": [0.94, 1.05, 1.18], "y_err": [0.02, 0.02, 0.03]}],
             },
             {
@@ -9013,11 +9012,11 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
                 "tag": "b",
                 "panel_mode": "bar_stacked_100pct",
                 "y_label": "C 1s Fraction (%)",
-                "categories": ["Pristine", "1 C 60s", "100 C 2s"],
+                "categories": ["Control", "Stage 1", "Stage 2"],
                 "stacks": [
                     {"name": "C-C", "role": "inert", "values": [28.4, 34.1, 41.5]},
-                    {"name": "Semi-ionic C-F", "role": "control", "values": [38.8, 36.3, 32.4]},
-                    {"name": "Covalent C-F", "role": "pulse", "values": [32.8, 29.6, 26.1]},
+                    {"name": "C-O", "role": "control", "values": [38.8, 36.3, 32.4]},
+                    {"name": "C=O", "role": "pulse", "values": [32.8, 29.6, 26.1]},
                 ],
             },
         ],
@@ -9061,9 +9060,9 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "subtype": "box_jitter",
         "color_scheme": "sequential_blue_red",
         "series": [
-            {"name": "Pristine", "y": [302.0, 308.0, 311.0, 305.0, 299.0]},
-            {"name": "1C 60s",   "y": [285.0, 291.0, 295.0, 288.0, 280.0]},
-            {"name": "100C 2s",  "y": [260.0, 268.0, 272.0, 264.0, 255.0]},
+            {"name": "Control", "y": [302.0, 308.0, 311.0, 305.0, 299.0]},
+            {"name": "Stage 1", "y": [285.0, 291.0, 295.0, 288.0, 280.0]},
+            {"name": "Stage 2", "y": [260.0, 268.0, 272.0, 264.0, 255.0]},
         ],
     },
     "matrix_heatmap": {
@@ -9080,8 +9079,8 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "series": [
             {
                 "name": "corr_matrix",
-                "matrix_x": ["Pristine", "1C 60s", "100C 2s"],
-                "matrix_y": ["Capacity", "ID/IG", "CF_frac"],
+                "matrix_x": ["Control", "Stage 1", "Stage 2"],
+                "matrix_y": ["Capacity", "ID/IG", "O_frac"],
                 "matrix_z": [
                     [1.00, -0.82, -0.91],
                     [-0.82, 1.00,  0.74],

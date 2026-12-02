@@ -12,7 +12,7 @@
       "x_unit": "eV",
       "y_unit": "Counts / s",
       "feasibility": "5/5 (Production Ready)",
-      "origin_deliverable": "Multi-book .opju (C1sBook/F1sBook/Li1sBook) with baseline-added component columns + live Graph Pages"
+      "origin_deliverable": "Multi-book .opju (C1sBook/O1sBook/N1sBook) with baseline-added component columns + live Graph Pages"
     },
     {
       "id": "Raman",
@@ -38,8 +38,8 @@
       "x_unit": "cm^-1",
       "y_unit": "Absorbance / Transmittance (a.u.)",
       "characteristic_markers": [
-        {"pos": 1215.0, "label": "Covalent C-F (~1215)"},
-        {"pos": 1120.0, "label": "Semi-ionic C-F (~1120)"}
+        {"pos": 1720.0, "label": "C=O stretch (~1720)"},
+        {"pos": 1100.0, "label": "C-O stretch (~1100)"}
       ],
       "feasibility": "5/5 (Production Ready)",
       "origin_deliverable": "XYXY raw & stacked-offset .xlsx + Waterfall .opju with functional group vertical guides"
@@ -56,11 +56,9 @@
       "y_unit": "Intensity (a.u.)",
       "wavelength_angstrom": 1.5406,
       "characteristic_markers": [
-        {"pos": 13.5, "label": "CFx (001)"},
-        {"pos": 26.2, "label": "C (002)"},
-        {"pos": 38.7, "label": "LiF (111)"},
-        {"pos": 45.0, "label": "LiF (200)"},
-        {"pos": 65.5, "label": "LiF (220)"}
+        {"pos": 26.2, "label": "Graphite (002)"},
+        {"pos": 28.4, "label": "Si (111)"},
+        {"pos": 44.5, "label": "Carbon (101)"}
       ],
       "feasibility": "5/5 (Production Ready)",
       "origin_deliverable": "Bragg d-spacing summary + XYXY stacked-offset .xlsx + Waterfall .opju"
@@ -174,13 +172,13 @@
       "category": "Imaging_Boundary",
       "extensions": [".tif", ".hdr", ".dm4", ".oipx", ".dat"],
       "parser": "parse_sem_header_only",
-      "pipeline_mode": "out_of_origin_curve_scope",
-      "cli_mode": "out_of_origin_curve_scope",
+      "pipeline_mode": "compose_figure",
+      "cli_mode": "compose_figure",
       "invert_x": false,
       "x_unit": "nm / um",
       "y_unit": "Pixel / Counts",
-      "feasibility": "Boundary Note: 2D micrographs belong to scale-bar/panel layout tools; only extracted particle-size histograms or EDS line-scans enter Origin .opju",
-      "origin_deliverable": "Scale-bar metadata audit (.hdr/.dm4); histogram/line-scan .opju only"
+      "feasibility": "5/5 (Native LayoutPage image panel in compose_figure; extracted histograms/line-scans plot as live Origin graphs)",
+      "origin_deliverable": "Multi-panel LayoutPage .opju via compose_figure embedding PNG/TIFF/JPG/SVG micrographs alongside live Origin graphs"
     }
   ]
 }

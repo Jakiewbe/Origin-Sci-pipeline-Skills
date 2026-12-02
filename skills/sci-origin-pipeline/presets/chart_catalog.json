@@ -1,6 +1,6 @@
 {
-  "catalog_version": "4.0.0",
-  "engine": "OriginPro Native (.opju + expGraph) & Cross-Discipline Declarative Chart Grammar",
+  "catalog_version": "9.0.0",
+  "engine": "OriginPro Native (.opju + expGraph + LayoutPage) & Cross-Discipline Declarative Chart Grammar",
   "default_style_preset": "style_publication_minimal",
   "journal_layout_specs": [
     "presentation_4_3",
@@ -33,7 +33,7 @@
     }
   },
   "grammar_dataclasses": {
-    "FigureSpec": ["title", "mode", "subtype", "style_preset", "journal_spec", "nrows", "ncols", "width_ratios", "height_ratios", "width_mm", "height_mm", "panels", "output_dir", "build_opju", "template_override", "summary_metrics", "audit_notes", "meta"],
+    "FigureSpec": ["title", "mode", "subtype", "style_preset", "journal_spec", "layout", "nrows", "ncols", "width_ratios", "height_ratios", "width_mm", "height_mm", "panels", "output_dir", "build_opju", "template_override", "summary_metrics", "audit_notes", "meta"],
     "PanelSpec": ["panel_id", "tag", "row", "col", "row_span", "col_span", "coord", "x_axis", "y1_axis", "y2_axis", "z_axis", "layers", "insets", "guides", "equal_aspect", "align_zero", "legend_style", "box_linewidth_pt", "share_x_with", "share_y_with", "meta"],
     "LayerSpec": ["layer_id", "mark", "y_axis", "series", "categories", "color_scheme", "palette_colors", "normalize_100", "divider_color", "divider_linewidth_pt", "edge_color", "edge_linewidth_pt", "show_value_labels", "value_label_size_pt", "origin_template", "origin_plot_type"],
     "SeriesSpec": ["name", "x", "y", "y_err", "y_low", "y_high", "matrix_x", "matrix_y", "matrix_z", "role", "color", "gradient_top_color", "gradient_bottom_color", "label_color", "line_style", "line_width_pt", "marker_style", "marker_size_pt", "source_ref", "meta"],
@@ -57,7 +57,7 @@
         "title": "Raman_ID_IG_Comparison",
         "output_dir": "./out_id_ig",
         "y_label": "I_D / I_G",
-        "categories": ["Pristine", "1 C 60s", "100 C 2s", "225 C 2s"],
+        "categories": ["Control", "Stage 1", "Stage 2", "Stage 3"],
         "series": [
           {
             "name": "I_D / I_G",
@@ -81,10 +81,10 @@
       "optional_fields": ["categories", "input_file", "sheet", "x_col", "y_label", "normalize_100", "show_ribbon_links"],
       "example_config": {
         "mode": "bar_stacked",
-        "title": "Short_Pulse_Vdrop_Decomposition",
+        "title": "Overpotential_Component_Stack",
         "output_dir": "./out_vdrop_stack",
         "y_label": "Voltage Drop (V)",
-        "categories": ["100 C", "150 C", "200 C", "225 C"],
+        "categories": ["1 C", "2 C", "5 C", "10 C"],
         "stacks": [
           {"name": "Delta E_0", "role": "inert", "values": [0.08, 0.11, 0.14, 0.16]},
           {"name": "Delta E_slow", "role": "control", "values": [0.12, 0.16, 0.21, 0.24]},
@@ -109,11 +109,11 @@
         "title": "XPS_C1s_Species_Share",
         "output_dir": "./out_c1s_100pct",
         "y_label": "Area Fraction (%)",
-        "categories": ["Pristine", "1 C 60s", "100 C 2s", "Discharged"],
+        "categories": ["Control", "Stage 1", "Stage 2", "Stage 3"],
         "stacks": [
           {"name": "C-C / C=C", "role": "inert", "values": [28.4, 34.1, 41.5, 58.2]},
-          {"name": "Semi-ionic C-F", "role": "control", "values": [38.8, 36.3, 32.4, 24.3]},
-          {"name": "Covalent C-F_x", "role": "pulse", "values": [32.8, 29.6, 26.1, 17.5]}
+          {"name": "C-O", "role": "control", "values": [38.8, 36.3, 32.4, 24.3]},
+          {"name": "C=O / O-C=O", "role": "pulse", "values": [32.8, 29.6, 26.1, 17.5]}
         ]
       }
     },
@@ -132,14 +132,14 @@
         "title": "XPS_Elemental_and_C1s_DualY",
         "output_dir": "./out_xps_dualy",
         "align_zero": true,
-        "categories": ["Pristine", "1 C 60s", "100 C 2s", "Discharged"],
+        "categories": ["Control", "Stage 1", "Stage 2", "Stage 3"],
         "left_y": {
           "label": "Elemental Content (at.%)",
           "geom": "line_scatter",
-          "relevant_elements": ["F", "C"],
+          "relevant_elements": ["O", "C"],
           "series": [
-            {"name": "F (at.%)", "element": "F", "y": [51.2, 46.8, 41.3, 24.5], "color": "#A02333"},
-            {"name": "C (at.%)", "element": "C", "y": [46.5, 50.1, 54.9, 69.8], "color": "#111111"}
+            {"name": "O (at.%)", "element": "O", "y": [31.2, 26.8, 21.3, 14.5], "color": "#A02333"},
+            {"name": "C (at.%)", "element": "C", "y": [66.5, 70.1, 74.9, 82.8], "color": "#111111"}
           ]
         },
         "right_y": {
@@ -148,8 +148,8 @@
           "axis_color": "#3E86DE",
           "stacks": [
             {"name": "C-C / C=C", "role": "inert", "values": [28.4, 34.1, 41.5, 58.2]},
-            {"name": "Semi-ionic C-F", "role": "control", "values": [38.8, 36.3, 32.4, 24.3]},
-            {"name": "Covalent C-F_x", "role": "pulse", "values": [32.8, 29.6, 26.1, 17.5]}
+            {"name": "C-O", "role": "control", "values": [38.8, 36.3, 32.4, 24.3]},
+            {"name": "C=O / O-C=O", "role": "pulse", "values": [32.8, 29.6, 26.1, 17.5]}
           ]
         }
       }
@@ -172,8 +172,8 @@
         "y_label": "-Z'' (Ohm)",
         "equal_aspect": true,
         "series": [
-          {"name": "1 C 60s", "role": "control", "x": [2.1, 4.5, 9.8, 22.0, 48.0], "y": [0.2, 3.8, 7.2, 12.5, 28.0]},
-          {"name": "100 C 2s Pulse", "role": "pulse", "x": [1.8, 3.2, 6.1, 14.0, 31.0], "y": [0.15, 2.4, 4.3, 8.2, 19.5]}
+          {"name": "Baseline", "role": "control", "x": [2.1, 4.5, 9.8, 22.0, 48.0], "y": [0.2, 3.8, 7.2, 12.5, 28.0]},
+          {"name": "Modified", "role": "pulse", "x": [1.8, 3.2, 6.1, 14.0, 31.0], "y": [0.15, 2.4, 4.3, 8.2, 19.5]}
         ],
         "insets": [
           {"mode": "zoom", "bbox_pct": [44.0, 8.0, 46.0, 46.0], "xlim": [0.0, 12.0], "ylim": [0.0, 12.0], "equal_aspect": true, "show_zoom_box": true}

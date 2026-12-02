@@ -1,0 +1,273 @@
+{
+  "schema_version": "2.0",
+  "preset_id": "xps_standard_core_levels",
+  "applicable_system": {
+    "material": "通用碳基材料、金属氧化物及表面含氧/含氮官能团 XPS 精细谱参考预设（C 1s / O 1s / N 1s）",
+    "applicable_when": [
+      "已通过工作卡一确认工作簿谱区名称、结合能单位（eV）与强度单位（Counts / s）",
+      "样品包含常规 C 1s、O 1s 或 N 1s 精细谱，并作为自定义 regions_config 的起点或标准对照"
+    ],
+    "do_not_use_when": [
+      "未建模的金属芯能级或卤素/硫族特定化学态（需先用 raw_preview 预览原谱并查阅 NIST XPS 数据库单独设定约束）",
+      "存在强自旋轨道裂分双峰（如 2p / 3d / 4f）且未施加面积比与劈裂间距约束时"
+    ]
+  },
+  "charge_referencing": {
+    "primary_anchor": {
+      "region": "C1s",
+      "component": "C-C/C=C",
+      "target_eV": 284.8,
+      "search_window_eV": [283.8, 285.8],
+      "fallback_note": "常规外源污染碳/sp2 碳主峰对齐 284.80 eV；绝缘体出现差异荷电时须对同一测点所有谱区施加一致平移并结合内标交叉核验。"
+    }
+  },
+  "regions": {
+    "C1s": {
+      "x_window": [281.0, 293.0],
+      "invert_x": true,
+      "x_label": "Binding Energy (eV)",
+      "y_label": "Intensity (a.u.)",
+      "baseline": "shirley",
+      "subgroup_name": "Oxygenated_C_internal",
+      "components": [
+        {
+          "name": "C-C/C=C",
+          "label": "C-C/C=C",
+          "center": 284.8,
+          "center_bounds": [284.5, 285.1],
+          "fwhm": 1.25,
+          "fwhm_bounds": [0.85, 1.80],
+          "eta": 0.25,
+          "color": "#A8C4E8",
+          "in_subgroup": false,
+          "note": "sp2/sp3 碳骨架与外源参考碳主峰 — 惰性基底色 steel-ice"
+        },
+        {
+          "name": "C-O",
+          "label": "C-O",
+          "center": 286.3,
+          "center_bounds": [285.9, 286.8],
+          "fwhm": 1.40,
+          "fwhm_bounds": [0.95, 2.00],
+          "eta": 0.25,
+          "color": "#3E86DE",
+          "in_subgroup": true,
+          "note": "羟基/醚键 C-O-C 贡献 — 主蓝"
+        },
+        {
+          "name": "C=O",
+          "label": "C=O",
+          "center": 287.8,
+          "center_bounds": [287.3, 288.3],
+          "fwhm": 1.45,
+          "fwhm_bounds": [0.95, 2.10],
+          "eta": 0.25,
+          "color": "#6579BE",
+          "in_subgroup": true,
+          "note": "表面羰基 C=O 贡献 — 靛蓝"
+        },
+        {
+          "name": "O-C=O",
+          "label": "O-C=O",
+          "center": 289.1,
+          "center_bounds": [288.6, 289.7],
+          "fwhm": 1.55,
+          "fwhm_bounds": [1.00, 2.25],
+          "eta": 0.25,
+          "color": "#D84B5C",
+          "in_subgroup": true,
+          "note": "羧基/酯基高结合能碳组分 — 玫瑰红"
+        }
+      ]
+    },
+    "O1s": {
+      "x_window": [527.0, 537.0],
+      "invert_x": true,
+      "x_label": "Binding Energy (eV)",
+      "y_label": "Intensity (a.u.)",
+      "baseline": "shirley",
+      "subgroup_name": "Surface_O_internal",
+      "components": [
+        {
+          "name": "Lattice O",
+          "label": "Lattice O",
+          "center": 529.8,
+          "center_bounds": [529.2, 530.4],
+          "fwhm": 1.35,
+          "fwhm_bounds": [0.90, 1.95],
+          "eta": 0.30,
+          "color": "#3E86DE",
+          "in_subgroup": false,
+          "note": "金属-氧晶格氧主峰 — 主蓝"
+        },
+        {
+          "name": "O-Vacancy",
+          "label": "O-Vacancy",
+          "center": 531.3,
+          "center_bounds": [530.8, 531.8],
+          "fwhm": 1.50,
+          "fwhm_bounds": [1.00, 2.15],
+          "eta": 0.25,
+          "color": "#D84B5C",
+          "in_subgroup": true,
+          "note": "低配位缺陷氧/氧空位相关信号 — 玫瑰红"
+        },
+        {
+          "name": "Surface -OH/C=O",
+          "label": "Surface -OH/C=O",
+          "center": 532.4,
+          "center_bounds": [531.9, 532.9],
+          "fwhm": 1.55,
+          "fwhm_bounds": [1.00, 2.20],
+          "eta": 0.25,
+          "color": "#6579BE",
+          "in_subgroup": true,
+          "note": "表面羟基或含氧有机物种 — 靛蓝"
+        },
+        {
+          "name": "Adsorbed H2O",
+          "label": "Adsorbed H$_2$O",
+          "center": 533.6,
+          "center_bounds": [533.1, 534.3],
+          "fwhm": 1.65,
+          "fwhm_bounds": [1.05, 2.35],
+          "eta": 0.25,
+          "color": "#E8A3AF",
+          "in_subgroup": true,
+          "note": "物理吸附水分子高结合能肩峰 — 浅粉"
+        }
+      ]
+    },
+    "N1s": {
+      "x_window": [395.5, 406.0],
+      "invert_x": true,
+      "x_label": "Binding Energy (eV)",
+      "y_label": "Intensity (a.u.)",
+      "baseline": "linear",
+      "subgroup_name": null,
+      "components": [
+        {
+          "name": "Pyridinic N",
+          "label": "Pyridinic N",
+          "center": 398.5,
+          "center_bounds": [398.0, 399.0],
+          "fwhm": 1.45,
+          "fwhm_bounds": [0.95, 2.10],
+          "eta": 0.25,
+          "color": "#3E86DE",
+          "in_subgroup": false,
+          "note": "吡啶氮 — 主蓝"
+        },
+        {
+          "name": "Pyrrolic N",
+          "label": "Pyrrolic N",
+          "center": 400.1,
+          "center_bounds": [399.6, 400.6],
+          "fwhm": 1.50,
+          "fwhm_bounds": [0.95, 2.15],
+          "eta": 0.25,
+          "color": "#D84B5C",
+          "in_subgroup": false,
+          "note": "吡咯氮 — 玫瑰红"
+        },
+        {
+          "name": "Graphitic N",
+          "label": "Graphitic N",
+          "center": 401.2,
+          "center_bounds": [400.8, 401.8],
+          "fwhm": 1.55,
+          "fwhm_bounds": [1.00, 2.20],
+          "eta": 0.25,
+          "color": "#6579BE",
+          "in_subgroup": false,
+          "note": "石墨氮 — 靛蓝"
+        },
+        {
+          "name": "Oxidized N",
+          "label": "Oxidized N",
+          "center": 402.8,
+          "center_bounds": [402.2, 403.6],
+          "fwhm": 1.70,
+          "fwhm_bounds": [1.05, 2.45],
+          "eta": 0.25,
+          "color": "#E8A3AF",
+          "in_subgroup": false,
+          "note": "氧化态氮 — 浅粉"
+        }
+      ]
+    }
+  },
+  "candidate_models": {
+    "O1s": {
+      "M1_Standard_Narrow": {
+        "title": "Model 1: Standard Narrow Window",
+        "rationale": "采用紧凑文献峰位窗口约束晶格氧与缺陷氧，适用于峰位漂移极小的标准参考样；若主峰偏移则易触发触界告警。",
+        "x_window": [527.0, 537.0],
+        "invert_x": true,
+        "x_label": "Binding Energy (eV)",
+        "y_label": "Intensity (a.u.)",
+        "baseline": "shirley",
+        "subgroup_name": "Surface_O_internal",
+        "components": [
+          {"name": "Lattice O", "label": "Lattice O", "center": 529.7, "center_bounds": [529.3, 530.1], "fwhm": 1.35, "fwhm_bounds": [0.90, 1.90], "eta": 0.30, "color": "#3E86DE", "in_subgroup": false, "note": "晶格氧（窄上界）"},
+          {"name": "O-Vacancy", "label": "O-Vacancy", "center": 531.1, "center_bounds": [530.7, 531.5], "fwhm": 1.45, "fwhm_bounds": [1.00, 2.05], "eta": 0.25, "color": "#D84B5C", "in_subgroup": true, "note": "缺陷氧"},
+          {"name": "Surface -OH/C=O", "label": "Surface -OH/C=O", "center": 532.3, "center_bounds": [531.9, 532.7], "fwhm": 1.55, "fwhm_bounds": [1.00, 2.15], "eta": 0.25, "color": "#6579BE", "in_subgroup": true, "note": "表面羟基/羰基"},
+          {"name": "Adsorbed H2O", "label": "Adsorbed H$_2$O", "center": 533.5, "center_bounds": [533.1, 534.1], "fwhm": 1.65, "fwhm_bounds": [1.05, 2.30], "eta": 0.25, "color": "#E8A3AF", "in_subgroup": true, "note": "吸附水"}
+        ]
+      },
+      "M2_Peak_Anchored": {
+        "title": "Model 2: Peak-Anchored + FWHM Coherence",
+        "rationale": "按实测主峰放宽中心锚定窗口并施加相邻组分 FWHM 相干正则，抑制宽峰吞并主峰面积。",
+        "x_window": [527.0, 537.0],
+        "invert_x": true,
+        "x_label": "Binding Energy (eV)",
+        "y_label": "Intensity (a.u.)",
+        "baseline": "shirley",
+        "subgroup_name": "Surface_O_internal",
+        "fwhm_reg_strength": 0.05,
+        "max_fwhm_rel_spread": 0.18,
+        "components": [
+          {"name": "Lattice O", "label": "Lattice O", "center": 529.9, "center_bounds": [529.2, 530.5], "fwhm": 1.35, "fwhm_bounds": [0.95, 1.95], "eta": 0.30, "color": "#3E86DE", "in_subgroup": false, "note": "锚定晶格氧"},
+          {"name": "O-Vacancy", "label": "O-Vacancy", "center": 531.4, "center_bounds": [530.8, 531.9], "fwhm": 1.45, "fwhm_bounds": [1.00, 2.05], "eta": 0.25, "color": "#D84B5C", "in_subgroup": true, "note": "锚定缺陷氧"},
+          {"name": "Surface -OH/C=O", "label": "Surface -OH/C=O", "center": 532.5, "center_bounds": [531.9, 533.0], "fwhm": 1.50, "fwhm_bounds": [1.00, 2.10], "eta": 0.25, "color": "#6579BE", "in_subgroup": true, "note": "表面羟基/羰基"},
+          {"name": "Adsorbed H2O", "label": "Adsorbed H$_2$O", "center": 533.7, "center_bounds": [533.1, 534.4], "fwhm": 1.60, "fwhm_bounds": [1.05, 2.25], "eta": 0.25, "color": "#E8A3AF", "in_subgroup": true, "note": "吸附水"}
+        ]
+      },
+      "M3_Symmetric_Split": {
+        "title": "Model 3: Symmetric Mid-Envelope Split",
+        "rationale": "允许缺陷氧与表面羟基在中心包络左右对称分担，用于评估强重叠区间的比例敏感度。",
+        "x_window": [527.0, 537.0],
+        "invert_x": true,
+        "x_label": "Binding Energy (eV)",
+        "y_label": "Intensity (a.u.)",
+        "baseline": "shirley",
+        "subgroup_name": "Surface_O_internal",
+        "fwhm_reg_strength": 0.04,
+        "max_fwhm_rel_spread": 0.20,
+        "components": [
+          {"name": "Lattice O", "label": "Lattice O", "center": 529.8, "center_bounds": [529.2, 530.4], "fwhm": 1.40, "fwhm_bounds": [0.95, 2.00], "eta": 0.30, "color": "#3E86DE", "in_subgroup": false, "note": "晶格氧"},
+          {"name": "O-Vacancy", "label": "O-Vacancy", "center": 531.2, "center_bounds": [530.7, 531.7], "fwhm": 1.45, "fwhm_bounds": [1.00, 1.95], "eta": 0.25, "color": "#D84B5C", "in_subgroup": true, "note": "缺陷氧（对称窗口）"},
+          {"name": "Surface -OH/C=O", "label": "Surface -OH/C=O", "center": 532.2, "center_bounds": [531.8, 532.8], "fwhm": 1.45, "fwhm_bounds": [1.00, 2.00], "eta": 0.25, "color": "#6579BE", "in_subgroup": true, "note": "表面羟基（对称拆分）"},
+          {"name": "Adsorbed H2O", "label": "Adsorbed H$_2$O", "center": 533.5, "center_bounds": [533.0, 534.2], "fwhm": 1.55, "fwhm_bounds": [1.05, 2.20], "eta": 0.25, "color": "#E8A3AF", "in_subgroup": true, "note": "吸附水"}
+        ]
+      },
+      "M4_3Comp_Minimal": {
+        "title": "Model 4: 3-Component Minimal (No Adsorbed H2O)",
+        "rationale": "当高结合能侧吸附水肩峰信噪比不足时采用三组分精简模型，避免对噪声过度拟合。",
+        "x_window": [527.0, 537.0],
+        "invert_x": true,
+        "x_label": "Binding Energy (eV)",
+        "y_label": "Intensity (a.u.)",
+        "baseline": "shirley",
+        "subgroup_name": "Surface_O_internal",
+        "fwhm_reg_strength": 0.04,
+        "max_fwhm_rel_spread": 0.22,
+        "components": [
+          {"name": "Lattice O", "label": "Lattice O", "center": 529.8, "center_bounds": [529.2, 530.4], "fwhm": 1.40, "fwhm_bounds": [0.95, 2.00], "eta": 0.30, "color": "#3E86DE", "in_subgroup": false, "note": "晶格氧"},
+          {"name": "O-Vacancy", "label": "O-Vacancy", "center": 531.4, "center_bounds": [530.8, 532.0], "fwhm": 1.55, "fwhm_bounds": [1.00, 2.15], "eta": 0.25, "color": "#D84B5C", "in_subgroup": true, "note": "缺陷氧"},
+          {"name": "Surface -OH/C=O", "label": "Surface -OH/C=O", "center": 532.6, "center_bounds": [532.0, 533.4], "fwhm": 1.65, "fwhm_bounds": [1.05, 2.35], "eta": 0.25, "color": "#6579BE", "in_subgroup": true, "note": "表面含氧基团"}
+        ]
+      }
+    }
+  }
+}

@@ -561,8 +561,8 @@ def _render_ftir_waterfall(tmp_dir: Path) -> Path:
     markers = [
         {"pos": 1718.0, "label": "C=O", "color": "#D84B5C"},
         {"pos": 1585.0, "label": "C=C", "color": "#2B6CB0"},
-        {"pos": 1218.0, "label": "C-F (cov.)", "color": "#3E86DE"},
-        {"pos": 1098.0, "label": "C-O / S.I.", "color": "#6579BE"},
+        {"pos": 1218.0, "label": "C-O-C", "color": "#3E86DE"},
+        {"pos": 1098.0, "label": "C-O stretch", "color": "#6579BE"},
         {"pos": 748.0, "label": "C-H bend", "color": "#A02333"},
     ]
 
