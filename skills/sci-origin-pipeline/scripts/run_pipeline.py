@@ -17,21 +17,62 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
-
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
 PRESET_DIR = SKILL_ROOT / "presets"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import chart_grammar
-import excel_exporter
-import origin_builder
-import origin_compat
-import origin_renderer
-import origin_theme
-import validator
+# Zero-dependency fast path so `doctor` / `check-origin` work even on bare Python 3.10+
+# before `numpy` / `pandas` / `originpro` are installed, while rejecting extra arguments before dep imports.
+if __name__ == "__main__":
+    _raw_argv = sys.argv[1:]
+    _has_help = any(f in _raw_argv for f in ("-h", "--help"))
+    if _raw_argv in (
+        ["doctor"],
+        ["check-origin"],
+        ["--debug-traceback", "doctor"],
+        ["--debug-traceback", "check-origin"],
+    ):
+        import origin_compat as _oc_fast
+
+        print(json.dumps(_oc_fast.detect_installed_origins(), ensure_ascii=False, indent=2))
+        sys.exit(0)
+    if (not _has_help) and (
+        (len(_raw_argv) > 1 and _raw_argv[0] in ("doctor", "check-origin"))
+        or (len(_raw_argv) > 2 and _raw_argv[0] == "--debug-traceback" and _raw_argv[1] in ("doctor", "check-origin"))
+    ):
+        _doc_cmd = _raw_argv[1] if _raw_argv[0] == "--debug-traceback" else _raw_argv[0]
+        _extra = _raw_argv[2:] if _raw_argv[0] == "--debug-traceback" else _raw_argv[1:]
+        sys.stderr.write(f"usage: run_pipeline.py {_doc_cmd}\nrun_pipeline.py: error: unrecognized arguments: {' '.join(_extra)}\n")
+        sys.exit(2)
+
+try:
+    import numpy as np
+    import chart_grammar
+    import excel_exporter
+    import origin_builder
+    import origin_compat
+    import origin_renderer
+    import origin_theme
+    import validator
+except ModuleNotFoundError as _exc_dep:
+    if __name__ == "__main__":
+        print(
+            json.dumps(
+                {
+                    "status": "error",
+                    "execution_mode": "error",
+                    "error_code": "ERR_DEPENDENCY_MISSING",
+                    "message": f"Required Python package is missing: {_exc_dep.name}",
+                    "hint": "Install required packages: pip install numpy scipy pandas openpyxl pillow matplotlib (plus originpro on Windows).",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        sys.exit(2)
+    raise
 
 
 def _get_electrochem_transforms() -> Any:
@@ -1037,8 +1078,8 @@ TEMPLATES: Dict[str, Dict[str, Any]] = {
         "panel_tags": {
             "enabled": True,
             "auto": True,
-            "style": "lower",
-            "font": "Arial",
+            "style": "paren_lower",
+            "font": "Times New Roman",
             "bold": True,
             "size_pt": 10.0,
             "color": "#000000",
@@ -1152,11 +1193,65 @@ def cmd_scan(args: argparse.Namespace) -> Dict[str, Any]:
     return _get_parsers().scan_directory(args.target)
 
 
+def _inspect_tabular_fallback(target_p: Path) -> Dict[str, Any]:
+    """Inspect categorical/grouped CSV/TSV/Excel tables when spectrum XY inspection is not applicable."""
+    import pandas as pd
+
+    sheet_names: Optional[List[str]] = None
+    if target_p.suffix.lower() in (".xlsx", ".xls"):
+        with pd.ExcelFile(target_p) as xf:
+            sheet_names = [str(s) for s in xf.sheet_names]
+    df = _load_plain_tabular_sheet(target_p)
+    columns_info: List[Dict[str, Any]] = []
+    for col in df.columns:
+        ser = df[col]
+        num = pd.to_numeric(ser, errors="coerce")
+        valid_num = num.dropna()
+        non_null = ser.dropna()
+        info: Dict[str, Any] = {
+            "name": str(col),
+            "non_null": int(len(non_null)),
+            "null_count": int(len(ser) - len(non_null)),
+        }
+        if len(non_null) > 0 and len(valid_num) >= max(1, int(0.8 * len(non_null))):
+            info["kind"] = "numeric"
+            info["min"] = float(valid_num.min())
+            info["max"] = float(valid_num.max())
+            info["numeric_count"] = int(len(valid_num))
+        else:
+            info["kind"] = "categorical"
+            vc = non_null.astype(str).value_counts()
+            info["unique_count"] = int(len(vc))
+            info["top_values"] = {str(k): int(v) for k, v in vc.head(12).items()}
+        columns_info.append(info)
+    sample_rows = [
+        {str(k): (None if pd.isna(v) else (v.item() if hasattr(v, "item") else v)) for k, v in row.items()}
+        for row in df.head(5).to_dict(orient="records")
+    ]
+    out: Dict[str, Any] = {
+        "status": "ok",
+        "kind": "tabular",
+        "file": str(target_p.resolve()),
+        "rows": int(len(df)),
+        "columns": [str(c) for c in df.columns],
+        "column_summary": columns_info,
+        "sample_rows": sample_rows,
+    }
+    if sheet_names is not None:
+        out["sheets"] = sheet_names
+    return out
+
+
 def cmd_inspect(args: argparse.Namespace) -> Dict[str, Any]:
     target_p = Path(args.target)
     if target_p.suffix.lower() in (".opju", ".opj"):
         return origin_builder.inspect_opju_origin(target_p)
-    return _get_parsers().inspect_data_file(args.target)
+    try:
+        return _get_parsers().inspect_data_file(args.target)
+    except ValueError:
+        if target_p.exists() and target_p.suffix.lower() in (".csv", ".tsv", ".txt", ".xlsx", ".xls"):
+            return _inspect_tabular_fallback(target_p)
+        raise
 
 
 def _normalize_with_exclusions(
@@ -1340,8 +1435,11 @@ def _resolve_capacity_axis_label(
     return canonical
 
 
-def _skipped_rendered_audit() -> Dict[str, Any]:
-    return {
+def _skipped_rendered_audit(
+    reason: Optional[str] = None,
+    offline_preview: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
         "schema_version": 1,
         "status": "skipped",
         "passed": True,
@@ -1351,7 +1449,15 @@ def _skipped_rendered_audit() -> Dict[str, Any]:
         "findings": [],
         "files": {},
         "graphs": {},
+        "aesthetics_hints": [],
     }
+    if reason:
+        out["skip_reason"] = str(reason)
+    if isinstance(offline_preview, dict):
+        out["offline_preview"] = offline_preview
+        if isinstance(offline_preview.get("aesthetics_hints"), list):
+            out["aesthetics_hints"] = list(offline_preview["aesthetics_hints"])
+    return out
 
 
 def _finalize_audit(
@@ -1364,6 +1470,7 @@ def _finalize_audit(
     fail_on_semantic_errors: bool = False,
     rendered_audit: Optional[Dict[str, Any]] = None,
     origin_extension_receipt: Optional[Dict[str, Any]] = None,
+    native_origin_used: Optional[bool] = None,
 ) -> Dict[str, Any]:
     file_issues = validator.verify_deliverable_files(expected_files)
     all_findings = extra_findings + file_issues
@@ -1382,31 +1489,37 @@ def _finalize_audit(
             break
     has_blocking_semantic = first_semantic_code is not None
 
-    ra_failed = False
-    ra_first_code: Optional[str] = None
-    if isinstance(rendered_audit, dict):
-        ra_status = str(rendered_audit.get("status") or "").strip().lower()
-        ra_blocking = [
-            f for f in (rendered_audit.get("blocking_errors") or []) if isinstance(f, dict)
-        ]
-        if not ra_blocking:
-            ra_blocking = [
+    def _inspect_audit_dict(aud: Any) -> Tuple[bool, Optional[str], bool]:
+        if not isinstance(aud, dict):
+            return False, None, True
+        st_v = str(aud.get("status") or "").strip().lower()
+        blk = [f for f in (aud.get("blocking_errors") or []) if isinstance(f, dict)]
+        if not blk:
+            blk = [
                 f
-                for f in (rendered_audit.get("findings") or [])
+                for f in (aud.get("findings") or [])
                 if isinstance(f, dict) and str(f.get("level") or "").strip().lower() == "error"
             ]
-        if rendered_audit.get("passed_file_integrity") is False:
-            passed_integrity = False
-        ra_failed = (
-            ra_status == "error"
-            or rendered_audit.get("passed") is False
-            or rendered_audit.get("passed_file_integrity") is False
-            or bool(ra_blocking)
+        fi_ok = aud.get("passed_file_integrity") is not False
+        failed = (
+            st_v == "error"
+            or aud.get("passed") is False
+            or (not fi_ok)
+            or bool(blk)
         )
-        if ra_blocking:
-            code_v = ra_blocking[0].get("code")
-            if code_v:
-                ra_first_code = str(code_v)
+        first_c: Optional[str] = None
+        if blk and blk[0].get("code"):
+            first_c = str(blk[0]["code"])
+        return failed, first_c, fi_ok
+
+    ra_failed, ra_first_code, ra_fi_ok = _inspect_audit_dict(rendered_audit)
+    if not ra_fi_ok:
+        passed_integrity = False
+
+    off_aud = payload.get("offline_preview_audit")
+    off_failed, off_first_code, off_fi_ok = _inspect_audit_dict(off_aud)
+    if not off_fi_ok:
+        passed_integrity = False
 
     ext_failed = False
     ext_err_code: Optional[str] = None
@@ -1417,24 +1530,10 @@ def _finalize_audit(
             if origin_extension_receipt.get("error_code"):
                 ext_err_code = str(origin_extension_receipt["error_code"])
 
-    audit_obj: Dict[str, Any] = {
-        "passed_file_integrity": passed_integrity,
-        "passed_semantic_audit": (not has_blocking_semantic) and (not ra_failed) and (not ext_failed),
-        "finding_count": len(all_findings),
-        "findings": all_findings,
-    }
-    if rendered_audit is not None:
-        audit_obj["rendered_audit"] = rendered_audit
-    if origin_extension_receipt is not None:
-        audit_obj["origin_extension"] = origin_extension_receipt
-
-    audit_path = out_dir / "quality_audit.json"
-    audit_path.write_text(json.dumps(audit_obj, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    if ra_failed or ext_failed:
+    if ra_failed or off_failed or ext_failed:
         payload["status"] = "error"
         if not payload.get("error_code"):
-            payload["error_code"] = ext_err_code or ra_first_code
+            payload["error_code"] = ext_err_code or ra_first_code or off_first_code
     elif fail_on_semantic_errors and (
         not passed_integrity or has_blocking_semantic or payload.get("status") == "error"
     ):
@@ -1456,6 +1555,54 @@ def _finalize_audit(
         payload.setdefault("skipped_formats", [])
         if "opju" not in payload["skipped_formats"]:
             payload["skipped_formats"].append("opju")
+
+    final_st = str(payload.get("status") or "").strip().lower()
+    if native_origin_used is not None:
+        native_executed = bool(native_origin_used)
+    elif final_st == "preflight_only":
+        native_executed = False
+    elif do_origin is not None:
+        native_executed = bool(do_origin)
+    else:
+        native_executed = False
+
+    if final_st == "preflight_only":
+        exec_mode = "preflight_only"
+    elif native_executed:
+        exec_mode = "origin_native"
+    elif payload.get("execution_mode") == "offline_preview":
+        exec_mode = "offline_preview"
+    elif final_st in ("error", "failed_integrity"):
+        exec_mode = "error"
+    elif payload.get("execution_mode"):
+        exec_mode = str(payload["execution_mode"])
+    elif do_origin is False:
+        exec_mode = "offline_preview"
+    else:
+        exec_mode = "origin_native"
+        native_executed = True
+
+    payload["execution_mode"] = exec_mode
+    payload["native_origin_executed"] = native_executed
+
+    audit_obj: Dict[str, Any] = {
+        "execution_mode": exec_mode,
+        "native_origin_executed": native_executed,
+        "passed_file_integrity": passed_integrity,
+        "passed_semantic_audit": (not has_blocking_semantic) and (not ra_failed) and (not off_failed) and (not ext_failed),
+        "finding_count": len(all_findings),
+        "findings": all_findings,
+    }
+    if rendered_audit is not None:
+        audit_obj["rendered_audit"] = rendered_audit
+    if isinstance(off_aud, dict):
+        audit_obj["offline_preview_audit"] = off_aud
+    if origin_extension_receipt is not None:
+        audit_obj["origin_extension"] = origin_extension_receipt
+
+    audit_path = out_dir / "quality_audit.json"
+    audit_path.write_text(json.dumps(audit_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
     if rendered_audit is not None:
         payload["rendered_audit"] = rendered_audit
     if origin_extension_receipt is not None:
@@ -1465,11 +1612,290 @@ def _finalize_audit(
     return payload
 
 
-def _extract_1d_xy_from_file_item(item: Dict[str, Any], parent_block: Dict[str, Any]) -> Tuple[List[float], List[float]]:
+def _resolve_config_data_path(
+    raw_path: str | Path,
+    base_dir: Optional[str | Path],
+    findings: Optional[List[Dict[str, str]]] = None,
+    *,
+    strict: bool = False,
+    field_name: str = "data.source",
+) -> Path:
+    """Resolve data file paths against the config directory first (with logged CWD fallback for legacy callers)."""
+    p = Path(str(raw_path).strip())
+    if p.is_absolute() or not base_dir:
+        return p.resolve()
+    base_p = Path(base_dir)
+    cand_cfg = (base_p / p).resolve()
+    if cand_cfg.exists():
+        return cand_cfg
+    if not strict:
+        cand_cwd = p.resolve()
+        if cand_cwd.exists() and cand_cwd != cand_cfg:
+            if findings is not None:
+                findings.append(
+                    {
+                        "level": "WARN_LEGACY_CWD_PATH_FALLBACK",
+                        "region": field_name,
+                        "detail": (
+                            f"Relative path '{raw_path}' was not found under config dir '{base_p}'; "
+                            f"fell back to CWD '{cand_cwd}'. Prefer config-relative or absolute paths."
+                        ),
+                    }
+                )
+            return cand_cwd
+    return cand_cfg
+
+
+_CONFIG_SCALAR_PATH_KEYS = frozenset(
+    {"input_file", "matrix_file", "file_path", "file", "isotherm_file", "psd_file"}
+)
+_CONFIG_LIST_PATH_KEYS = frozenset({"files", "replicates"})
+_CONFIG_NESTED_DICT_KEYS = frozenset({"left_y", "right_y", "main", "inset", "sub_spec", "side_panel", "data"})
+_CONFIG_NESTED_LIST_KEYS = frozenset({"panels", "layers", "insets", "tracks", "series", "curves", "samples", "groups", "datasets"})
+
+
+def _is_placeholder_path(raw: str) -> bool:
+    s = raw.strip()
+    return (not s) or s.startswith("<") or ("<REQUIRED" in s.upper())
+
+
+def _relativize_for_repro(raw_path: str, orig_base_dir: Optional[Path], repro_dir: Path) -> str:
+    """Rewrite a file path so it remains valid relative to `repro_dir` when re-running `repro_config.json`."""
+    p = Path(raw_path.strip())
+    if p.is_absolute():
+        abs_p = p.resolve()
+    elif orig_base_dir is not None:
+        cand = (orig_base_dir / p).resolve()
+        abs_p = cand if cand.exists() else (p.resolve() if p.exists() else cand)
+    else:
+        abs_p = p.resolve()
+    try:
+        rel_str = os.path.relpath(str(abs_p), str(repro_dir.resolve()))
+        return Path(rel_str).as_posix()
+    except ValueError:
+        # Cross-drive path on Windows: fall back to POSIX-style absolute path
+        return abs_p.as_posix()
+
+
+def _rewrite_paths_for_repro_in_place(
+    node: Any,
+    orig_base_dir: Optional[Path],
+    repro_dir: Path,
+    *,
+    prefix: str = "",
+) -> None:
+    if not isinstance(node, dict):
+        return
+    for k in _CONFIG_SCALAR_PATH_KEYS:
+        val = node.get(k)
+        if isinstance(val, str) and val.strip() and not _is_placeholder_path(val):
+            node[k] = _relativize_for_repro(val, orig_base_dir, repro_dir)
+    if prefix == "" and isinstance(node.get("paper_style"), str) and node["paper_style"].strip():
+        ps_s = node["paper_style"].strip()
+        ps_p = Path(ps_s)
+        cand_ps = ps_p if ps_p.is_absolute() else ((orig_base_dir / ps_p) if orig_base_dir else ps_p)
+        if cand_ps.exists() or (not ps_p.is_absolute() and ps_p.exists()):
+            node["paper_style"] = _relativize_for_repro(ps_s, orig_base_dir, repro_dir)
+    if prefix == "" and isinstance(node.get("style_preset"), str) and node["style_preset"].strip():
+        sp_s = node["style_preset"].strip()
+        sp_p = Path(sp_s)
+        builtin_sp_aliases = {
+            "style_publication_minimal",
+            "publication_minimal",
+            "minimal",
+            "times",
+            "tnr",
+            "style_arial_clean",
+            "arial_clean",
+            "style_arial",
+            "arial",
+            "style_academic_acs_nature",
+            "academic_acs_nature",
+            "acs_nature",
+        }
+        is_builtin_sp = sp_s in builtin_sp_aliases or (
+            not sp_p.is_absolute() and ((PRESET_DIR / sp_p).exists() or (PRESET_DIR / f"{sp_s}.json").exists())
+        )
+        if not is_builtin_sp:
+            cand_sp = sp_p if sp_p.is_absolute() else ((orig_base_dir / sp_p) if orig_base_dir else sp_p)
+            if cand_sp.exists() or (not sp_p.is_absolute() and sp_p.exists()):
+                node["style_preset"] = _relativize_for_repro(sp_s, orig_base_dir, repro_dir)
+    if prefix.endswith(".data") or prefix == "data":
+        src_val = node.get("source")
+        if isinstance(src_val, str) and src_val.strip() and not _is_placeholder_path(src_val):
+            node["source"] = _relativize_for_repro(src_val, orig_base_dir, repro_dir)
+    for lk in _CONFIG_LIST_PATH_KEYS:
+        lv = node.get(lk)
+        if isinstance(lv, list):
+            node[lk] = [
+                _relativize_for_repro(it, orig_base_dir, repro_dir)
+                if (isinstance(it, str) and it.strip() and not _is_placeholder_path(it))
+                else it
+                for it in lv
+            ]
+    for dk in _CONFIG_NESTED_DICT_KEYS:
+        sub = node.get(dk)
+        if isinstance(sub, dict):
+            _rewrite_paths_for_repro_in_place(sub, orig_base_dir, repro_dir, prefix=(f"{prefix}.{dk}" if prefix else dk))
+    for lst_k in _CONFIG_NESTED_LIST_KEYS:
+        sub_l = node.get(lst_k)
+        if isinstance(sub_l, list):
+            for idx, item in enumerate(sub_l):
+                if isinstance(item, dict):
+                    _rewrite_paths_for_repro_in_place(
+                        item, orig_base_dir, repro_dir, prefix=(f"{prefix}.{lst_k}[{idx}]" if prefix else f"{lst_k}[{idx}]")
+                    )
+
+
+def _build_portable_repro_config(cfg: Dict[str, Any], repro_dir: Path) -> Dict[str, Any]:
+    """Create a self-contained reproducible config whose paths resolve cleanly from `repro_dir`."""
+    orig_base = Path(cfg["_config_dir"]).resolve() if cfg.get("_config_dir") else None
+    repro = copy.deepcopy({k: v for k, v in cfg.items() if not str(k).startswith("_")})
+    repro["output_dir"] = "./origin_native_out"
+    _rewrite_paths_for_repro_in_place(repro, orig_base, repro_dir)
+    return repro
+
+
+def _resolve_config_relative_paths_in_place(
+    node: Any,
+    base_dir: Path,
+    findings: Optional[List[Dict[str, str]]] = None,
+    *,
+    prefix: str = "",
+) -> None:
+    """Recursively normalize relative data file references against `base_dir` (`cfg_p.parent`)."""
+    if not isinstance(node, dict):
+        return
+
+    for k in _CONFIG_SCALAR_PATH_KEYS:
+        val = node.get(k)
+        if isinstance(val, str) and val.strip() and not _is_placeholder_path(val):
+            fp = f"{prefix}.{k}" if prefix else k
+            node[k] = str(_resolve_config_data_path(val, base_dir, findings, field_name=fp))
+
+    # `preset_file`: keep bare filenames that resolve directly inside PRESET_DIR intact
+    pf_val = node.get("preset_file")
+    if isinstance(pf_val, str) and pf_val.strip() and not _is_placeholder_path(pf_val):
+        pf_p = Path(pf_val.strip())
+        if not pf_p.is_absolute() and not (PRESET_DIR / pf_p).exists():
+            fp = f"{prefix}.preset_file" if prefix else "preset_file"
+            node["preset_file"] = str(_resolve_config_data_path(pf_val, base_dir, findings, field_name=fp))
+
+    # `style_preset`: keep built-in aliases and PRESET_DIR files intact; resolve custom relative JSON paths
+    if prefix == "" and isinstance(node.get("style_preset"), str) and node["style_preset"].strip():
+        sp_s = node["style_preset"].strip()
+        sp_p = Path(sp_s)
+        builtin_sp_aliases = {
+            "style_publication_minimal",
+            "publication_minimal",
+            "minimal",
+            "times",
+            "tnr",
+            "style_arial_clean",
+            "arial_clean",
+            "style_arial",
+            "arial",
+            "style_academic_acs_nature",
+            "academic_acs_nature",
+            "acs_nature",
+        }
+        is_builtin_sp = sp_s in builtin_sp_aliases or (
+            not sp_p.is_absolute() and ((PRESET_DIR / sp_p).exists() or (PRESET_DIR / f"{sp_s}.json").exists())
+        )
+        if not is_builtin_sp and not sp_p.is_absolute() and ((base_dir / sp_p).exists() or sp_p.exists()):
+            node["style_preset"] = str(_resolve_config_data_path(sp_s, base_dir, findings, field_name="style_preset"))
+
+    # Declarative `data.source`
+    if prefix.endswith(".data") or prefix == "data":
+        src_val = node.get("source")
+        if isinstance(src_val, str) and src_val.strip() and not _is_placeholder_path(src_val):
+            node["source"] = str(_resolve_config_data_path(src_val, base_dir, findings, field_name=f"{prefix}.source"))
+
+    for lk in _CONFIG_LIST_PATH_KEYS:
+        lv = node.get(lk)
+        if isinstance(lv, list):
+            new_l: List[Any] = []
+            for idx, it in enumerate(lv):
+                if isinstance(it, str) and it.strip() and not _is_placeholder_path(it):
+                    fp = f"{prefix}.{lk}[{idx}]" if prefix else f"{lk}[{idx}]"
+                    new_l.append(str(_resolve_config_data_path(it, base_dir, findings, field_name=fp)))
+                else:
+                    new_l.append(it)
+            node[lk] = new_l
+
+    for dk in _CONFIG_NESTED_DICT_KEYS:
+        sub = node.get(dk)
+        if isinstance(sub, dict):
+            _resolve_config_relative_paths_in_place(
+                sub, base_dir, findings, prefix=(f"{prefix}.{dk}" if prefix else dk)
+            )
+
+    for lst_k in _CONFIG_NESTED_LIST_KEYS:
+        sub_l = node.get(lst_k)
+        if isinstance(sub_l, list):
+            for idx, item in enumerate(sub_l):
+                if isinstance(item, dict):
+                    _resolve_config_relative_paths_in_place(
+                        item,
+                        base_dir,
+                        findings,
+                        prefix=(f"{prefix}.{lst_k}[{idx}]" if prefix else f"{lst_k}[{idx}]"),
+                    )
+
+
+def _collect_config_file_refs(node: Any, *, prefix: str = "") -> List[Tuple[str, str]]:
+    """Collect `(field_path, raw_path_or_placeholder)` pairs for dry-run `validate` checks on domain modes."""
+    refs: List[Tuple[str, str]] = []
+    if not isinstance(node, dict):
+        return refs
+
+    for k in _CONFIG_SCALAR_PATH_KEYS:
+        val = node.get(k)
+        if isinstance(val, str) and val.strip():
+            refs.append((f"{prefix}.{k}" if prefix else k, val.strip()))
+
+    pf_val = node.get("preset_file")
+    if isinstance(pf_val, str) and pf_val.strip():
+        refs.append((f"{prefix}.preset_file" if prefix else "preset_file", pf_val.strip()))
+
+    for lk in _CONFIG_LIST_PATH_KEYS:
+        lv = node.get(lk)
+        if isinstance(lv, list):
+            for idx, it in enumerate(lv):
+                if isinstance(it, str) and it.strip():
+                    refs.append((f"{prefix}.{lk}[{idx}]" if prefix else f"{lk}[{idx}]", it.strip()))
+
+    for dk in _CONFIG_NESTED_DICT_KEYS:
+        sub = node.get(dk)
+        if isinstance(sub, dict):
+            refs.extend(_collect_config_file_refs(sub, prefix=(f"{prefix}.{dk}" if prefix else dk)))
+
+    for lst_k in _CONFIG_NESTED_LIST_KEYS:
+        sub_l = node.get(lst_k)
+        if isinstance(sub_l, list):
+            for idx, item in enumerate(sub_l):
+                if isinstance(item, dict):
+                    refs.extend(
+                        _collect_config_file_refs(
+                            item, prefix=(f"{prefix}.{lst_k}[{idx}]" if prefix else f"{lst_k}[{idx}]")
+                        )
+                    )
+    return refs
+
+
+def _extract_1d_xy_from_file_item(
+    item: Dict[str, Any],
+    parent_block: Dict[str, Any],
+    *,
+    base_dir: Optional[Path] = None,
+    findings: Optional[List[Dict[str, str]]] = None,
+) -> Tuple[List[float], List[float]]:
     """Load numeric `(x, y)` arrays from a tabular/EIS/Neware/XRD/FTIR/XY file referenced by a series spec."""
     import pandas as pd
 
-    fpath = Path(item.get("file") or parent_block.get("input_file"))
+    raw_fp = item.get("file") or parent_block.get("input_file")
+    eff_base = base_dir or (Path(parent_block["_config_dir"]) if parent_block.get("_config_dir") else None)
+    fpath = _resolve_config_data_path(raw_fp, eff_base, findings, field_name="series.file")
     modality = str(item.get("modality") or parent_block.get("modality") or "").strip().upper()
     ext = fpath.suffix.lower()
 
@@ -1532,17 +1958,23 @@ def _apply_tabular_series_extraction(
     summary_tables: Dict[str, Any],
     summary_name: str,
     force_100: bool = False,
+    *,
+    base_dir: Optional[Path] = None,
+    findings: Optional[List[Dict[str, str]]] = None,
 ) -> None:
     """Load tabular sheet and aggregate replicates / filter / normalize via `electrochem_transforms.extract_table_series`."""
     inp = block.get("input_file")
     if not inp:
         return
+    eff_base = base_dir or (Path(block["_config_dir"]) if block.get("_config_dir") else None)
+    inp_p = _resolve_config_data_path(inp, eff_base, findings, field_name="input_file")
     df = _load_plain_tabular_sheet(
-        inp,
+        inp_p,
         sheet=block.get("sheet", 0),
         header_row=block.get("header_row", 0),
     )
     loaded_tables[str(inp)] = df
+    loaded_tables[str(inp_p)] = df
     loaded_tables.setdefault("main", df)
 
     list_key = "stacks" if "stacks" in block else ("series" if "series" in block else None)
@@ -1660,9 +2092,17 @@ def _preload_grammar_config_data(
     audit_notes: List[str] = list(work_cfg.get("audit_notes", []))
 
     # 0. Lightweight declarative `data` contract loader (strict read-only; zero discipline imports)
+    cfg_base_dir: Optional[Path] = Path(work_cfg["_config_dir"]) if work_cfg.get("_config_dir") else None
+    if cfg_base_dir is not None:
+        _resolve_config_relative_paths_in_place(work_cfg, cfg_base_dir, findings)
     data_blk = work_cfg.get("data")
     if isinstance(data_blk, dict) and data_blk.get("source") and not work_cfg.get("series"):
-        src_p = Path(data_blk["source"])
+        src_p = _resolve_config_data_path(
+            data_blk["source"],
+            cfg_base_dir,
+            findings,
+            field_name="data.source",
+        )
         df_d = _load_plain_tabular_sheet(
             src_p,
             sheet=data_blk.get("sheet", 0),
@@ -1678,13 +2118,23 @@ def _preload_grammar_config_data(
         if err_type:
             work_cfg.setdefault("meta", {})["error_type"] = err_type
 
+        row_pos_map: Dict[Any, int] = {idx: pos + 1 for pos, idx in enumerate(df_d.index)}
+
+        def _fmt_row_preview(row_nums: List[int]) -> str:
+            head = ", ".join(str(r) for r in row_nums[:10])
+            return f"{head} (+{len(row_nums) - 10} more)" if len(row_nums) > 10 else head
+
         def _extract_contract_series(sub_df: Any, s_name: str) -> Dict[str, Any]:
             xv = pd.to_numeric(sub_df[xc], errors="coerce")
             yv = pd.to_numeric(sub_df[yc], errors="coerce")
             mask = xv.notna() & yv.notna()
             n_dropped = int((~mask).sum())
             if n_dropped > 0:
-                msg = f"Excluded {n_dropped} row(s) with non-numeric/missing x or y values from '{src_p.name}'."
+                dropped_rows = [row_pos_map[idx] for idx in sub_df.index[~mask]]
+                msg = (
+                    f"Excluded {n_dropped} row(s) with non-numeric/missing x or y values from '{src_p.name}' "
+                    f"(1-based data rows: {_fmt_row_preview(dropped_rows)})."
+                )
                 findings.append(
                     {
                         "level": "WARN_CONTRACT_DROPPED_NONNUMERIC_ROWS",
@@ -1711,10 +2161,39 @@ def _preload_grammar_config_data(
 
         built_series: List[Dict[str, Any]] = []
         if grp_c is not None:
-            for grp_val, sub_df in df_d.groupby(grp_c, sort=False):
-                built_series.append(_extract_contract_series(sub_df, str(grp_val)))
+            grp_raw = df_d[grp_c]
+            missing_grp_mask = grp_raw.isna() | grp_raw.where(grp_raw.notna(), "").astype(str).str.strip().eq("")
+            n_missing_grp = int(missing_grp_mask.sum())
+            if n_missing_grp > 0:
+                missing_rows = [row_pos_map[idx] for idx in df_d.index[missing_grp_mask]]
+                msg_g = (
+                    f"Excluded {n_missing_grp} row(s) with missing/blank group in column '{grp_c}' from '{src_p.name}' "
+                    f"(1-based data rows: {_fmt_row_preview(missing_rows)})."
+                )
+                findings.append(
+                    {
+                        "level": "WARN_CONTRACT_DROPPED_MISSING_GROUP_ROWS",
+                        "region": f"data.group[{grp_c}]",
+                        "detail": msg_g,
+                    }
+                )
+                audit_notes.append(msg_g)
+            df_valid_grp = df_d.loc[~missing_grp_mask]
+            grp_keys = df_valid_grp[grp_c].astype(str).str.strip()
+            for grp_val, sub_df in df_valid_grp.groupby(grp_keys, sort=False):
+                s_built = _extract_contract_series(sub_df, str(grp_val))
+                if s_built["x"]:
+                    built_series.append(s_built)
         else:
-            built_series.append(_extract_contract_series(df_d, str(data_blk.get("name") or src_p.stem)))
+            s_built = _extract_contract_series(df_d, str(data_blk.get("name") or src_p.stem))
+            if s_built["x"]:
+                built_series.append(s_built)
+
+        if not built_series or sum(len(s.get("x") or []) for s in built_series) == 0:
+            raise ValueError(
+                f"ERR_CONTRACT_EMPTY_DATA: No valid numeric (x, y) rows remained in '{src_p.name}' "
+                f"(x='{xc}', y='{yc}') after excluding missing/non-numeric or blank-group rows."
+            )
         if mode == "chart_grammar" and not work_cfg.get("panels"):
             x_lbl = work_cfg.get("x_label") or str(xc)
             y_lbl = work_cfg.get("y_label") or str(yc)
@@ -1935,7 +2414,7 @@ def _preload_grammar_config_data(
         main_b = work_cfg.get("main", work_cfg)
         for s_it in main_b.get("series", main_b.get("curves", [])):
             if isinstance(s_it, dict) and s_it.get("y") is None and (s_it.get("file") or main_b.get("input_file")):
-                mx, my = _extract_1d_xy_from_file_item(s_it, main_b)
+                mx, my = _extract_1d_xy_from_file_item(s_it, main_b, base_dir=cfg_base_dir, findings=findings)
                 s_it["x"] = mx
                 s_it["y"] = my
         insets_l = work_cfg.get("insets") or ([work_cfg["inset"]] if work_cfg.get("inset") else [])
@@ -1944,7 +2423,7 @@ def _preload_grammar_config_data(
                 sub_b = ins_b.get("sub_spec", ins_b)
                 for s_it in sub_b.get("series", sub_b.get("curves", [])):
                     if isinstance(s_it, dict) and s_it.get("y") is None and (s_it.get("file") or sub_b.get("input_file")):
-                        ix, iy = _extract_1d_xy_from_file_item(s_it, sub_b)
+                        ix, iy = _extract_1d_xy_from_file_item(s_it, sub_b, base_dir=cfg_base_dir, findings=findings)
                         s_it["x"] = ix
                         s_it["y"] = iy
         return work_cfg, loaded_tables, summary_tables, audit_notes
@@ -1956,9 +2435,12 @@ def _preload_grammar_config_data(
                 continue
             if p_cfg.get("panel_mode"):
                 sub_c = copy.deepcopy(p_cfg)
+                if work_cfg.get("_config_dir"):
+                    sub_c.setdefault("_config_dir", work_cfg["_config_dir"])
                 sub_c["mode"] = sub_c.pop("panel_mode")
                 pre_sub, sub_lt, sub_st, sub_notes = _preload_grammar_config_data(sub_c, findings)
                 pre_sub["panel_mode"] = pre_sub.pop("mode")
+                pre_sub.pop("_config_dir", None)
                 p_cfg.clear()
                 p_cfg.update(pre_sub)
                 loaded_tables.update(sub_lt)
@@ -1967,6 +2449,8 @@ def _preload_grammar_config_data(
                 audit_notes.extend(sub_notes)
             elif isinstance(p_cfg.get("data"), dict) and p_cfg["data"].get("source") and not p_cfg.get("layers"):
                 sub_c = {"mode": "chart_grammar", "data": copy.deepcopy(p_cfg["data"])}
+                if work_cfg.get("_config_dir"):
+                    sub_c["_config_dir"] = work_cfg["_config_dir"]
                 for passthrough_k in ("x_label", "y_label", "mark"):
                     if passthrough_k in p_cfg:
                         sub_c[passthrough_k] = p_cfg[passthrough_k]
@@ -1990,16 +2474,24 @@ def _preload_grammar_config_data(
                             summary_tables,
                             summary_name=f"P{p_idx+1}_L{l_idx+1}",
                             force_100=(mk == "bar_stacked_100pct"),
+                            base_dir=cfg_base_dir,
+                            findings=findings,
                         )
                     elif mk == "contour_pseudocolor" and l_cfg.get("matrix_z") is None and l_cfg.get("input_file"):
-                        m_res = _get_electrochem_transforms().load_2d_field_matrix(l_cfg)
+                        l_cfg_res = dict(l_cfg)
+                        l_cfg_res["input_file"] = str(
+                            _resolve_config_data_path(l_cfg["input_file"], cfg_base_dir, findings, field_name="layer.input_file")
+                        )
+                        m_res = _get_electrochem_transforms().load_2d_field_matrix(l_cfg_res)
                         l_cfg["matrix_x"] = m_res["matrix_x"]
                         l_cfg["matrix_y"] = m_res["matrix_y"]
                         l_cfg["matrix_z"] = m_res["matrix_z"]
                     else:
                         for s_it in l_cfg.get("series", l_cfg.get("curves", [])):
                             if isinstance(s_it, dict) and s_it.get("y") is None and (s_it.get("file") or l_cfg.get("input_file")):
-                                sx, sy = _extract_1d_xy_from_file_item(s_it, l_cfg)
+                                sx, sy = _extract_1d_xy_from_file_item(
+                                    s_it, l_cfg, base_dir=cfg_base_dir, findings=findings
+                                )
                                 s_it["x"] = sx
                                 s_it["y"] = sy
 
@@ -2038,7 +2530,7 @@ def _preload_grammar_config_data(
                         s_it["z_real"] = pr["z_real"].tolist() if hasattr(pr["z_real"], "tolist") else list(pr["z_real"])
                         s_it["neg_z_imag"] = pr["neg_z_imag"].tolist() if hasattr(pr["neg_z_imag"], "tolist") else list(pr["neg_z_imag"])
                 except Exception as _e:
-                    audit_notes.append({"note": f"bode_dual_panel EIS parse failed for {fpath_raw}: {_e}"})
+                    audit_notes.append(f"bode_dual_panel EIS parse failed for {fpath_raw}: {_e}")
         return work_cfg, loaded_tables, summary_tables, audit_notes
 
     # 9. stat_distribution: load columns from summary Excel or long-table groupby
@@ -2090,7 +2582,7 @@ def _preload_grammar_config_data(
                 if not work_cfg.get("series") and extracted_series:
                     work_cfg["series"] = extracted_series
             except Exception as _e:
-                audit_notes.append({"note": f"stat_distribution load failed: {_e}"})
+                audit_notes.append(f"stat_distribution load failed: {_e}")
         return work_cfg, loaded_tables, summary_tables, audit_notes
 
     # 10. matrix_heatmap: load 2D matrix for contour/heatmap rendering
@@ -2127,7 +2619,7 @@ def _preload_grammar_config_data(
                         if not work_cfg.get("y_labels"):
                             work_cfg["y_labels"] = [str(idx) for idx in df_m.index]
             except Exception as _e:
-                audit_notes.append({"note": f"matrix_heatmap load failed: {_e}"})
+                audit_notes.append(f"matrix_heatmap load failed: {_e}")
         return work_cfg, loaded_tables, summary_tables, audit_notes
 
     # 11. Cross-science statistical, survival, optical, ternary, polar/radar, multi-track & vector modes
@@ -3306,7 +3798,7 @@ def _run_grammar_mode(
         ps_norm = origin_theme.load_paper_style(ps_raw, base_dir=cfg.get("_config_dir"))
 
     style_name = cfg.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else None)
-    style_g = origin_theme.load_theme(style_name)
+    style_g = origin_theme.load_theme(style_name, base_dir=cfg.get("_config_dir"))
     if ps_norm is not None:
         style_g = origin_theme.apply_paper_style_to_theme(style_g, ps_norm)
     js_name = cfg.get("journal_spec") or (ps_norm.get("journal_spec") if ps_norm else None)
@@ -3390,6 +3882,8 @@ def _run_grammar_mode(
 
     origin_compat_info: Optional[Dict[str, Any]] = None
     rendered_audit: Optional[Dict[str, Any]] = None
+    offline_preview_audit: Optional[Dict[str, Any]] = None
+    repro_config_path: Optional[str] = None
     ext_receipt: Optional[Dict[str, Any]] = None
     if not skip_origin:
         opju_target = out_dir / f"{stem}.opju"
@@ -3434,14 +3928,57 @@ def _run_grammar_mode(
                 layout_plan=layout_plan_obj,
             )
         do_origin_flag = bool(opju_path is not None)
+        exec_mode_str = "origin_native"
     else:
         opju_path = None
-        figures_payload = {}
         do_origin_flag = False
-        rendered_audit = _skipped_rendered_audit()
+        exec_mode_str = "offline_preview"
+        repro_cfg = _build_portable_repro_config(cfg, out_dir)
+        repro_p = out_dir / f"{stem}_repro_config.json"
+        repro_p.write_text(json.dumps(repro_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        repro_config_path = str(repro_p)
+        expected_files.append(repro_config_path)
+
+        try:
+            pl_mod = _get_plotter()
+            preview_figs = pl_mod.render_figure_spec_offline_preview(
+                fig_spec,
+                out_dir,
+                stem=stem,
+                export_spec=exp_spec,
+                layout_plan=layout_plan_obj,
+                style=style_g,
+            )
+            figures_payload = preview_figs
+            preview_files = [p for p in preview_figs.values() if p]
+            expected_files.extend(preview_files)
+            audit_deliv_fn = getattr(validator, "audit_rendered_deliverables", None)
+            if callable(audit_deliv_fn) and preview_files:
+                offline_exp = {
+                    "dpi": max(150, min(300, int(round(float(exp_spec.get("dpi") or 300))))),
+                    "crop": "tight",
+                }
+                offline_preview_audit = audit_deliv_fn(
+                    preview_files,
+                    fig_spec=fig_spec,
+                    export_spec=offline_exp,
+                    layout_plan=layout_plan_obj,
+                    offline_mode=True,
+                )
+            rendered_audit = _skipped_rendered_audit(
+                reason="offline_preview",
+                offline_preview=offline_preview_audit,
+            )
+        except ImportError as exc_mpl:
+            figures_payload = {}
+            msg_mpl = f"Offline preview rendering skipped because matplotlib is unavailable ({exc_mpl}); exported Source Data and repro_config.json."
+            findings.append({"level": "WARN_MATPLOTLIB_UNAVAILABLE", "region": "Offline_Preview", "detail": msg_mpl})
+            audit_notes.append(msg_mpl)
+            rendered_audit = _skipped_rendered_audit(reason="matplotlib_unavailable")
 
     payload: Dict[str, Any] = {
         "status": "success",
+        "execution_mode": exec_mode_str,
         "mode": fig_spec.mode,
         "subtype": fig_spec.subtype,
         "style_preset": fig_spec.style_preset,
@@ -3452,6 +3989,10 @@ def _run_grammar_mode(
         "metrics": fig_spec.summary_metrics,
         "export_spec": exp_spec,
     }
+    if repro_config_path is not None:
+        payload["repro_config"] = repro_config_path
+    if offline_preview_audit is not None:
+        payload["offline_preview_audit"] = offline_preview_audit
     if ps_norm is not None:
         payload["paper_id"] = ps_norm["paper_id"]
     if fig_spec.layout is not None:
@@ -3469,6 +4010,7 @@ def _run_grammar_mode(
         fail_on_semantic_errors=True,
         rendered_audit=rendered_audit,
         origin_extension_receipt=ext_receipt,
+        native_origin_used=(not skip_origin),
     )
 
 
@@ -3994,6 +4536,7 @@ def _run_render_template_mode(
 
     payload = {
         "status": mapped_status,
+        "execution_mode": "origin_native" if mapped_status == "success" else "error",
         "mode": "render_template",
         "native_verified": bool(mapped_status == "success" and res.get("reopen_verified", False)),
         "error_code": res.get("error_code"),
@@ -4021,6 +4564,7 @@ def _run_render_template_mode(
         fail_on_semantic_errors=True,
         rendered_audit=rendered_audit,
         origin_extension_receipt=ext_receipt,
+        native_origin_used=True,
     )
 
 
@@ -4415,6 +4959,7 @@ def _run_update_existing_mode(
 
     payload = {
         "status": mapped_status,
+        "execution_mode": "origin_native" if mapped_status == "success" else "error",
         "mode": "update_existing",
         "native_verified": bool(mapped_status == "success" and res.get("reopen_verified", False)),
         "error_code": res.get("error_code"),
@@ -4444,6 +4989,7 @@ def _run_update_existing_mode(
         fail_on_semantic_errors=True,
         rendered_audit=rendered_audit,
         origin_extension_receipt=ext_receipt,
+        native_origin_used=True,
     )
 
 
@@ -4701,24 +5247,46 @@ def validate_compose_figure_config(
     if bad_ptk:
         raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in panel_tags: {bad_ptk}.")
 
-    def_style = "lower"
+    eff_theme_tok = str(norm.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else "") or "").strip().lower()
+    ps_font_ov = str(
+        ((ps_norm.get("style_overrides") or {}).get("font_family") if isinstance(ps_norm, dict) else "")
+        or (((ps_norm.get("style_overrides") or {}).get("typography") or {}).get("font_family") if isinstance(ps_norm, dict) else "")
+        or ""
+    ).strip()
+    raw_pt_font = str(raw_pt.get("font") or "").strip()
+
+    # Resolve default tag font precedence: explicit panel_tags.font > explicit style_preset/paper_style > journal_spec > Times New Roman
+    if raw_pt_font:
+        def_font = raw_pt_font
+    elif ps_font_ov:
+        def_font = ps_font_ov
+    elif eff_theme_tok:
+        if any(tok in eff_theme_tok for tok in ("arial", "helvetica", "nature", "science", "cell")):
+            def_font = "Arial"
+        else:
+            def_font = "Times New Roman"
+    elif js_name is not None and any(js_name.startswith(p) for p in ("nature_", "science_", "cell_")):
+        def_font = "Arial"
+    else:
+        def_font = "Times New Roman"
+
+    # Paired typography defaults (explicit panel_tags.style / panel_tags.bold ALWAYS override):
+    #   Arial / Helvetica -> uppercase regular ('A', 'B', 'C', bold=False)
+    #   Times New Roman / serif -> parenthesized lowercase bold ('(a)', '(b)', '(c)', bold=True)
+    is_arial_tag = ("arial" in def_font.lower()) or ("helvetica" in def_font.lower())
+    def_style = "upper" if is_arial_tag else "paren_lower"
+    def_bold = False if is_arial_tag else True
     def_size_pt = 10.0
-    if js_spec is not None:
-        case_str = str(js_spec.get("panel_tag_case") or "").lower()
-        if "upper" in case_str:
-            def_style = "paren_upper" if "paren" in case_str else "upper"
-        elif "paren" in case_str:
-            def_style = "paren_lower"
-        if js_name != "presentation_4_3" and js_spec.get("panel_tag_pt") is not None:
-            def_size_pt = max(8.0, min(14.0, float(js_spec["panel_tag_pt"])))
+    if js_spec is not None and js_name != "presentation_4_3" and js_spec.get("panel_tag_pt") is not None:
+        def_size_pt = max(8.0, min(14.0, float(js_spec["panel_tag_pt"])))
 
     pt_enabled = _require_strict_bool(raw_pt, "enabled", default=True, label="ERR_COMPOSE_CONFIG: panel_tags.enabled")
     pt_auto = _require_strict_bool(raw_pt, "auto", default=True, label="ERR_COMPOSE_CONFIG: panel_tags.auto")
-    pt_bold = _require_strict_bool(raw_pt, "bold", default=True, label="ERR_COMPOSE_CONFIG: panel_tags.bold")
+    pt_bold = _require_strict_bool(raw_pt, "bold", default=def_bold, label="ERR_COMPOSE_CONFIG: panel_tags.bold")
     pt_style = str(raw_pt.get("style", def_style) or def_style).strip().lower()
     if pt_style not in ("lower", "upper", "paren_lower", "paren_upper"):
         raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported panel_tags.style {pt_style!r}.")
-    pt_font = str(raw_pt.get("font", "Arial") or "").strip()
+    pt_font = str(raw_pt.get("font", def_font) or "").strip()
     if not pt_font:
         raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.font must be non-empty string.")
     pt_size = chart_grammar._check_finite_number(
@@ -5141,6 +5709,7 @@ def _run_compose_figure_mode(
 
     payload = {
         "status": mapped_status,
+        "execution_mode": "origin_native" if mapped_status == "success" else "error",
         "mode": "compose_figure",
         "native_verified": bool(mapped_status == "success" and res.get("reopen_verified", False)),
         "error_code": res.get("error_code"),
@@ -5167,6 +5736,7 @@ def _run_compose_figure_mode(
         do_origin=bool(opju_path is not None),
         fail_on_semantic_errors=True,
         rendered_audit=rendered_audit,
+        native_origin_used=True,
     )
 
 
@@ -5199,13 +5769,12 @@ def cmd_run_config(
             cfg["mode"] = "chart_grammar"
     mode = str(cfg["mode"]).strip()
 
-    if mode == "compose_figure":
-        raw_od = cfg.get("output_dir")
-        if not isinstance(raw_od, str) or not raw_od.strip():
+    raw_od = cfg.get("output_dir")
+    if not isinstance(raw_od, str) or not raw_od.strip():
+        if mode == "compose_figure":
             raise ValueError("ERR_COMPOSE_CONFIG: compose_figure requires non-empty 'output_dir'.")
-        out_dir = _resolve_asset_path(raw_od, cfg_p.parent)
-    else:
-        out_dir = Path(cfg["output_dir"]).resolve()
+        raise ValueError("ERR_CONFIG_OUTPUT_DIR: task_config.json requires a non-empty string 'output_dir'.")
+    out_dir = _resolve_asset_path(raw_od, cfg_p.parent)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     findings: List[Dict[str, str]] = []
@@ -5285,13 +5854,17 @@ def cmd_run_config(
         )
 
     # 2. Load unified Origin theme (defaults to `style_publication_minimal.json`) and activate runtime spec
+    _resolve_config_relative_paths_in_place(cfg, cfg_p.parent, findings)
     ps_raw = cfg.get("paper_style")
     ps_norm = (
         origin_theme.load_paper_style(ps_raw, base_dir=cfg.get("_config_dir"))
         if (ps_raw is not None and not (isinstance(ps_raw, dict) and not ps_raw))
         else None
     )
-    style = origin_theme.load_theme(cfg.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else None))
+    style = origin_theme.load_theme(
+        cfg.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else None),
+        base_dir=cfg.get("_config_dir"),
+    )
     if ps_norm is not None:
         style = origin_theme.apply_paper_style_to_theme(style, ps_norm)
     apply_js_fn = getattr(origin_theme, "apply_journal_spec", None)
@@ -5409,6 +5982,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "batch_deconvolve":
@@ -5545,6 +6119,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "waterfall":
@@ -5629,6 +6204,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "nyquist":
@@ -5667,6 +6243,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "bet_porosity":
@@ -5703,6 +6280,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "particle_size":
@@ -5740,6 +6318,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "epr_spectrum":
@@ -5788,6 +6367,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "conductivity":
@@ -5825,6 +6405,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "xy_trend":
@@ -5908,6 +6489,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "neware_galvanostatic":
@@ -6005,6 +6587,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "raw_preview":
@@ -6097,6 +6680,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "model_sensitivity":
@@ -6229,6 +6813,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "replot_deconv":
@@ -6283,6 +6868,7 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     if mode == "composite_figure":
@@ -6435,14 +7021,452 @@ def cmd_run_config(
             expected_files,
             findings,
             do_origin=want_opju_saved,
+            native_origin_used=use_origin_native,
         )
 
     supported_all = sorted(set(TEMPLATES.keys()) | set(_GRAMMAR_MODES) | set(chart_grammar.SUPPORTED_GRAMMAR_MODES))
     raise ValueError(f"Unsupported pipeline mode: {mode}. Supported: {supported_all}")
 
 
+def _format_cli_exception(
+    exc: BaseException,
+    *,
+    cmd: Optional[str] = None,
+    config_path: Optional[str | Path] = None,
+    execution_mode: str = "error",
+) -> Dict[str, Any]:
+    """Convert unhandled CLI exceptions into concise, machine-readable JSON diagnostics with actionable hints."""
+    msg = str(exc).strip() or exc.__class__.__name__
+    err_code = "ERR_PIPELINE_RUNTIME"
+    field_path: Optional[str] = None
+    hint = "Inspect the message above and run 'validate <task_config.json>' before re-running."
+    valid_options: Optional[List[str]] = None
+
+    if isinstance(exc, OriginExtensionError):
+        err_code = exc.code
+        field_path = "origin_extension"
+        msg = exc.detail
+        hint = "Pass --allow-origin-extension on native runs (never with --skip-origin) and verify relative path, sha256, and LabTalk allowlist."
+    elif isinstance(exc, UnicodeDecodeError):
+        err_code = "ERR_CONFIG_ENCODING"
+        field_path = str(config_path) if config_path else "config"
+        hint = (
+            "The config file is not valid UTF-8 (PowerShell 5.1 '>' redirection writes UTF-16LE BOM). "
+            "Re-create it with 'init-template <mode> -o task_config.json' or re-save as UTF-8."
+        )
+    elif isinstance(exc, json.JSONDecodeError):
+        err_code = "ERR_CONFIG_JSON_SYNTAX"
+        field_path = f"line {exc.lineno}, col {exc.colno}"
+        hint = "Fix JSON syntax (check commas, quotes, and escape Windows backslashes as '/' or '\\\\')."
+    elif isinstance(exc, FileNotFoundError):
+        err_code = "ERR_FILE_NOT_FOUND"
+        hint = "Verify the file path exists. Relative paths resolve against task_config.json's parent directory."
+    elif isinstance(exc, ModuleNotFoundError):
+        err_code = "ERR_DEPENDENCY_MISSING"
+        hint = "Install required packages: pip install numpy scipy pandas openpyxl pillow matplotlib (plus originpro on Windows)."
+    else:
+        m_code = re.match(r"^(ERR_[A-Z0-9_]+)\s*:\s*(.*)$", msg, flags=re.DOTALL)
+        if m_code:
+            err_code = m_code.group(1)
+            msg = m_code.group(2).strip() or msg
+        elif isinstance(exc, KeyError):
+            err_code = "ERR_MISSING_KEY"
+            field_path = str(exc.args[0]) if exc.args else None
+            hint = "Check required keys using 'init-template <mode> -o task_config.json'."
+        elif isinstance(exc, (ValueError, TypeError)):
+            err_code = "ERR_CONFIG_VALIDATION"
+
+        low_msg = msg.lower()
+        if "unsupported pipeline mode" in low_msg:
+            err_code = "ERR_UNSUPPORTED_MODE"
+            field_path = "mode"
+            valid_options = sorted(
+                set(TEMPLATES.keys()) | set(_GRAMMAR_MODES) | set(chart_grammar.SUPPORTED_GRAMMAR_MODES)
+            )
+            hint = "Choose one of 'valid_options' or run 'list-modes'."
+        elif "journal_spec" in low_msg:
+            if err_code == "ERR_CONFIG_VALIDATION":
+                err_code = "ERR_JOURNAL_SPEC"
+            field_path = field_path or "journal_spec"
+            valid_options = list(getattr(origin_theme, "VALID_JOURNAL_SPECS", ()))
+            hint = "Use one of 'valid_options' for --journal-spec / journal_spec."
+        elif "column" in low_msg and ("not found" in low_msg or "available" in low_msg):
+            if err_code == "ERR_CONFIG_VALIDATION":
+                err_code = "ERR_DATA_COLUMN_NOT_FOUND"
+            field_path = field_path or "data"
+            hint = "Run 'inspect <data_file>' first to verify exact column headers and units."
+
+    out: Dict[str, Any] = {
+        "status": "error",
+        "execution_mode": execution_mode,
+        "error_code": err_code,
+        "exception_type": exc.__class__.__name__,
+        "message": msg,
+        "hint": hint,
+    }
+    if cmd:
+        out["command"] = cmd
+    if config_path:
+        out["config_file"] = str(config_path)
+    if field_path:
+        out["field_path"] = field_path
+    if valid_options:
+        out["valid_options"] = valid_options
+    return out
+
+
+def cmd_validate_config(
+    config_path: str | Path,
+    *,
+    journal_spec: Optional[str] = None,
+    paper_style: Optional[str | Path | Dict[str, Any]] = None,
+    allow_origin_extension: bool = False,
+) -> Dict[str, Any]:
+    """
+    Zero-Origin dry-run validator for `task_config.json` across all 44 modes.
+    Validates JSON encoding/syntax, mode, paths, data contract, layout, export_spec,
+    `render_template`/`update_existing`/`compose_figure`, and `origin_extension` preflight
+    without launching OriginPro or creating output directories.
+    """
+    cfg_p = Path(config_path).resolve()
+    try:
+        if not cfg_p.exists():
+            raise FileNotFoundError(f"Config file not found: {cfg_p}")
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+        if not isinstance(cfg, dict):
+            raise ValueError(f"ERR_CONFIG_VALIDATION: Root JSON value must be an object, got {type(cfg).__name__}.")
+        cfg["_config_dir"] = str(cfg_p.parent)
+
+        if paper_style is not None:
+            if isinstance(paper_style, dict):
+                cfg["paper_style"] = copy.deepcopy(paper_style)
+            else:
+                ps_tok = str(paper_style).strip()
+                if ps_tok:
+                    ps_cand = Path(ps_tok)
+                    cfg["paper_style"] = str(ps_cand.resolve()) if ps_cand.exists() else ps_tok
+        if journal_spec:
+            cfg["journal_spec"] = str(journal_spec).strip()
+        if not cfg.get("mode"):
+            rp_hint = str(cfg.get("render_path") or "").strip().lower()
+            if rp_hint in ("render_template", "update_existing", "compose_figure"):
+                cfg["mode"] = rp_hint
+            elif isinstance(cfg.get("data"), dict) or cfg.get("panels"):
+                cfg["mode"] = "chart_grammar"
+        if not cfg.get("mode"):
+            raise ValueError("ERR_CONFIG_VALIDATION: Missing required 'mode' (or declarative 'data'/'panels').")
+        mode = str(cfg["mode"]).strip()
+
+        raw_od = cfg.get("output_dir")
+        if not isinstance(raw_od, str) or not raw_od.strip():
+            if mode == "compose_figure":
+                raise ValueError("ERR_COMPOSE_CONFIG: compose_figure requires non-empty 'output_dir'.")
+            raise ValueError("ERR_CONFIG_OUTPUT_DIR: task_config.json requires a non-empty string 'output_dir'.")
+        out_dir = _resolve_asset_path(raw_od, cfg_p.parent)
+
+        findings: List[Dict[str, str]] = []
+        summary: Dict[str, Any] = {}
+
+        if cfg.get("origin_extension") is not None:
+            wb_raw = cfg.get("writeback")
+            wb_enabled = (
+                _require_strict_bool(wb_raw, "enabled", default=False, label="writeback.enabled")
+                if isinstance(wb_raw, dict)
+                else False
+            )
+            src_opju_hint: Optional[Path] = None
+            if isinstance(cfg.get("source_opju"), str) and cfg["source_opju"].strip():
+                src_opju_hint = _resolve_asset_path(cfg["source_opju"], cfg_p.parent)
+            ext_plan = parse_and_prepare_origin_extension(
+                cfg["origin_extension"],
+                mode=mode,
+                base_dir=cfg_p.parent,
+                allow_origin_extension=allow_origin_extension,
+                skip_origin=False,
+                writeback_enabled=wb_enabled,
+                source_opju=src_opju_hint,
+            )
+            summary["origin_extension"] = {
+                "kind": ext_plan.get("kind"),
+                "stage": ext_plan.get("stage"),
+                "sha256": ext_plan.get("sha256"),
+            }
+
+        if mode == "render_template":
+            norm_cfg, _, pre_meta = validate_render_template_config(cfg, base_dir=cfg_p.parent)
+            summary = {
+                **summary,
+                "template_kind": pre_meta["template_kind"],
+                "template_sha256": pre_meta["template_sha256"],
+                "sheets_loaded": pre_meta["sheets_loaded"],
+                "export_spec": pre_meta["export_spec"],
+            }
+        elif mode == "update_existing":
+            norm_cfg, _, pre_meta = validate_update_existing_config(cfg, base_dir=cfg_p.parent, out_dir=out_dir)
+            summary = {
+                **summary,
+                "source_opju": pre_meta["source_opju"],
+                "source_sha256": pre_meta["source_sha256"],
+                "tables_loaded": pre_meta["tables_loaded"],
+                "writeback": norm_cfg["writeback"],
+                "export_spec": pre_meta["export_spec"],
+            }
+        elif mode == "compose_figure":
+            norm_cfg, preflight_plan, _, pre_meta = validate_compose_figure_config(
+                cfg, base_dir=cfg_p.parent, out_dir=out_dir
+            )
+            for adv in preflight_plan.get("advisories") or []:
+                findings.append({"level": "WARN_COMPOSE_LAYOUT", "region": "Compose_Layout", "detail": str(adv)})
+            summary = {
+                **summary,
+                "layout_name": norm_cfg["layout_name"],
+                "panel_count": len(norm_cfg["panels"]),
+                "panel_tags": norm_cfg["panel_tags"],
+                "canvas_lu": preflight_plan.get("canvas_lu"),
+                "export_spec": pre_meta["export_spec"],
+            }
+        elif mode in _GRAMMAR_MODES or mode in chart_grammar.SUPPORTED_GRAMMAR_MODES or mode in GRAMMAR_SUBTYPE_ALIASES:
+            ps_raw = cfg.get("paper_style")
+            ps_norm: Optional[Dict[str, Any]] = None
+            if ps_raw is not None and not (isinstance(ps_raw, dict) and not ps_raw):
+                ps_norm = origin_theme.load_paper_style(ps_raw, base_dir=cfg.get("_config_dir"))
+            style_name = cfg.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else None)
+            style_g = origin_theme.load_theme(style_name, base_dir=cfg.get("_config_dir"))
+            if ps_norm is not None:
+                style_g = origin_theme.apply_paper_style_to_theme(style_g, ps_norm)
+            js_name = cfg.get("journal_spec") or (ps_norm.get("journal_spec") if ps_norm else None)
+            apply_js_fn = getattr(origin_theme, "apply_journal_spec", None)
+            if js_name and callable(apply_js_fn):
+                style_g = apply_js_fn(style_g, js_name)
+            if isinstance(cfg.get("style_overrides"), dict) and cfg["style_overrides"]:
+                style_g = origin_theme.apply_style_overrides_to_theme(style_g, cfg["style_overrides"])
+            origin_builder.set_active_style(style_g)
+
+            work_cfg, loaded_tables, _, _ = _preload_grammar_config_data(cfg, findings)
+            if ps_norm is not None:
+                work_cfg["paper_style"] = ps_norm
+            if js_name and not work_cfg.get("journal_spec"):
+                work_cfg["journal_spec"] = js_name
+            fig_spec = chart_grammar.compile_config_to_figure_spec(work_cfg, loaded_tables=loaded_tables)
+            exp_spec = origin_theme.resolve_export_spec(cfg, journal_spec=js_name)
+            layout_plan_obj = (
+                chart_grammar.solve_figure_layout_inches(fig_spec, origin_builder.get_active_spec())
+                if fig_spec.layout is not None
+                else None
+            )
+            for audit_attr in (
+                "validate_plot_data_contract",
+                "audit_statistical_rigor",
+                "audit_survival_and_roc",
+                "audit_figure_axes",
+                "audit_figure_layout",
+            ):
+                stat_audit_fn = getattr(validator, audit_attr, None)
+                if callable(stat_audit_fn):
+                    if audit_attr == "validate_plot_data_contract":
+                        stat_findings = stat_audit_fn(work_cfg, fig_spec)
+                    elif audit_attr == "audit_survival_and_roc":
+                        stat_findings = stat_audit_fn(work_cfg)
+                    elif audit_attr == "audit_figure_layout":
+                        if layout_plan_obj is None:
+                            continue
+                        stat_findings = stat_audit_fn(fig_spec, layout_plan=layout_plan_obj)
+                    else:
+                        stat_findings = stat_audit_fn(fig_spec)
+                    if isinstance(stat_findings, dict):
+                        stat_findings = (
+                            list(stat_findings.get("findings") or [])
+                            + list(stat_findings.get("blocking_errors") or [])
+                            + list(stat_findings.get("warnings") or [])
+                        )
+                    if isinstance(stat_findings, list):
+                        for sf in stat_findings:
+                            if isinstance(sf, dict):
+                                findings.append({str(k): str(v) for k, v in sf.items()})
+            summary = {
+                **summary,
+                "title": fig_spec.title,
+                "panel_count": len(fig_spec.panels),
+                "series_count": sum(
+                    len(ly.series) for p in fig_spec.panels for ly in p.layers
+                ),
+                "journal_spec": js_name,
+                "paper_id": ps_norm["paper_id"] if ps_norm else None,
+                "export_spec": exp_spec,
+            }
+        elif mode in TEMPLATES:
+            _resolve_config_relative_paths_in_place(cfg, cfg_p.parent, findings)
+            ps_raw = cfg.get("paper_style")
+            ps_norm = (
+                origin_theme.load_paper_style(ps_raw, base_dir=cfg.get("_config_dir"))
+                if (ps_raw is not None and not (isinstance(ps_raw, dict) and not ps_raw))
+                else None
+            )
+            eff_sp = cfg.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else None)
+            style_d = origin_theme.load_theme(eff_sp, base_dir=cfg.get("_config_dir"))
+            eff_js = cfg.get("journal_spec") or (ps_norm.get("journal_spec") if ps_norm else None)
+            if eff_js and callable(getattr(origin_theme, "apply_journal_spec", None)):
+                style_d = origin_theme.apply_journal_spec(style_d, eff_js)
+
+            # Structural, item-level & file-existence validation for all 14 domain modes (matches runtime required keys)
+            def _require_nonempty_str(d_obj: Any, k: str, label: str) -> str:
+                if not isinstance(d_obj, dict) or not isinstance(d_obj.get(k), str) or not d_obj[k].strip():
+                    raise ValueError(f"ERR_CONFIG_VALIDATION: '{label}' requires a non-empty string '{k}'.")
+                return d_obj[k].strip()
+
+            def _validate_series_list(s_list: Any, owner_lbl: str, *, allow_inline_xy: bool = False) -> None:
+                if not isinstance(s_list, list) or not s_list:
+                    raise ValueError(f"ERR_CONFIG_VALIDATION: '{owner_lbl}' requires a non-empty 'series' list.")
+                for idx_s, s_it in enumerate(s_list):
+                    if not isinstance(s_it, dict):
+                        raise ValueError(f"ERR_CONFIG_VALIDATION: {owner_lbl}.series[{idx_s}] must be an object.")
+                    _require_nonempty_str(s_it, "name", f"{owner_lbl}.series[{idx_s}]")
+                    has_file = isinstance(s_it.get("file"), str) and bool(s_it["file"].strip())
+                    has_xy = allow_inline_xy and (s_it.get("x") is not None and s_it.get("y") is not None)
+                    if not has_file and not has_xy:
+                        raise ValueError(
+                            f"ERR_CONFIG_VALIDATION: {owner_lbl}.series[{idx_s}] requires non-empty 'file'"
+                            + (" (or inline 'x' and 'y')." if allow_inline_xy else ".")
+                        )
+
+            if mode in ("waterfall", "nyquist", "xy_trend", "neware_galvanostatic"):
+                _validate_series_list(cfg.get("series"), mode, allow_inline_xy=False)
+            elif mode == "batch_deconvolve":
+                s_samples = cfg.get("samples")
+                if not isinstance(s_samples, list) or not s_samples:
+                    raise ValueError("ERR_CONFIG_VALIDATION: Mode 'batch_deconvolve' requires a non-empty 'samples' list.")
+                for idx_sm, sm in enumerate(s_samples):
+                    if not isinstance(sm, dict):
+                        raise ValueError(f"ERR_CONFIG_VALIDATION: batch_deconvolve.samples[{idx_sm}] must be an object.")
+                    _require_nonempty_str(sm, "id", f"batch_deconvolve.samples[{idx_sm}]")
+                    reps = sm.get("replicates")
+                    has_file = isinstance(sm.get("file"), str) and bool(sm["file"].strip())
+                    if reps is not None and reps != []:
+                        if not (isinstance(reps, list) and all(isinstance(r, str) and r.strip() for r in reps)):
+                            raise ValueError(
+                                f"ERR_CONFIG_VALIDATION: batch_deconvolve.samples[{idx_sm}].replicates must be a list of non-empty file path strings."
+                            )
+                        has_reps = True
+                    else:
+                        has_reps = False
+                    if not has_reps and not has_file:
+                        raise ValueError(
+                            f"ERR_CONFIG_VALIDATION: batch_deconvolve.samples[{idx_sm}] requires non-empty 'replicates' list or 'file'."
+                        )
+            elif mode == "bet_porosity":
+                _require_nonempty_str(cfg, "isotherm_file", "bet_porosity")
+            elif mode == "composite_figure":
+                c_panels = cfg.get("panels")
+                if not isinstance(c_panels, list) or not c_panels:
+                    raise ValueError("ERR_CONFIG_VALIDATION: Mode 'composite_figure' requires a non-empty 'panels' list.")
+                valid_comp_types = ("deconvolve", "waterfall", "nyquist", "neware_galvanostatic")
+                for idx_p, p_it in enumerate(c_panels):
+                    if not isinstance(p_it, dict):
+                        raise ValueError(f"ERR_CONFIG_VALIDATION: composite_figure.panels[{idx_p}] must be an object.")
+                    raw_pt = p_it.get("type")
+                    if not isinstance(raw_pt, str) or raw_pt not in valid_comp_types:
+                        raise ValueError(
+                            f"ERR_CONFIG_VALIDATION: composite_figure.panels[{idx_p}].type={raw_pt!r} must be one of {list(valid_comp_types)}."
+                        )
+                    pt = raw_pt
+                    if pt == "deconvolve":
+                        _require_nonempty_str(p_it, "input_file", f"composite_figure.panels[{idx_p}]")
+                        _require_nonempty_str(p_it, "region", f"composite_figure.panels[{idx_p}]")
+                        if not (p_it.get("regions_config") or p_it.get("region_config")):
+                            pf_p = str(p_it.get("preset_file") or "").strip()
+                            if not pf_p or _is_placeholder_path(pf_p):
+                                raise ValueError(
+                                    f"ERR_CONFIG_PLACEHOLDER: composite_figure.panels[{idx_p}] ('deconvolve') requires 'preset_file' or inline 'regions_config'."
+                                )
+                    else:
+                        _validate_series_list(p_it.get("series"), f"composite_figure.panels[{idx_p}]({pt})")
+            elif mode in ("raw_preview", "deconvolve", "replot_deconv", "model_sensitivity", "particle_size", "epr_spectrum", "conductivity"):
+                _require_nonempty_str(cfg, "input_file", mode)
+
+            if mode in ("deconvolve", "batch_deconvolve", "model_sensitivity"):
+                has_inline_reg = bool(cfg.get("regions_config") or cfg.get("region_config"))
+                pf_raw = str(cfg.get("preset_file") or "").strip()
+                if not has_inline_reg and (not pf_raw or _is_placeholder_path(pf_raw)):
+                    raise ValueError(
+                        f"ERR_CONFIG_PLACEHOLDER: Mode '{mode}' requires a valid 'preset_file' (or inline 'regions_config'/'region_config')."
+                    )
+
+            checked_refs = _collect_config_file_refs(cfg)
+            for field_p, raw_ref in checked_refs:
+                if _is_placeholder_path(raw_ref):
+                    raise ValueError(
+                        f"ERR_CONFIG_PLACEHOLDER: Field '{field_p}' still contains an unfilled template placeholder: {raw_ref!r}."
+                    )
+                if field_p.endswith("preset_file"):
+                    if not (PRESET_DIR / raw_ref).exists() and not Path(raw_ref).exists():
+                        raise FileNotFoundError(f"Configured {field_p} not found: {raw_ref}")
+                else:
+                    if not Path(raw_ref).exists():
+                        raise FileNotFoundError(f"Configured {field_p} not found: {raw_ref}")
+
+            summary = {
+                **summary,
+                "title": str(cfg.get("title") or cfg.get("sample_name") or f"SciOrigin_{mode}"),
+                "journal_spec": eff_js,
+                "style_preset": style_d.get("preset_id") or style_d.get("name") or eff_sp or origin_theme.DEFAULT_STYLE_PRESET,
+                "checked_files": len(checked_refs),
+            }
+        else:
+            supported_all = sorted(
+                set(TEMPLATES.keys()) | set(_GRAMMAR_MODES) | set(chart_grammar.SUPPORTED_GRAMMAR_MODES)
+            )
+            raise ValueError(f"Unsupported pipeline mode: {mode}. Supported: {supported_all}")
+
+        blocking: List[Dict[str, str]] = []
+        warnings_list: List[Dict[str, str]] = []
+        for f in findings:
+            lvl = str(f.get("level", "")).strip()
+            code_v = str(f.get("code", "")).strip()
+            if lvl.startswith("ERROR_") or code_v.startswith("ERR_") or code_v.startswith("ERROR_"):
+                blocking.append(f)
+            elif lvl.startswith("WARN_") or code_v.startswith("WARN_"):
+                warnings_list.append(f)
+
+        if blocking:
+            first_b = blocking[0]
+            return {
+                "status": "error",
+                "execution_mode": "validate_only",
+                "mode": mode,
+                "config_file": str(cfg_p),
+                "resolved_output_dir": str(out_dir),
+                "error_code": str(first_b.get("code") or first_b.get("level") or "ERR_SEMANTIC_VALIDATION"),
+                "message": str(first_b.get("detail") or first_b.get("message") or "Blocking validation error."),
+                "hint": "Resolve the blocking finding(s) in task_config.json before calling 'run'.",
+                "blocking_errors": blocking,
+                "warnings": warnings_list,
+                "findings": findings,
+                "summary": summary,
+            }
+
+        return {
+            "status": "valid",
+            "execution_mode": "validate_only",
+            "mode": mode,
+            "config_file": str(cfg_p),
+            "resolved_output_dir": str(out_dir),
+            "warning_count": len(warnings_list),
+            "warnings": warnings_list,
+            "findings": findings,
+            "summary": summary,
+        }
+    except Exception as exc:
+        return _format_cli_exception(exc, cmd="validate", config_path=cfg_p, execution_mode="validate_only")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SciOrigin Cross-Discipline Scientific Workflow Execution Engine")
+    parser.add_argument(
+        "--debug-traceback",
+        action="store_true",
+        default=False,
+        help="Print raw Python tracebacks on unhandled errors instead of structured JSON diagnostics.",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_scan = sub.add_parser("scan", help="Scan directory and classify experimental modalities & domain packs")
@@ -6459,8 +7483,27 @@ def main() -> None:
     sub.add_parser("doctor", help="Detect installed Origin versions, active COM server, Python runtime, and compatibility tier")
     sub.add_parser("check-origin", help="Alias for 'doctor': inspect Origin multi-version compatibility")
 
-    p_tpl = sub.add_parser("init-template", help="Print a ready-to-fill JSON task config template for a mode")
+    p_tpl = sub.add_parser("init-template", help="Print or write a UTF-8 JSON task config template for a mode")
     p_tpl.add_argument("mode", choices=ALL_INIT_TEMPLATE_MODES, help="Pipeline mode name")
+    p_tpl.add_argument(
+        "-o",
+        "--output",
+        dest="output",
+        default=None,
+        help="Write template directly to path as UTF-8 (no BOM) instead of relying on shell redirection.",
+    )
+
+    p_val = sub.add_parser("validate", help="Dry-run validate a JSON task config without launching OriginPro")
+    p_val.add_argument("config", help="Path to JSON task config file")
+    p_val.add_argument("--journal-spec", dest="journal_spec", default=None, help="Optional journal spec override")
+    p_val.add_argument("--paper-style", dest="paper_style", default=None, help="Optional paper_style.json override")
+    p_val.add_argument(
+        "--allow-origin-extension",
+        dest="allow_origin_extension",
+        action="store_true",
+        default=False,
+        help="Validate L3 origin_extension as opt-in enabled",
+    )
 
     p_run = sub.add_parser("run", help="Execute a JSON pipeline task specification")
     p_run.add_argument("config", help="Path to JSON task config file")
@@ -6486,51 +7529,81 @@ def main() -> None:
     )
 
     args = parser.parse_args()
-    if args.cmd == "scan":
-        out: Any = cmd_scan(args)
-    elif args.cmd == "inspect":
-        out = cmd_inspect(args)
-    elif args.cmd == "inspect-opju":
-        out = origin_builder.inspect_opju_origin(Path(args.target))
-    elif args.cmd in ("doctor", "check-origin"):
-        out = origin_compat.detect_installed_origins()
-    elif args.cmd == "list-modes":
-        grammar_modes = sorted(set(_GRAMMAR_MODES) | set(chart_grammar.SUPPORTED_GRAMMAR_MODES))
-        domain_modes = sorted(set(TEMPLATES.keys()) - set(grammar_modes))
-        js_valid = list(getattr(origin_theme, "VALID_JOURNAL_SPECS", ("presentation_4_3",)))
-        out = {
-            "total_modes": len(set(grammar_modes) | set(domain_modes)),
-            "grammar_modes": grammar_modes,
-            "domain_pipeline_modes": domain_modes,
-            "subtype_aliases": list(GRAMMAR_SUBTYPE_ALIASES),
-            "journal_specs": js_valid,
-        }
-    elif args.cmd == "list-packs":
-        out = {"domain_packs": _get_packs().list_domain_packs()}
-    elif args.cmd == "init-template":
-        alias_map = {
-            "polar_plot": "polar_radar_plot",
-            "polar_radar_plot:polar": "polar_radar_plot",
-            "radar_plot": "polar_radar_plot:radar",
-        }
-        tpl_mode = alias_map.get(args.mode, args.mode)
-        gen_fn = getattr(chart_grammar, "generate_mode_template", None)
-        if callable(gen_fn) and (tpl_mode in chart_grammar.SUPPORTED_GRAMMAR_MODES or tpl_mode in GRAMMAR_SUBTYPE_ALIASES):
-            try:
-                out = gen_fn(tpl_mode)
-            except ValueError:
-                out = TEMPLATES[tpl_mode.split(":")[0]]
+    try:
+        if args.cmd == "scan":
+            out: Any = cmd_scan(args)
+        elif args.cmd == "inspect":
+            out = cmd_inspect(args)
+        elif args.cmd == "inspect-opju":
+            out = origin_builder.inspect_opju_origin(Path(args.target))
+        elif args.cmd in ("doctor", "check-origin"):
+            out = origin_compat.detect_installed_origins()
+        elif args.cmd == "list-modes":
+            grammar_modes = sorted(set(_GRAMMAR_MODES) | set(chart_grammar.SUPPORTED_GRAMMAR_MODES))
+            domain_modes = sorted(set(TEMPLATES.keys()) - set(grammar_modes))
+            js_valid = list(getattr(origin_theme, "VALID_JOURNAL_SPECS", ("presentation_4_3",)))
+            out = {
+                "total_modes": len(set(grammar_modes) | set(domain_modes)),
+                "grammar_modes": grammar_modes,
+                "domain_pipeline_modes": domain_modes,
+                "subtype_aliases": list(GRAMMAR_SUBTYPE_ALIASES),
+                "journal_specs": js_valid,
+            }
+        elif args.cmd == "list-packs":
+            out = {"domain_packs": _get_packs().list_domain_packs()}
+        elif args.cmd == "init-template":
+            alias_map = {
+                "polar_plot": "polar_radar_plot",
+                "polar_radar_plot:polar": "polar_radar_plot",
+                "radar_plot": "polar_radar_plot:radar",
+            }
+            tpl_mode = alias_map.get(args.mode, args.mode)
+            gen_fn = getattr(chart_grammar, "generate_mode_template", None)
+            if callable(gen_fn) and (tpl_mode in chart_grammar.SUPPORTED_GRAMMAR_MODES or tpl_mode in GRAMMAR_SUBTYPE_ALIASES):
+                try:
+                    tpl_obj = gen_fn(tpl_mode)
+                except ValueError:
+                    tpl_obj = TEMPLATES[tpl_mode.split(":")[0]]
+            else:
+                tpl_obj = TEMPLATES[args.mode]
+            if args.output:
+                out_p = Path(args.output).resolve()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(tpl_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                out = {
+                    "status": "success",
+                    "mode": args.mode,
+                    "output_file": str(out_p),
+                    "encoding": "utf-8",
+                }
+            else:
+                out = tpl_obj
+        elif args.cmd == "validate":
+            out = cmd_validate_config(
+                args.config,
+                journal_spec=args.journal_spec,
+                paper_style=args.paper_style,
+                allow_origin_extension=bool(args.allow_origin_extension),
+            )
         else:
-            out = TEMPLATES[args.mode]
-    else:
-        out = cmd_run_config(
-            args.config,
-            skip_origin=args.skip_origin,
-            journal_spec=args.journal_spec,
-            paper_style=args.paper_style,
-            allow_origin_extension=bool(args.allow_origin_extension),
-        )
+            out = cmd_run_config(
+                args.config,
+                skip_origin=args.skip_origin,
+                journal_spec=args.journal_spec,
+                paper_style=args.paper_style,
+                allow_origin_extension=bool(args.allow_origin_extension),
+            )
+    except Exception as exc:
+        if args.debug_traceback:
+            raise
+        cfg_ref = getattr(args, "config", None) or getattr(args, "target", None)
+        out = _format_cli_exception(exc, cmd=args.cmd, config_path=cfg_ref)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        sys.exit(2)
+
     print(json.dumps(out, ensure_ascii=False, indent=2))
+    if args.cmd == "validate" and isinstance(out, dict) and out.get("status") != "valid":
+        sys.exit(2)
     if args.cmd == "run" and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
         sys.exit(2)
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import math
 import re
 import sys
@@ -3102,6 +3103,115 @@ def audit_compose_layout(
     }
 
 
+def _build_aesthetics_hints(
+    blocking_errors: Sequence[Mapping[str, Any]],
+    warnings: Sequence[Mapping[str, Any]],
+    *,
+    export_spec: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Map visual/export audit findings to machine-valid JSON patch objects and concise actions."""
+    exp_d = dict(export_spec) if isinstance(export_spec, Mapping) else {}
+    target_w_mm: Optional[float] = None
+    if exp_d.get("target_width_mm") is not None:
+        try:
+            tw = float(exp_d["target_width_mm"])
+            if tw > 0.0:
+                target_w_mm = round(tw, 2)
+        except (TypeError, ValueError):
+            pass
+    elif exp_d.get("target_width_in") is not None:
+        try:
+            tw = float(exp_d["target_width_in"]) * 25.4
+            if tw > 0.0:
+                target_w_mm = round(tw, 2)
+        except (TypeError, ValueError):
+            pass
+
+    target_dpi = 300
+    if exp_d.get("dpi") is not None:
+        try:
+            dv = int(round(float(exp_d["dpi"])))
+            if dv > 0:
+                target_dpi = dv
+        except (TypeError, ValueError):
+            pass
+
+    width_patch: Dict[str, Any] = {"export": {"crop": "page"}}
+    if target_w_mm is not None:
+        width_patch["export"]["target_width_mm"] = target_w_mm
+
+    hint_map: Dict[str, tuple[str, Optional[Dict[str, Any]]]] = {
+        "WARN_VISUAL_WHITESPACE": (
+            "Reduce outer layout margins or decrease figure height_mm closer to 0.65-0.80 * width_mm to eliminate asymmetric whitespace.",
+            {"layout": {"margin_mm": [4.0, 4.0, 4.0, 4.0]}},
+        ),
+        "WARN_VISUAL_EDGE_CLIP": (
+            "Increase outer margins and set export.crop='page' so axis titles/ticks do not collide with the canvas border.",
+            {"export": {"crop": "page"}, "layout": {"margin_mm": [6.0, 6.0, 8.0, 8.0]}},
+        ),
+        "WARN_VISUAL_STRAY_LINE": (
+            "Remove extraneous border spines or switch axis frame style to open_l.",
+            {"style_overrides": {"axes": {"frame": "open_l"}}},
+        ),
+        "WARN_VISUAL_NEAR_BLANK": (
+            "Check numeric x/y ranges, inspect source CSV columns, and remove overly restrictive manual x_axis.limits / y1_axis.limits.",
+            None,
+        ),
+        "ERR_VISUAL_BLANK": (
+            "Rendered image is blank; run 'validate' on task_config.json and confirm non-empty numeric series and positive values on log axes.",
+            None,
+        ),
+        "WARN_VISUAL_ASPECT": (
+            "Rebalance figure width_mm/height_mm or multi-panel rows/cols (or select a standard journal_spec) to keep aspect ratio readable.",
+            None,
+        ),
+        "WARN_EXPORT_DPI_UNVERIFIED": (
+            f"Specify export.dpi explicitly (requested {target_dpi} DPI; 300 for composites/halftones, 600 for line art).",
+            {"export": {"dpi": target_dpi}},
+        ),
+        "ERR_EXPORT_DPI": (
+            f"Re-export with explicit export.dpi matching journal requirements ({target_dpi} DPI).",
+            {"export": {"dpi": target_dpi}},
+        ),
+        "ERR_EXPORT_PAGE_WIDTH": (
+            (
+                f"Align export.target_width_mm to {target_w_mm} mm and use export.crop='page'."
+                if target_w_mm is not None
+                else "Set export.crop='page' and match export.target_width_mm to your chosen journal_spec width_mm."
+            ),
+            width_patch,
+        ),
+        "ERR_EXPORT_COLOR_MODE": (
+            "Export TIFF in 24-bit RGB mode with lossless LZW compression instead of paletted/indexed color.",
+            {"export": {"formats": ["tif"], "compression": "lzw"}},
+        ),
+        "ERR_EXPORT_COMPRESSION": (
+            "Enable LZW lossless compression for TIFF deliverables.",
+            {"export": {"compression": "lzw"}},
+        ),
+        "ERR_RENDER_LAYOUT_DRIFT": (
+            "Re-run layout solver with explicit gap_mm/margin_mm so sibling panel edges align within 1e-4 in.",
+            {"layout": {"gap_mm": 3.0}},
+        ),
+    }
+    hints: List[Dict[str, Any]] = []
+    seen_codes: set[str] = set()
+    for item in [*blocking_errors, *warnings]:
+        code = str(item.get("code") or "").strip()
+        if not code or code in seen_codes or code not in hint_map:
+            continue
+        seen_codes.add(code)
+        action, patch_hint = hint_map[code]
+        hints.append(
+            {
+                "code": code,
+                "action": action,
+                "config_patch_hint": copy.deepcopy(patch_hint) if isinstance(patch_hint, dict) else None,
+            }
+        )
+    return hints
+
+
 def audit_rendered_deliverables(
     exported_files: Sequence[str | Path] | Mapping[str, Any],
     *,
@@ -3111,6 +3221,7 @@ def audit_rendered_deliverables(
     layout_plan: Optional[Any] = None,
     compose_plan: Optional[Mapping[str, Any]] = None,
     compose_receipt: Optional[Mapping[str, Any]] = None,
+    offline_mode: bool = False,
 ) -> Dict[str, Any]:
     """
     Post-render deliverable, visual QA, and OPJU snapshot fidelity closed loop (v8.7).
@@ -3219,7 +3330,7 @@ def audit_rendered_deliverables(
     is_compose_layout = bool(snap_d.get("primary_layout") or snap_d.get("layouts"))
 
     if not ordered_paths and not graph_entries and not is_compose_layout and not blocking_errors:
-        return {
+        empty_res: Dict[str, Any] = {
             "schema_version": 1,
             "status": "skipped",
             "passed": True,
@@ -3227,9 +3338,13 @@ def audit_rendered_deliverables(
             "blocking_errors": [],
             "warnings": [],
             "findings": [],
+            "aesthetics_hints": [],
             "files": {},
             "graphs": {},
         }
+        if offline_mode:
+            empty_res["offline_mode"] = True
+        return empty_res
 
     # Determine whether any primary raster exists (for PDF-only QA preview blank check fallback)
     def _classify_raster_role(p: Path, rec: Optional[Dict[str, Any]]) -> str:
@@ -3924,6 +4039,7 @@ def audit_rendered_deliverables(
             warnings.append(dict(c_warn))
 
     status = "error" if (blocking_errors or not passed_file_integrity) else ("warn" if warnings else "pass")
+    aesthetics_hints = _build_aesthetics_hints(blocking_errors, warnings, export_spec=exp_d)
     result_out: Dict[str, Any] = {
         "schema_version": 1,
         "status": status,
@@ -3932,9 +4048,12 @@ def audit_rendered_deliverables(
         "blocking_errors": blocking_errors,
         "warnings": warnings,
         "findings": [*blocking_errors, *warnings],
+        "aesthetics_hints": aesthetics_hints,
         "files": files_meta,
         "graphs": graphs_meta,
     }
+    if offline_mode:
+        result_out["offline_mode"] = True
     if is_compose_layout:
         result_out["layouts"] = layouts_meta
     return result_out

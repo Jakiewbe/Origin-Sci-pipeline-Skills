@@ -2470,7 +2470,7 @@ def solve_compose_layout_mm(
             slot_lu = _quantize_rect_mm_to_lu((pL, pT, pW, pH))
             panel_slots.append((None, None, 1, 1, [round(pL, 6), round(pT, 6), round(pW, 6), round(pH, 6)], slot_lu))
 
-    # Panel tag config
+    # Panel tag config (paired typography defaults: Times New Roman -> '(a)' bold; Arial -> 'A' regular; explicit overrides always win)
     pt_cfg = dict(panel_tags or {})
     tags_enabled = pt_cfg.get("enabled", True)
     if not isinstance(tags_enabled, bool):
@@ -2478,15 +2478,18 @@ def solve_compose_layout_mm(
     tags_auto = pt_cfg.get("auto", True)
     if not isinstance(tags_auto, bool):
         raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.auto must be bool.")
-    tags_bold = pt_cfg.get("bold", True)
-    if not isinstance(tags_bold, bool):
-        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.bold must be bool.")
-    tag_style = str(pt_cfg.get("style", "lower")).strip().lower()
-    if tag_style not in ("lower", "upper", "paren_lower", "paren_upper"):
-        raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported panel_tags.style {tag_style!r}.")
-    tag_font = str(pt_cfg.get("font", "Arial") or "Arial").strip()
+    tag_font = str(pt_cfg.get("font", "Times New Roman") or "Times New Roman").strip()
     if not tag_font:
         raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.font must be non-empty string.")
+    _is_arial_tag = ("arial" in tag_font.lower()) or ("helvetica" in tag_font.lower())
+    _def_tag_style = "upper" if _is_arial_tag else "paren_lower"
+    _def_tag_bold = False if _is_arial_tag else True
+    tags_bold = pt_cfg.get("bold", _def_tag_bold)
+    if not isinstance(tags_bold, bool):
+        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.bold must be bool.")
+    tag_style = str(pt_cfg.get("style", _def_tag_style)).strip().lower()
+    if tag_style not in ("lower", "upper", "paren_lower", "paren_upper"):
+        raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported panel_tags.style {tag_style!r}.")
     tag_size_pt = _check_finite_number(pt_cfg.get("size_pt", 10.0), "panel_tags.size_pt", err_code="ERR_COMPOSE_CONFIG")
     if tag_size_pt < 4.0 or tag_size_pt > 48.0:
         raise ValueError(f"ERR_COMPOSE_CONFIG: panel_tags.size_pt must be in [4.0, 48.0], got {tag_size_pt}.")
@@ -2674,7 +2677,7 @@ class FigureSpec:
         if self.meta is None:
             self.meta = {}
         if not self.theme:
-            self.theme = ot.load_theme(self.style_preset)
+            self.theme = ot.load_theme(self.style_preset, base_dir=self.meta.get("_config_dir"))
         if self.journal_spec:
             self.theme = ot.apply_journal_spec(self.theme, self.journal_spec)
             self.journal_spec = str(self.theme.get("journal_spec") or self.journal_spec)
@@ -4367,7 +4370,7 @@ def _compile_universal_chart_grammar(
         x_ax = AxisSpec(
             which="x",
             label=x_cfg.get("label", p_cfg.get("x_label", "")),
-            unit=x_cfg.get("unit"),
+            unit=x_cfg.get("unit", p_cfg.get("x_unit")),
             axis_kind=x_cfg.get("axis_kind", "categorical" if cats_found or has_bar_bg else "quantitative"),
             scale=x_cfg.get("scale", "linear"),
             limits=tuple(x_cfg["limits"]) if x_cfg.get("limits") is not None else None,
@@ -4389,7 +4392,7 @@ def _compile_universal_chart_grammar(
         y1_ax = AxisSpec(
             which="y1",
             label=y1_cfg.get("label", p_cfg.get("y_label", "Y")),
-            unit=y1_cfg.get("unit"),
+            unit=y1_cfg.get("unit", p_cfg.get("y_unit", p_cfg.get("y1_unit"))),
             axis_kind=y1_cfg.get("axis_kind", "dual_y_left" if has_y2 else "quantitative"),
             scale=y1_cfg.get("scale", "linear"),
             limits=tuple(y1_cfg["limits"]) if y1_cfg.get("limits") is not None else None,
@@ -8660,7 +8663,7 @@ def compile_config_to_figure_spec(
         or (paper_style_norm.get("base_theme") if paper_style_norm else None)
         or ot.DEFAULT_STYLE_PRESET
     )
-    theme = ot.load_theme(style_name)
+    theme = ot.load_theme(style_name, base_dir=work_cfg.get("_config_dir"))
     if paper_style_norm is not None:
         theme = ot.apply_paper_style_to_theme(theme, paper_style_norm)
     j_spec = work_cfg.get("journal_spec") or (paper_style_norm.get("journal_spec") if paper_style_norm else None)

@@ -1,13 +1,12 @@
 {
   "name": "sci-origin-pipeline",
-  "displayName": "SciOrigin v9.0 · 可组合 Origin 原生出图与全学科科研套件",
-  "version": "9.0.0",
-  "description": "面向全科研领域的 OriginPro 原生出图与可选分析套件（v9.0）：支持 L0–L3 可组合样式解析（paper_style.json 跨图一致 × 双预设 × 9 种顶刊栏宽 × style_overrides）、统一多面板 layout 求解器、跨 OPJU 原生组图（compose_figure）、render_template 模板复用与副本优先 update_existing、9 项 doctor 能力矩阵、出图后自动视觉/OPJU 审计（audit_rendered_deliverables）、受控 L3 origin_extension、独立 export 契约，以及按需懒加载的 6 大学科包与 44 种模式（普通 CSV 零学科依赖）。",
+  "displayName": "SciOrigin v9.1 · 跨 Agent OriginPro 原生出图与全学科科研套件",
+  "version": "9.1.0",
+  "description": "面向全科研领域与国内外主流 AI Agent 的 OriginPro 原生出图与可选分析套件（v9.1）：支持 5 步防幻觉工作流（doctor/inspect/init-template -o/validate/run）、L0–L4 五层样式解析与 paper_style.json、统一多面板 layout 与跨 OPJU 原生组图（compose_figure）、模板复用（render_template）与副本安全更新（update_existing）、无 Origin 环境下的高质量离线预览与可复现 repro_config.json、出图后自动视觉审计与 aesthetics_hints，以及按需懒加载的 6 大学科包与 44 种模式（普通 CSV 零学科依赖）。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "运行 doctor 诊断本机 Origin 版本与 Python 环境，并扫描核对这批实验数据（含谱学/电化学/.jdx/.s2p/.fcs/.jsonl/CSV）",
-    "对多组平行样执行正态与方差齐性检验、自动标注显著性星号，或拟合 4PL 剂量效应 IC50 / Kaplan-Meier 生存 / ROC 曲线",
-    "对比当前重叠 XPS/Raman 谱区的多组候选分峰模型，核查参数触界与组分占比敏感性",
-    "按 Nature 单栏（89 mm）或默认 4:3 预设原生导出可编辑 Origin (.opju/.opj)、300 DPI 紧凑 LZW .tif、无损矢量 .pdf 与英文 Source_Data.xlsx"
+    "运行 doctor 与 inspect 检查本机 OriginPro 环境并核对这批实验数据（CSV/Excel/谱学/电化学/.opju）",
+    "先用 init-template -o 与 validate 校验配置，再按 Nature 单栏（89 mm）或双栏（183 mm）导出可编辑 .opju、300/600 DPI LZW .tif、矢量 .pdf 与 Source_Data.xlsx",
+    "用 compose_figure 将多个 .opju 子图与外部图像按成对字体标号拼合为双栏论文组图，或复用 .otpu 模板 / 副本安全更新已有 .opju"
   ]
 }

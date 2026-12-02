@@ -1,5 +1,5 @@
 {
-  "catalog_version": "9.0.0",
+  "catalog_version": "9.1.0",
   "engine": "OriginPro Native (.opju + expGraph + LayoutPage) & Cross-Discipline Declarative Chart Grammar",
   "default_style_preset": "style_publication_minimal",
   "journal_layout_specs": [

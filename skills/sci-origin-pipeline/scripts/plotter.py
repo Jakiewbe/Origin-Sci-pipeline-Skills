@@ -1261,3 +1261,1158 @@ def plot_raw_spectrum(
 
     fig.tight_layout()
     return save_publication_figure(fig, out_stem, st)
+
+
+_DEFAULT_OFFLINE_PALETTE = (
+    "#2563EB",
+    "#DC2626",
+    "#059669",
+    "#D97706",
+    "#7C3AED",
+    "#0891B2",
+    "#BE185D",
+    "#4B5563",
+)
+
+_OFFLINE_LINESTYLE_MAP = {
+    "solid": "-",
+    "dash": "--",
+    "dashed": "--",
+    "dot": ":",
+    "dotted": ":",
+    "dashdot": "-.",
+    "dash_dot": "-.",
+    "none": "None",
+}
+
+_OFFLINE_MARKER_MAP = {
+    "none": None,
+    "circle": "o",
+    "circle_solid": "o",
+    "solid_circle": "o",
+    "circle_open": "o",
+    "open_circle": "o",
+    "dot": ".",
+    "square": "s",
+    "square_solid": "s",
+    "square_open": "s",
+    "open_square": "s",
+    "triangle": "^",
+    "triangle_up": "^",
+    "triangle_solid": "^",
+    "triangle_open": "^",
+    "triangle_down": "v",
+    "diamond": "D",
+    "diamond_solid": "D",
+    "diamond_open": "D",
+    "star": "*",
+    "cross": "x",
+    "plus": "+",
+}
+
+
+def _resolve_offline_marker(raw_marker: Any) -> Tuple[Optional[str], bool]:
+    tok = str(raw_marker or "none").strip().lower()
+    is_open = "open" in tok or "hollow" in tok
+    mk = _OFFLINE_MARKER_MAP.get(tok)
+    if mk is None and tok not in ("", "none"):
+        mk = "o"
+    return mk, is_open
+
+
+def _eval_linked_axis_formula(formula: str, x_val: float) -> Optional[float]:
+    """Safely evaluate a numeric top-axis formula in `x` (e.g. '1239.84193/x' or '1e7/x') using AST only."""
+    import ast
+    import operator as _op
+
+    bin_ops = {
+        ast.Add: _op.add,
+        ast.Sub: _op.sub,
+        ast.Mult: _op.mul,
+        ast.Div: _op.truediv,
+        ast.Pow: _op.pow,
+    }
+    un_ops = {ast.UAdd: _op.pos, ast.USub: _op.neg}
+    funcs = {"abs": abs, "sqrt": math.sqrt, "log10": math.log10, "log": math.log, "exp": math.exp}
+
+    def _eval_node(node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return _eval_node(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.Name) and node.id.lower() == "x":
+            return float(x_val)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in un_ops:
+            return float(un_ops[type(node.op)](_eval_node(node.operand)))
+        if isinstance(node, ast.BinOp) and type(node.op) in bin_ops:
+            lv = _eval_node(node.left)
+            rv = _eval_node(node.right)
+            if isinstance(node.op, ast.Div) and abs(rv) <= 1e-15:
+                raise ZeroDivisionError("division by zero")
+            return float(bin_ops[type(node.op)](lv, rv))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in funcs and len(node.args) == 1:
+            return float(funcs[node.func.id](_eval_node(node.args[0])))
+        raise ValueError(f"Unsupported formula AST: {type(node).__name__}")
+
+    try:
+        tree = ast.parse(str(formula).strip(), mode="eval")
+        val = _eval_node(tree)
+        return val if math.isfinite(val) else None
+    except Exception:
+        return None
+
+
+def _draw_simple_layers_for_subax(
+    sub_ax: plt.Axes,
+    layers: Sequence[Any],
+    palette: Sequence[str],
+    *,
+    lw_scale: float = 0.55,
+    ms_scale: float = 0.55,
+) -> None:
+    """Lightweight layer drawer for zoomed/subchart insets and secondary broken-axis halves."""
+    c_idx = 0
+    for ly in layers or []:
+        mark = str(getattr(ly, "mark", "line_scatter") or "line_scatter").strip().lower()
+        ly_pal = list(getattr(ly, "palette_colors", []) or [])
+        ly_ser = list(getattr(ly, "series", []) or [])
+        if mark in ("bar_grouped_gradient", "bar_stacked", "bar_stacked_100pct", "bar_dot_error"):
+            cats = list(getattr(ly, "categories", None) or (getattr(ly_ser[0], "x", None) if ly_ser else []) or [])
+            max_l = max((len(s.y or []) for s in ly_ser), default=0)
+            if not cats and max_l > 0:
+                cats = [str(i + 1) for i in range(max_l)]
+            n_c = len(cats)
+            xp = np.arange(n_c, dtype=float)
+            n_s = max(1, len(ly_ser))
+            if mark in ("bar_stacked", "bar_stacked_100pct"):
+                ym = np.zeros((len(ly_ser), n_c), dtype=float)
+                for si, s in enumerate(ly_ser):
+                    rv = np.asarray(s.y or [], dtype=float)
+                    nc = min(n_c, rv.size)
+                    if nc > 0:
+                        ym[si, :nc] = np.nan_to_num(rv[:nc], nan=0.0)
+                if mark == "bar_stacked_100pct" and ym.size > 0:
+                    tot = np.where(np.sum(np.abs(ym), axis=0) > 0, np.sum(ym, axis=0), 1.0)
+                    ym = 100.0 * ym / tot
+                bot = np.zeros(n_c, dtype=float)
+                for si, s in enumerate(ly_ser):
+                    ch = s.color or (ly_pal[si % len(ly_pal)] if ly_pal else palette[c_idx % len(palette)])
+                    c_idx += 1
+                    sub_ax.bar(xp, ym[si], width=0.62, bottom=bot, color=ch, edgecolor="#1F2937", linewidth=0.6)
+                    bot = bot + ym[si]
+            else:
+                bw = 0.72 / n_s
+                for si, s in enumerate(ly_ser):
+                    ch = s.color or (ly_pal[si % len(ly_pal)] if ly_pal else palette[c_idx % len(palette)])
+                    c_idx += 1
+                    yv = np.asarray(s.y or [], dtype=float)
+                    nu = min(n_c, yv.size)
+                    sub_ax.bar(xp[:nu] + (si - (n_s - 1) / 2.0) * bw, yv[:nu], width=bw * 0.9, color=ch, edgecolor="#1F2937", linewidth=0.6)
+            continue
+        for si, s in enumerate(ly_ser):
+            ch = s.color or (ly_pal[si % len(ly_pal)] if ly_pal else palette[c_idx % len(palette)])
+            c_idx += 1
+            raw_y = getattr(s, "y", None)
+            if raw_y is None:
+                continue
+            yv = np.asarray(raw_y, dtype=float)
+            raw_x = getattr(s, "x", None)
+            if raw_x is None:
+                xv = np.arange(len(yv), dtype=float)
+            else:
+                try:
+                    xv = np.asarray(raw_x, dtype=float)
+                except (TypeError, ValueError):
+                    xv = np.arange(len(raw_x), dtype=float)
+            ls = _OFFLINE_LINESTYLE_MAP.get(str(getattr(s, "line_style", "solid")).lower(), "-")
+            mk_s, is_open = _resolve_offline_marker(getattr(s, "marker_style", "none"))
+            lw = max(0.8, min(2.0, float(getattr(s, "line_width_pt", 2.0) or 2.0) * lw_scale))
+            ms = max(2.5, min(5.5, float(getattr(s, "marker_size_pt", 5.0) or 5.0) * ms_scale))
+            if getattr(s, "y_low", None) is not None and getattr(s, "y_high", None) is not None:
+                sub_ax.fill_between(xv, np.asarray(s.y_low, dtype=float), np.asarray(s.y_high, dtype=float), color=ch, alpha=0.18, lw=0)
+            if mark == "scatter":
+                sub_ax.scatter(xv, yv, s=ms * ms, facecolors=("white" if is_open else ch), edgecolors=ch, marker=mk_s or "o")
+            elif mark in ("step_line", "km_step", "energy_step"):
+                sub_ax.step(xv, yv, where="post", color=ch, linestyle=ls, linewidth=lw)
+            else:
+                use_mk = mk_s or ("o" if ls == "None" else None)
+                sub_ax.plot(xv, yv, color=ch, linestyle=ls, linewidth=lw, marker=use_mk, markersize=ms, markerfacecolor=("white" if is_open else ch))
+
+
+def _fmt_axis_label(ax_spec: Any) -> str:
+    if ax_spec is None:
+        return ""
+    lbl = str(getattr(ax_spec, "label", "") or "").strip()
+    unit = str(getattr(ax_spec, "unit", "") or "").strip()
+    if lbl and unit and (f"({unit})" not in lbl) and (f"[{unit}]" not in lbl):
+        return f"{lbl} ({unit})"
+    return lbl
+
+
+def render_figure_spec_offline_preview(
+    fig_spec: Any,
+    out_dir: str | Path,
+    *,
+    stem: Optional[str] = None,
+    export_spec: Optional[Dict[str, Any]] = None,
+    layout_plan: Optional[Any] = None,
+    style: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """
+    Render a clean publication-styled offline Matplotlib preview directly from a compiled `FigureSpec`
+    (zero discipline-pack imports, zero OriginPro COM). Used when `--skip-origin` runs on macOS/Linux/cloud
+    agents (e.g. Doubao/Coze/CI) so users still inspect a visual draft + QA preview alongside `repro_config.json`.
+    """
+    out_root = Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    qa_dir = out_root / "_qa_previews"
+    qa_dir.mkdir(parents=True, exist_ok=True)
+
+    st = dict(style) if isinstance(style, dict) else load_style()
+    font_fam = str(st.get("font_family") or "Times New Roman").strip()
+    is_sans = any(tok in font_fam.lower() for tok in ("arial", "helvetica", "calibri", "sans"))
+    frame_style = str(st.get("axis_frame") or st.get("frame_style") or "open_l").strip().lower()
+    palette = list(st.get("series_palette") or st.get("palette") or _DEFAULT_OFFLINE_PALETTE)
+    if not palette:
+        palette = list(_DEFAULT_OFFLINE_PALETTE)
+
+    exp_d = dict(export_spec) if isinstance(export_spec, dict) else {}
+    dpi_raw = exp_d.get("dpi") or 300
+    try:
+        preview_dpi = max(150, min(300, int(round(float(dpi_raw)))))
+    except (TypeError, ValueError):
+        preview_dpi = 300
+
+    panels = list(getattr(fig_spec, "panels", []) or [])
+    if not panels:
+        raise ValueError("render_figure_spec_offline_preview requires a FigureSpec with at least one panel.")
+
+    # Resolve grid geometry
+    nrows = max(int(getattr(p, "row", 0)) + max(1, int(getattr(p, "row_span", 1))) for p in panels)
+    ncols = max(int(getattr(p, "col", 0)) + max(1, int(getattr(p, "col_span", 1))) for p in panels)
+    if nrows == 1 and ncols == 1 and len(panels) > 1:
+        ncols = min(2, len(panels))
+        nrows = int(math.ceil(len(panels) / float(ncols)))
+        auto_grid = True
+    else:
+        auto_grid = False
+
+    # Resolve physical figure size (inches)
+    fig_w_in: Optional[float] = None
+    fig_h_in: Optional[float] = None
+    if layout_plan is not None:
+        pw = getattr(layout_plan, "page_w_in", None)
+        ph = getattr(layout_plan, "page_h_in", None)
+        if pw and ph and float(pw) > 0 and float(ph) > 0:
+            fig_w_in, fig_h_in = float(pw), float(ph)
+    if fig_w_in is None:
+        w_mm = exp_d.get("target_width_mm") or st.get("width_mm")
+        if w_mm is not None and float(w_mm) > 0:
+            fig_w_in = float(w_mm) / 25.4
+        else:
+            fig_w_in = 3.5 * ncols if ncols > 1 else 5.2
+    fig_w_in = max(3.2, min(12.5, fig_w_in))
+    if fig_h_in is None:
+        h_mm = st.get("height_mm")
+        if h_mm is not None and float(h_mm) > 0 and st.get("width_mm"):
+            fig_h_in = fig_w_in * (float(h_mm) / max(1.0, float(st["width_mm"])))
+        else:
+            fig_h_in = fig_w_in * (0.72 * nrows / max(1.0, float(ncols)))
+    fig_h_in = max(2.6, min(11.0, fig_h_in))
+
+    font_scale = max(0.72, min(1.08, fig_w_in / 6.2))
+    rc_override: Dict[str, Any] = {
+        "font.family": "sans-serif" if is_sans else "serif",
+        "font.sans-serif": [font_fam, "Arial", "DejaVu Sans", "Microsoft YaHei"],
+        "font.serif": [font_fam, "Times New Roman", "DejaVu Serif", "SimSun"],
+        "axes.unicode_minus": False,
+        "mathtext.fontset": "dejavusans" if is_sans else "stix",
+        "axes.linewidth": max(0.85, min(1.6, 1.15 * font_scale)),
+        "axes.labelsize": 10.5 * font_scale,
+        "axes.labelweight": "normal" if is_sans else "bold",
+        "xtick.labelsize": 9.0 * font_scale,
+        "ytick.labelsize": 9.0 * font_scale,
+        "xtick.direction": "in",
+        "ytick.direction": "in",
+        "xtick.major.size": 4.2 * font_scale,
+        "ytick.major.size": 4.2 * font_scale,
+        "xtick.major.width": max(0.8, 1.0 * font_scale),
+        "ytick.major.width": max(0.8, 1.0 * font_scale),
+        "legend.fontsize": 8.5 * font_scale,
+        "figure.facecolor": "white",
+        "axes.facecolor": "white",
+    }
+
+    safe_stem = str(stem or getattr(fig_spec, "title", "") or f"SciOrigin_{getattr(fig_spec, 'mode', 'preview')}").strip()
+    safe_stem = "".join(ch if (ch.isalnum() or ch in ("_", "-", ".")) else "_" for ch in safe_stem).strip("._") or "SciOrigin_preview"
+    png_path = out_root / f"{safe_stem}_offline_preview.png"
+    qa_path = qa_dir / f"{safe_stem}_preview.jpg"
+
+    with plt.rc_context(rc_override):
+        fig = plt.figure(figsize=(fig_w_in, fig_h_in), facecolor="white", constrained_layout=True)
+        gs = fig.add_gridspec(nrows=nrows, ncols=ncols)
+
+        for p_idx, panel in enumerate(panels):
+            if auto_grid:
+                r0, c0, rs, cs = p_idx // ncols, p_idx % ncols, 1, 1
+            else:
+                r0 = int(getattr(panel, "row", 0))
+                c0 = int(getattr(panel, "col", 0))
+                rs = max(1, int(getattr(panel, "row_span", 1)))
+                cs = max(1, int(getattr(panel, "col_span", 1)))
+            coord = str(getattr(panel, "coord", "cartesian") or "cartesian").strip().lower()
+            subplot_kw = {"projection": "polar"} if coord in ("polar", "radar") else {}
+            x_spec_pre = getattr(panel, "x_axis", None)
+            y1_spec_pre = getattr(panel, "y1_axis", None)
+            x_breaks = list(getattr(x_spec_pre, "breaks", None) or []) if coord == "cartesian" else []
+            y_breaks = list(getattr(y1_spec_pre, "breaks", None) or []) if coord == "cartesian" else []
+            ax_brk: Optional[plt.Axes] = None
+            ax_brk_quads: Dict[str, plt.Axes] = {}
+            brk_axis: Optional[str] = None
+            brk_spec: Optional[Dict[str, Any]] = None
+            brk_spec_y: Optional[Dict[str, Any]] = None
+
+            if x_breaks and y_breaks:
+                bx0, by0 = x_breaks[0], y_breaks[0]
+                x_pct = max(15.0, min(85.0, float(bx0.get("position_pct", 50.0))))
+                y_pct = max(15.0, min(85.0, float(by0.get("position_pct", 50.0))))
+                sub_gs = gs[r0 : r0 + rs, c0 : c0 + cs].subgridspec(
+                    2,
+                    2,
+                    width_ratios=[x_pct, 100.0 - x_pct],
+                    height_ratios=[100.0 - y_pct, y_pct],
+                    wspace=0.07,
+                    hspace=0.08,
+                )
+                ax_tl = fig.add_subplot(sub_gs[0, 0])
+                ax_tr = fig.add_subplot(sub_gs[0, 1], sharey=ax_tl)
+                ax = fig.add_subplot(sub_gs[1, 0], sharex=ax_tl)
+                ax_br = fig.add_subplot(sub_gs[1, 1], sharex=ax_tr, sharey=ax)
+                ax_brk = ax_br
+                ax_brk_quads = {"tl": ax_tl, "tr": ax_tr, "bl": ax, "br": ax_br}
+                brk_axis = "xy"
+                brk_spec = bx0
+                brk_spec_y = by0
+            elif x_breaks:
+                b0 = x_breaks[0]
+                pos_pct = max(15.0, min(85.0, float(b0.get("position_pct", 50.0))))
+                sub_gs = gs[r0 : r0 + rs, c0 : c0 + cs].subgridspec(
+                    1, 2, width_ratios=[pos_pct, 100.0 - pos_pct], wspace=0.07
+                )
+                ax = fig.add_subplot(sub_gs[0, 0])
+                ax_brk = fig.add_subplot(sub_gs[0, 1], sharey=ax)
+                brk_axis = "x"
+                brk_spec = b0
+            elif y_breaks:
+                b0 = y_breaks[0]
+                pos_pct = max(15.0, min(85.0, float(b0.get("position_pct", 50.0))))
+                sub_gs = gs[r0 : r0 + rs, c0 : c0 + cs].subgridspec(
+                    2, 1, height_ratios=[100.0 - pos_pct, pos_pct], hspace=0.08
+                )
+                ax_brk = fig.add_subplot(sub_gs[0, 0])
+                ax = fig.add_subplot(sub_gs[1, 0], sharex=ax_brk)
+                brk_axis = "y"
+                brk_spec = b0
+            else:
+                ax = fig.add_subplot(gs[r0 : r0 + rs, c0 : c0 + cs], **subplot_kw)
+            ax2: Optional[plt.Axes] = None
+            has_y2 = getattr(panel, "y2_axis", None) is not None or any(
+                str(getattr(ly, "y_axis", "y1")).lower() == "y2" for ly in (getattr(panel, "layers", []) or [])
+            )
+            if has_y2 and coord == "cartesian" and ax_brk is None:
+                ax2 = ax.twinx()
+
+            color_idx = 0
+            legend_handles: List[Any] = []
+            legend_labels: List[str] = []
+            x_cat_labels: Optional[List[str]] = None
+            has_bar_layer = False
+
+            # Dedicated ternary simplex frame setup
+            if coord == "ternary":
+                h_tri = math.sqrt(3.0) / 2.0
+                ax.plot([0.0, 1.0, 0.5, 0.0], [0.0, 0.0, h_tri, 0.0], color="#1F2937", linewidth=1.2, zorder=2)
+                for frac in (0.2, 0.4, 0.6, 0.8):
+                    ax.plot([0.5 * frac, 1.0 - 0.5 * frac], [h_tri * frac, h_tri * frac], color="#E5E7EB", lw=0.6, zorder=1)
+                    ax.plot([frac, 0.5 * frac], [0.0, h_tri * frac], color="#E5E7EB", lw=0.6, zorder=1)
+                    ax.plot([1.0 - frac, 1.0 - 0.5 * frac], [0.0, h_tri * frac], color="#E5E7EB", lw=0.6, zorder=1)
+                comp_lbls = list((getattr(panel, "meta", None) or {}).get("component_labels") or [])
+                if len(comp_lbls) < 3:
+                    comp_lbls = [
+                        str(getattr(getattr(panel, "x_axis", None), "label", "A") or "A"),
+                        str(getattr(getattr(panel, "y1_axis", None), "label", "B") or "B"),
+                        str(getattr(getattr(panel, "z_axis", None), "label", "C") or "C"),
+                    ]
+                ax.text(0.5, h_tri + 0.04, str(comp_lbls[0]), ha="center", va="bottom", fontweight="bold")
+                ax.text(-0.04, -0.03, str(comp_lbls[1]), ha="right", va="top", fontweight="bold")
+                ax.text(1.04, -0.03, str(comp_lbls[2]), ha="left", va="top", fontweight="bold")
+                ax.set_xlim(-0.14, 1.14)
+                ax.set_ylim(-0.12, h_tri + 0.14)
+                ax.set_aspect("equal", adjustable="box")
+                ax.axis("off")
+
+            for ly in getattr(panel, "layers", []) or []:
+                mark = str(getattr(ly, "mark", "line_scatter") or "line_scatter").strip().lower()
+                if mark in ("bar_grouped_gradient", "bar_stacked", "bar_stacked_100pct", "bar_dot_error"):
+                    has_bar_layer = True
+                target_ax = ax2 if (ax2 is not None and str(getattr(ly, "y_axis", "y1")).lower() == "y2") else ax
+                ly_series = list(getattr(ly, "series", []) or [])
+                ly_palette = list(getattr(ly, "palette_colors", []) or [])
+
+                if mark == "ternary_scatter" or coord == "ternary":
+                    h_tri = math.sqrt(3.0) / 2.0
+                    for s_i, s in enumerate(ly_series):
+                        c_hex = s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
+                        color_idx += 1
+                        s_meta = getattr(s, "meta", None) or {}
+                        a_raw = s_meta.get("ternary_a") if s_meta.get("ternary_a") is not None else getattr(s, "x", None)
+                        b_raw = s_meta.get("ternary_b") if s_meta.get("ternary_b") is not None else getattr(s, "y", None)
+                        c_raw = s_meta.get("ternary_c")
+                        if a_raw is None or b_raw is None:
+                            continue
+                        a_arr = np.asarray(a_raw, dtype=float)
+                        b_arr = np.asarray(b_raw, dtype=float)
+                        if c_raw is not None:
+                            c_arr = np.asarray(c_raw, dtype=float)
+                        else:
+                            tot_guess = 100.0 if float(np.nanmax(a_arr + b_arr)) > 1.5 else 1.0
+                            c_arr = np.maximum(0.0, tot_guess - a_arr - b_arr)
+                        denom = np.where((a_arr + b_arr + c_arr) > 0, a_arr + b_arr + c_arr, 1.0)
+                        fa, fc = a_arr / denom, c_arr / denom
+                        px = 0.5 * fa + fc
+                        py = h_tri * fa
+                        mk_s, is_open = _resolve_offline_marker(getattr(s, "marker_style", "circle_solid"))
+                        ms = max(3.5, min(7.0, float(getattr(s, "marker_size_pt", 6.0) or 6.0) * 0.8))
+                        h = target_ax.scatter(
+                            px,
+                            py,
+                            s=ms * ms,
+                            marker=mk_s or "o",
+                            facecolors=("white" if is_open else c_hex),
+                            edgecolors=c_hex,
+                            linewidths=1.1,
+                            label=s.name,
+                            zorder=4,
+                        )
+                        legend_handles.append(h)
+                        legend_labels.append(s.name)
+                    continue
+
+                if coord in ("polar", "radar") or mark == "polar_line":
+                    if coord == "radar":
+                        cats_r = list(
+                            (getattr(panel, "meta", None) or {}).get("categories")
+                            or getattr(ly, "categories", None)
+                            or (getattr(ly_series[0], "x", None) if ly_series else [])
+                            or []
+                        )
+                        n_spokes = max(3, len(cats_r))
+                        angles = np.linspace(0.0, 2.0 * np.pi, n_spokes, endpoint=False)
+                        angles_c = np.append(angles, angles[0])
+                        for s_i, s in enumerate(ly_series):
+                            c_hex = s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
+                            color_idx += 1
+                            yv = np.asarray(getattr(s, "y", None) or [], dtype=float)
+                            if yv.size != n_spokes:
+                                continue
+                            yv_c = np.append(yv, yv[0])
+                            mk_s, is_open = _resolve_offline_marker(getattr(s, "marker_style", "circle_solid"))
+                            lw = max(1.0, min(2.4, float(getattr(s, "line_width_pt", 2.0) or 2.0) * 0.65))
+                            (h,) = target_ax.plot(
+                                angles_c,
+                                yv_c,
+                                color=c_hex,
+                                linewidth=lw,
+                                marker=mk_s or "o",
+                                markersize=4.5,
+                                markerfacecolor=("white" if is_open else c_hex),
+                                label=s.name,
+                            )
+                            target_ax.fill(angles_c, yv_c, color=c_hex, alpha=float(getattr(s, "fill_alpha", None) or 0.15))
+                            legend_handles.append(h)
+                            legend_labels.append(s.name)
+                        if cats_r:
+                            target_ax.set_xticks(angles)
+                            target_ax.set_xticklabels([str(c) for c in cats_r])
+                    else:
+                        for s_i, s in enumerate(ly_series):
+                            c_hex = s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
+                            color_idx += 1
+                            s_meta = getattr(s, "meta", None) or {}
+                            th_raw = s_meta.get("theta_deg") if s_meta.get("theta_deg") is not None else getattr(s, "x", None)
+                            rv_raw = getattr(s, "y", None)
+                            if th_raw is None or rv_raw is None:
+                                continue
+                            th_rad = np.deg2rad(np.asarray(th_raw, dtype=float))
+                            rv = np.asarray(rv_raw, dtype=float)
+                            ls = _OFFLINE_LINESTYLE_MAP.get(str(getattr(s, "line_style", "solid")).lower(), "-")
+                            mk_s, is_open = _resolve_offline_marker(getattr(s, "marker_style", "none"))
+                            lw = max(1.0, min(2.4, float(getattr(s, "line_width_pt", 2.0) or 2.0) * 0.65))
+                            (h,) = target_ax.plot(
+                                th_rad,
+                                rv,
+                                color=c_hex,
+                                linestyle=ls,
+                                linewidth=lw,
+                                marker=mk_s,
+                                markersize=4.5,
+                                markerfacecolor=("white" if is_open else c_hex),
+                                label=s.name,
+                            )
+                            legend_handles.append(h)
+                            legend_labels.append(s.name)
+                    y1_p = getattr(panel, "y1_axis", None)
+                    if y1_p is not None and getattr(y1_p, "limits", None) is not None:
+                        target_ax.set_ylim(float(y1_p.limits[0]), float(y1_p.limits[1]))
+                    continue
+
+                if mark == "vector_quiver":
+                    for s_i, s in enumerate(ly_series):
+                        c_hex = s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
+                        color_idx += 1
+                        s_meta = getattr(s, "meta", None) or {}
+                        xv = np.asarray(getattr(s, "x", None) or [], dtype=float)
+                        yv = np.asarray(getattr(s, "y", None) or [], dtype=float)
+                        u_raw = s_meta.get("u")
+                        v_raw = s_meta.get("v")
+                        if xv.size == 0 or yv.size == 0 or u_raw is None or v_raw is None:
+                            continue
+                        u_arr = np.asarray(u_raw, dtype=float)
+                        v_arr = np.asarray(v_raw, dtype=float)
+                        h = target_ax.quiver(xv, yv, u_arr, v_arr, color=c_hex, angles="xy", zorder=5)
+                        legend_handles.append(h)
+                        legend_labels.append(s.name)
+                    continue
+
+                if mark == "forest_ci":
+                    for s_i, s in enumerate(ly_series):
+                        s_meta = getattr(s, "meta", None) or {}
+                        xv = np.asarray(getattr(s, "x", None) or [], dtype=float)
+                        yv = np.asarray(getattr(s, "y", None) or np.arange(1, len(xv) + 1), dtype=float)
+                        if xv.size == 0:
+                            continue
+                        ci_lo = s_meta.get("ci_low")
+                        ci_hi = s_meta.get("ci_high")
+                        item_names = list(s_meta.get("item_names") or getattr(ly, "categories", None) or [])
+                        item_colors = list(s_meta.get("item_colors") or ly_palette or [])
+                        for idx_f in range(len(xv)):
+                            fc = item_colors[idx_f % len(item_colors)] if item_colors else (s.color or palette[idx_f % len(palette)])
+                            if ci_lo is not None and ci_hi is not None and idx_f < len(ci_lo) and idx_f < len(ci_hi):
+                                err_l = max(0.0, float(xv[idx_f]) - float(ci_lo[idx_f]))
+                                err_r = max(0.0, float(ci_hi[idx_f]) - float(xv[idx_f]))
+                                target_ax.errorbar(
+                                    [float(xv[idx_f])],
+                                    [float(yv[idx_f])],
+                                    xerr=[[err_l], [err_r]],
+                                    fmt="o",
+                                    color=fc,
+                                    ecolor=fc,
+                                    elinewidth=1.2,
+                                    capsize=3.0,
+                                    markersize=5.5,
+                                    zorder=4,
+                                )
+                            else:
+                                target_ax.scatter([float(xv[idx_f])], [float(yv[idx_f])], color=fc, s=30, zorder=4)
+                        if item_names and len(item_names) == len(yv):
+                            target_ax.set_yticks(yv)
+                            target_ax.set_yticklabels([str(nm) for nm in item_names])
+                    continue
+
+                if mark in ("contour_pseudocolor", "matrix_heatmap"):
+                    s0 = ly_series[0] if ly_series else None
+                    mz = getattr(s0, "matrix_z", None) if s0 is not None else None
+                    if mz is not None:
+                        z_arr = np.asarray(mz, dtype=float)
+                        mx = getattr(s0, "matrix_x", None)
+                        my = getattr(s0, "matrix_y", None)
+                        if mark == "contour_pseudocolor" and mx is not None and my is not None:
+                            try:
+                                im = target_ax.contourf(
+                                    np.asarray(mx, dtype=float),
+                                    np.asarray(my, dtype=float),
+                                    z_arr,
+                                    levels=max(8, min(32, int(getattr(ly, "z_levels_count", 20) or 20))),
+                                    cmap="viridis",
+                                )
+                            except Exception:
+                                im = target_ax.imshow(z_arr, aspect="auto", origin="lower", cmap="viridis")
+                        else:
+                            im = target_ax.imshow(z_arr, aspect="auto", origin="upper", cmap="viridis")
+                            if mx is not None and len(mx) == z_arr.shape[1]:
+                                target_ax.set_xticks(range(len(mx)))
+                                target_ax.set_xticklabels([str(v) for v in mx], rotation=30, ha="right")
+                            if my is not None and len(my) == z_arr.shape[0]:
+                                target_ax.set_yticks(range(len(my)))
+                                target_ax.set_yticklabels([str(v) for v in my])
+                        cb = fig.colorbar(im, ax=target_ax, pad=0.02, fraction=0.048)
+                        z_lbl = _fmt_axis_label(getattr(panel, "z_axis", None))
+                        if z_lbl:
+                            cb.set_label(z_lbl)
+                    continue
+
+                if mark in ("bar_grouped_gradient", "bar_stacked", "bar_stacked_100pct", "bar_dot_error"):
+                    cats = list(getattr(ly, "categories", None) or (getattr(ly_series[0], "x", None) if ly_series else []) or [])
+                    max_y_len = max((len(s.y or []) for s in ly_series), default=0)
+                    if not cats and max_y_len > 0:
+                        cats = [str(i + 1) for i in range(max_y_len)]
+                    n_cats = len(cats)
+                    x_pos = np.arange(n_cats, dtype=float)
+                    x_cat_labels = [str(c) for c in cats]
+                    n_s = max(1, len(ly_series))
+                    if mark in ("bar_stacked", "bar_stacked_100pct"):
+                        y_mat = np.zeros((len(ly_series), n_cats), dtype=float)
+                        for s_i, s in enumerate(ly_series):
+                            raw_yv = np.asarray(s.y or [], dtype=float)
+                            n_copy = min(n_cats, raw_yv.size)
+                            if n_copy > 0:
+                                y_mat[s_i, :n_copy] = np.nan_to_num(raw_yv[:n_copy], nan=0.0)
+                        if mark == "bar_stacked_100pct" and y_mat.size > 0:
+                            totals = np.where(np.sum(np.abs(y_mat), axis=0) > 0, np.sum(y_mat, axis=0), 1.0)
+                            y_mat = 100.0 * y_mat / totals
+                        bottom = np.zeros(n_cats, dtype=float)
+                        for s_i, s in enumerate(ly_series):
+                            c_hex = s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
+                            color_idx += 1
+                            yv = y_mat[s_i]
+                            bar_c = target_ax.bar(
+                                x_pos,
+                                yv,
+                                width=min(0.75, float(getattr(ly, "bar_width_ratio", 0.62) or 0.62)),
+                                bottom=bottom,
+                                color=c_hex,
+                                edgecolor="#1F2937",
+                                linewidth=0.7,
+                                label=s.name,
+                            )
+                            bottom = bottom + yv
+                            legend_handles.append(bar_c)
+                            legend_labels.append(s.name)
+                    else:
+                        total_w = min(0.82, float(getattr(ly, "bar_width_ratio", 0.68) or 0.68))
+                        bar_w = total_w / n_s
+                        for s_i, s in enumerate(ly_series):
+                            c_hex = s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
+                            color_idx += 1
+                            yv = np.asarray(s.y or [], dtype=float)
+                            n_use = min(n_cats, yv.size)
+                            yerr = np.asarray(s.y_err[:n_use], dtype=float) if getattr(s, "y_err", None) is not None else None
+                            offset = (s_i - (n_s - 1) / 2.0) * bar_w
+                            bar_c = target_ax.bar(
+                                x_pos[:n_use] + offset,
+                                yv[:n_use],
+                                width=bar_w * 0.92,
+                                yerr=yerr,
+                                capsize=2.5 if yerr is not None else 0.0,
+                                color=c_hex,
+                                edgecolor="#1F2937",
+                                linewidth=0.7,
+                                error_kw={"elinewidth": 0.9, "ecolor": "#1F2937"},
+                                label=s.name,
+                            )
+                            legend_handles.append(bar_c)
+                            legend_labels.append(s.name)
+                    continue
+
+                if mark in ("stat_distribution", "stat_box_jitter", "violin_box"):
+                    data_groups: List[np.ndarray] = []
+                    g_names: List[str] = []
+                    g_colors: List[str] = []
+                    for s_i, s in enumerate(ly_series):
+                        yv = np.asarray(s.y or [], dtype=float)
+                        yv = yv[np.isfinite(yv)]
+                        if yv.size > 0:
+                            data_groups.append(yv)
+                            g_names.append(s.name)
+                            g_colors.append(
+                                s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
+                            )
+                            color_idx += 1
+                    if data_groups:
+                        pos = np.arange(1, len(data_groups) + 1)
+                        if mark == "violin_box":
+                            vp = target_ax.violinplot(
+                                data_groups,
+                                positions=pos,
+                                widths=0.66,
+                                showmeans=False,
+                                showmedians=False,
+                                showextrema=False,
+                            )
+                            for body, c_hex in zip(vp["bodies"], g_colors):
+                                body.set_facecolor(c_hex)
+                                body.set_edgecolor("#1F2937")
+                                body.set_linewidth(0.8)
+                                body.set_alpha(0.35)
+                        bp = target_ax.boxplot(
+                            data_groups,
+                            positions=pos,
+                            widths=(0.18 if mark == "violin_box" else 0.48),
+                            patch_artist=True,
+                            showfliers=False,
+                            medianprops={"color": "#111827", "linewidth": 1.3},
+                            boxprops={"linewidth": 0.9, "edgecolor": "#1F2937"},
+                            whiskerprops={"linewidth": 0.9, "color": "#1F2937"},
+                            capprops={"linewidth": 0.9, "color": "#1F2937"},
+                        )
+                        for patch, c_hex in zip(bp["boxes"], g_colors):
+                            patch.set_facecolor(c_hex)
+                            patch.set_alpha(0.65 if mark == "violin_box" else 0.55)
+                        rng = np.random.default_rng(42)
+                        for p_x, vals, c_hex in zip(pos, data_groups, g_colors):
+                            jitter = rng.uniform(-0.10, 0.10, size=vals.size)
+                            target_ax.scatter(p_x + jitter, vals, s=14, color=c_hex, edgecolor="white", linewidth=0.4, zorder=4)
+                        target_ax.set_xticks(pos)
+                        target_ax.set_xticklabels(g_names)
+                    continue
+
+                for s_i, s in enumerate(ly_series):
+                    c_hex = s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
+                    color_idx += 1
+                    raw_x = getattr(s, "x", None)
+                    raw_y = getattr(s, "y", None)
+                    if raw_y is None:
+                        continue
+                    yv = np.asarray(raw_y, dtype=float)
+                    if raw_x is None:
+                        xv = np.arange(len(yv), dtype=float)
+                    else:
+                        try:
+                            xv = np.asarray(raw_x, dtype=float)
+                        except (TypeError, ValueError):
+                            x_cat_labels = [str(v) for v in raw_x]
+                            xv = np.arange(len(raw_x), dtype=float)
+                    ls = _OFFLINE_LINESTYLE_MAP.get(str(getattr(s, "line_style", "solid")).lower(), "-")
+                    mk_s, is_open = _resolve_offline_marker(getattr(s, "marker_style", "none"))
+                    lw = max(0.9, min(2.4, float(getattr(s, "line_width_pt", 2.0) or 2.0) * 0.65))
+                    ms = max(3.0, min(6.5, float(getattr(s, "marker_size_pt", 5.0) or 5.0) * 0.72))
+
+                    if getattr(s, "y_low", None) is not None and getattr(s, "y_high", None) is not None:
+                        target_ax.fill_between(
+                            xv,
+                            np.asarray(s.y_low, dtype=float),
+                            np.asarray(s.y_high, dtype=float),
+                            color=c_hex,
+                            alpha=float(getattr(s, "fill_alpha", None) or 0.18),
+                            linewidth=0.0,
+                        )
+
+                    if mark == "scatter":
+                        h = target_ax.scatter(
+                            xv,
+                            yv,
+                            s=ms * ms * 0.9,
+                            facecolors=("white" if is_open else c_hex),
+                            edgecolors=c_hex,
+                            marker=mk_s or "o",
+                            label=s.name,
+                            zorder=4,
+                        )
+                        if getattr(s, "y_err", None) is not None:
+                            target_ax.errorbar(
+                                xv, yv, yerr=np.asarray(s.y_err, dtype=float), fmt="none", ecolor=c_hex, elinewidth=0.9, capsize=2.5, zorder=3
+                            )
+                    elif mark in ("step_line", "km_step", "energy_step"):
+                        (h,) = target_ax.step(xv, yv, where="post", color=c_hex, linestyle=ls, linewidth=lw, label=s.name)
+                    elif getattr(s, "y_err", None) is not None:
+                        use_mk = mk_s or ("o" if len(xv) <= 25 or ls == "None" else None)
+                        h = target_ax.errorbar(
+                            xv,
+                            yv,
+                            yerr=np.asarray(s.y_err, dtype=float),
+                            color=c_hex,
+                            linestyle=ls,
+                            linewidth=lw,
+                            marker=use_mk,
+                            markersize=ms,
+                            markerfacecolor=("white" if is_open else c_hex),
+                            capsize=2.5,
+                            elinewidth=0.9,
+                            label=s.name,
+                        )
+                    else:
+                        use_mk = mk_s
+                        if use_mk is None and (ls == "None" or (mark == "line_scatter" and len(xv) <= 20)):
+                            use_mk = "o"
+                        (h,) = target_ax.plot(
+                            xv,
+                            yv,
+                            color=c_hex,
+                            linestyle=ls,
+                            linewidth=lw,
+                            marker=use_mk,
+                            markersize=ms,
+                            markerfacecolor=("white" if is_open else c_hex),
+                            label=s.name,
+                        )
+                    if str(getattr(s, "role", "") or "").lower() not in ("band", "ci", "helper"):
+                        legend_handles.append(h)
+                        legend_labels.append(s.name)
+
+            # Guides (vlines, hlines, sig_bracket, peak_tag, text)
+            extra_brk_axes: List[plt.Axes] = (
+                [a for k, a in ax_brk_quads.items() if k != "bl"]
+                if ax_brk_quads
+                else ([ax_brk] if ax_brk is not None else [])
+            )
+            sig_max_y: Optional[float] = None
+            for gd in getattr(panel, "guides", []) or []:
+                gk = str(getattr(gd, "kind", "")).lower()
+                gc = getattr(gd, "color", "#111827") or "#111827"
+                gls = _OFFLINE_LINESTYLE_MAP.get(str(getattr(gd, "line_style", "dashed")).lower(), "--")
+                if gk == "vline" and getattr(gd, "value", None) is not None:
+                    ax.axvline(float(gd.value), color=gc, linestyle=gls, linewidth=0.9, alpha=0.8)
+                    for ab in extra_brk_axes:
+                        ab.axvline(float(gd.value), color=gc, linestyle=gls, linewidth=0.9, alpha=0.8)
+                elif gk == "hline" and getattr(gd, "value", None) is not None:
+                    ax.axhline(float(gd.value), color=gc, linestyle=gls, linewidth=0.9, alpha=0.8)
+                    for ab in extra_brk_axes:
+                        ab.axhline(float(gd.value), color=gc, linestyle=gls, linewidth=0.9, alpha=0.8)
+                elif gk == "sig_bracket" and getattr(gd, "x", None) is not None and getattr(gd, "x2", None) is not None and getattr(gd, "value", None) is not None:
+                    x1_b = float(gd.x)
+                    x2_b = float(gd.x2)
+                    y_bar = float(gd.value)
+                    cur_lo, cur_hi = ax.get_ylim()
+                    y_span = max(abs(cur_hi - cur_lo), 1e-6)
+                    drop = float(gd.tip_drop) if getattr(gd, "tip_drop", None) is not None else (0.03 * y_span)
+                    ax.plot(
+                        [x1_b, x1_b, x2_b, x2_b],
+                        [y_bar - drop, y_bar, y_bar, y_bar - drop],
+                        color="#111827",
+                        linewidth=1.0,
+                        solid_capstyle="butt",
+                        zorder=6,
+                    )
+                    lbl_s = str(getattr(gd, "label", "") or "").strip()
+                    if lbl_s:
+                        ax.text(
+                            0.5 * (x1_b + x2_b),
+                            y_bar + 0.015 * y_span,
+                            lbl_s,
+                            ha="center",
+                            va="bottom",
+                            fontsize=9.0 * font_scale,
+                            fontweight="bold",
+                            color="#111827",
+                            zorder=7,
+                        )
+                    sig_max_y = y_bar + 0.10 * y_span if sig_max_y is None else max(sig_max_y, y_bar + 0.10 * y_span)
+                elif gk in ("text", "peak_tag") and getattr(gd, "x", None) is not None and getattr(gd, "y", None) is not None:
+                    lbl_s = str(getattr(gd, "label", "") or "").strip()
+                    if lbl_s:
+                        ax.text(float(gd.x), float(gd.y), lbl_s, fontsize=8.0 * font_scale, color=gc, ha="center", va="bottom", zorder=6)
+
+            if coord == "cartesian":
+                x_spec = getattr(panel, "x_axis", None)
+                y1_spec = getattr(panel, "y1_axis", None)
+                y2_spec = getattr(panel, "y2_axis", None)
+                x_inv = bool(getattr(x_spec, "invert", False)) if x_spec is not None else False
+                y_inv = bool(getattr(y1_spec, "invert", False)) if y1_spec is not None else False
+                if x_cat_labels is not None:
+                    ax.set_xticks(np.arange(len(x_cat_labels)))
+                    ax.set_xticklabels(x_cat_labels)
+                if x_spec is not None:
+                    ax.set_xlabel(_fmt_axis_label(x_spec))
+                    if str(getattr(x_spec, "scale", "linear")).startswith("log"):
+                        ax.set_xscale("log")
+                    if getattr(x_spec, "limits", None) is not None and brk_axis not in ("x", "xy"):
+                        ax.set_xlim(float(x_spec.limits[0]), float(x_spec.limits[1]))
+                    if x_inv and brk_axis not in ("x", "xy"):
+                        ax.invert_xaxis()
+                if y1_spec is not None:
+                    ax.set_ylabel(_fmt_axis_label(y1_spec))
+                    if str(getattr(y1_spec, "scale", "linear")).startswith("log"):
+                        ax.set_yscale("log")
+                    if getattr(y1_spec, "limits", None) is not None and brk_axis not in ("y", "xy"):
+                        ylo, yhi = float(y1_spec.limits[0]), float(y1_spec.limits[1])
+                        if sig_max_y is not None and sig_max_y > yhi:
+                            yhi = sig_max_y
+                        ax.set_ylim(ylo, yhi)
+                    elif sig_max_y is not None:
+                        ylo, yhi = ax.get_ylim()
+                        if sig_max_y > yhi:
+                            ax.set_ylim(ylo, sig_max_y)
+                    if y_inv and brk_axis not in ("y", "xy"):
+                        ax.invert_yaxis()
+                elif sig_max_y is not None:
+                    ylo, yhi = ax.get_ylim()
+                    if sig_max_y > yhi:
+                        ax.set_ylim(ylo, sig_max_y)
+                if ax2 is not None and y2_spec is not None:
+                    ax2.set_ylabel(_fmt_axis_label(y2_spec), color=getattr(y2_spec, "color", "#111111"))
+                    ax2.tick_params(axis="y", colors=getattr(y2_spec, "color", "#111111"), direction="in")
+                    if str(getattr(y2_spec, "scale", "linear")).startswith("log"):
+                        ax2.set_yscale("log")
+                    if getattr(y2_spec, "limits", None) is not None:
+                        ax2.set_ylim(float(y2_spec.limits[0]), float(y2_spec.limits[1]))
+                    if bool(getattr(y2_spec, "invert", False)):
+                        ax2.invert_yaxis()
+
+                # Broken-axis split rendering (`x`, `y`, or simultaneous `xy` with diagonal '//' break slash marks)
+                if ax_brk is not None and brk_spec is not None:
+                    for ab in extra_brk_axes:
+                        _draw_simple_layers_for_subax(ab, getattr(panel, "layers", []) or [], palette, lw_scale=0.65, ms_scale=0.72)
+                    d_slash = 0.018
+
+                    def _compute_break_lims(
+                        cur_lims: Tuple[float, float],
+                        spec_obj: Any,
+                        b_dict: Dict[str, Any],
+                    ) -> Tuple[float, float, float, float]:
+                        bf = float(b_dict["from"])
+                        bt = float(b_dict["to"])
+                        b_lo_v, b_hi_v = min(bf, bt), max(bf, bt)
+                        all_lo, all_hi = min(cur_lims[0], cur_lims[1]), max(cur_lims[0], cur_lims[1])
+                        if spec_obj is not None and getattr(spec_obj, "limits", None) is not None:
+                            all_lo = min(float(spec_obj.limits[0]), float(spec_obj.limits[1]))
+                            all_hi = max(float(spec_obj.limits[0]), float(spec_obj.limits[1]))
+                        return min(all_lo, b_lo_v - 1e-6), b_lo_v, b_hi_v, max(all_hi, b_hi_v + 1e-6)
+
+                    if brk_axis == "x":
+                        sc_after = str(brk_spec.get("scale_after", "linear")).strip().lower()
+                        if sc_after.startswith("log"):
+                            ax_brk.set_xscale("log")
+                        x_low, bx_lo, bx_hi, x_high = _compute_break_lims(ax.get_xlim(), x_spec, brk_spec)
+                        if x_inv:
+                            ax.set_xlim(x_high, bx_hi)
+                            ax_brk.set_xlim(bx_lo, x_low)
+                        else:
+                            ax.set_xlim(x_low, bx_lo)
+                            ax_brk.set_xlim(bx_hi, x_high)
+                        ax.spines["right"].set_visible(False)
+                        ax_brk.spines["left"].set_visible(False)
+                        ax_brk.tick_params(labelleft=False, left=False)
+                        if frame_style != "box":
+                            ax.spines["top"].set_visible(False)
+                            ax_brk.spines["top"].set_visible(False)
+                            ax_brk.spines["right"].set_visible(False)
+                        kw_l = dict(transform=ax.transAxes, color="#111827", clip_on=False, linewidth=1.1)
+                        kw_r = dict(transform=ax_brk.transAxes, color="#111827", clip_on=False, linewidth=1.1)
+                        ax.plot((1 - d_slash, 1 + d_slash), (-d_slash, +d_slash), **kw_l)
+                        ax_brk.plot((-d_slash, +d_slash), (-d_slash, +d_slash), **kw_r)
+                        if frame_style == "box":
+                            ax.plot((1 - d_slash, 1 + d_slash), (1 - d_slash, 1 + d_slash), **kw_l)
+                            ax_brk.plot((-d_slash, +d_slash), (1 - d_slash, 1 + d_slash), **kw_r)
+                    elif brk_axis == "y":
+                        sc_after = str(brk_spec.get("scale_after", "linear")).strip().lower()
+                        if sc_after.startswith("log"):
+                            ax_brk.set_yscale("log")
+                        y_low, by_lo, by_hi, y_high = _compute_break_lims(ax.get_ylim(), y1_spec, brk_spec)
+                        if y_inv:
+                            ax_brk.set_ylim(by_lo, y_low)
+                            ax.set_ylim(y_high, by_hi)
+                        else:
+                            ax.set_ylim(y_low, by_lo)
+                            ax_brk.set_ylim(by_hi, y_high)
+                        ax.spines["top"].set_visible(False)
+                        ax_brk.spines["bottom"].set_visible(False)
+                        ax_brk.tick_params(labelbottom=False, bottom=False)
+                        if frame_style != "box":
+                            ax.spines["right"].set_visible(False)
+                            ax_brk.spines["top"].set_visible(False)
+                            ax_brk.spines["right"].set_visible(False)
+                        kw_b = dict(transform=ax.transAxes, color="#111827", clip_on=False, linewidth=1.1)
+                        kw_t = dict(transform=ax_brk.transAxes, color="#111827", clip_on=False, linewidth=1.1)
+                        ax.plot((-d_slash, +d_slash), (1 - d_slash, 1 + d_slash), **kw_b)
+                        ax_brk.plot((-d_slash, +d_slash), (-d_slash, +d_slash), **kw_t)
+                    elif brk_axis == "xy" and ax_brk_quads and brk_spec_y is not None:
+                        ax_tl = ax_brk_quads["tl"]
+                        ax_tr = ax_brk_quads["tr"]
+                        ax_br = ax_brk_quads["br"]
+                        sc_x_after = str(brk_spec.get("scale_after", "linear")).strip().lower()
+                        sc_y_after = str(brk_spec_y.get("scale_after", "linear")).strip().lower()
+                        if sc_x_after.startswith("log"):
+                            ax_tr.set_xscale("log")
+                        if sc_y_after.startswith("log"):
+                            ax_tl.set_yscale("log")
+                        x_low, bx_lo, bx_hi, x_high = _compute_break_lims(ax.get_xlim(), x_spec, brk_spec)
+                        y_low, by_lo, by_hi, y_high = _compute_break_lims(ax.get_ylim(), y1_spec, brk_spec_y)
+                        if x_inv:
+                            ax.set_xlim(x_high, bx_hi)
+                            ax_br.set_xlim(bx_lo, x_low)
+                        else:
+                            ax.set_xlim(x_low, bx_lo)
+                            ax_br.set_xlim(bx_hi, x_high)
+                        if y_inv:
+                            ax_tl.set_ylim(by_lo, y_low)
+                            ax.set_ylim(y_high, by_hi)
+                        else:
+                            ax.set_ylim(y_low, by_lo)
+                            ax_tl.set_ylim(by_hi, y_high)
+                        ax.spines["right"].set_visible(False)
+                        ax.spines["top"].set_visible(False)
+                        ax_br.spines["left"].set_visible(False)
+                        ax_br.spines["top"].set_visible(False)
+                        ax_tl.spines["right"].set_visible(False)
+                        ax_tl.spines["bottom"].set_visible(False)
+                        ax_tr.spines["left"].set_visible(False)
+                        ax_tr.spines["bottom"].set_visible(False)
+                        ax_br.tick_params(labelleft=False, left=False)
+                        ax_tl.tick_params(labelbottom=False, bottom=False)
+                        ax_tr.tick_params(labelleft=False, left=False, labelbottom=False, bottom=False)
+                        if frame_style != "box":
+                            ax_tl.spines["top"].set_visible(False)
+                            ax_tr.spines["top"].set_visible(False)
+                            ax_tr.spines["right"].set_visible(False)
+                            ax_br.spines["right"].set_visible(False)
+                        kw_bl = dict(transform=ax.transAxes, color="#111827", clip_on=False, linewidth=1.1)
+                        kw_br = dict(transform=ax_br.transAxes, color="#111827", clip_on=False, linewidth=1.1)
+                        kw_tl = dict(transform=ax_tl.transAxes, color="#111827", clip_on=False, linewidth=1.1)
+                        kw_tr = dict(transform=ax_tr.transAxes, color="#111827", clip_on=False, linewidth=1.1)
+                        # X break marks on bottom seam
+                        ax.plot((1 - d_slash, 1 + d_slash), (-d_slash, +d_slash), **kw_bl)
+                        ax_br.plot((-d_slash, +d_slash), (-d_slash, +d_slash), **kw_br)
+                        # Y break marks on left seam
+                        ax.plot((-d_slash, +d_slash), (1 - d_slash, 1 + d_slash), **kw_bl)
+                        ax_tl.plot((-d_slash, +d_slash), (-d_slash, +d_slash), **kw_tl)
+                        if frame_style == "box":
+                            ax_tl.plot((1 - d_slash, 1 + d_slash), (1 - d_slash, 1 + d_slash), **kw_tl)
+                            ax_tr.plot((-d_slash, +d_slash), (1 - d_slash, 1 + d_slash), **kw_tr)
+                            ax_br.plot((1 - d_slash, 1 + d_slash), (1 - d_slash, 1 + d_slash), **kw_br)
+                            ax_tr.plot((1 - d_slash, 1 + d_slash), (-d_slash, +d_slash), **kw_tr)
+                else:
+                    # Secondary linked top X axis (`dual_x_optical_spectrum`)
+                    linked_top = getattr(x_spec, "linked_top", None) if x_spec is not None else None
+                    if isinstance(linked_top, dict) and linked_top.get("formula"):
+                        ax_top = ax.twiny()
+                        ax_top.set_xlim(ax.get_xlim())
+                        if str(getattr(x_spec, "scale", "linear")).startswith("log"):
+                            ax_top.set_xscale("log")
+                        lo_x, hi_x = sorted(ax.get_xlim())
+                        raw_ticks = [float(t) for t in ax.get_xticks() if (lo_x - 1e-9) <= float(t) <= (hi_x + 1e-9)]
+                        valid_t_pos: List[float] = []
+                        valid_t_lbl: List[str] = []
+                        for tv in raw_ticks:
+                            fv = _eval_linked_axis_formula(str(linked_top["formula"]), tv)
+                            if fv is not None:
+                                valid_t_pos.append(tv)
+                                valid_t_lbl.append(f"{fv:.2f}" if abs(fv) < 10.0 else f"{fv:.1f}")
+                        if valid_t_pos:
+                            ax_top.set_xticks(valid_t_pos)
+                            ax_top.set_xticklabels(valid_t_lbl)
+                        else:
+                            ax_top.set_xticks([])
+                            ax_top.set_xticklabels([])
+                        if linked_top.get("label"):
+                            ax_top.set_xlabel(str(linked_top["label"]))
+                        ax_top.tick_params(axis="x", direction="in", top=True)
+                        ax_top.spines["top"].set_visible(True)
+                        if frame_style != "box" and ax2 is None:
+                            ax_top.spines["right"].set_visible(False)
+                    elif frame_style != "box":
+                        ax.spines["top"].set_visible(False)
+                        if ax2 is None:
+                            ax.spines["right"].set_visible(False)
+                        else:
+                            ax2.spines["top"].set_visible(False)
+                    ax.tick_params(
+                        top=(frame_style == "box" and not (isinstance(linked_top, dict) and linked_top.get("formula"))),
+                        right=(frame_style == "box" and ax2 is None),
+                    )
+
+                # Insets (`curve_with_inset`: zoom or independent subchart)
+                for ins in getattr(panel, "insets", []) or []:
+                    bbox_pct = getattr(ins, "bbox_pct", None) or (50.0, 12.0, 42.0, 38.0)
+                    l_f = max(0.02, min(0.85, float(bbox_pct[0]) / 100.0))
+                    t_f = max(0.02, min(0.85, float(bbox_pct[1]) / 100.0))
+                    w_f = max(0.12, min(0.90, float(bbox_pct[2]) / 100.0))
+                    h_f = max(0.12, min(0.90, float(bbox_pct[3]) / 100.0))
+                    b_f = max(0.03, min(0.95 - h_f, 1.0 - t_f - h_f))
+                    ax_ins = ax.inset_axes([l_f, b_f, w_f, h_f])
+                    ax_ins.set_facecolor(str(getattr(ins, "background_color", "#FFFFFF") or "#FFFFFF"))
+                    ins_mode = str(getattr(ins, "mode", "zoom") or "zoom").strip().lower()
+                    if ins_mode == "subchart" and getattr(ins, "layers", None):
+                        _draw_simple_layers_for_subax(ax_ins, ins.layers, palette)
+                        ix_sp = getattr(ins, "x_axis", None)
+                        iy_sp = getattr(ins, "y_axis", None)
+                        if ix_sp is not None:
+                            if getattr(ix_sp, "label", ""):
+                                ax_ins.set_xlabel(_fmt_axis_label(ix_sp), fontsize=7.5 * font_scale)
+                            if str(getattr(ix_sp, "scale", "linear")).startswith("log"):
+                                ax_ins.set_xscale("log")
+                            if getattr(ix_sp, "limits", None) is not None:
+                                ax_ins.set_xlim(float(ix_sp.limits[0]), float(ix_sp.limits[1]))
+                        if iy_sp is not None:
+                            if getattr(iy_sp, "label", ""):
+                                ax_ins.set_ylabel(_fmt_axis_label(iy_sp), fontsize=7.5 * font_scale)
+                            if str(getattr(iy_sp, "scale", "linear")).startswith("log"):
+                                ax_ins.set_yscale("log")
+                            if getattr(iy_sp, "limits", None) is not None:
+                                ax_ins.set_ylim(float(iy_sp.limits[0]), float(iy_sp.limits[1]))
+                    else:
+                        parent_y1 = [ly for ly in (getattr(panel, "layers", []) or []) if str(getattr(ly, "y_axis", "y1")).lower() != "y2"]
+                        _draw_simple_layers_for_subax(ax_ins, parent_y1, palette)
+                        if getattr(ins, "xlim", None) is not None:
+                            ax_ins.set_xlim(float(ins.xlim[0]), float(ins.xlim[1]))
+                        if getattr(ins, "ylim", None) is not None:
+                            ax_ins.set_ylim(float(ins.ylim[0]), float(ins.ylim[1]))
+                        if bool(getattr(ins, "show_zoom_box", True)) and getattr(ins, "xlim", None) is not None and getattr(ins, "ylim", None) is not None:
+                            from matplotlib.patches import Rectangle
+
+                            z_rect = Rectangle(
+                                (float(ins.xlim[0]), float(ins.ylim[0])),
+                                float(ins.xlim[1]) - float(ins.xlim[0]),
+                                float(ins.ylim[1]) - float(ins.ylim[0]),
+                                fill=False,
+                                edgecolor=str(getattr(ins, "zoom_box_color", "#333333") or "#333333"),
+                                linestyle="--",
+                                linewidth=0.85,
+                                zorder=5,
+                            )
+                            ax.add_patch(z_rect)
+                    ax_ins.tick_params(labelsize=7.2 * font_scale, direction="in", length=2.8)
+                    for sp_n in ax_ins.spines.values():
+                        sp_n.set_linewidth(0.75)
+
+            p_tag = getattr(panel, "tag", None)
+            if not p_tag and len(panels) > 1:
+                p_tag = chr(ord("A") + p_idx) if is_sans else f"({chr(ord('a') + p_idx)})"
+            if p_tag and coord == "cartesian":
+                tag_ax = ax_brk_quads["tl"] if ax_brk_quads else (ax_brk if brk_axis == "y" else ax)
+                tag_ax.text(
+                    -0.14,
+                    1.05,
+                    str(p_tag),
+                    transform=tag_ax.transAxes,
+                    fontsize=11.0 * font_scale,
+                    fontweight="normal" if is_sans else "bold",
+                    va="bottom",
+                    ha="left",
+                )
+
+            if len(legend_labels) >= 2 and str(getattr(panel, "legend_style", "") or "").lower() != "none":
+                if has_bar_layer:
+                    ax.legend(
+                        legend_handles,
+                        legend_labels,
+                        frameon=False,
+                        loc="lower center",
+                        bbox_to_anchor=(0.5, 1.02),
+                        ncol=min(len(legend_labels), 3),
+                        handlelength=1.4,
+                        columnspacing=1.0,
+                    )
+                else:
+                    ax.legend(
+                        legend_handles,
+                        legend_labels,
+                        frameon=True,
+                        facecolor="white",
+                        framealpha=0.88,
+                        edgecolor="none",
+                        loc="best",
+                    )
+
+        fig.savefig(png_path, dpi=preview_dpi, facecolor="white")
+        plt.close(fig)
+
+    with Image.open(png_path) as im_p:
+        im_rgb = im_p.convert("RGB")
+        im_prev = im_rgb.copy()
+        im_prev.thumbnail((960, 960))
+        im_prev.save(qa_path, format="JPEG", quality=82)
+
+    return {
+        "png": str(png_path),
+        "qa_preview_jpg": str(qa_path),
+    }

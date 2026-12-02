@@ -848,6 +848,14 @@ def detect_installed_origins() -> Dict[str, Any]:
     w32_inst = bool(w32_spec is not None)
     op_ver = _pkg_version_safe("originpro")
     ox_ver = _pkg_version_safe("OriginExt")
+    python_packages: Dict[str, bool] = {
+        "numpy": bool(importlib.util.find_spec("numpy") is not None),
+        "pandas": bool(importlib.util.find_spec("pandas") is not None),
+        "openpyxl": bool(importlib.util.find_spec("openpyxl") is not None),
+        "pillow": bool(importlib.util.find_spec("PIL") is not None),
+        "matplotlib": bool(importlib.util.find_spec("matplotlib") is not None),
+        "scipy": bool(importlib.util.find_spec("scipy") is not None),
+    }
 
     env_ver = parse_origin_version(os.environ.get("SCIORIGIN_ORIGIN_VERSION"))
     diagnostics: List[OriginDiagnostic] = []
@@ -902,6 +910,7 @@ def detect_installed_origins() -> Dict[str, Any]:
         return {
             "schema_version": 1,
             "probe_mode": "static",
+            "live_session_executed": False,
             "platform": sys.platform,
             "python_executable": sys.executable,
             "originpro_installed": op_inst,
@@ -909,6 +918,7 @@ def detect_installed_origins() -> Dict[str, Any]:
             "originext_installed": ox_inst,
             "originext_version": ox_ver,
             "win32com_installed": w32_inst,
+            "python_packages": python_packages,
             "active_com_server": None,
             "registry_versions": [],
             "installed_folders": [],
@@ -916,6 +926,7 @@ def detect_installed_origins() -> Dict[str, Any]:
             "capability_matrix": caps.matrix,
             "diagnostics": [d.to_dict() for d in diagnostics],
             "ready_for_native_run": False,
+            "recommended_execution_mode": "offline_preview",
             "switch_version_hint": None,
         }
 
@@ -1158,11 +1169,12 @@ def detect_installed_origins() -> Dict[str, Any]:
         )
 
     has_blocking_err = any(d.severity == "error" for d in diagnostics)
-    ready_native = bool(op_inst and active_exe_exists and not has_blocking_err)
+    ready_native = bool(op_inst and ox_inst and active_exe_exists and not has_blocking_err)
 
     return {
         "schema_version": 1,
         "probe_mode": "static",
+        "live_session_executed": False,
         "platform": sys.platform,
         "python_executable": sys.executable,
         "originpro_installed": op_inst,
@@ -1170,6 +1182,7 @@ def detect_installed_origins() -> Dict[str, Any]:
         "originext_installed": ox_inst,
         "originext_version": ox_ver,
         "win32com_installed": w32_inst,
+        "python_packages": python_packages,
         "active_com_server": active_exe or None,
         "com_servers": com_servers,
         "registry_versions": reg_versions,
@@ -1178,6 +1191,7 @@ def detect_installed_origins() -> Dict[str, Any]:
         "capability_matrix": caps.matrix,
         "diagnostics": [d.to_dict() for d in diagnostics],
         "ready_for_native_run": ready_native,
+        "recommended_execution_mode": "origin_native" if ready_native else "offline_preview",
         "switch_version_hint": switch_hint,
     }
 

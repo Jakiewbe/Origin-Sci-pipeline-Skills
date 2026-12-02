@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 364" width="1160" height="364" role="img" aria-label="SciOrigin v9.0 Architecture Pipeline">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 364" width="1160" height="364" role="img" aria-label="SciOrigin v9.1 Architecture Pipeline">
   <defs>
     <style>
       .sans { font-family: Inter, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif; }
@@ -10,7 +10,7 @@
   <rect x="8" y="8" width="1144" height="348" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
 
   <!-- Top bar -->
-  <text x="32" y="43" class="sans" font-size="18" font-weight="700" fill="#0F172A">SciOrigin v9.0</text>
+  <text x="32" y="43" class="sans" font-size="18" font-weight="700" fill="#0F172A">SciOrigin v9.1</text>
   <circle cx="176" cy="37" r="2.5" fill="#94A3B8"/>
   <text x="190" y="43" class="sans" font-size="14" font-weight="500" fill="#475569">OriginPro 原生科研绘图与跨 OPJU 组图工作流</text>
 

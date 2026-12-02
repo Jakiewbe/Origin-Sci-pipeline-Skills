@@ -2707,7 +2707,11 @@ def format_origin_axis_title(label: str, bold: bool = True) -> str:
     return s
 
 
-def load_theme(preset_name_or_path: Optional[str | Path] = None) -> Dict[str, Any]:
+def load_theme(
+    preset_name_or_path: Optional[str | Path] = None,
+    *,
+    base_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
     """
     Load an OriginPro visual theme preset dictionary.
     Defaults to `style_publication_minimal.json` while retaining full compatibility
@@ -2747,6 +2751,8 @@ def load_theme(preset_name_or_path: Optional[str | Path] = None) -> Dict[str, An
             target = PRESET_DIR / raw_spec
         elif (PRESET_DIR / f"{raw_spec}.json").exists():
             target = PRESET_DIR / f"{raw_spec}.json"
+        elif base_dir is not None and (Path(base_dir) / cand).exists():
+            target = (Path(base_dir) / cand).resolve()
         elif cand.exists():
             target = cand.resolve()
         else:

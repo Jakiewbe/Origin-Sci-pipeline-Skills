@@ -1,16 +1,18 @@
 <p align="center">
-  <img src="assets/hero_banner.svg" alt="SciOrigin v9.0 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
+  <img src="assets/hero_banner.svg" alt="SciOrigin v9.1 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.0.0-1D4ED8?style=flat-square" alt="Version 9.0.0" />
+  <img src="https://img.shields.io/badge/version-9.1.0-1D4ED8?style=flat-square" alt="Version 9.1.0" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-44%20native%20%2B%20grammar-334155?style=flat-square" alt="44 Modes" />
+  <img src="https://img.shields.io/badge/agents-Global%20%2B%20WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
   <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License" />
 </p>
 
 <p align="center">
   <a href="#quickstart"><strong>快速开始</strong></a> &nbsp;·&nbsp;
+  <a href="#agents"><strong>多 Agent 部署</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>核心能力</strong></a> &nbsp;·&nbsp;
   <a href="#gallery"><strong>实机拼版（6 组 / 42 图）</strong></a> &nbsp;·&nbsp;
   <a href="#compatibility"><strong>版本支持</strong></a> &nbsp;·&nbsp;
@@ -18,7 +20,7 @@
 </p>
 
 <p align="center">
-  输入 CSV / Excel、已有 <code>.opju</code> 或 <code>.otpu</code> 模板，在无头 OriginPro 中直出原生可编辑工程、300/600 DPI 印刷图、<code>Source_Data.xlsx</code> 与 <code>quality_audit.json</code>。
+  输入 CSV / Excel、已有 <code>.opju</code> 或 <code>.otpu</code> 模板，在无头 OriginPro 中直出原生可编辑工程、300/600 DPI 印刷图、<code>Source_Data.xlsx</code> 与 <code>quality_audit.json</code>；无 Origin 环境可生成离线预览与可复现配置。
 </p>
 
 ---
@@ -26,7 +28,7 @@
 <a id="hero"></a>
 
 <p align="center">
-  <img src="assets/gallery/composite_tnr_characterization.jpg" alt="SciOrigin v9.0 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
+  <img src="assets/gallery/composite_tnr_characterization.jpg" alt="SciOrigin v9.1 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
   <sub><strong>拼版 1 · 材料表征与谱学分峰</strong>（<code>mode: "compose_figure"</code> 原生 <code>LayoutPage</code> · 3×3 网格 · <code>183.0 × 158.6 mm</code> · <code>margin/gap = 2.0 mm</code> · Times New Roman Bold <code>(a)–(i)</code>；<a href="#gallery">查看全部 6 组拼版</a>）</sub><br/>
@@ -34,7 +36,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/workflow_banner.svg" alt="SciOrigin v9.0 architecture pipeline" width="100%" />
+  <img src="assets/workflow_banner.svg" alt="SciOrigin v9.1 architecture pipeline" width="100%" />
 </p>
 
 <a id="quickstart"></a>
@@ -43,42 +45,46 @@
 
 ### 依赖与安装
 
-- **系统与 Origin**：Windows 10/11 + 桌面版 OriginPro（`2024 / 10.1` 已通过实机无头验证，`2018–2026+` 与 `9.0–2017` 提供版本适配；无 Origin 环境可加 `--skip-origin` 导出数据表与离线预览）。
+- **系统与 Origin**：Windows 10/11 + 桌面版 OriginPro（`2024 / 10.1` 已通过实机无头验证，`2018–2026+` 与 `9.0–2017` 提供版本适配；macOS / Linux / 云端沙箱显式传 `--skip-origin` 可输出 300 DPI 离线预览、`_qa_previews`、`Source_Data.xlsx` 与可带回 Windows 复现 `.opju` 的 `*_repro_config.json`）。
 - **Python（3.10–3.12）**：
   ```powershell
-  pip install originpro numpy scipy pandas openpyxl pillow
-  ```
-- **部署到 Agent（Antigravity / Cursor / Claude Code 等）**：
-  ```powershell
-  git clone https://github.com/Jakiewbe/Origin-Sci-pipeline-Skills.git
-  cd Origin-Sci-pipeline-Skills
-
-  # 安装到指定项目工作区（.agents/skills/sci-origin-pipeline）
-  powershell -ExecutionPolicy Bypass -File .\install_skill.ps1 -Scope Workspace -ProjectRoot "D:\path\to\your_project"
-
-  # 同时同步到工作区与 Antigravity 插件目录
-  powershell -ExecutionPolicy Bypass -File .\install_skill.ps1 -Scope Both
+  pip install originpro numpy scipy pandas openpyxl pillow matplotlib
   ```
 
-### 常用命令
+<a id="agents"></a>
 
-启动脚本 [`invoke_sciorigin.ps1`](./skills/sci-origin-pipeline/scripts/invoke_sciorigin.ps1) 会自动探测装有 `originpro` 的 Python 环境：
+### 多 Agent 安装与运行方式（国内外主流 Agent）
+
+克隆仓库后，可使用支持原子暂存替换与 SHA-256 校验的 `install_skill.ps1` 或独立打包脚本 `package_skill_zip.py`：
+
+| Agent 宿主 | 安装 / 接入方式 | 推荐运行入口 |
+| :--- | :--- | :--- |
+| **Antigravity / Cursor / Codex / OpenCode / Gemini CLI** | `powershell -ExecutionPolicy Bypass -File .\install_skill.ps1 -Scope Both`（工作区 `.agents/skills/` + 全局插件） | Windows 用 `invoke_sciorigin.ps1`；非 Windows 用 `python3 <SKILL_DIR>/scripts/run_pipeline.py` |
+| **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
+| **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
+| **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/sci-origin-pipeline-v9.1.0-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+
+### 常用命令（5 步防幻觉闭环）
+
+启动脚本 [`invoke_sciorigin.ps1`](./skills/sci-origin-pipeline/scripts/invoke_sciorigin.ps1) 自动启用 UTF-8、校验 Python `>= 3.10`、锁定 `SCIORIGIN_PYTHON`，且**绝不静默降级为 `--skip-origin`**（缺失 `originpro` 时返回结构化 JSON `ERR_ORIGINPRO_MISSING` 并退出 `2`）：
 
 ```powershell
-# 1. 只读诊断本机 Origin 版本、COM 绑定与 9 项能力矩阵（不会启动 Origin64.exe）
+# 1. 只读静态诊断本机 Origin 版本、COM 绑定与 9 项能力矩阵（不会启动 Origin64.exe）
 powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 doctor
 
-# 2. 查看全部 44 种模式与 6 个可选学科包，或生成 UTF-8 任务配置模板
-powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 list-modes
-powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 init-template compose_figure | Out-File -FilePath .\compose_config.json -Encoding utf8
-
-# 3. 普通 CSV 出图（不加载任何学科包），指定期刊栏宽与论文级跨图样式
-powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 run .\csv_task.json --journal-spec nature_single_89mm --paper-style .\paper_style.json
-
-# 4. 只读检视已有 .opju 的工作表、图页与图层结构
+# 2. 核对数据列名/单位，或只读检视已有 .opju 的工作表与图页结构
+powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 inspect ".\processed_curves.csv"
 powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 inspect-opju "D:\Projects\Figure1.opju"
 
-# 5. 执行模板复用、副本优先更新或跨 OPJU 组图
+# 3. 写入 UTF-8 无 BOM 任务配置模板（使用 -o 避免 PowerShell 5.1 的 UTF-16 BOM 陷阱）
+powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 init-template compose_figure -o .\compose_config.json
+
+# 4. 零 Origin 启动干跑预检（校验 JSON、相对路径、数据契约、排版与扩展白名单）
+powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 validate .\csv_task.json --journal-spec nature_single_89mm --paper-style .\paper_style.json
+
+# 5. 正式执行出图（所有相对路径统一相对配置文件所在目录解析；无 Origin 时显式加 --skip-origin）
+powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 run .\csv_task.json --journal-spec nature_single_89mm --paper-style .\paper_style.json
 powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\invoke_sciorigin.ps1 run .\compose_config.json
 ```
 
@@ -138,10 +144,10 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## 核心能力（v9.0）
+## 核心能力（v9.1）
 
 <p align="center">
-  <img src="assets/compose_and_style.svg" alt="SciOrigin v9.0 5-layer style precedence and cross-OPJU compose_figure architecture" width="100%" />
+  <img src="assets/compose_and_style.svg" alt="SciOrigin v9.1 5-layer style precedence and cross-OPJU compose_figure architecture" width="100%" />
 </p>
 
 1. **普通 CSV 只读 `data` 契约与按需学科包**：[`validator.py`](./skills/sci-origin-pipeline/scripts/validator.py) 对输入表只做结构与有限值校验，不对曲线执行静默排序、平滑、插值或填零。普通 CSV、`paper_style`、`render_template`、`update_existing` 与 `compose_figure` 路径均不导入 `packs`、`parsers`、`fitting`、`stat_engine`、`curve_models`、`electrochem_transforms`。
@@ -265,7 +271,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 | `acs_single_3.25in` | ACS 单栏（3.25 in） | `82.6 × 61.9` | `8.5 / 7.5 / 7.0` | a, b, c |
 | `ieee_single_3.5in` | IEEE 单栏（3.50 in） | `88.9 × 66.7` | `8.5 / 7.5 / 7.0` | (a), (b), (c) |
 
-在 GitHub 独立仓库中可运行 `python .\examples\generate_synthetic_gallery.py --part all` 本地复现全部 43 张 `assets/gallery/demo_*.jpg`（其中 42 幅独立单图由 `--part 6` 拼合为上述 6 张 v9.0 `compose_figure` 组合板）。
+在 GitHub 独立仓库中可运行 `python .\examples\generate_synthetic_gallery.py --part all` 本地复现全部 43 张 `assets/gallery/demo_*.jpg`（其中 42 幅独立单图由 `--part 6` 拼合为上述 6 张 `compose_figure` 组合板）。
 
 </details>
 
@@ -284,7 +290,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 | **2021–2022b (`9.8–9.95`)** | `.opju` / `.opj` | `full_native` | `docs_inferred` | 支持原生 `originpro`、`.otpu` 模板与 LZW TIFF |
 | **2018–2020b (`9.5–9.75`)** | `.opju` / `.opj` | `compat_native` | `unverified_legacy` | 经 `OriginExt` COM 适配，模板自动回退 `.otp` |
 | **9.0–2017 (`9.0–9.4`)** | 仅 `.opj` | `legacy_opj` | `unverified_legacy` | 经 `win32com` 旧接口导出 `.opj` |
-| **无 Origin (`--skip-origin`)** | 无 | 离线模式 | `live_verified` | 导出 `Source_Data.xlsx` 与离线预览图；`compose_figure` 与 `origin_extension` 需真实 Origin 会话 |
+| **无 Origin (`--skip-origin`)** | 无 | 离线模式 | `live_verified` | 导出 `Source_Data.xlsx`、300 DPI 离线预览 PNG、`_qa_previews` 与可复现 `*_repro_config.json`；`compose_figure` 与 `origin_extension` 需真实 Origin 会话 |
 
 ---
 
@@ -294,31 +300,32 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ```text
 sci-origin-pipeline/
-├── plugin.json                                     # 插件清单 (v9.0.0)
+├── plugin.json                                     # 插件清单 (v9.1.0)
 ├── README.md
 ├── assets/
 │   ├── hero_banner.svg                             # README 顶部宽幅门头图
 │   ├── logo.svg                                    # 套件矢量徽标
-│   ├── workflow_banner.svg                         # v9.0 输入、引擎与 QA 闭环架构图
+│   ├── workflow_banner.svg                         # v9.1 输入、引擎与 QA 闭环架构图
 │   ├── compose_and_style.svg                       # 五层样式解析与跨 OPJU 组图架构图
 │   └── gallery/                                    # OriginPro 2024 实机合成展示图
 └── skills/sci-origin-pipeline/
-    ├── SKILL.md                                    # Agent 技能入口与四卡契约（<= 13.5 KB 静态提示预算）
+    ├── SKILL.md                                    # 跨 Agent 技能入口、5 步 SOP 与四卡契约（<= 13.5 KB 静态提示预算）
     ├── presets/                                    # 双预设、9 种期刊栏宽、图型目录与可选谱学预设
     ├── references/                                 # 四张工作卡、Origin 架构与出版排版工艺手册
     └── scripts/
-        ├── invoke_sciorigin.ps1                    # Python + originpro 启动脚本
-        ├── run_pipeline.py                         # CLI 入口（doctor/scan/inspect/inspect-opju/list-modes/init-template/run）
+        ├── invoke_sciorigin.ps1                    # Python >=3.10 + originpro 启动脚本（UTF-8、锁定环境、零静默降级）
+        ├── run_pipeline.py                         # CLI 入口（doctor/scan/inspect/inspect-opju/list-modes/init-template -o/validate/run）
         ├── origin_theme.py                         # 五层样式解析器、paper_style.json 与独立 export 契约
         ├── chart_grammar.py                        # 27 种图型编译器、统一 layout 求解器与 compose_figure 几何求解器
         ├── origin_compat.py                        # 9 项 doctor 能力矩阵、版本回退链与 Origin C LayoutPage 桥接
         ├── origin_builder.py                       # 工程构建、PE 隔离导入、副本更新与只读重开快照
         ├── origin_renderer.py                      # 图型渲染、render_template、update_existing 与 compose_figure_origin
-        ├── validator.py                            # data 契约、视觉/OPJU 交付审计与 LayoutPage 布局审计
+        ├── plotter.py                              # 无 Origin 离线高质量预览渲染器（chart_grammar + 领域离线回退）
+        ├── validator.py                            # data 契约、视觉/OPJU 交付审计、aesthetics_hints 与 LayoutPage 审计
         └── packs/                                  # 6 个按需懒加载学科包
 ```
 
-GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含部署脚本 `install_skill.ps1`、合成画廊脚本 `examples/generate_synthetic_gallery.py` 与 `LICENSE`。
+GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含多宿主原子安装脚本 `install_skill.ps1`、桌面/云端独立打包脚本 `package_skill_zip.py`、合成画廊脚本 `examples/generate_synthetic_gallery.py` 与 `LICENSE`。
 
 ---
 
