@@ -12,11 +12,14 @@
 
 ---
 
+<a id="hero"></a>
+
 <p align="center">
   <img src="assets/gallery/composite_tnr_characterization.jpg" alt="SciOrigin v9.0 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
-  <sub>由 <code>mode: "compose_figure"</code> 在无头 OriginPro 2024 原生 <code>LayoutPage</code> 中按等宽分栏严格对齐拼合（Times New Roman Bold，子图标注 <code>(a)–(i)</code> 纵向与横向精准对齐，<code>183.0 × 158.6 mm</code>，<code>margin/gap = 2.0 mm</code>）：(a) XPS 分峰、(b) Raman 分峰、(c) XRD 瀑布图、(d) FTIR 瀑布图、(e) BET 吸脱附 + BJH 插图、(f) Log10 粒径双 Y 轴、(g) EPR 一阶导数、(h) 电导率–压实密度双 Y 轴、(i) 多候选模型敏感性审计。</sub>
+  <sub><strong>拼版 1 · 材料表征与谱学分峰</strong>（<code>mode: "compose_figure"</code> 原生 <code>LayoutPage</code> · 3×3 网格 · <code>183.0 × 158.6 mm</code> · <code>margin/gap = 2.0 mm</code> · Times New Roman Bold <code>(a)–(i)</code>；<a href="#gallery">查看全部 6 组拼版</a>）</sub><br/>
+  <sub><strong>第 1 行</strong>：(a) XPS C 1s 分峰 · (b) Raman D*/D/D''/G 分峰 · (c) XRD 物相演化瀑布图<br/><strong>第 2 行</strong>：(d) FTIR 红外瀑布图 · (e) BET 吸脱附 + BJH 孔径插图 · (f) Log10 粒径分布双 Y 轴<br/><strong>第 3 行</strong>：(g) EPR 一阶导数谱 · (h) 电导率–压实密度双 Y 轴 · (i) 2×2 多候选模型敏感性审计</sub>
 </p>
 
 <p align="center">
@@ -134,47 +137,85 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ---
 
-## 实机出图样例（OriginPro 2024 · `compose_figure` 合集）
+<a id="gallery"></a>
 
-全部 42 幅独立学科合成样图均由无头 OriginPro 2024 渲染，并按字体预设分为 **Times New Roman（`(a), (b), ...` 加粗）** 与 **Arial（`A, B, ...` 大写不加粗）** 两组，经 `mode: "compose_figure"` 原生 `LayoutPage` 按等宽分栏与统一槽位基线拼合（`margin/gap = 2.0 mm`，同栏编号与同行图框上下左右精准对齐，零重复内标）且通过 `audit_rendered_deliverables` 检验（含文首材料表征与谱学 `(a)–(i)` 共 6 组拼版）：
+## 实机出图样例（6 组 `compose_figure` 拼版，共 42 幅子图）
 
-### Times New Roman 预设合集（`style_publication_minimal` · `(a), (b), ...`）
+全部 42 幅独立学科合成样图均由无头 OriginPro 2024 渲染，按字体预设分为 **Times New Roman（`(a), (b), ...` 加粗）** 与 **Arial（`A, B, ...` 大写不加粗）** 两组，经 `mode: "compose_figure"` 原生 `LayoutPage` 按行内等宽槽位与同列编号基线严格对齐拼合（统一 `margin/gap = 2.0 mm`，点击任意图片可放大查看 `2200 px` 原图），全部通过 `audit_rendered_deliverables` 检验。
+
+| 拼版 | 预设与标注规范 | 排布与物理尺寸（mm） | 覆盖主题 |
+| :--- | :--- | :---: | :--- |
+| [拼版 1 · 表征与谱学](#hero) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 158.6` | XPS/Raman 分峰、XRD/FTIR 叠谱、BET、粒度、EPR、电导率、模型敏感性（见文首） |
+| [拼版 2 · 电化学与原位二维](#plate-2) | Times New Roman Bold · `(a)–(h)` | `[3, 3, 2]` · `183.0 × 151.6` | 倍率充放电、短脉冲、Ragone、Bode、Nyquist、DRT、dQ/dV、原位二维联图 |
+| [拼版 3 · 统计、柱线与热图](#plate-3) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 155.6` | 渐变柱、堆积柱、双 Y 轴、箱线抖动、回归 95% CI、相关热图、显著性、4PL IC<sub>50</sub> |
+| [拼版 4 · 催化、波谱与物理](#plate-4) | Times New Roman Bold · `(a)–(f)` | `2×3` · `183.0 × 107.4` | 催化自由能、<sup>1</sup>H NMR、三元相图、UV-Vis/PL 双 X 轴、二维矢量场、ROC |
+| [拼版 5 · 生医、AI4S 与地学](#plate-5) | Arial Regular（不加粗）· `A–F` | `2×3` · `183.0 × 100.4` | Kaplan–Meier 生存+风险表、小提琴、火山图、消融森林图、雷达图、三道深度剖面 |
+| [拼版 6 · 物理与双预设对照](#plate-6) | Arial Regular（不加粗）· `A–D` | `2×2` · `183.0 × 144.9` | 断轴瞬态吸收、极坐标辐射图，及 Nyquist / 双 Y 轴与 TNR 同源预设对照 |
+
+### Times New Roman 预设合集（`style_publication_minimal` · `(a), (b), ...` 加粗）
+
+> 拼版 1（表征与谱学 `(a)–(i)`）已在[文首主图](#hero)展示，以下为其余 3 组新罗马拼版。
+
+<a id="plate-2"></a>
+
+#### 拼版 2 · 电化学动力学与原位二维场
+<sub>行内等宽排布 <code>[3, 3, 2]</code>（第 1–2 行三等分对齐，第 3 行两等分并排） · <code>183.0 × 151.6 mm</code> · Times New Roman Bold <code>(a)–(h)</code></sub>
 
 <p align="center">
   <img src="assets/gallery/composite_tnr_electrochem.jpg" alt="Times New Roman electrochemistry and operando 2D composite plate (a)-(h)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>电化学动力学与原位二维场</strong>（等宽分栏 <code>[3, 3, 2]</code>，第 1–2 栏三等分严格对齐、第 3 栏两等分居中对齐，<code>183.0 × 151.6 mm</code>）：(a) 0.1C–10C 倍率充放电、(b) 脉冲弛豫对齐与极化拆解、(c) Ragone 双对数图、(d) Bode 双层阻抗、(e) Nyquist 1:1 等比阻抗 + 高频插图、(f) DRT 二维云图、(g) 充放电–dQ/dV 横向耦合、(h) 原位二维云图与状态曲线联动。</sub>
+  <sub><strong>第 1 行</strong>：(a) 0.1C–10C 倍率放电 · (b) 1C–50C 脉冲弛豫对齐与极化拆解 · (c) Ragone 双对数图<br/><strong>第 2 行</strong>：(d) Bode 双层阻抗（|Z| 与 -Phase） · (e) Nyquist 1:1 等比阻抗 + 高频插图 · (f) DRT 二维云图<br/><strong>第 3 行</strong>：(g) 充放电曲线与 dQ/dV 横向耦合 · (h) 原位二维云图与同步电压曲线联动</sub>
 </p>
+
+<a id="plate-3"></a>
+
+#### 拼版 3 · 统计语法、柱线组合与矩阵热图
+<sub>等宽 <code>3×3</code> 网格 · <code>183.0 × 155.6 mm</code> · Times New Roman Bold <code>(a)–(i)</code></sub>
 
 <p align="center">
   <img src="assets/gallery/composite_tnr_stats_bars.jpg" alt="Times New Roman statistical grammar, bar charts, regression and heatmap composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>统计语法、柱线组合与矩阵热图</strong>（等宽 3×3 网格，<code>(a)–(i)</code> 纵横精准对齐，<code>183.0 × 155.6 mm</code>）：(a) 分组柱状图 + SD、(b) 绝对值堆积柱、(c) 100% 堆积柱、(d) 双 Y 轴堆积柱与趋势线、(e) 箱线与对称抖动散点、(f) 线性回归与 95% 置信带、(g) 相关性矩阵热力图、(h) ANOVA / Tukey 柱点显著性、(i) 药理 4PL IC<sub>50</sub> 剂量响应曲线。</sub>
+  <sub><strong>第 1 行</strong>：(a) 渐变单柱柱状图 + SD 与数值标注 · (b) 绝对值堆积柱 · (c) 100% 归一化堆积柱<br/><strong>第 2 行</strong>：(d) 双 Y 轴堆积柱与趋势线 · (e) 箱线图与对称抖动散点 · (f) 线性回归与 95% 置信带<br/><strong>第 3 行</strong>：(g) Pearson 相关性矩阵热力图 · (h) ANOVA / Tukey 柱点显著性 · (i) 药理 4PL IC<sub>50</sub> 剂量响应</sub>
 </p>
+
+<a id="plate-4"></a>
+
+#### 拼版 4 · 化学催化、光学双轴、二维矢量场与 ROC
+<sub>等宽 <code>2×3</code> 网格 · <code>183.0 × 107.4 mm</code> · Times New Roman Bold <code>(a)–(f)</code></sub>
 
 <p align="center">
   <img src="assets/gallery/composite_tnr_chem_optics_physics.jpg" alt="Times New Roman chemistry, optics, fluid physics and ROC composite plate (a)-(f)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>化学催化、光学双轴、二维矢量场与 ROC</strong>（等宽 2×3 网格，<code>(a)–(f)</code> 纵横精准对齐，<code>183.0 × 107.4 mm</code>）：(a) 催化自由能阶梯图、(b) <sup>1</sup>H NMR 反演化学位移与积分、(c) 原生三元相图、(d) UV-Vis/PL 波长–光子能量公式双 X 轴（<code>1239.84/x</code> eV）、(e) 二维涡旋速度矢量场 + <code>viridis</code>（1052 B RIFF <code>.pal</code>）、(f) 多模型 ROC 曲线与 AUC 对照。</sub>
+  <sub><strong>第 1 行</strong>：(a) 催化自由能阶梯图 · (b) <sup>1</sup>H NMR 反向化学位移轴与积分 · (c) 原生三元相图<br/><strong>第 2 行</strong>：(d) UV-Vis/PL 波长–光子能量公式双 X 轴（<code>1239.84/x</code> eV） · (e) 二维涡旋矢量场 + <code>viridis</code> · (f) 多模型 ROC 曲线</sub>
 </p>
 
-### Arial 预设合集（`style_arial_clean` · `A, B, ...` 不加粗）
+### Arial 预设合集（`style_arial_clean` · `A, B, ...` 大写不加粗）
+
+<a id="plate-5"></a>
+
+#### 拼版 5 · 临床生存、生物医学、机器学习与多道剖面
+<sub>等宽 <code>2×3</code> 网格 · <code>183.0 × 100.4 mm</code> · Arial Regular <code>A–F</code></sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_biomed_ml.jpg" alt="Arial biomedical, omics, ML and earth science composite plate A-F" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>临床生存、生物医学、机器学习与多道剖面</strong>（等宽 2×3 网格，Arial <code>A–F</code> 大写不加粗且纵横精准对齐，<code>183.0 × 100.4 mm</code>）：A. Kaplan–Meier 生存曲线与对齐风险表、B. 小提琴 KDE + Okabe-Ito 显著性、C. 组学差异表达火山图、D. 消融实验森林图、E. 多指标雷达评测图、F. 多道水柱/测井深度剖面。</sub>
+  <sub><strong>第 1 行</strong>：A. Kaplan–Meier 生存曲线与对齐风险表 · B. 小提琴 KDE + Okabe-Ito 显著性 · C. 组学差异表达火山图<br/><strong>第 2 行</strong>：D. 消融实验森林图（95% CI） · E. 六维模型雷达评测图 · F. 三道水柱/测井深度剖面</sub>
 </p>
+
+<a id="plate-6"></a>
+
+#### 拼版 6 · 超快光谱、极坐标辐射与 TNR/Arial 双预设对照
+<sub>等宽 <code>2×2</code> 网格 · <code>183.0 × 144.9 mm</code> · Arial Regular <code>A–D</code>（其中 C、D 与拼版 2 (e)、拼版 3 (d) 同源数据对照）</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_physics_electrochem.jpg" alt="Arial ultrafast physics, polar optics and electrochemistry composite plate A-D" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>超快光谱、极坐标辐射与电化学对照</strong>（等宽 2×2 网格，Arial <code>A–D</code> 大写不加粗且纵横精准对齐，<code>183.0 × 144.9 mm</code>）：A. 超快瞬态吸收断轴动力学、B. 原生 0–360° 极坐标辐射方向图、C. Nyquist 1:1 等比阻抗 + 高频插图（Arial 预设）、D. 双 Y 轴堆积柱与趋势线（Arial 预设）。</sub>
+  <sub><strong>第 1 行</strong>：A. 超快瞬态吸收断轴动力学 · B. 原生 0–360° 极坐标辐射方向图<br/><strong>第 2 行</strong>：C. Nyquist 1:1 等比阻抗 + 高频插图（Arial 预设） · D. 双 Y 轴堆积柱与趋势线（Arial 预设）</sub>
 </p>
 
 <details>
