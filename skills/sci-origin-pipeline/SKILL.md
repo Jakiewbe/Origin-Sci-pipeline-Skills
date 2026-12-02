@@ -1,11 +1,11 @@
 ---
 name: sci-origin-pipeline
-description: Universal OriginPro-native scientific visualization and optional analytics pipeline (v8.4). Composable L0-L3 style resolver (`style_overrides`, `journal_spec`), read-only mark-aware `data` contract, independent `export` contract (300/600 DPI LZW `.tif`/`.png`/`.pdf` + editable `.opju`/`.opj`), Origin version adaptation (9.0-2026+, live-verified on 2024), 41 chart grammar modes, and lazy optional 6-pack analytics toolbox.
+description: Universal OriginPro-native scientific visualization and optional analytics pipeline (v9.0). Composable L0-L3 style resolver (`paper_style`, `journal_spec`, `style_overrides`), unified `layout` solver, `render_template`/copy-first `update_existing`/cross-OPJU `compose_figure`, read-only `data` contract, independent `export` contract, post-render visual/OPJU QA (`audit_rendered_deliverables`), audited opt-in L3 `origin_extension`, 44 modes, and lazy optional 6-pack analytics toolbox.
 ---
 
-# SciOrigin v8.4 · 可组合 Origin 原生出图与可选科研工具箱
+# SciOrigin v9.0 · 可组合 Origin 原生出图与可选科研工具箱
 
-**架构分工**：Agent 负责开放式数据清洗、统计/模型选型与视觉叙事决策；Skill 负责确定性 Origin 原生出图、4 层样式解析、只读数据契约校验、独立导出控制，以及按需懒加载的可选分析模块（普通 CSV 出图零学科依赖加载）。
+**架构分工**：Agent 负责开放式数据清洗、统计/模型选型与视觉叙事决策；Skill 负责确定性 Origin 原生出图、样式解析、统一多面板排版、模板复用与副本安全更新、只读数据与导出契约、出图后自动 QA 闭环，以及按需懒加载的可选分析模块（普通 CSV 出图零学科依赖加载）。
 
 ## 四张工作卡（按需展开）
 
@@ -75,13 +75,15 @@ description: Universal OriginPro-native scientific visualization and optional an
 powershell -ExecutionPolicy Bypass -File scripts/invoke_sciorigin.ps1 doctor
 powershell -ExecutionPolicy Bypass -File scripts/invoke_sciorigin.ps1 list-modes
 powershell -ExecutionPolicy Bypass -File scripts/invoke_sciorigin.ps1 init-template <mode> > task_config.json
-powershell -ExecutionPolicy Bypass -File scripts/invoke_sciorigin.ps1 run task_config.json [--journal-spec nature_single_89mm] [--skip-origin]
+powershell -ExecutionPolicy Bypass -File scripts/invoke_sciorigin.ps1 run task_config.json [--journal-spec nature_single_89mm] [--paper-style paper_style.json] [--allow-origin-extension] [--skip-origin]
 powershell -ExecutionPolicy Bypass -File scripts/invoke_sciorigin.ps1 list-packs   # 按需懒加载可选学科包
 powershell -ExecutionPolicy Bypass -File scripts/invoke_sciorigin.ps1 scan "<data_dir>"
 powershell -ExecutionPolicy Bypass -File scripts/invoke_sciorigin.ps1 inspect "<file>"
 ```
 
-**可选工具箱（Lazy Optional）**：6 个学科包（材料/电化学、波谱、射频/光学、生信/临床、机器学习、通用 CSV）与 41 种预设模式仅在显式调用时懒加载；物理与工程细节见 [Origin 架构与版本矩阵](references/origin_opju_architecture.md) 与 [出版级视觉与排版工艺](references/publication_visual_and_origin_craft.md)。
+**跨图一致性、原生复用、跨 OPJU 组图与受控扩展（v9.0）**：用 `paper_style.json` 跨图统一配色、线型与样品名；用 `render_template` 复用 `.otpu`/`.oth`，用 `update_existing` 副本优先更新已有 `.opju`，用 `compose_figure` 在原生 `LayoutPage` 拼合多 `.opju` 子图与外部图像，用 `layout`（`stack`/`grid`）按 `plot_area` 对齐多面板。运行前可用 `doctor` 检查 9 项 Origin 能力矩阵，导出后自动执行 `audit_rendered_deliverables` 并写入 `quality_audit.json`；受控 L3 `origin_extension` 需显式传 `--allow-origin-extension`，完整协议见 [Origin 架构与版本矩阵](references/origin_opju_architecture.md)。
+
+**可选工具箱（Lazy Optional）**：6 个学科包（材料/电化学、波谱、射频/光学、生信/临床、机器学习、通用 CSV）与 44 种模式仅在显式调用时懒加载；物理与工程细节见 [Origin 架构与版本矩阵](references/origin_opju_architecture.md) 与 [出版级视觉与排版工艺](references/publication_visual_and_origin_craft.md)。
 
 ---
 

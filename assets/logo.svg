@@ -1,13 +1,47 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <rect x="28" y="28" width="200" height="200" rx="36" fill="#1E293B" stroke="#475569" stroke-width="6"/>
-  <!-- Deconvoluted sub-peaks -->
-  <path d="M 48 188 Q 88 188 106 136 Q 124 84 142 136 Q 160 188 200 188 Z" fill="#E07A5F" fill-opacity="0.65"/>
-  <path d="M 76 188 Q 112 188 134 150 Q 156 112 178 150 Q 194 188 210 188 Z" fill="#4A8DB7" fill-opacity="0.65"/>
-  <path d="M 118 188 Q 152 188 168 124 Q 184 60 200 124 Q 210 188 216 188 Z" fill="#E5B245" fill-opacity="0.55"/>
-  <!-- Envelope fit curve -->
-  <path d="M 48 186 C 78 186, 96 156, 118 92 C 132 52, 146 118, 162 104 C 176 92, 188 68, 202 146 C 208 178, 212 186, 216 186" fill="none" stroke="#F8FAFC" stroke-width="6" stroke-linecap="round"/>
-  <!-- Axis frame -->
-  <polyline points="48,62 48,188 214,188" fill="none" stroke="#94A3B8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Origin badge dot -->
-  <circle cx="190" cy="72" r="14" fill="#E07A5F"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="SciOrigin logo">
+  <!-- Rounded dark slate plate with subtle rim for crisp contrast on Light & Dark themes -->
+  <rect x="6" y="6" width="244" height="244" rx="52" fill="#0F172A" stroke="#334155" stroke-width="2.5"/>
+
+  <!-- Subtle 2x2 scientific plot guide lines -->
+  <g stroke="#1E293B" stroke-width="1.5">
+    <line x1="52" y1="98" x2="206" y2="98"/>
+    <line x1="52" y1="146" x2="206" y2="146"/>
+    <line x1="104" y1="52" x2="104" y2="194"/>
+    <line x1="156" y1="52" x2="156" y2="194"/>
+  </g>
+
+  <!-- Primary analytical peak (Cobalt) with restrained translucent area fill -->
+  <path d="M 56 192 C 78 190 92 74 114 74 C 136 74 150 186 202 192 L 202 194 L 56 194 Z"
+        fill="#3B82F6" fill-opacity="0.22"/>
+  <path d="M 56 192 C 78 190 92 74 114 74 C 136 74 150 186 202 192"
+        fill="none" stroke="#3B82F6" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Secondary analytical curve (Carmine) cleanly separated from primary peak -->
+  <path d="M 62 178 C 96 176 126 152 146 132 C 158 120 166 108 174 108 C 184 108 194 134 204 162"
+        fill="none" stroke="#E11D48" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Clean white-centered data nodes positioned strictly on the curves (zero collisions) -->
+  <g>
+    <circle cx="114" cy="74" r="7.5" fill="#0F172A" stroke="#60A5FA" stroke-width="3.2"/>
+    <circle cx="114" cy="74" r="2.2" fill="#FFFFFF"/>
+
+    <circle cx="146" cy="132" r="6.5" fill="#0F172A" stroke="#FB7185" stroke-width="3"/>
+    <circle cx="146" cy="132" r="2" fill="#FFFFFF"/>
+
+    <circle cx="174" cy="108" r="7" fill="#0F172A" stroke="#FB7185" stroke-width="3"/>
+    <circle cx="174" cy="108" r="2.2" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Crisp L-shaped publication axes with inward ticks -->
+  <g stroke="#CBD5E1" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M 52 50 L 52 194 L 208 194"/>
+  </g>
+  <g stroke="#94A3B8" stroke-width="3" stroke-linecap="round">
+    <line x1="52" y1="84" x2="61" y2="84"/>
+    <line x1="52" y1="120" x2="61" y2="120"/>
+    <line x1="52" y1="156" x2="61" y2="156"/>
+    <line x1="96" y1="194" x2="96" y2="185"/>
+    <line x1="142" y1="194" x2="142" y2="185"/>
+    <line x1="188" y1="194" x2="188" y2="185"/>
+  </g>
 </svg>

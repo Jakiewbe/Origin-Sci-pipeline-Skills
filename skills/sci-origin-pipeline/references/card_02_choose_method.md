@@ -3,7 +3,7 @@
 **核心回答**：**用通用图型语法直接出图，还是按需调用可选计算工具？**
 
 1. **默认通用路线（`chart_grammar` / `data` 契约）**
-   - 当 Agent 已完成预处理，优先使用通用图型（`line_scatter`, `bar_grouped_gradient`, `bar_stacked`, `bar_stacked_100pct`, `dual_y_combo`, `contour_pseudocolor_2d`, `broken_axis_plot`, `dual_x_optical_spectrum`, `ternary_diagram`, `polar_radar_plot`, `multi_track_profile`, `vector_quiver_field` 等共 41 种模式）直接出图。
+   - 当 Agent 已完成预处理，优先使用通用图型（`line_scatter`, `bar_grouped_gradient`, `bar_stacked`, `bar_stacked_100pct`, `dual_y_combo`, `contour_pseudocolor_2d`, `broken_axis_plot`, `dual_x_optical_spectrum`, `ternary_diagram`, `polar_radar_plot`, `multi_track_profile`, `vector_quiver_field` 等共 44 种模式）直接出图。
    - 坐标轴与图例语义按科学表达需要显式设置（例如允许实验散点与拟合线共享样品图例名，配合 `role: "experimental"` / `"fit"`；允许显式 `scale: "log10", invert: true`）。
 
 2. **可选计算工具（Optional Lazy Toolbox，仅明确需要时启用）**

@@ -44,12 +44,20 @@ def export_origin_publication_figures(
     export_tif: bool = True,
     tif_compression: str = "lzw",
     export_png: bool = False,
+    prepare_page: str = "generated",
 ) -> Dict[str, str]:
     """
-    Export 300 DPI lossless LZW RGB `.tif` (`tr.Margin:=3` Tight-in-Page by default),
+    Export 300/600 DPI lossless LZW RGB `.tif` (`tr.Margin:=3` Tight-in-Page by default),
     `<=960 px` `_qa_previews/*_preview.jpg`, optional `.png`, and optional native vector `.pdf`
     (`export_pdf=True`) via OriginPro `expGraph`.
+
+    `prepare_page="preserve"` preserves native page units (cm/mm) and existing hidden axis titles
+    for user templates (`.otpu`/`.oth`) and projects (`.opju`/`.opj`).
     """
+    prep_mode = str(prepare_page or "generated").strip().lower()
+    if prep_mode not in ("generated", "preserve"):
+        raise ValueError(f"Unsupported prepare_page={prepare_page!r}; expected 'generated' or 'preserve'.")
+
     res = ob.export_origin_publication_figures(
         op,
         gp,
@@ -62,13 +70,15 @@ def export_origin_publication_figures(
         export_tif=export_tif,
         tif_compression=tif_compression,
         export_png=export_png,
+        prepare_page=prep_mode,
     )
     if export_pdf:
         out_p = Path(out_dir).resolve()
         out_p.mkdir(parents=True, exist_ok=True)
-        tgt_wh = ob._PAGE_TARGET_INCHES.get(gp.name)
-        if tgt_wh is not None:
-            oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
+        if prep_mode == "generated":
+            tgt_wh = ob._PAGE_TARGET_INCHES.get(gp.name)
+            if tgt_wh is not None:
+                oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
         op.lt_exec(f'win -a "{gp.name}";')
         res["pdf"] = oc.safe_expgraph_pdf(
             op,
@@ -79,6 +89,48 @@ def export_origin_publication_figures(
             margin_mode=margin_mode,
             caps=oc.get_session_capabilities(),
         )
+        # PDF-only QA preview: render a temporary PNG inside TemporaryDirectory and remove it after
+        if make_qa_preview and "qa_preview_jpg" not in res:
+            from PIL import Image
+
+            with tempfile.TemporaryDirectory(prefix="sciorigin_pdfqa_") as qa_tmp_str:
+                tmp_png_res = oc.safe_expgraph_tif_and_png(
+                    op,
+                    gp,
+                    Path(qa_tmp_str),
+                    stem,
+                    width_in=width_in,
+                    tif_dpi=min(int(tif_dpi), 300),
+                    margin_mode=margin_mode,
+                    export_tif=False,
+                    export_png=True,
+                    caps=oc.get_session_capabilities(),
+                    record_receipt=False,
+                )
+                tmp_png_raw = tmp_png_res.get("png")
+                if tmp_png_raw and Path(tmp_png_raw).exists():
+                    qa_dir = out_p / "_qa_previews"
+                    qa_dir.mkdir(parents=True, exist_ok=True)
+                    qa_path = qa_dir / f"{stem}_preview.jpg"
+                    with Image.open(tmp_png_raw) as im:
+                        im_rgb = im.convert("RGB")
+                        im_rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
+                        im_rgb.save(qa_path, format="JPEG", quality=80, optimize=True)
+                    resolved_qa = str(qa_path.resolve())
+                    res["qa_preview_jpg"] = resolved_qa
+                    oc.record_export_receipt(
+                        {
+                            "graph_name": str(getattr(gp, "name", "") or ""),
+                            "format": "qa_preview_jpg",
+                            "path": resolved_qa,
+                            "requested": True,
+                            "backend": "preview",
+                            "requested_margin": int(margin_mode),
+                            "effective_margin": None,
+                            "requested_width_in": None,
+                            "requested_dpi": None,
+                        }
+                    )
     return res
 
 
@@ -86,6 +138,501 @@ def _sanitize_file_stem(name: str, default: str = "SciOrigin_Figure") -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(name or "").strip())
     cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
     return cleaned or default
+
+
+# ---------------------------------------------------------------------------
+# v8.7 Per-Graph Render Metadata, Post-Render `opju_snapshot`, & L3 Extension
+# ---------------------------------------------------------------------------
+
+_GRAPH_RENDER_META: Dict[str, Dict[str, Any]] = {}
+
+
+def _clear_graph_render_meta() -> None:
+    _GRAPH_RENDER_META.clear()
+
+
+def _record_graph_render_meta(
+    graph_name: str,
+    panel_layers: Dict[str, Dict[str, Any]],
+    axis_targets: List[Dict[str, Any]],
+) -> None:
+    if not graph_name:
+        return
+    _GRAPH_RENDER_META[str(graph_name)] = {
+        "panel_layers": {str(k): dict(v) for k, v in panel_layers.items()},
+        "axis_targets": [dict(t) for t in axis_targets],
+    }
+
+
+def _norm_axis_target(
+    layer_num: int,
+    axis: str,
+    *,
+    invert: Optional[bool] = None,
+    scale: Optional[str] = None,
+    limits: Optional[Sequence[float]] = None,
+    auto_padded: bool = False,
+) -> Dict[str, Any]:
+    lim_out: Optional[List[float]] = None
+    if limits is not None and len(limits) == 2 and not auto_padded:
+        lo, hi = float(limits[0]), float(limits[1])
+        if math.isfinite(lo) and math.isfinite(hi):
+            lim_out = [min(lo, hi), max(lo, hi)]
+    rec: Dict[str, Any] = {
+        "layer_num": int(layer_num),
+        "axis": str(axis).strip().lower(),
+        "invert": (bool(invert) if invert is not None else None),
+        "scale": (str(scale) if scale is not None else None),
+        "limits": lim_out,
+    }
+    if auto_padded:
+        rec["auto_padded"] = True
+    return rec
+
+
+_EXT_AXIS_PREFIXES: Tuple[str, ...] = ("layer.x.", "layer.x2.", "layer.y.", "layer.y2.")
+
+_EXT_AXIS_PROPERTY_RULES: Dict[str, Dict[str, Any]] = {
+    "thickness": {"kind": "float", "min": 0.25, "max": 12.0},
+    "showAxes": {"kind": "int_set", "allowed": {0, 1, 2, 3}},
+    "ticks": {"kind": "int_set", "allowed": {0, 1, 2, 3, 4, 5}},
+    "minorTicks": {"kind": "int_range", "min": 0, "max": 19},
+    "showMinorTicks": {"kind": "int_set", "allowed": {0, 1}},
+    "showLabels": {"kind": "int_set", "allowed": {0, 1, 2, 3}},
+    "color": {"kind": "color"},
+    "grid.show": {"kind": "int_set", "allowed": {0, 1}},
+    "grid.minorShow": {"kind": "int_set", "allowed": {0, 1}},
+    "grid.majorStyle": {"kind": "int_range", "min": 0, "max": 8},
+    "grid.majorWidth": {"kind": "float", "min": 0.25, "max": 6.0},
+    "label.rotate": {"kind": "float", "min": -90.0, "max": 90.0},
+    "label.pt": {"kind": "float", "min": 4.0, "max": 48.0},
+    "label.bold": {"kind": "int_set", "allowed": {0, 1}},
+    "label.color": {"kind": "color"},
+}
+
+_EXT_LAYER_PROPERTY_RULES: Dict[str, Dict[str, Any]] = {
+    "layer.frame": {"kind": "int_set", "allowed": {0, 1}},
+    "layer.color": {"kind": "color"},
+}
+
+_EXT_MAX_PATCHES = 128
+
+
+def _validate_and_reconstruct_extension_patch(
+    raw_prop: Any,
+    raw_value: Any,
+) -> Tuple[str, int | float, str]:
+    """
+    Host-side defense-in-depth validation of a single L3 `origin_extension` property assignment
+    against the exact 17-property safe allowlist. Returns `(canonical_prop, clean_val, lt_statement)`.
+    """
+    prop = str(raw_prop or "").strip()
+    if not prop or any(ch in prop for ch in (" ", "\t", "\r", "\n", ";", "%", "$", "(", ")", '"', "'")):
+        raise ValueError(f"ERR_EXTENSION_COMMAND: Invalid or unsafe property name {raw_prop!r}.")
+
+    rule: Optional[Dict[str, Any]] = None
+    if prop in _EXT_LAYER_PROPERTY_RULES:
+        rule = _EXT_LAYER_PROPERTY_RULES[prop]
+    else:
+        for pref in _EXT_AXIS_PREFIXES:
+            if prop.startswith(pref):
+                suffix = prop[len(pref):]
+                rule = _EXT_AXIS_PROPERTY_RULES.get(suffix)
+                break
+    if rule is None:
+        raise ValueError(f"ERR_EXTENSION_COMMAND: Property {prop!r} is not in the L3 origin_extension allowlist.")
+
+    kind = rule["kind"]
+    if isinstance(raw_value, bool):
+        raise ValueError(f"ERR_EXTENSION_COMMAND: Boolean value not permitted for {prop!r}; supply int/float/hex.")
+
+    clean_val: int | float
+    if kind == "color":
+        if isinstance(raw_value, str):
+            s_col = raw_value.strip()
+            if re.fullmatch(r"#[0-9A-Fa-f]{6}", s_col):
+                clean_val = int(ot.hex_to_origin_rgb_int(s_col))
+            elif re.fullmatch(r"\d+", s_col):
+                clean_val = int(s_col)
+            else:
+                raise ValueError(
+                    f"ERR_EXTENSION_COMMAND: Color for {prop!r} must be #RRGGBB or Origin color int, got {raw_value!r}."
+                )
+        elif isinstance(raw_value, (int, np.integer)):
+            clean_val = int(raw_value)
+        else:
+            raise ValueError(
+                f"ERR_EXTENSION_COMMAND: Color for {prop!r} must be #RRGGBB or Origin color int, got {raw_value!r}."
+            )
+        # Accept both raw 24-bit int [0, 0xFFFFFF] and Origin OCLR_RGB-flagged int [0x01000000, 0x01FFFFFF]
+        if clean_val < 0 or clean_val > 0x01FFFFFF:
+            raise ValueError(
+                f"ERR_EXTENSION_COMMAND: Color int {clean_val} out of valid Origin color range [0, {0x01FFFFFF}] for {prop!r}."
+            )
+    elif kind == "int_set":
+        if isinstance(raw_value, str):
+            s_iv = raw_value.strip()
+            if not re.fullmatch(r"[+-]?\d+", s_iv):
+                raise ValueError(f"ERR_EXTENSION_COMMAND: Expected integer for {prop!r}, got {raw_value!r}.")
+            clean_val = int(s_iv)
+        elif isinstance(raw_value, (int, np.integer)):
+            clean_val = int(raw_value)
+        elif isinstance(raw_value, (float, np.floating)) and math.isfinite(float(raw_value)) and float(raw_value).is_integer():
+            clean_val = int(round(float(raw_value)))
+        else:
+            raise ValueError(f"ERR_EXTENSION_COMMAND: Expected integer for {prop!r}, got {raw_value!r}.")
+        if clean_val not in rule["allowed"]:
+            raise ValueError(
+                f"ERR_EXTENSION_COMMAND: Value {clean_val} not allowed for {prop!r}; expected one of {sorted(rule['allowed'])}."
+            )
+    elif kind == "int_range":
+        if isinstance(raw_value, str):
+            s_ir = raw_value.strip()
+            if not re.fullmatch(r"[+-]?\d+", s_ir):
+                raise ValueError(f"ERR_EXTENSION_COMMAND: Expected integer for {prop!r}, got {raw_value!r}.")
+            clean_val = int(s_ir)
+        elif isinstance(raw_value, (int, np.integer)):
+            clean_val = int(raw_value)
+        elif isinstance(raw_value, (float, np.floating)) and math.isfinite(float(raw_value)) and float(raw_value).is_integer():
+            clean_val = int(round(float(raw_value)))
+        else:
+            raise ValueError(f"ERR_EXTENSION_COMMAND: Expected integer for {prop!r}, got {raw_value!r}.")
+        if clean_val < int(rule["min"]) or clean_val > int(rule["max"]):
+            raise ValueError(
+                f"ERR_EXTENSION_COMMAND: Value {clean_val} out of range [{rule['min']}, {rule['max']}] for {prop!r}."
+            )
+    else:  # float
+        try:
+            fv = float(raw_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"ERR_EXTENSION_COMMAND: Expected finite float for {prop!r}, got {raw_value!r}.") from exc
+        if not math.isfinite(fv) or fv < float(rule["min"]) or fv > float(rule["max"]):
+            raise ValueError(
+                f"ERR_EXTENSION_COMMAND: Value {fv} out of range [{rule['min']}, {rule['max']}] for {prop!r}."
+            )
+        clean_val = round(fv, 6)
+
+    lt_stmt = f"{prop}={clean_val};"
+    return prop, clean_val, lt_stmt
+
+
+def _extension_property_kind(prop: str) -> str:
+    if prop in _EXT_LAYER_PROPERTY_RULES:
+        return str(_EXT_LAYER_PROPERTY_RULES[prop]["kind"])
+    for pref in _EXT_AXIS_PREFIXES:
+        if prop.startswith(pref):
+            rule = _EXT_AXIS_PROPERTY_RULES.get(prop[len(pref):])
+            if rule is not None:
+                return str(rule["kind"])
+    return "float"
+
+
+def _require_strict_bool(raw: Any, field_name: str, default: bool) -> bool:
+    """Strictly require a JSON boolean (rejecting truthy strings like `'false'` or integers)."""
+    if raw is None:
+        return bool(default)
+    if isinstance(raw, bool):
+        return raw
+    raise TypeError(
+        f"ERR_INVALID_CONFIG: Field '{field_name}' must be a boolean (true/false), "
+        f"got {type(raw).__name__} ({raw!r})."
+    )
+
+
+def _build_axis_targets_from_graph_snap(g_snap: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Derive non-None `axis_targets` (`scale`, `invert`) from non-overlay layers of a graph snapshot."""
+    if not isinstance(g_snap, dict):
+        return []
+    targets: List[Dict[str, Any]] = []
+    for ly in (g_snap.get("layers") or []):
+        if not isinstance(ly, dict) or ly.get("is_typography_overlay"):
+            continue
+        lnum = int(ly.get("layer_num", 1))
+        axes_m = ly.get("axes") if isinstance(ly.get("axes"), dict) else {}
+        for ax_nm in ("x", "y"):
+            ax_d = axes_m.get(ax_nm) if isinstance(axes_m.get(ax_nm), dict) else {}
+            sc = ax_d.get("scale")
+            inv = ax_d.get("invert")
+            if sc is not None or inv is not None:
+                targets.append(
+                    _norm_axis_target(
+                        lnum,
+                        ax_nm,
+                        invert=(bool(inv) if inv is not None else None),
+                        scale=(str(sc) if sc is not None else None),
+                        limits=None,
+                    )
+                )
+    return targets
+
+
+def apply_origin_extension_plan(
+    op: Any,
+    gp_list: Sequence[Any],
+    ext_plan: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Execute a validated L3 `origin_extension` plan strictly at stage `'before_export'` on
+    targeted non-overlay data layers of selected graphs, re-validating every property against
+    the host allowlist before executing any LabTalk statement, and reading back applied values.
+    """
+    kind = str(ext_plan.get("kind") or "").strip().lower()
+    path_str = str(ext_plan.get("path") or "")
+    sha_str = str(ext_plan.get("sha256") or "")
+    stage = str(ext_plan.get("stage") or "before_export").strip().lower()
+    graphs_scope = str(ext_plan.get("graphs") or "primary").strip().lower()
+
+    def _receipt(
+        status: str,
+        applied_count: int = 0,
+        error_code: Optional[str] = None,
+        details: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "kind": kind,
+            "path": path_str,
+            "sha256": sha_str,
+            "stage": "before_export",
+            "graphs": graphs_scope,
+            "status": status,
+            "applied_count": int(applied_count),
+            "error_code": error_code,
+            "details": list(details or []),
+        }
+
+    if stage != "before_export":
+        return _receipt(
+            "rejected",
+            error_code="ERR_EXTENSION_SCHEMA",
+            details=[{"error": f"Unsupported origin_extension stage {stage!r}; expected 'before_export'."}],
+        )
+    if graphs_scope not in ("primary", "all"):
+        return _receipt(
+            "rejected",
+            error_code="ERR_EXTENSION_SCHEMA",
+            details=[{"error": f"Unsupported origin_extension graphs scope {graphs_scope!r}; expected 'primary' or 'all'."}],
+        )
+
+    valid_gps = [g for g in gp_list if g is not None]
+    target_gps = valid_gps[:1] if graphs_scope == "primary" else list(valid_gps)
+    if not target_gps:
+        return _receipt("applied", applied_count=0, error_code=None, details=[])
+
+    # Identify non-overlay data layers for each target graph
+    graph_layers_map: Dict[str, List[int]] = {}
+    graph_by_name: Dict[str, Any] = {}
+    ctx_graphs: List[Dict[str, Any]] = []
+    for idx_g, gp_item in enumerate(target_gps):
+        gname = str(getattr(gp_item, "name", "") or "")
+        graph_by_name[gname] = gp_item
+        non_overlay: List[int] = []
+        try:
+            snap_g = ob.snapshot_graph_bindings(op, gp_item)
+            non_overlay = [
+                int(ly["layer_num"])
+                for ly in (snap_g.get("layers") or [])
+                if not ly.get("is_typography_overlay")
+            ]
+        except Exception:
+            non_overlay = []
+        if not non_overlay:
+            try:
+                non_overlay = list(range(1, len(gp_item) + 1))
+            except Exception:
+                non_overlay = [1]
+        graph_layers_map[gname] = non_overlay
+        ctx_graphs.append(
+            {
+                "name": gname,
+                "role": "primary" if idx_g == 0 else "secondary",
+                "layers": list(non_overlay),
+                "primary_layer": non_overlay[0],
+            }
+        )
+
+    context = {
+        "schema_version": 1,
+        "stage": "before_export",
+        "graphs": ctx_graphs,
+    }
+
+    # Resolve patches (invoking isolated Python hook if `resolve_patches` callable is provided)
+    try:
+        resolver = ext_plan.get("resolve_patches")
+        if callable(resolver):
+            raw_patches = list(resolver(context) or [])
+        else:
+            raw_patches = list(ext_plan.get("patches") or [])
+    except Exception as exc:
+        err_code = str(getattr(exc, "error_code", None) or _extract_error_code(exc, "ERR_EXTENSION_EXECUTION"))
+        st = (
+            "rejected"
+            if err_code
+            in (
+                "ERR_EXTENSION_COMMAND",
+                "ERR_EXTENSION_SCHEMA",
+                "ERR_EXTENSION_OPT_IN_REQUIRED",
+                "ERR_EXTENSION_ORIGIN_REQUIRED",
+                "ERR_EXTENSION_WRITEBACK_CONFLICT",
+                "ERR_EXTENSION_PATH",
+                "ERR_EXTENSION_HASH",
+            )
+            else "failed"
+        )
+        return _receipt(st, error_code=err_code, details=[{"error": str(exc)}])
+
+    if len(raw_patches) > _EXT_MAX_PATCHES:
+        return _receipt(
+            "rejected",
+            error_code="ERR_EXTENSION_COMMAND",
+            details=[{"error": f"Extension produced {len(raw_patches)} patches; max allowed is {_EXT_MAX_PATCHES}."}],
+        )
+
+    # Phase 1: Transactional host-side validation of ALL patches before mutating any graph
+    exec_plan: List[Tuple[Any, str, int, str, int | float, str]] = []
+    try:
+        for p_idx, p_item in enumerate(raw_patches):
+            if not isinstance(p_item, dict):
+                raise ValueError(f"ERR_EXTENSION_COMMAND: Patch #{p_idx} must be a dict, got {type(p_item).__name__}.")
+            prop, clean_val, lt_stmt = _validate_and_reconstruct_extension_patch(
+                p_item.get("property"), p_item.get("value")
+            )
+            p_graph = str(p_item.get("graph") or "*").strip()
+            p_graph_low = p_graph.lower()
+            if p_graph in ("", "*") or p_graph_low == "all":
+                matched_names = [str(getattr(g, "name", "")) for g in target_gps]
+            elif p_graph_low == "primary":
+                matched_names = [str(getattr(target_gps[0], "name", ""))]
+            elif p_graph in graph_by_name:
+                matched_names = [p_graph]
+            else:
+                raise ValueError(
+                    f"ERR_EXTENSION_COMMAND: Patch #{p_idx} targets unknown/out-of-scope graph {p_graph!r} "
+                    f"(allowed: {list(graph_by_name.keys())})."
+                )
+            p_layer = p_item.get("layer")
+            if p_layer is not None:
+                if isinstance(p_layer, bool) or not isinstance(p_layer, (int, np.integer)):
+                    raise ValueError(
+                        f"ERR_EXTENSION_COMMAND: Patch #{p_idx} layer must be a 1-based int or None, got {p_layer!r}."
+                    )
+                lay_req = int(p_layer)
+            else:
+                lay_req = None
+
+            for gn in matched_names:
+                allowed_layers = graph_layers_map[gn]
+                eff_lay = allowed_layers[0] if lay_req is None else lay_req
+                if eff_lay not in allowed_layers:
+                    raise ValueError(
+                        f"ERR_EXTENSION_COMMAND: Patch #{p_idx} targets non-data/overlay or missing layer {eff_lay} "
+                        f"on graph '{gn}' (allowed data layers: {allowed_layers})."
+                    )
+                exec_plan.append((graph_by_name[gn], gn, eff_lay, prop, clean_val, lt_stmt))
+    except Exception as exc:
+        err_code = str(getattr(exc, "error_code", None) or _extract_error_code(exc, "ERR_EXTENSION_COMMAND"))
+        return _receipt("rejected", error_code=err_code, details=[{"error": str(exc)}])
+
+    # Phase 2: Execute reconstructed LabTalk statements and verify readable readback values
+    details_out: List[Dict[str, Any]] = []
+    applied_count = 0
+    try:
+        for gp_t, gn, lay_1, prop, clean_val, lt_stmt in exec_plan:
+            ob.activate_layer(op, gp_t, lay_1)
+            gl_t = gp_t[lay_1 - 1]
+            gl_t.lt_exec(lt_stmt)
+            rb_raw: Optional[float] = None
+            rb_val: Optional[int | float] = None
+            try:
+                if hasattr(op, "po") and hasattr(op.po, "LT_evaluate"):
+                    cand_raw = float(op.po.LT_evaluate(prop))
+                    if math.isfinite(cand_raw) and abs(cand_raw) < 1e290:
+                        rb_raw = cand_raw
+                        rb_val = int(round(cand_raw)) if isinstance(clean_val, int) else round(cand_raw, 6)
+            except Exception:
+                rb_raw = None
+                rb_val = None
+
+            if rb_raw is None or rb_val is None:
+                rb_status = "unreadable"
+            else:
+                p_kind = _extension_property_kind(prop)
+                if p_kind == "color":
+                    if abs(rb_raw - round(rb_raw)) <= 1e-6:
+                        rb_matched = (int(round(rb_raw)) & 0xFFFFFF) == (int(clean_val) & 0xFFFFFF)
+                    else:
+                        rb_val = round(rb_raw, 6)
+                        rb_matched = False
+                elif p_kind in ("int_set", "int_range"):
+                    if abs(rb_raw - round(rb_raw)) <= 1e-6:
+                        rb_matched = int(round(rb_raw)) == int(clean_val)
+                    else:
+                        rb_val = round(rb_raw, 6)
+                        rb_matched = False
+                else:
+                    # OriginPro quantizes axis thickness to 0.1 pt (e.g. 2.75 -> 2.8)
+                    rb_matched = abs(float(rb_raw) - float(clean_val)) <= 0.15
+                rb_status = "matched" if rb_matched else "mismatch"
+
+            rec_item: Dict[str, Any] = {
+                "graph": gn,
+                "layer": lay_1,
+                "property": prop,
+                "value": clean_val,
+                "lt_statement": lt_stmt,
+                "readback": rb_val,
+                "readback_status": rb_status,
+            }
+            if rb_status == "mismatch":
+                rec_item["error"] = (
+                    f"ERR_EXTENSION_EXECUTION: Readback mismatch for {prop} on {gn}.L{lay_1}: "
+                    f"expected {clean_val}, got {rb_val}."
+                )
+                details_out.append(rec_item)
+                return _receipt(
+                    "failed",
+                    applied_count=applied_count,
+                    error_code="ERR_EXTENSION_EXECUTION",
+                    details=details_out,
+                )
+
+            details_out.append(rec_item)
+            applied_count += 1
+    except Exception as exc:
+        err_code = _extract_error_code(exc, "ERR_EXTENSION_EXECUTION")
+        details_out.append({"error": str(exc)})
+        return _receipt("failed", applied_count=applied_count, error_code=err_code, details=details_out)
+
+    return _receipt("applied", applied_count=applied_count, error_code=None, details=details_out)
+
+
+def _build_opju_snapshot(
+    *,
+    capture: str,
+    project_path: Optional[str],
+    reopen_verified: Optional[bool],
+    primary_graph: Optional[str],
+    graph_entries: Sequence[Dict[str, Any]],
+    exports: Sequence[Dict[str, Any]],
+    primary_layout: Optional[Dict[str, Any]] = None,
+    layouts: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Assemble the uniform v8.7/v9.0 `opju_snapshot` payload consumed by `validator.audit_rendered_deliverables`."""
+    snap: Dict[str, Any] = {
+        "schema_version": 1,
+        "capture": str(capture),
+        "project_path": str(project_path) if project_path else None,
+        "reopen_verified": reopen_verified,
+        "primary_graph": str(primary_graph) if primary_graph else None,
+        "graphs": [dict(g) for g in graph_entries],
+        "exports": [dict(e) for e in exports],
+    }
+    if primary_layout is not None:
+        snap["primary_layout"] = dict(primary_layout)
+    if layouts is not None:
+        snap["layouts"] = [dict(ly) for ly in layouts]
+    return snap
 
 
 def _python_fmt_to_origin_fmt(fmt: Optional[str]) -> str:
@@ -171,6 +718,26 @@ def _marker_cmd_and_interior(marker_style: str) -> Tuple[Optional[int], int]:
     return 2, 1
 
 
+def _apply_raw_dp_solid_fill_fallback(dp_obj: Any, c_prim: int, border_color: int) -> None:
+    """Apply solid fill + border fallback safely on either `originpro.Plot` or raw `OriginExt.DataPlot`."""
+    if hasattr(dp_obj, "set_cmd"):
+        dp_obj.set_cmd("-pf 1")
+        dp_obj.set_cmd(f"-pfb {int(c_prim)}")
+        dp_obj.set_cmd(f"-pbc {int(border_color)}")
+        return
+    try:
+        idx_1 = int(dp_obj.GetIndex()) + 1 if hasattr(dp_obj, "GetIndex") else 1
+        parent_gl = dp_obj.GetParent() if hasattr(dp_obj, "GetParent") else None
+        lt_cmd = f"range rr = !{idx_1}; set rr -pf 1; set rr -pfb {int(c_prim)}; set rr -pbc {int(border_color)};"
+        if parent_gl is not None and hasattr(parent_gl, "LT_execute"):
+            parent_gl.LT_execute(lt_cmd)
+            return
+        if hasattr(dp_obj, "LT_execute"):
+            dp_obj.LT_execute(lt_cmd)
+    except Exception:
+        pass
+
+
 def _apply_dp_gradient_and_label_raw(
     dp_obj: Any,
     c_prim: int,
@@ -194,35 +761,38 @@ def _apply_dp_gradient_and_label_raw(
         oc.record_compat_warning(
             f"Bar Theme TreeNode gradient skipped on {caps.release_name} (< 9.8); applied LabTalk solid fill fallback."
         )
-        dp_obj.set_cmd("-pf 1")
-        dp_obj.set_cmd(f"-pfb {int(c_prim)}")
-        dp_obj.set_cmd(f"-pbc {int(border_color)}")
+        _apply_raw_dp_solid_fill_fallback(dp_obj, c_prim, border_color)
         return
 
     try:
         tr = dp_obj.Theme
-        fill = tr.Pattern.Fill
-        fill.SetIntValue(int(c_prim), "FillColor")
-        fill.SetIntValue(int(shading_mode), "ShadingMode")
-        dp_obj.Theme = tr
+        pat = getattr(tr, "Pattern", None)
+        fill = getattr(pat, "Fill", None) if pat is not None else None
+        if fill is not None:
+            fill.SetIntValue(int(c_prim), "FillColor")
+            fill.SetIntValue(int(shading_mode), "ShadingMode")
+            dp_obj.Theme = tr
 
-        tr = dp_obj.Theme
-        fill = tr.Pattern.Fill
-        fill.SetIntValue(int(c_prim), "FillColor")
-        fill.SetIntValue(int(shading_mode), "ShadingMode")
-        fill.SetIntValue(int(grad_dir), "GradDirection")
-        if shading_mode == 2 and c_bottom is not None:
-            fill.SetIntValue(int(c_bottom), "GradColor")
-        elif shading_mode == 1:
-            fill.SetIntValue(int(grad_lightness), "GradLightness")
+            tr = dp_obj.Theme
+            pat = getattr(tr, "Pattern", None)
+            fill = getattr(pat, "Fill", None) if pat is not None else None
+            if fill is not None:
+                fill.SetIntValue(int(c_prim), "FillColor")
+                fill.SetIntValue(int(shading_mode), "ShadingMode")
+                fill.SetIntValue(int(grad_dir), "GradDirection")
+                if shading_mode == 2 and c_bottom is not None:
+                    fill.SetIntValue(int(c_bottom), "GradColor")
+                elif shading_mode == 1:
+                    fill.SetIntValue(int(grad_lightness), "GradLightness")
 
-        if tr.Pattern.Border is not None:
-            tr.Pattern.Border.SetIntValue(int(border_color), "Color")
-            tr.Pattern.Border.SetDoubleValue(float(border_width), "Width")
-        if tr.Spacing is not None:
+        bdr = getattr(pat, "Border", None) if pat is not None else None
+        if bdr is not None:
+            bdr.SetIntValue(int(border_color), "Color")
+            bdr.SetDoubleValue(float(border_width), "Width")
+        if getattr(tr, "Spacing", None) is not None:
             tr.Spacing.SetIntValue(int(gap), "Gap")
 
-        if label_color is not None and tr.Label is not None:
+        if label_color is not None and getattr(tr, "Label", None) is not None:
             lbl = tr.Label
             lbl.SetIntValue(1, "Enable")
             lbl.SetIntValue(3, "PosColumn")
@@ -238,13 +808,20 @@ def _apply_dp_gradient_and_label_raw(
                 lbl.SetIntValue(int(tnr_face_dword), "Face")
 
         dp_obj.Theme = tr
+        if fill is None:
+            # Grouped bar plots styled via `plot1.colorlist` omit `tr.Pattern.Fill`; apply border cleanly without overwriting colorlist
+            try:
+                idx_1 = int(dp_obj.GetIndex()) + 1 if hasattr(dp_obj, "GetIndex") else 1
+                parent_gl = dp_obj.GetParent() if hasattr(dp_obj, "GetParent") else None
+                if parent_gl is not None and hasattr(parent_gl, "LT_execute"):
+                    parent_gl.LT_execute(f"range rr = !{idx_1}; set rr -pbc {int(border_color)};")
+            except Exception:
+                pass
     except (AttributeError, TypeError, RuntimeError) as exc:
         oc.record_compat_warning(
             f"Bar Theme TreeNode gradient failed on {caps.release_name} ({exc}); applied solid fill fallback."
         )
-        dp_obj.set_cmd("-pf 1")
-        dp_obj.set_cmd(f"-pfb {int(c_prim)}")
-        dp_obj.set_cmd(f"-pbc {int(border_color)}")
+        _apply_raw_dp_solid_fill_fallback(dp_obj, c_prim, border_color)
 
 
 def _resolve_1d_equal_aspect_bounds_and_step(
@@ -2386,6 +2963,265 @@ def _apply_axis_breaks_if_any(
         )
 
 
+def _normalize_axis_label_mode(mode: Optional[str]) -> str:
+    s = str(mode or "show").strip().lower()
+    if s in ("hide", "hidden", "none"):
+        return "hide"
+    if s in ("ticks_only", "ticks"):
+        return "ticks_only"
+    return "show"
+
+
+def _validate_layout_coord_compatibility(fig_spec: cg.FigureSpec) -> None:
+    lay = getattr(fig_spec, "layout", None)
+    if lay is None:
+        return
+    share_x = str(getattr(lay, "share_x", "none") or "none").strip().lower()
+    share_y = str(getattr(lay, "share_y", "none") or "none").strip().lower()
+    for pnl in fig_spec.panels:
+        coord = str(getattr(pnl, "coord", "cartesian") or "cartesian").strip().lower()
+        has_non_cart_mark = any(ly.mark in ("ternary_scatter", "polar_line") for ly in pnl.layers)
+        if coord in ("ternary", "polar", "radar") or has_non_cart_mark:
+            if (
+                share_x != "none"
+                or share_y != "none"
+                or getattr(pnl, "share_x_with", None)
+                or getattr(pnl, "share_y_with", None)
+                or len(fig_spec.panels) > 1
+            ):
+                raise ValueError(
+                    f"ERR_LAYOUT_UNSUPPORTED: Panel '{pnl.panel_id}' uses non-Cartesian coord={coord!r} "
+                    f"which is unsupported with multi-panel/shared layout (share_x={share_x!r}, share_y={share_y!r})."
+                )
+
+
+def _format_panel_tag_text(tag_raw: str, tag_case: str) -> str:
+    raw = str(tag_raw or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("("):
+        return raw
+    tc = str(tag_case or "paren_lower").strip().lower()
+    if tc == "lower_bold":
+        return raw.lower()
+    if tc == "upper_bold":
+        return raw.upper()
+    if tc == "paren_upper":
+        return f"({raw.upper()})"
+    return f"({raw.lower()})"
+
+
+def _resolve_layout_tag_pct(
+    pl: Any,
+    rect_in: Tuple[float, float, float, float],
+    layout_plan: Any,
+    s_font: float,
+) -> Tuple[float, float]:
+    """
+    Convert `pl.tag_anchor_in` (solved collision-free by `chart_grammar.solve_figure_layout_inches`)
+    directly into page-% coordinates, preserving exact column/spine/seam clearance.
+    """
+    pw = float(layout_plan.page_w_in)
+    ph = float(layout_plan.page_h_in)
+    anchor = getattr(pl, "tag_anchor_in", None)
+    if anchor is not None:
+        return (
+            max(0.8, min(98.5, (float(anchor[0]) / pw) * 100.0)),
+            max(0.8, min(98.5, (float(anchor[1]) / ph) * 100.0)),
+        )
+    li, ti, _wi, _hi = rect_in
+    tx_in = max(0.08, li - max(0.08, 0.24 * s_font))
+    ty_in = max(0.06, ti - max(0.06, 0.18 * s_font))
+    return ((tx_in / pw) * 100.0, (ty_in / ph) * 100.0)
+
+
+def _suppress_touching_seam_end_ticks(
+    op: Any,
+    gp: Any,
+    lay_num_1based: int,
+    pl: Any,
+    layout_plan: Any,
+    *,
+    y2_lay_num_1based: Optional[int] = None,
+    y2_invert: bool = False,
+    dual_y_panel_ids: Optional[set[str]] = None,
+) -> None:
+    """
+    On zero-gap (`<= 1e-3 in`) touching panel seams, hide the colliding end tick label via Origin
+    native Special Ticks (`SAT_POS_BEGIN/END | SAT_HIDE`) without altering limits or increments:
+    - Touching vertical seam (`row_gap_in <= 1e-3`): hide top-end Y tick label on lower panel (and Y2 if touching dual-Y).
+    - Touching horizontal seam (`col_gap_in <= 1e-3`): hide left-end X tick label on right panel.
+    """
+    placements = tuple(getattr(layout_plan, "placements", ()) or ())
+    if len(placements) < 2:
+        return
+
+    row_gap_in = float(getattr(layout_plan, "row_gap_in", 1.0))
+    col_gap_in = float(getattr(layout_plan, "col_gap_in", 1.0))
+
+    if row_gap_in <= 1e-3 and _normalize_axis_label_mode(getattr(pl.y1_plan, "label_mode", "show")) == "show":
+        has_touching_above = any(
+            o.panel_id != pl.panel_id
+            and (int(o.row) + int(o.row_span)) == int(pl.row)
+            and int(o.col) == int(pl.col)
+            and _normalize_axis_label_mode(getattr(o.y1_plan, "label_mode", "show")) == "show"
+            for o in placements
+        )
+        if has_touching_above:
+            y_inv = bool(getattr(pl.y1_plan, "invert", False))
+            oc.hide_axis_end_tick_labels(
+                op,
+                gp.name,
+                lay_num_1based - 1,
+                axis="y",
+                hide_begin=y_inv,
+                hide_end=(not y_inv),
+            )
+
+    if row_gap_in <= 1e-3 and y2_lay_num_1based is not None and dual_y_panel_ids:
+        has_touching_y2_above = any(
+            o.panel_id != pl.panel_id
+            and o.panel_id in dual_y_panel_ids
+            and (int(o.row) + int(o.row_span)) == int(pl.row)
+            and (int(o.col) + int(o.col_span)) == (int(pl.col) + int(pl.col_span))
+            for o in placements
+        )
+        if has_touching_y2_above:
+            oc.hide_axis_end_tick_labels(
+                op,
+                gp.name,
+                y2_lay_num_1based - 1,
+                axis="y2",
+                hide_begin=bool(y2_invert),
+                hide_end=(not bool(y2_invert)),
+            )
+
+    if col_gap_in <= 1e-3 and _normalize_axis_label_mode(getattr(pl.x_plan, "label_mode", "show")) == "show":
+        has_touching_left = any(
+            o.panel_id != pl.panel_id
+            and (int(o.col) + int(o.col_span)) == int(pl.col)
+            and (int(o.row) + int(o.row_span)) == (int(pl.row) + int(pl.row_span))
+            and _normalize_axis_label_mode(getattr(o.x_plan, "label_mode", "show")) == "show"
+            for o in placements
+        )
+        if has_touching_left:
+            x_inv = bool(getattr(pl.x_plan, "invert", False))
+            oc.hide_axis_end_tick_labels(
+                op,
+                gp.name,
+                lay_num_1based - 1,
+                axis="x",
+                hide_begin=(not x_inv),
+                hide_end=x_inv,
+            )
+
+
+def _dedup_legend_entries(entries: Sequence[Tuple[Any, ...]]) -> List[Tuple[Any, ...]]:
+    out: List[Tuple[Any, ...]] = []
+    seen: set[Tuple[str, str, str]] = set()
+    for item in entries:
+        if len(item) >= 4:
+            p_idx, lbl, c_hex, sw_kind = item[0], str(item[1]), str(item[2] or "#3E86DE"), str(item[3] or "line")
+        elif len(item) == 3:
+            p_idx, lbl, c_hex = item[0], str(item[1]), str(item[2] or "#3E86DE")
+            sw_kind = "line_sphere"
+        else:
+            p_idx, lbl = item[0], str(item[1])
+            c_hex = "#3E86DE"
+            sw_kind = "line_sphere"
+        key = (lbl.strip(), ot.normalize_hex(c_hex).upper(), sw_kind.strip().lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((p_idx, lbl, c_hex, sw_kind))
+    return out
+
+
+def _snap_layout_rects_for_origin(layout_plan: Any) -> Dict[str, Tuple[Tuple[float, float, float, float], Tuple[float, float, float, float]]]:
+    """
+    Snap `LayoutPlan` track coordinates onto OriginPro's exact internal 1/600-inch grid (step `0.005 in = 3/600 in`
+    for canvases < 10 in, `0.01 in = 6/600 in` for >= 10 in) so LabTalk 4-sig-fig readback and Origin's 600 DPI
+    internal coordinate quantization produce 0.0000 in alignment drift and 0.0000 in touching seams at `gap_mm == 0`.
+    Returns `{panel_id: (snapped_rect_in, snapped_rect_pct)}`.
+    """
+    pw = float(layout_plan.page_w_in)
+    ph = float(layout_plan.page_h_in)
+    q = 0.005 if max(pw, ph) < 10.0 else 0.01
+
+    def _q(v: float) -> float:
+        return round(round(float(v) / q) * q, 6)
+
+    col_tracks = list(layout_plan.col_tracks_in)
+    row_tracks = list(layout_plan.row_tracks_in)
+    col_gap_q = 0.0 if float(layout_plan.col_gap_in) <= 1e-6 else max(q, _q(layout_plan.col_gap_in))
+    row_gap_q = 0.0 if float(layout_plan.row_gap_in) <= 1e-6 else max(q, _q(layout_plan.row_gap_in))
+
+    def _snap_axis_tracks(tracks: List[Tuple[float, float]], gap_q: float, page_lim: float) -> List[Tuple[float, float]]:
+        if not tracks:
+            return []
+        start_q = _q(tracks[0][0])
+        widths = [max(q, _q(w)) for _s, w in tracks]
+        # Guard against cumulative +q rounding pushing past page edge
+        for _ in range(len(widths) + 2):
+            tot_end = round(start_q + sum(widths) + gap_q * max(0, len(widths) - 1), 6)
+            if tot_end <= page_lim - 1e-6:
+                break
+            widest_i = max(range(len(widths)), key=lambda i: widths[i])
+            if widths[widest_i] > 2.0 * q:
+                widths[widest_i] = round(widths[widest_i] - q, 6)
+            else:
+                break
+        out: List[Tuple[float, float]] = []
+        cur = start_q
+        for w in widths:
+            out.append((round(cur, 6), round(w, 6)))
+            cur = round(cur + w + gap_q, 6)
+        return out
+
+    s_cols = _snap_axis_tracks(col_tracks, col_gap_q, pw)
+    s_rows = _snap_axis_tracks(row_tracks, row_gap_q, ph)
+
+    out_map: Dict[str, Tuple[Tuple[float, float, float, float], Tuple[float, float, float, float]]] = {}
+    for pl in layout_plan.placements:
+        if s_cols and s_rows and 0 <= pl.col < len(s_cols) and 0 <= pl.row < len(s_rows):
+            c_end = min(len(s_cols) - 1, pl.col + max(1, pl.col_span) - 1)
+            r_end = min(len(s_rows) - 1, pl.row + max(1, pl.row_span) - 1)
+            li = s_cols[pl.col][0]
+            wi = round((s_cols[c_end][0] + s_cols[c_end][1]) - li, 6)
+            ti = s_rows[pl.row][0]
+            hi = round((s_rows[r_end][0] + s_rows[r_end][1]) - ti, 6)
+            r_in = (li, ti, wi, hi)
+        else:
+            r_in = tuple(_q(v) for v in pl.rect_in)  # type: ignore[assignment]
+        r_pct = ot.rect_in_to_page_pct(r_in[0], r_in[1], r_in[2], r_in[3], pw, ph)
+        out_map[pl.panel_id] = (r_in, r_pct)
+    return out_map
+
+
+def _resolve_layout_font_pts(
+    spec: Dict[str, Any],
+    nrows: int,
+    ncols: int,
+    placements: Sequence[Any],
+) -> Tuple[float, float, float, float]:
+    ax_pt = float(spec.get("axis_title_pt", 28.0))
+    tk_pt = float(spec.get("tick_label_pt", 24.0))
+    leg_pt = float(spec.get("legend_pt", 22.0))
+    tag_pt = float(spec.get("panel_tag_pt", ax_pt))
+    # Journal specs (Nature/Science/Cell/ACS/IEEE <= 14 pt) always keep exact physical publication point sizes
+    if ax_pt <= 14.0 or not bool(spec.get("preserve_theme_typography", True)):
+        return ax_pt, tk_pt, leg_pt, tag_pt
+    min_dim = min(
+        (min(float(pl.rect_in[2]), float(pl.rect_in[3])) for pl in placements),
+        default=4.8,
+    )
+    if (nrows >= 2 and ncols >= 2) or min_dim < 2.2:
+        return min(ax_pt, 19.0), min(tk_pt, 15.5), min(leg_pt, 15.0), min(tag_pt, 20.0)
+    if len(placements) >= 2:
+        return min(ax_pt, 23.0), min(tk_pt, 19.0), min(leg_pt, 18.0), min(tag_pt, 23.0)
+    return ax_pt, tk_pt, leg_pt, tag_pt
+
+
 def _apply_single_axis_layer_style(
     op: Any,
     gp: Any,
@@ -2400,6 +3236,16 @@ def _apply_single_axis_layer_style(
     hide_y_override: bool = False,
     reserve_top_legend_space: bool = False,
     max_x_ticks_override: Optional[int] = None,
+    x_label_mode: str = "show",
+    y_label_mode: str = "show",
+    show_x_title: bool = True,
+    show_y_title: bool = True,
+    yl_align_group: Optional[str] = None,
+    x_plan: Optional[Any] = None,
+    y1_plan: Optional[Any] = None,
+    xb_offset_in: Optional[float] = None,
+    yl_offset_in: Optional[float] = None,
+    use_fixed_layer_scale: bool = False,
 ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
     spec = ob.get_active_spec()
     ob.activate_layer(op, gp, layer_num_1based)
@@ -2427,18 +3273,37 @@ def _apply_single_axis_layer_style(
     bt = float(spec["box_lw_pt"]) if abs(raw_bt - 3.0) < 0.05 else raw_bt
     ax_pt_use = float(spec["axis_title_pt"] if axis_title_pt is None else axis_title_pt)
     tk_pt_use = float(spec["tick_label_pt"] if tick_label_pt is None else tick_label_pt)
-    comp_tick_pt = ot.compensate_origin_layer_pt(tk_pt_use, lw_in, lh_in, pw_in, ph_in)
+    if use_fixed_layer_scale:
+        # Lock Origin Scale Elements = Fixed Factor 1.0 so `layer.*.label.pt` renders at exact true physical points
+        # across arbitrary aspect ratios (1:1:1, 3:1 residual, 2x2 grids) matching `gl_ov` typography!
+        gl.lt_exec("layer.fixed=1; layer.factor=1;")
+        comp_tick_pt = tk_pt_use
+    else:
+        comp_tick_pt = ot.compensate_origin_layer_pt(tk_pt_use, lw_in, lh_in, pw_in, ph_in)
     bold_i = int(spec["bold_int"])
 
     x_ax = panel.x_axis
     y_ax = panel.y1_axis
+
+    # Resolve optional AxisPlan overrides (v8.6 layout solver) while keeping v8.4 defaults 100% intact
+    x_mode = _normalize_axis_label_mode(getattr(x_plan, "label_mode", x_label_mode) if x_plan is not None else x_label_mode)
+    y_mode = _normalize_axis_label_mode(getattr(y1_plan, "label_mode", y_label_mode) if y1_plan is not None else y_label_mode)
+    eff_show_x_title = bool(show_x_title) and (bool(getattr(x_plan, "show_title", True)) if x_plan is not None else True)
+    eff_show_y_title = bool(show_y_title) and (not hide_y_override) and (bool(getattr(y1_plan, "show_title", True)) if y1_plan is not None else True)
+    x_plan_limits = getattr(x_plan, "limits", None) if x_plan is not None else None
+    x_plan_step = getattr(x_plan, "major_step", None) if x_plan is not None else None
+    y_plan_limits = getattr(y1_plan, "limits", None) if y1_plan is not None else None
+    y_plan_step = getattr(y1_plan, "major_step", None) if y1_plan is not None else None
+    x_invert = bool(getattr(x_plan, "invert", x_ax.invert)) if x_plan is not None else bool(x_ax.invert)
+    y_invert = bool(getattr(y1_plan, "invert", y_ax.invert)) if y1_plan is not None else bool(y_ax.invert)
+
     ax_ink = y_ax.color if (y_ax.color and y_ax.color.upper() != "#111111") else str(spec.get("ink_color") or "#111111")
     ink_int = ot.hex_to_origin_rgb_int(ax_ink)
     f_id = ob.get_font_id(op)
     font_clause = f"layer.x.label.font={f_id}; layer.y.label.font={f_id}; " if f_id > 0 else ""
 
-    x_is_log = x_ax.scale == "log10"
-    y_is_log = y_ax.scale == "log10"
+    x_is_log = (getattr(x_plan, "scale", x_ax.scale) == "log10") if x_plan is not None else (x_ax.scale == "log10")
+    y_is_log = (getattr(y1_plan, "scale", y_ax.scale) == "log10") if y1_plan is not None else (y_ax.scale == "log10")
     x_type = 2 if x_is_log else 1
     y_type = 2 if y_is_log else 1
 
@@ -2446,9 +3311,22 @@ def _apply_single_axis_layer_style(
     has_forest = any(ly.mark == "forest_ci" for ly in panel.layers)
     is_cat_x = ((x_ax.axis_kind == "categorical") or has_stat) and not has_2d_mat and not has_forest
     is_cat_y = (y_ax.axis_kind == "categorical" or has_forest) and not has_2d_mat
-    x_ticks = 0 if is_cat_x else 5
-    if y_ax.axis_kind == "intensity_arbitrary" or hide_y_override or is_cat_y:
+
+    if x_mode == "hide":
+        x_ticks = 0
+        x_labels = 0
+    elif x_mode == "ticks_only":
+        x_ticks = 0 if is_cat_x else 5
+        x_labels = 0
+    else:
+        x_ticks = 0 if is_cat_x else 5
+        x_labels = 1
+
+    if y_ax.axis_kind == "intensity_arbitrary" or hide_y_override or is_cat_y or y_mode == "hide":
         y_ticks = 0
+        y_labels = 0
+    elif y_mode == "ticks_only":
+        y_ticks = 5
         y_labels = 0
     else:
         y_ticks = 5
@@ -2462,7 +3340,7 @@ def _apply_single_axis_layer_style(
     y_show_axes = 1 if is_open_l else 3
     mirror_ticks = bool(spec.get("mirror_ticks", False))
     x2_ticks = x_ticks if (mirror_ticks and x_show_axes == 3) else 0
-    y2_ticks = y_ticks if (mirror_ticks and y_show_axes == 3 and y_labels) else 0
+    y2_ticks = y_ticks if (mirror_ticks and y_show_axes == 3 and (y_labels or y_ticks > 0)) else 0
     minor_lin = max(0, int(spec.get("minor_ticks_linear", 1)))
     minor_log = max(0, int(spec.get("minor_ticks_log", 8)))
 
@@ -2475,20 +3353,25 @@ def _apply_single_axis_layer_style(
         f"layer.x.color={ink_int}; layer.y.color={ink_int}; "
         f"layer.x2.color={ink_int}; layer.y2.color={ink_int}; "
         f"layer.x.label.color={ink_int}; layer.y.label.color={ink_int}; "
-        f"layer.x.ticks={x_ticks}; "
+        f"layer.x.ticks={x_ticks}; layer.x.showLabels={x_labels}; "
         f"layer.y.ticks={y_ticks}; layer.y.showLabels={y_labels}; "
         f"layer.x2.ticks={x2_ticks}; layer.y2.ticks={y2_ticks}; "
         f"{font_clause}"
         f"layer.x.label.pt={comp_tick_pt}; layer.y.label.pt={comp_tick_pt}; "
         f"layer.x.label.bold={bold_i}; layer.y.label.bold={bold_i};"
     )
-    if x_is_log:
+    if x_ticks == 0:
+        gl.lt_exec("layer.x.minorTicks=0; layer.x.showMinorTicks=0;")
+    elif x_is_log:
         gl.lt_exec(f"layer.x.ticks=5; layer.x.minorTicks={minor_log}; layer.x.label.numFormat=2;")
     elif not is_cat_x and not has_2d_mat:
         gl.lt_exec(f"layer.x.ticks=5; layer.x.minorTicks={minor_lin};")
-    if y_is_log and y_labels:
+
+    if y_ticks == 0:
+        gl.lt_exec("layer.y.minorTicks=0; layer.y.showMinorTicks=0;")
+    elif y_is_log and (y_labels or y_mode == "ticks_only"):
         gl.lt_exec(f"layer.y.ticks=5; layer.y.minorTicks={minor_log}; layer.y.label.numFormat=2;")
-    elif y_labels and not has_2d_mat and not is_cat_y and not y_is_100:
+    elif (y_labels or y_mode == "ticks_only") and not has_2d_mat and not is_cat_y and not y_is_100:
         gl.lt_exec(f"layer.y.ticks=5; layer.y.minorTicks={minor_lin};")
 
     gl.rescale()
@@ -2497,7 +3380,7 @@ def _apply_single_axis_layer_style(
     )
     cats = _extract_panel_categories(panel) if is_cat_x else []
 
-    is_1d_eq = panel.equal_aspect and not has_2d_mat and not is_cat_x and not is_cat_y and not x_is_log and not y_is_log
+    is_1d_eq = panel.equal_aspect and not has_2d_mat and not is_cat_x and not is_cat_y and not x_is_log and not y_is_log and x_plan_limits is None and y_plan_limits is None
     eq_step_resolved: Optional[float] = None
     if is_1d_eq:
         xs_eq = [
@@ -2513,18 +3396,26 @@ def _apply_single_axis_layer_style(
         x_bounds, y_bounds, eq_step_resolved = _resolve_1d_equal_aspect_bounds_and_step(
             panel, xs_eq, ys_eq, target_ratio=tgt_ratio
         )
-        x_from, x_to = (x_bounds[1], x_bounds[0]) if x_ax.invert else (x_bounds[0], x_bounds[1])
+        x_from, x_to = (x_bounds[1], x_bounds[0]) if x_invert else (x_bounds[0], x_bounds[1])
         gl.set_xlim(x_from, x_to)
         gl.set_ylim(y_bounds[0], y_bounds[1])
         gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to}; layer.y.from={y_bounds[0]}; layer.y.to={y_bounds[1]};")
         if eq_step_resolved is not None and eq_step_resolved > 0:
-            eq_x_inc = -abs(float(eq_step_resolved)) if x_ax.invert else abs(float(eq_step_resolved))
-            eq_y_inc = -abs(float(eq_step_resolved)) if y_ax.invert else abs(float(eq_step_resolved))
+            eq_x_inc = -abs(float(eq_step_resolved)) if x_invert else abs(float(eq_step_resolved))
+            eq_y_inc = -abs(float(eq_step_resolved)) if y_invert else abs(float(eq_step_resolved))
             gl.lt_exec(f"layer.x.inc={eq_x_inc}; layer.y.inc={eq_y_inc};")
     else:
-        if x_ax.limits is not None:
+        if x_plan_limits is not None:
+            x0, x1 = float(min(x_plan_limits)), float(max(x_plan_limits))
+            x_bounds = (x0, x1)
+            x_from, x_to = (x1, x0) if x_invert else (x0, x1)
+            gl.set_xlim(x_from, x_to)
+            gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to};")
+            if is_cat_x and cats:
+                gl.lt_exec("layer.x.inc=1;")
+        elif x_ax.limits is not None:
             x0, x1 = float(x_ax.limits[0]), float(x_ax.limits[1])
-            if x_ax.invert and x0 < x1:
+            if x_invert and x0 < x1:
                 gl.set_xlim(x1, x0)
             else:
                 gl.set_xlim(x0, x1)
@@ -2536,14 +3427,16 @@ def _apply_single_axis_layer_style(
             x_bounds = (float(rc_x["from"]), float(rc_x["to"]))
             gl.set_xlim(x_bounds[0], x_bounds[1])
             gl.lt_exec(f"layer.x.from={x_bounds[0]}; layer.x.to={x_bounds[1]}; layer.x.inc=1;")
-        elif x_ax.invert:
+        elif x_invert:
             gl.set_xlim(x_bounds[1], x_bounds[0])
         else:
             gl.set_xlim(x_bounds[0], x_bounds[1])
 
-        if y_ax.limits is not None and not reserve_top_legend_space:
+        if y_plan_limits is not None:
+            y_bounds = (float(min(y_plan_limits)), float(max(y_plan_limits)))
+        elif y_ax.limits is not None and not reserve_top_legend_space:
             y_bounds = (float(min(y_ax.limits)), float(max(y_ax.limits)))
-        y_from, y_to = (y_bounds[1], y_bounds[0]) if y_ax.invert else (y_bounds[0], y_bounds[1])
+        y_from, y_to = (y_bounds[1], y_bounds[0]) if y_invert else (y_bounds[0], y_bounds[1])
         gl.set_ylim(y_from, y_to)
         gl.lt_exec(f"layer.y.from={y_from}; layer.y.to={y_to};")
 
@@ -2554,30 +3447,34 @@ def _apply_single_axis_layer_style(
         )
         eff_x_tks = int(max_x_ticks_override) if max_x_ticks_override is not None else max_auto_tks
         step_x_val: Optional[float] = None
-        if x_ax.major_step is not None and abs(float(x_ax.major_step)) > 0:
+        if x_plan_step is not None and abs(float(x_plan_step)) > 0 and not x_is_log:
+            step_x_val = abs(float(x_plan_step))
+        elif x_ax.major_step is not None and abs(float(x_ax.major_step)) > 0:
             step_x_val = abs(float(x_ax.major_step))
         elif not is_cat_x and not x_is_log and not has_2d_mat:
             auto_xs = ob.compute_nice_linear_step(x_bounds[0], x_bounds[1], max_ticks=eff_x_tks)
             if auto_xs:
                 step_x_val = abs(float(auto_xs))
         if step_x_val is not None and step_x_val > 0:
-            eff_x_inc = -step_x_val if x_ax.invert else step_x_val
+            eff_x_inc = -step_x_val if x_invert else step_x_val
             gl.lt_exec(f"layer.x.inc={eff_x_inc};")
 
         step_y_val: Optional[float] = None
-        if y_ax.major_step is not None and abs(float(y_ax.major_step)) > 0:
+        if y_plan_step is not None and abs(float(y_plan_step)) > 0 and not y_is_log:
+            step_y_val = abs(float(y_plan_step))
+        elif y_ax.major_step is not None and abs(float(y_ax.major_step)) > 0:
             step_y_val = abs(float(y_ax.major_step))
-        elif y_labels and not y_is_log and not has_2d_mat and not is_cat_y:
+        elif (y_labels or y_mode == "ticks_only") and not y_is_log and not has_2d_mat and not is_cat_y:
             auto_ys = ob.compute_nice_linear_step(y_bounds[0], y_bounds[1], max_ticks=max_auto_tks)
             if auto_ys:
                 step_y_val = abs(float(auto_ys))
         if step_y_val is not None and step_y_val > 0:
-            eff_y_inc = -step_y_val if y_ax.invert else step_y_val
+            eff_y_inc = -step_y_val if y_invert else step_y_val
             gl.lt_exec(f"layer.y.inc={eff_y_inc};")
 
     _apply_axis_breaks_if_any(gl, panel, x_bounds, y_bounds)
 
-    if is_cat_x and cats:
+    if is_cat_x and cats and x_mode == "show":
         # Compute true glyph visual width (stripping Origin `\-(...)` / `\g(...)` escapes) so 2-to-6 group
         # labels like `Low Dose`, `High Dose`, `Cluster 1..5`, `*OH`, `O\-(2)` stay crisp and horizontal
         # without unnecessary 30° tilting into the X-axis title!
@@ -2657,8 +3554,12 @@ def _apply_single_axis_layer_style(
                         "pos_scatter": 0,
                     }
                 )
+    elif is_cat_x and cats:
+        # Suppressed inner categorical X axis: ensure native tick labels & ticks stay hidden
+        ob.activate_layer(op, gp, layer_num_1based)
+        gl.lt_exec("layer.x.showLabels=0; layer.x.ticks=0; layer.x.showMinorTicks=0;")
 
-    if is_cat_y:
+    if is_cat_y and y_mode == "show" and not hide_y_override:
         y_cats = list(y_ax.categories or [])
         if not y_cats:
             for ly in panel.layers:
@@ -2684,12 +3585,12 @@ def _apply_single_axis_layer_style(
             left_edge_in = pw_in * (eff_rect_pct[0] / 100.0)
             avail_left_in = max(1.0, left_edge_in - (0.85 if y_ax.label else 0.52))
             fit_yc_pt = (avail_left_in * upi_yc) / max(max_yc_em * 1.16 + 0.35, 1.0)
-            yc_fs = min(19.5 if len(y_cats) >= 9 else tk_pt_use, max(15.0, fit_yc_pt))
+            yc_fs = min(19.5 if len(y_cats) >= 9 else tk_pt_use, max(15.0 if tk_pt_use >= 15.0 else 5.5, fit_yc_pt))
             y_span_c = max(y_bounds[1] - y_bounds[0], 1e-6)
             lx_cat_pct = eff_rect_pct[0] - (0.12 / pw_in) * 100.0
             for i_y, yc_lbl in enumerate(y_cats):
                 yv_pos = float(i_y + 1)
-                frac_top = (yv_pos - y_bounds[0]) / y_span_c if y_ax.invert else (y_bounds[1] - yv_pos) / y_span_c
+                frac_top = (yv_pos - y_bounds[0]) / y_span_c if y_invert else (y_bounds[1] - yv_pos) / y_span_c
                 ry_cat_pct = eff_rect_pct[1] + frac_top * eff_rect_pct[3]
                 ob.add_page_text_label(
                     op,
@@ -2718,7 +3619,7 @@ def _apply_single_axis_layer_style(
                             if not ci_txt:
                                 continue
                             yv_pos = float(i_ci + 1)
-                            frac_top = (yv_pos - y_bounds[0]) / y_span_c if y_ax.invert else (y_bounds[1] - yv_pos) / y_span_c
+                            frac_top = (yv_pos - y_bounds[0]) / y_span_c if y_invert else (y_bounds[1] - yv_pos) / y_span_c
                             ry_ci_pct = eff_rect_pct[1] + frac_top * eff_rect_pct[3]
                             ob.add_page_text_label(
                                 op,
@@ -2735,15 +3636,31 @@ def _apply_single_axis_layer_style(
                                 format_math=False,
                             )
 
+    xb_title_txt = (x_ax.label or x_ax.origin_rich_label) if (eff_show_x_title and x_mode == "show") else ""
+    yl_title_txt = (
+        (y_ax.label or y_ax.origin_rich_label)
+        if (eff_show_y_title and y_mode == "show" and not hide_y_override)
+        else ""
+    )
     ob.style_origin_native_axis_title(
-        gl, "XB", x_ax.label, fontsize=ax_pt_use, color_int=ink_int, op=op, gp=gp, layer_num_1based=layer_num_1based
+        gl,
+        "XB",
+        xb_title_txt,
+        fontsize=ax_pt_use,
+        color_int=ink_int,
+        offset_in=xb_offset_in,
+        op=op,
+        gp=gp,
+        layer_num_1based=layer_num_1based,
     )
     ob.style_origin_native_axis_title(
         gl,
         "YL",
-        "" if hide_y_override else y_ax.label,
+        yl_title_txt,
         fontsize=ax_pt_use,
         color_int=ink_int,
+        offset_in=yl_offset_in,
+        align_group=(yl_align_group if yl_title_txt else None),
         op=op,
         gp=gp,
         layer_num_1based=layer_num_1based,
@@ -3292,6 +4209,38 @@ def _render_dual_y_panel_page(
                 layer_rect_pct=rect_pct, op=op, gp=gp, layer_num_1based=1
             )
 
+    y1_lay_meta = 1 if bot_side == "y1" else 2
+    y2_lay_meta = 2 if bot_side == "y1" else 1
+    _dy_targets: List[Dict[str, Any]] = [
+        _norm_axis_target(
+            y1_lay_meta,
+            "x",
+            invert=bool(panel.x_axis.invert),
+            scale=("log10" if panel.x_axis.scale == "log10" else "linear"),
+            limits=panel.x_axis.limits,
+        ),
+        _norm_axis_target(
+            y1_lay_meta,
+            "y",
+            invert=bool(panel.y1_axis.invert),
+            scale=("log10" if panel.y1_axis.scale == "log10" else "linear"),
+            limits=panel.y1_axis.limits,
+            auto_padded=bool(has_leg_any),
+        ),
+        _norm_axis_target(
+            y2_lay_meta,
+            "y",
+            invert=bool(panel.y2_axis.invert),
+            scale=("log10" if panel.y2_axis.scale == "log10" else "linear"),
+            limits=panel.y2_axis.limits,
+            auto_padded=bool(has_leg_any),
+        ),
+    ]
+    _record_graph_render_meta(
+        gp.name,
+        {panel.panel_id: {"primary": y1_lay_meta, "y2": y2_lay_meta, "geometry_target_in": None}},
+        _dy_targets,
+    )
     return gp
 
 
@@ -3350,8 +4299,9 @@ def _render_contour_2d_page(
     side_panel: Optional[cg.PanelSpec],
     page_lname: str,
     pal_tmp_dir: Path,
+    *,
+    layout_plan: Optional[Any] = None,
 ) -> Any:
-    _ = fig_spec
     contour_layer = next(ly for ly in contour_panel.layers if ly.mark in ("contour_pseudocolor", "matrix_heatmap"))
     mat_s = contour_layer.series[0]
     if mat_s.matrix_z is None:
@@ -3519,8 +4469,123 @@ def _render_contour_2d_page(
     has_long_state_y = bool(state_labels and max((len(str(s)) for s in state_labels), default=0) >= 4)
     ink_int = ot.hex_to_origin_rgb_int("#111111")
     white_txt_int = ot.hex_to_origin_rgb_int("#FFFFFF")
+    layout_spec = getattr(fig_spec, "layout", None)
+    s_font_2d = max(0.22, float(spec.get("axis_title_pt", 28.0)) / 28.0)
+    cbar_tick_fs = 20.0
+    cbar_title_fs = 25.0
+    c_box_in_fixed: Optional[Tuple[float, float, float, float]] = None
+    s_box_in_fixed: Optional[Tuple[float, float, float, float]] = None
 
-    if side_panel is None:
+    if layout_plan is not None:
+        page_w = float(layout_plan.page_w_in)
+        page_h = float(layout_plan.page_h_in)
+        ob.set_graph_page_inches(gp, page_w, page_h)
+        ax_pt_lp, tk_pt_lp, _leg_pt_lp, tag_pt_lp = _resolve_layout_font_pts(
+            spec, fig_spec.nrows, fig_spec.ncols, layout_plan.placements
+        )
+        cbar_tick_fs = tk_pt_lp
+        cbar_title_fs = ax_pt_lp
+
+        pl_c = layout_plan.placement_by_id(contour_panel.panel_id)
+        snapped_2d = _snap_layout_rects_for_origin(layout_plan)
+        c_box_in, c_rect_pct = snapped_2d.get(contour_panel.panel_id, (tuple(float(v) for v in pl_c.rect_in), tuple(float(v) for v in pl_c.rect_pct)))
+        c_box_in_fixed = c_box_in
+
+        _apply_single_axis_layer_style(
+            op,
+            gp,
+            gl_c,
+            1,
+            contour_panel,
+            rect_in=c_box_in,
+            axis_title_pt=ax_pt_lp,
+            tick_label_pt=tk_pt_lp,
+            x_plan=pl_c.x_plan,
+            y1_plan=pl_c.y1_plan,
+            yl_align_group=pl_c.yl_align_group,
+            use_fixed_layer_scale=True,
+        )
+        ob.activate_layer(op, gp, 1)
+        gl_c.lt_exec(
+            f"layer.unit=2; layer.left={c_box_in[0]}; layer.top={c_box_in[1]}; "
+            f"layer.width={c_box_in[2]}; layer.height={c_box_in[3]};"
+        )
+        if is_heatmap:
+            gl_c.set_xlim(x1 - 0.5, x2 + 0.5)
+            gl_c.set_ylim(y2 + 0.5, y1 - 0.5)
+            gl_c.lt_exec(
+                f"layer.x.from={x1 - 0.5}; layer.x.to={x2 + 0.5}; layer.x.inc=1; layer.x.ticks=0; "
+                f"layer.y.from={y2 + 0.5}; layer.y.to={y1 - 0.5}; layer.y.inc=1; layer.y.ticks=0;"
+            )
+        elif has_y_lbls:
+            gl_c.set_xlim(x2 if contour_panel.x_axis.invert else x1, x1 if contour_panel.x_axis.invert else x2)
+            gl_c.set_ylim(y_map_hi, y_map_lo)
+            gl_c.lt_exec(f"layer.y.from={y_map_hi}; layer.y.to={y_map_lo}; layer.y.inc=1;")
+        else:
+            xf_c0, xf_c1 = (x2, x1) if contour_panel.x_axis.invert else (x1, x2)
+            yf_c0, yf_c1 = (y2, y1) if contour_panel.y1_axis.invert else (y1, y2)
+            gl_c.set_xlim(xf_c0, xf_c1)
+            gl_c.set_ylim(yf_c0, yf_c1)
+        gl_c.lt_exec("label -r Legend;")
+
+        rightmost_edge_in = c_box_in[0] + c_box_in[2]
+        y_lbl_rect_pct = c_rect_pct
+        if side_panel is not None:
+            pl_s = layout_plan.placement_by_id(side_panel.panel_id)
+            s_box_in, s_rect_pct = snapped_2d.get(side_panel.panel_id, (tuple(float(v) for v in pl_s.rect_in), tuple(float(v) for v in pl_s.rect_pct)))
+            s_box_in_fixed = s_box_in
+            gl_side = gp.add_layer(0)
+            for s_ly in side_panel.layers:
+                _plot_layer_into_glayer(op, gp, gl_side, 2, s_ly, side_panel, wb_aux, used_sheets, pal_tmp_dir)
+            _apply_single_axis_layer_style(
+                op,
+                gp,
+                gl_side,
+                2,
+                side_panel,
+                rect_in=s_box_in,
+                axis_title_pt=ax_pt_lp,
+                tick_label_pt=tk_pt_lp,
+                x_plan=pl_s.x_plan,
+                y1_plan=pl_s.y1_plan,
+                yl_align_group=pl_s.yl_align_group,
+                use_fixed_layer_scale=True,
+            )
+            if has_y_lbls:
+                gl_side.set_ylim(y_map_hi, y_map_lo)
+                gl_side.lt_exec(f"layer.y.from={y_map_hi}; layer.y.to={y_map_lo}; layer.y.inc=1;")
+            else:
+                yf_s0, yf_s1 = (y2, y1) if side_panel.y1_axis.invert else (y1, y2)
+                gl_side.set_ylim(yf_s0, yf_s1)
+            ob.activate_layer(op, gp, 2)
+            gl_side.lt_exec(
+                f"layer.unit=2; layer.left={s_box_in[0]}; layer.top={s_box_in[1]}; "
+                f"layer.width={s_box_in[2]}; layer.height={s_box_in[3]}; label -r Legend;"
+            )
+            rightmost_edge_in = max(rightmost_edge_in, s_box_in[0] + s_box_in[2])
+            side_on_left = side_panel.col <= contour_panel.col
+            y_lbl_rect_pct = s_rect_pct if side_on_left else c_rect_pct
+
+            panel_tags_mode = str(getattr(layout_spec, "panel_tags", "top_left") or "top_left").strip().lower()
+            if panel_tags_mode != "none":
+                tag_case = str(spec.get("panel_tag_case", "paren_lower"))
+                for t_idx, (tpnl, tpl) in enumerate(((contour_panel, pl_c), (side_panel, pl_s))):
+                    t_txt = _format_panel_tag_text(tpnl.tag or chr(ord("a") + t_idx), tag_case)
+                    if t_txt and tpl.tag_anchor_in is not None:
+                        ob.add_page_text_label(
+                            op, gp, gl_c, 1, f"Tag2D_{t_idx+1}", t_txt,
+                            (float(tpl.tag_anchor_in[0]) / page_w) * 100.0,
+                            (float(tpl.tag_anchor_in[1]) / page_h) * 100.0,
+                            fontsize=tag_pt_lp, pos_scatter=0, format_math=False,
+                        )
+
+        cb_gap = max(0.06, 0.16 * s_font_2d)
+        cb_w = max(0.09, 0.22 * s_font_2d)
+        cb_left = min(page_w - cb_w - max(0.18, 0.42 * s_font_2d), rightmost_edge_in + cb_gap)
+        cb_left = max(rightmost_edge_in + 0.04, cb_left)
+        cb_box_in: Optional[Tuple[float, float, float, float]] = (cb_left, c_box_in[1], cb_w, c_box_in[3])
+        spec_x_pct, spec_top_pct, bar_w_pct, spec_h_pct = ot.rect_in_to_page_pct(*cb_box_in, page_w, page_h)
+    elif side_panel is None:
         # Exact unified `10.40 x 7.80 in` (`3120 x 2339 px`) 4:3 page canvas with `4.80 x 4.80 in` 1:1 square box
         page_w, page_h = float(spec["page_sq_w_in"]), float(spec["page_sq_h_in"])
         sq_side = float(spec["box_sq_side_in"])
@@ -3528,6 +4593,7 @@ def _render_contour_2d_page(
         # Shift 4.80 in square 0.40 in left (to 2.40 in) so [square + 0.24 gap + 0.24 colorbar + ~0.55 labels] centers optically on 10.40 in page
         sq_left = max(2.15, float(spec["box_sq_left_in"]) - 0.40)
         sq_box_in = (sq_left, sq_top, sq_side, sq_side)
+        c_box_in_fixed = sq_box_in
         ob.set_graph_page_inches(gp, page_w, page_h)
         _apply_single_axis_layer_style(
             op,
@@ -3558,7 +4624,7 @@ def _render_contour_2d_page(
         gl_c.lt_exec("label -r Legend;")
         c_rect_pct = ot.rect_in_to_page_pct(*sq_box_in, page_w, page_h)
         y_lbl_rect_pct = c_rect_pct
-        cb_box_in: Optional[Tuple[float, float, float, float]] = (sq_left + sq_side + 0.24, sq_top, 0.24, sq_side)
+        cb_box_in = (sq_left + sq_side + 0.24, sq_top, 0.24, sq_side)
         spec_x_pct, spec_top_pct, bar_w_pct, spec_h_pct = ot.rect_in_to_page_pct(*cb_box_in, page_w, page_h)
     else:
         page_w, page_h = 11.4, 6.9
@@ -3850,9 +4916,9 @@ def _render_contour_2d_page(
             1,
             f"ZBarTick_{idx_lv}",
             lv_str,
-            spec_x_pct + bar_w_pct + (0.09 / page_w) * 100.0,
+            spec_x_pct + bar_w_pct + ((0.05 if layout_plan is not None else 0.09) / page_w) * 100.0,
             ly_pct,
-            fontsize=20.0,
+            fontsize=cbar_tick_fs,
             color_int=ink_int,
             pos_scatter=2,
             format_math=False,
@@ -3866,7 +4932,8 @@ def _render_contour_2d_page(
         z_raw = "Intensity (a.u.)"
     if z_raw:
         z_rich = _format_origin_guide_text(z_raw).replace("Pearson r", "Pearson \\i(r)")
-        z_title_x_pct = min(95.5, spec_x_pct + bar_w_pct + (1.06 / page_w) * 100.0)
+        z_off_in = (1.06 * s_font_2d) if layout_plan is not None else 1.06
+        z_title_x_pct = min(96.5 if layout_plan is not None else 95.5, spec_x_pct + bar_w_pct + (z_off_in / page_w) * 100.0)
         ob.add_page_text_label(
             op,
             gp,
@@ -3876,7 +4943,7 @@ def _render_contour_2d_page(
             z_rich,
             z_title_x_pct,
             spec_top_pct + 0.5 * spec_h_pct,
-            fontsize=25.0,
+            fontsize=cbar_title_fs,
             rotate=90,
             pos_scatter=0,
             format_math=True,
@@ -3888,9 +4955,10 @@ def _render_contour_2d_page(
         for ov_ly in ov_layers_2d:
             _plot_layer_into_glayer(op, gp, gl_c, 1, ov_ly, contour_panel, wb_aux, used_sheets, pal_tmp_dir)
         ob.activate_layer(op, gp, 1)
-        if side_panel is None:
+        if c_box_in_fixed is not None:
             gl_c.lt_exec(
-                f"layer.unit=2; layer.left={sq_left}; layer.top={sq_top}; layer.width={sq_side}; layer.height={sq_side};"
+                f"layer.unit=2; layer.left={c_box_in_fixed[0]}; layer.top={c_box_in_fixed[1]}; "
+                f"layer.width={c_box_in_fixed[2]}; layer.height={c_box_in_fixed[3]};"
             )
         if is_heatmap:
             gl_c.set_xlim(x1 - 0.5, x2 + 0.5)
@@ -3920,6 +4988,58 @@ def _render_contour_2d_page(
             invert_x=contour_panel.x_axis.invert,
         )
 
+    _c2d_panel_layers: Dict[str, Dict[str, Any]] = {
+        contour_panel.panel_id: {
+            "primary": 1,
+            "y2": None,
+            "geometry_target_in": (list(c_box_in_fixed) if (layout_plan is not None and c_box_in_fixed is not None) else None),
+        }
+    }
+    _c2d_x_inv = False if is_heatmap else bool(contour_panel.x_axis.invert)
+    _c2d_y_inv = True if (is_heatmap or has_y_lbls) else (
+        bool(contour_panel.y1_axis.invert) if (layout_plan is not None or side_panel is not None) else False
+    )
+    _c2d_targets: List[Dict[str, Any]] = [
+        _norm_axis_target(
+            1,
+            "x",
+            invert=_c2d_x_inv,
+            scale=("log10" if contour_panel.x_axis.scale == "log10" else "linear"),
+            limits=None,
+        ),
+        _norm_axis_target(
+            1,
+            "y",
+            invert=_c2d_y_inv,
+            scale=("log10" if contour_panel.y1_axis.scale == "log10" else "linear"),
+            limits=None,
+        ),
+    ]
+    if side_panel is not None:
+        _c2d_panel_layers[side_panel.panel_id] = {
+            "primary": 2,
+            "y2": None,
+            "geometry_target_in": (list(s_box_in_fixed) if (layout_plan is not None and s_box_in_fixed is not None) else None),
+        }
+        _c2d_targets.extend(
+            [
+                _norm_axis_target(
+                    2,
+                    "x",
+                    invert=bool(side_panel.x_axis.invert),
+                    scale=("log10" if side_panel.x_axis.scale == "log10" else "linear"),
+                    limits=side_panel.x_axis.limits,
+                ),
+                _norm_axis_target(
+                    2,
+                    "y",
+                    invert=(True if has_y_lbls else bool(side_panel.y1_axis.invert)),
+                    scale=("log10" if side_panel.y1_axis.scale == "log10" else "linear"),
+                    limits=None,
+                ),
+            ]
+        )
+    _record_graph_render_meta(gp.name, _c2d_panel_layers, _c2d_targets)
     return gp
 
 
@@ -4503,10 +5623,16 @@ def _render_multi_track_page(
     fig_spec: cg.FigureSpec,
     page_lname: str,
     pal_tmp_dir: Path,
+    *,
+    layout_plan: Optional[Any] = None,
 ) -> Any:
     spec = ob.get_active_spec()
-    pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
+    if layout_plan is not None:
+        pw, ph = float(layout_plan.page_w_in), float(layout_plan.page_h_in)
+    else:
+        pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
     sx, sy = pw / 10.40, ph / 7.80
+    s_font_mt = max(0.22, float(spec.get("axis_title_pt", 28.0)) / 28.0)
 
     gp = op.new_graph(lname=page_lname)
     ob.set_graph_page_inches(gp, pw, ph)
@@ -4537,21 +5663,69 @@ def _render_multi_track_page(
 
     horizons = tracks[0].meta.get("horizons") or fig_spec.meta.get("horizons") or []
     upi_mt = ob._origin_units_per_inch(spec)
-    tk_pt_mt = min(float(spec["tick_label_pt"]), 18.5 * sy)
-    yl_pt_mt = float(spec["axis_title_pt"])
+    if layout_plan is not None:
+        ax_pt_lp, tk_pt_mt, _leg_pt_lp, tag_pt_lp = _resolve_layout_font_pts(
+            spec, fig_spec.nrows, fig_spec.ncols, layout_plan.placements
+        )
+        yl_pt_mt = ax_pt_lp
+    else:
+        tk_pt_mt = min(float(spec["tick_label_pt"]), 18.5 * sy)
+        yl_pt_mt = float(spec["axis_title_pt"])
+        tag_pt_lp = yl_pt_mt
     track_layout_records: List[Tuple[int, Any, cg.PanelSpec, Tuple[float, float, float, float], Tuple[float, float]]] = []
+    snapped_mt = _snap_layout_rects_for_origin(layout_plan) if layout_plan is not None else {}
+    mt_panel_layers: Dict[str, Dict[str, Any]] = {}
+    mt_axis_targets: List[Dict[str, Any]] = []
 
     for idx_t, pnl in enumerate(tracks):
         cur_lay = idx_t + 1
         gl_t = gp[0] if idx_t == 0 else gp.add_layer(0)
         ob.activate_layer(op, gp, cur_lay)
-        left_i = round(total_left + idx_t * (track_w_in + gap_in), 4)
-        box_t_in = (left_i, round(top_in, 4), round(track_w_in, 4), round(h_in, 4))
-        rect_t_pct = ot.rect_in_to_page_pct(*box_t_in, pw, ph)
-        pnl.y1_axis.limits = (y_lo_sh, y_hi_sh)
+        pl_t = layout_plan.placement_by_id(pnl.panel_id) if layout_plan is not None else None
+        if pl_t is not None:
+            box_t_in, rect_t_pct = snapped_mt.get(pnl.panel_id, (tuple(float(v) for v in pl_t.rect_in), tuple(float(v) for v in pl_t.rect_pct)))
+            cur_track_w = box_t_in[2]
+            cur_top_in = box_t_in[1]
+            y_lo_use, y_hi_use = float(pl_t.y1_plan.limits[0]), float(pl_t.y1_plan.limits[1])
+            if idx_t == 0:
+                y_lo_sh, y_hi_sh = y_lo_use, y_hi_use
+        else:
+            left_i = round(total_left + idx_t * (track_w_in + gap_in), 4)
+            box_t_in = (left_i, round(top_in, 4), round(track_w_in, 4), round(h_in, 4))
+            rect_t_pct = ot.rect_in_to_page_pct(*box_t_in, pw, ph)
+            cur_track_w = track_w_in
+            cur_top_in = top_in
+            y_lo_use, y_hi_use = y_lo_sh, y_hi_sh
+            pnl.y1_axis.limits = (y_lo_sh, y_hi_sh)
+
+        mt_panel_layers[pnl.panel_id] = {
+            "primary": cur_lay,
+            "y2": None,
+            "geometry_target_in": (list(box_t_in) if layout_plan is not None else None),
+        }
+        mt_axis_targets.extend(
+            [
+                _norm_axis_target(
+                    cur_lay,
+                    "x",
+                    invert=bool(pl_t.x_plan.invert) if pl_t is not None else bool(pnl.x_axis.invert),
+                    scale=("log10" if ((pl_t.x_plan.scale if pl_t is not None else pnl.x_axis.scale) == "log10") else "linear"),
+                    limits=(pl_t.x_plan.limits if (pl_t is not None and pl_t.x_plan.limits is not None) else pnl.x_axis.limits),
+                ),
+                _norm_axis_target(
+                    cur_lay,
+                    "y",
+                    invert=bool(pl_t.y1_plan.invert) if pl_t is not None else bool(pnl.y1_axis.invert),
+                    scale=("log10" if ((pl_t.y1_plan.scale if pl_t is not None else pnl.y1_axis.scale) == "log10") else "linear"),
+                    limits=(pl_t.y1_plan.limits if (pl_t is not None and pl_t.y1_plan.limits is not None) else pnl.y1_axis.limits),
+                ),
+            ]
+        )
 
         # Infer X bounds ahead so cross-track horizon bands span the full track width cleanly beneath data!
         xb_pre, _ = _infer_panel_xy_bounds(pnl, y_axis_filter="y1")
+        if pl_t is not None and pl_t.x_plan.limits is not None:
+            xb_pre = (float(pl_t.x_plan.limits[0]), float(pl_t.x_plan.limits[1]))
         if horizons:
             hz_sh = ob.unique_origin_short_name(f"HzT{cur_lay}", used_sheets, default="Hz")
             wks_hz = wb[0] if len(used_sheets) == 1 else wb.add_sheet(hz_sh)
@@ -4562,8 +5736,8 @@ def _render_multi_track_page(
             for h_i, hz in enumerate(horizons):
                 if not isinstance(hz, dict):
                     continue
-                d0 = float(hz.get("depth_start", hz.get("start", y_lo_sh)))
-                d1 = float(hz.get("depth_end", hz.get("end", y_hi_sh)))
+                d0 = float(hz.get("depth_start", hz.get("start", y_lo_use)))
+                d1 = float(hz.get("depth_end", hz.get("end", y_hi_use)))
                 hz_cols.append(("X", f"HX{h_i+1}", [xb_pre[0] - 0.5 * (xb_pre[1] - xb_pre[0]), xb_pre[1] + 0.5 * (xb_pre[1] - xb_pre[0])]))
                 hz_cols.append(("Y", f"HU{h_i+1}", [d0, d0]))
                 hz_cols.append(("Y", f"HL{h_i+1}", [d1, d1]))
@@ -4594,39 +5768,71 @@ def _render_multi_track_page(
             _plot_layer_into_glayer(op, gp, gl_t, cur_lay, ly_t, pnl, wb, used_sheets, pal_tmp_dir)
 
         vis_xb = re.sub(r"\\[A-Za-z+-]+\(([^()]*)\)", r"\1", str(pnl.x_axis.label or ""))
-        max_xb_fit = ((track_w_in + 0.24 * sx) * upi_mt) / (0.55 * max(len(vis_xb), 4))
-        xb_pt_track = min(float(spec["axis_title_pt"]), 20.5 * sy, max(6.0 if ph < 4.8 else 14.5, max_xb_fit))
-
-        x_b, y_b = _apply_single_axis_layer_style(
-            op,
-            gp,
-            gl_t,
-            cur_lay,
-            pnl,
-            rect_pct=rect_t_pct,
-            rect_in=box_t_in,
-            axis_title_pt=(yl_pt_mt if idx_t == 0 else xb_pt_track),
-            tick_label_pt=tk_pt_mt,
-            hide_y_override=(idx_t > 0),
-            max_x_ticks_override=3,
-        )
-        if idx_t == 0 and xb_pt_track < yl_pt_mt:
-            ob.style_origin_native_axis_title(
-                gl_t, "XB", pnl.x_axis.label, fontsize=xb_pt_track,
-                color_int=ot.hex_to_origin_rgb_int(pnl.y1_axis.color or "#111111"),
-                op=op, gp=gp, layer_num_1based=1,
+        if pl_t is not None:
+            max_xb_fit = ((cur_track_w + 0.16 * s_font_mt) * upi_mt) / (0.55 * max(len(vis_xb), 4))
+            xb_pt_track = min(yl_pt_mt, max(5.5 if yl_pt_mt < 14.0 else 14.5, max_xb_fit))
+            x_b, y_b = _apply_single_axis_layer_style(
+                op,
+                gp,
+                gl_t,
+                cur_lay,
+                pnl,
+                rect_pct=rect_t_pct,
+                rect_in=box_t_in,
+                axis_title_pt=(yl_pt_mt if idx_t == 0 else xb_pt_track),
+                tick_label_pt=tk_pt_mt,
+                x_plan=pl_t.x_plan,
+                y1_plan=pl_t.y1_plan,
+                yl_align_group=pl_t.yl_align_group,
+                max_x_ticks_override=3,
+                use_fixed_layer_scale=True,
             )
-        if idx_t > 0:
-            ob.activate_layer(op, gp, cur_lay)
-            gl_t.lt_exec("layer.y.ticks=1; layer.y.showLabels=0;")
+            if idx_t == 0 and xb_pt_track < yl_pt_mt and pl_t.x_plan.show_title and pl_t.x_plan.label_mode == "show":
+                ob.style_origin_native_axis_title(
+                    gl_t, "XB", pnl.x_axis.label, fontsize=xb_pt_track,
+                    color_int=ot.hex_to_origin_rgb_int(pnl.y1_axis.color or "#111111"),
+                    op=op, gp=gp, layer_num_1based=1,
+                )
+        else:
+            max_xb_fit = ((track_w_in + 0.24 * sx) * upi_mt) / (0.55 * max(len(vis_xb), 4))
+            xb_pt_track = min(float(spec["axis_title_pt"]), 20.5 * sy, max(6.0 if ph < 4.8 else 14.5, max_xb_fit))
+
+            x_b, y_b = _apply_single_axis_layer_style(
+                op,
+                gp,
+                gl_t,
+                cur_lay,
+                pnl,
+                rect_pct=rect_t_pct,
+                rect_in=box_t_in,
+                axis_title_pt=(yl_pt_mt if idx_t == 0 else xb_pt_track),
+                tick_label_pt=tk_pt_mt,
+                hide_y_override=(idx_t > 0),
+                max_x_ticks_override=3,
+            )
+            if idx_t == 0 and xb_pt_track < yl_pt_mt:
+                ob.style_origin_native_axis_title(
+                    gl_t, "XB", pnl.x_axis.label, fontsize=xb_pt_track,
+                    color_int=ot.hex_to_origin_rgb_int(pnl.y1_axis.color or "#111111"),
+                    op=op, gp=gp, layer_num_1based=1,
+                )
+            if idx_t > 0:
+                ob.activate_layer(op, gp, cur_lay)
+                gl_t.lt_exec("layer.y.ticks=1; layer.y.showLabels=0;")
 
         # Re-lock shared Y & track X bounds after horizon bands
         ob.activate_layer(op, gp, cur_lay)
         xf0_t, xf1_t = (x_b[1], x_b[0]) if pnl.x_axis.invert else (x_b[0], x_b[1])
-        yf0_t, yf1_t = (y_lo_sh, y_hi_sh) if not pnl.y1_axis.invert else (y_hi_sh, y_lo_sh)
+        yf0_t, yf1_t = (y_lo_use, y_hi_use) if not pnl.y1_axis.invert else (y_hi_use, y_lo_use)
         gl_t.set_xlim(xf0_t, xf1_t)
         gl_t.set_ylim(yf0_t, yf1_t)
-        gl_t.lt_exec(f"layer.x.from={xf0_t}; layer.x.to={xf1_t}; layer.y.from={yf0_t}; layer.y.to={yf1_t}; label -r Legend;")
+        gl_t.lt_exec(
+            f"layer.unit=2; layer.left={box_t_in[0]}; layer.top={box_t_in[1]}; "
+            f"layer.width={box_t_in[2]}; layer.height={box_t_in[3]}; "
+            f"layer.x.from={xf0_t}; layer.x.to={xf1_t}; layer.y.from={yf0_t}; layer.y.to={yf1_t}; label -r Legend;"
+        )
+        if layout_plan is not None and pl_t is not None:
+            _suppress_touching_seam_end_ticks(op, gp, cur_lay, pl_t, layout_plan)
 
         if pnl.guides:
             _render_guides_into_glayer(
@@ -4638,12 +5844,14 @@ def _render_multi_track_page(
         # Track header label above top spine
         hdr_txt = str(pnl.meta.get("track_name") or pnl.tag or "")
         if hdr_txt:
-            y_hdr_t = ((top_in - 0.36 * sy) / ph) * 100.0
+            hdr_off = (0.28 * s_font_mt) if pl_t is not None else (0.36 * sy)
+            y_hdr_t = ((cur_top_in - hdr_off) / ph) * 100.0
             c_hdr_hex = pnl.layers[0].series[0].color if (pnl.layers and pnl.layers[0].series and pnl.layers[0].series[0].color) else "#111111"
+            hdr_fs = min(xb_pt_track, tag_pt_lp) if pl_t is not None else min(xb_pt_track, 19.5 * sy)
             ob.add_page_text_label(
                 op, gp, gl_t, cur_lay, f"TrackHdr_{cur_lay}", hdr_txt,
                 rect_t_pct[0] + 0.5 * rect_t_pct[2], max(2.2, y_hdr_t),
-                fontsize=min(xb_pt_track, 19.5 * sy),
+                fontsize=hdr_fs,
                 color_int=ot.hex_to_origin_rgb_int(c_hdr_hex),
                 pos_scatter=0, format_math=True,
             )
@@ -4713,6 +5921,7 @@ def _render_multi_track_page(
                     xp_hz, yp_hz, fontsize=hz_fs, color_int=hz_ink, pos_scatter=pos_hz, format_math=False,
                 )
 
+    _record_graph_render_meta(gp.name, mt_panel_layers, mt_axis_targets)
     return gp
 
 
@@ -5080,6 +6289,29 @@ def _render_single_panel_page(
                 sx_pct, sy0_pct + k_li * line_dy_pct, fontsize=sum_fs, color_int=sum_ink, pos_scatter=pos_km, format_math=False,
             )
 
+    _sp_auto_pad = bool((use_interior_top_leg and not panel.equal_aspect) or has_stacked_100 or panel.equal_aspect)
+    _sp_targets: List[Dict[str, Any]] = [
+        _norm_axis_target(
+            1,
+            "x",
+            invert=bool(panel.x_axis.invert),
+            scale=("log10" if panel.x_axis.scale == "log10" else "linear"),
+            limits=(None if panel.equal_aspect else panel.x_axis.limits),
+        ),
+        _norm_axis_target(
+            1,
+            "y",
+            invert=bool(panel.y1_axis.invert),
+            scale=("log10" if panel.y1_axis.scale == "log10" else "linear"),
+            limits=panel.y1_axis.limits,
+            auto_padded=_sp_auto_pad,
+        ),
+    ]
+    _record_graph_render_meta(
+        gp.name,
+        {panel.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None}},
+        _sp_targets,
+    )
     return gp
 
 
@@ -5124,26 +6356,76 @@ def _render_multi_panel_composite_page(
     fig_spec: cg.FigureSpec,
     page_lname: str,
     pal_tmp_dir: Path,
+    *,
+    layout_plan: Optional[Any] = None,
 ) -> Any:
     nr, nc = fig_spec.nrows, fig_spec.ncols
     gp = op.new_graph(lname=page_lname)
-    page_w = max(8.6, 5.8 * nc)
-    page_h = max(5.6, 4.8 * nr)
+    spec = ob.get_active_spec()
+    layout_spec = getattr(fig_spec, "layout", None)
+
+    if layout_plan is not None:
+        page_w = float(layout_plan.page_w_in)
+        page_h = float(layout_plan.page_h_in)
+    else:
+        page_w = max(8.6, 5.8 * nc)
+        page_h = max(5.6, 4.8 * nr)
     ob.set_graph_page_inches(gp, page_w, page_h)
 
     wb = op.new_book("w", lname=f"{page_lname}_GridBook")
     used_sheets: set[str] = set()
     lay_counter = 0
 
+    if layout_plan is not None:
+        ax_pt_use, tk_pt_use, leg_pt_use, tag_pt_use = _resolve_layout_font_pts(
+            spec, nr, nc, layout_plan.placements
+        )
+        legend_mode = str(getattr(layout_spec, "legend", "per_panel") or "per_panel").strip().lower()
+        panel_tags_mode = str(getattr(layout_spec, "panel_tags", "top_left") or "top_left").strip().lower()
+        shared_x_title = getattr(layout_spec, "shared_x_title", None)
+        shared_y_title = getattr(layout_spec, "shared_y_title", None)
+    else:
+        ax_pt_use, tk_pt_use, leg_pt_use, tag_pt_use = 17.5, 14.0, 12.5, 19.0
+        legend_mode = "per_panel"
+        panel_tags_mode = "top_left"
+        shared_x_title = None
+        shared_y_title = None
+
+    shared_leg_all: List[Tuple[Any, ...]] = []
+    bold_i = int(spec["bold_int"])
+    f_id = ob.get_font_id(op)
+    minor_lin = max(0, int(spec.get("minor_ticks_linear", 1)))
+    minor_log = max(0, int(spec.get("minor_ticks_log", 8)))
+    tag_case = str(spec.get("panel_tag_case", "paren_lower"))
+    snapped_comp = _snap_layout_rects_for_origin(layout_plan) if layout_plan is not None else {}
+    dual_y_pids = {
+        p.panel_id
+        for p in fig_spec.panels
+        if p.y2_axis is not None and any(ly.y_axis == "y2" for ly in p.layers)
+    }
+    comp_panel_layers: Dict[str, Dict[str, Any]] = {}
+    comp_axis_targets: List[Dict[str, Any]] = []
+
     for p_idx, panel in enumerate(fig_spec.panels):
-        rect = _compute_grid_cell_rect_pct(panel, nr, nc, fig_spec.width_ratios, fig_spec.height_ratios)
+        pl = layout_plan.placement_by_id(panel.panel_id) if layout_plan is not None else None
+        if pl is not None:
+            rect_in, rect = snapped_comp.get(
+                panel.panel_id, (tuple(float(v) for v in pl.rect_in), tuple(float(v) for v in pl.rect_pct))
+            )
+        else:
+            rect_in = None
+            rect = _compute_grid_cell_rect_pct(panel, nr, nc, fig_spec.width_ratios, fig_spec.height_ratios)
+
         gl_p = gp[0] if lay_counter == 0 else gp.add_layer(0)
         lay_counter += 1
         cur_lay_num = lay_counter
         ob.activate_layer(op, gp, cur_lay_num)
 
         leg_p: List[Tuple[Any, ...]] = []
-        y1_layers = [ly for ly in panel.layers if ly.y_axis == "y1"] or panel.layers
+        y2_layers = [ly for ly in panel.layers if ly.y_axis == "y2"]
+        y1_layers = [ly for ly in panel.layers if ly.y_axis == "y1"] or [ly for ly in panel.layers if ly.y_axis != "y2"] or panel.layers
+        has_dual_y = bool(layout_plan is not None and panel.y2_axis is not None and y2_layers)
+
         for ly in y1_layers:
             if ly.mark in ("contour_pseudocolor", "matrix_heatmap"):
                 mat_s = ly.series[0]
@@ -5169,24 +6451,192 @@ def _render_multi_panel_composite_page(
                 leg_p.extend(_plot_layer_into_glayer(op, gp, gl_p, cur_lay_num, ly, panel, wb, used_sheets, pal_tmp_dir))
 
         x_b, y_b = _apply_single_axis_layer_style(
-            op, gp, gl_p, cur_lay_num, panel, rect_pct=rect, axis_title_pt=17.5, tick_label_pt=14.0
+            op,
+            gp,
+            gl_p,
+            cur_lay_num,
+            panel,
+            rect_pct=rect,
+            rect_in=rect_in,
+            axis_title_pt=ax_pt_use,
+            tick_label_pt=tk_pt_use,
+            x_plan=(pl.x_plan if pl is not None else None),
+            y1_plan=(pl.y1_plan if pl is not None else None),
+            show_x_title=(not bool(shared_x_title)),
+            show_y_title=(not bool(shared_y_title)),
+            yl_align_group=(pl.yl_align_group if pl is not None else None),
+            use_fixed_layer_scale=(layout_plan is not None),
         )
-        if panel.guides:
+
+        # Dual-Y twin layer inside a LayoutPlan cell at identical physical `rect_in` (`layer.unit=2`)
+        y2_lay_num_opt: Optional[int] = None
+        y2_inv_opt = False
+        if has_dual_y and rect_in is not None and panel.y2_axis is not None:
+            ob.activate_layer(op, gp, cur_lay_num)
+            gl_p.lt_exec("layer.y.showAxes=1; layer.y2.ticks=0;")
+
+            gl_y2 = gp.add_layer(0)
+            lay_counter += 1
+            y2_lay_num = lay_counter
+            y2_lay_num_opt = y2_lay_num
+            y2_inv_opt = bool(panel.y2_axis.invert)
+            ob.activate_layer(op, gp, y2_lay_num)
+            for ly2 in y2_layers:
+                leg_p.extend(_plot_layer_into_glayer(op, gp, gl_y2, y2_lay_num, ly2, panel, wb, used_sheets, pal_tmp_dir))
+
+            li2, ti2, wi2, hi2 = rect_in
+            comp_tk_y2 = tk_pt_use
+            raw_bt = float(panel.box_linewidth_pt or spec["box_lw_pt"])
+            bt2 = float(spec["box_lw_pt"]) if abs(raw_bt - 3.0) < 0.05 else raw_bt
+            y2_ax = panel.y2_axis
+            c_y2_hex = y2_ax.color or "#A02333"
+            c_y2_int = ot.hex_to_origin_rgb_int(c_y2_hex)
+            x_is_log_p = (pl.x_plan.scale == "log10") if pl is not None else (panel.x_axis.scale == "log10")
+            x_inv_p = bool(pl.x_plan.invert) if pl is not None else bool(panel.x_axis.invert)
+            y2_is_log = y2_ax.scale == "log10"
+            y2_inv = bool(y2_ax.invert)
+            y2_font_clause = f"layer.y2.label.font={f_id}; " if f_id > 0 else ""
+
+            ob.activate_layer(op, gp, y2_lay_num)
+            gl_y2.lt_exec(
+                f"layer.unit=2; layer.left={li2}; layer.top={ti2}; layer.width={wi2}; layer.height={hi2}; "
+                f"layer.fixed=1; layer.factor=1; "
+                f"layer.x.grid.show=0; layer.y.grid.show=0; "
+                f"layer.x.type={2 if x_is_log_p else 1}; layer.x.showAxes=0; layer.x.showLabels=0; "
+                f"layer.x.ticks=0; layer.x.minorTicks=0; layer.x.showMinorTicks=0; layer.x2.ticks=0; "
+                f"layer.y.type={2 if y2_is_log else 1}; layer.y.showAxes=2; layer.y.showLabels=2; "
+                f"layer.y.ticks=0; layer.y.minorTicks=0; layer.y.showMinorTicks=0; "
+                f"layer.y2.ticks=5; layer.y2.minorTicks={minor_log if y2_is_log else minor_lin}; "
+                f"layer.y2.thickness={bt2}; layer.y2.color={c_y2_int}; layer.y2.label.color={c_y2_int}; "
+                f"{y2_font_clause}"
+                f"layer.y2.label.pt={comp_tk_y2}; layer.y2.label.bold={bold_i};"
+            )
+            if y2_is_log:
+                gl_y2.lt_exec("layer.y2.label.numFormat=2;")
+            gl_y2.rescale()
+
+            xf_y2, xt_y2 = (x_b[1], x_b[0]) if x_inv_p else (x_b[0], x_b[1])
+            gl_y2.set_xlim(xf_y2, xt_y2)
+            gl_y2.lt_exec(f"layer.x.from={xf_y2}; layer.x.to={xt_y2};")
+
+            _, y2_b = _infer_panel_xy_bounds(panel, y_axis_filter="y2", reserve_top_legend_space=False)
+            if y2_ax.limits is not None:
+                y2_b = (float(min(y2_ax.limits)), float(max(y2_ax.limits)))
+            yf_y2, yt_y2 = (y2_b[1], y2_b[0]) if y2_inv else (y2_b[0], y2_b[1])
+            gl_y2.set_ylim(yf_y2, yt_y2)
+            gl_y2.lt_exec(f"layer.y.from={yf_y2}; layer.y.to={yt_y2};")
+
+            step_y2: Optional[float] = None
+            if y2_ax.major_step is not None and abs(float(y2_ax.major_step)) > 0 and not y2_is_log:
+                step_y2 = abs(float(y2_ax.major_step))
+            elif not y2_is_log:
+                auto_y2 = ob.compute_nice_linear_step(y2_b[0], y2_b[1], max_ticks=4)
+                if auto_y2:
+                    step_y2 = abs(float(auto_y2))
+            if step_y2 is not None and step_y2 > 0:
+                eff_y2_inc = -step_y2 if y2_inv else step_y2
+                gl_y2.lt_exec(f"layer.y.inc={eff_y2_inc};")
+
+            gl_y2.lt_exec(
+                f"layer.unit=2; layer.left={li2}; layer.top={ti2}; layer.width={wi2}; layer.height={hi2};"
+            )
+            ob.style_origin_native_axis_title(
+                gl_y2,
+                "YR",
+                y2_ax.label or y2_ax.origin_rich_label,
+                fontsize=ax_pt_use,
+                color_int=c_y2_int,
+                op=op,
+                gp=gp,
+                layer_num_1based=y2_lay_num,
+            )
+            ob.sanitize_layer_frames_and_grids(
+                gl_y2, remove_default_legend=True, op=op, gp=gp, layer_num_1based=y2_lay_num
+            )
+            g_y2_cell = [g for g in (panel.guides or []) if g.axis == "y2"]
+            if g_y2_cell:
+                _render_guides_into_glayer(
+                    op,
+                    gp,
+                    gl_y2,
+                    y2_lay_num,
+                    g_y2_cell,
+                    wb,
+                    used_sheets,
+                    x_b,
+                    y2_b,
+                    rect_pct=rect,
+                    invert_x=x_inv_p,
+                    invert_y=y2_inv,
+                    log_x=x_is_log_p,
+                    log_y=y2_is_log,
+                )
+
+        if layout_plan is not None and pl is not None:
+            _suppress_touching_seam_end_ticks(
+                op,
+                gp,
+                cur_lay_num,
+                pl,
+                layout_plan,
+                y2_lay_num_1based=y2_lay_num_opt,
+                y2_invert=y2_inv_opt,
+                dual_y_panel_ids=dual_y_pids,
+            )
+
+        comp_panel_layers[panel.panel_id] = {
+            "primary": cur_lay_num,
+            "y2": y2_lay_num_opt,
+            "geometry_target_in": (list(rect_in) if (layout_plan is not None and rect_in is not None) else None),
+        }
+        _cx_inv = bool(pl.x_plan.invert) if pl is not None else bool(panel.x_axis.invert)
+        _cy_inv = bool(pl.y1_plan.invert) if pl is not None else bool(panel.y1_axis.invert)
+        _cx_sc = "log10" if ((pl.x_plan.scale if pl is not None else panel.x_axis.scale) == "log10") else "linear"
+        _cy_sc = "log10" if ((pl.y1_plan.scale if pl is not None else panel.y1_axis.scale) == "log10") else "linear"
+        _cx_lim = (
+            pl.x_plan.limits
+            if (pl is not None and pl.x_plan.limits is not None)
+            else (None if panel.equal_aspect else panel.x_axis.limits)
+        )
+        _cy_lim = (
+            pl.y1_plan.limits
+            if (pl is not None and pl.y1_plan.limits is not None)
+            else (None if panel.equal_aspect else panel.y1_axis.limits)
+        )
+        comp_axis_targets.extend(
+            [
+                _norm_axis_target(cur_lay_num, "x", invert=_cx_inv, scale=_cx_sc, limits=_cx_lim),
+                _norm_axis_target(cur_lay_num, "y", invert=_cy_inv, scale=_cy_sc, limits=_cy_lim),
+            ]
+        )
+        if y2_lay_num_opt is not None and panel.y2_axis is not None:
+            comp_axis_targets.append(
+                _norm_axis_target(
+                    y2_lay_num_opt,
+                    "y",
+                    invert=bool(panel.y2_axis.invert),
+                    scale=("log10" if panel.y2_axis.scale == "log10" else "linear"),
+                    limits=panel.y2_axis.limits,
+                )
+            )
+
+        g_y1_cell = [g for g in (panel.guides or []) if (not has_dual_y) or g.axis != "y2"]
+        if g_y1_cell:
             _render_guides_into_glayer(
                 op,
                 gp,
                 gl_p,
                 cur_lay_num,
-                panel.guides,
+                g_y1_cell,
                 wb,
                 used_sheets,
                 x_b,
                 y_b,
                 rect_pct=rect,
-                invert_x=panel.x_axis.invert,
-                invert_y=panel.y1_axis.invert,
-                log_x=(panel.x_axis.scale == "log10"),
-                log_y=(panel.y1_axis.scale == "log10"),
+                invert_x=(bool(pl.x_plan.invert) if pl is not None else panel.x_axis.invert),
+                invert_y=(bool(pl.y1_plan.invert) if pl is not None else panel.y1_axis.invert),
+                log_x=((pl.x_plan.scale == "log10") if pl is not None else (panel.x_axis.scale == "log10")),
+                log_y=((pl.y1_plan.scale == "log10") if pl is not None else (panel.y1_axis.scale == "log10")),
             )
         pt_call_sub = panel.meta.get("point_callouts")
         if isinstance(pt_call_sub, list) and pt_call_sub:
@@ -5201,13 +6651,18 @@ def _render_multi_panel_composite_page(
                 x_b,
                 y_b,
                 rect,
-                invert_x=panel.x_axis.invert,
-                log_x=(panel.x_axis.scale == "log10"),
-                log_y=(panel.y1_axis.scale == "log10"),
+                invert_x=(bool(pl.x_plan.invert) if pl is not None else panel.x_axis.invert),
+                log_x=((pl.x_plan.scale == "log10") if pl is not None else (panel.x_axis.scale == "log10")),
+                log_y=((pl.y1_plan.scale == "log10") if pl is not None else (panel.y1_axis.scale == "log10")),
             )
 
         has_st = any(ly.mark in ("bar_stacked", "bar_stacked_100pct") for ly in y1_layers)
-        if panel.legend_style == "none" or not leg_p:
+        if legend_mode in ("shared_top", "shared_bottom"):
+            if panel.legend_style != "none" and leg_p:
+                shared_leg_all.extend(leg_p)
+            ob.activate_layer(op, gp, cur_lay_num)
+            gl_p.lt_exec("label -r Legend;")
+        elif legend_mode == "none" or panel.legend_style == "none" or not leg_p:
             ob.activate_layer(op, gp, cur_lay_num)
             gl_p.lt_exec("label -r Legend;")
         else:
@@ -5215,7 +6670,7 @@ def _render_multi_panel_composite_page(
             ob.configure_custom_legend(
                 gl_p,
                 leg_p,
-                fontsize=12.5,
+                fontsize=leg_pt_use,
                 horizontal=has_st,
                 pos_mode=pos_m,
                 layer_rect_pct=rect,
@@ -5224,30 +6679,114 @@ def _render_multi_panel_composite_page(
                 layer_num_1based=cur_lay_num,
             )
 
-        tag_raw = panel.tag or chr(ord("a") + p_idx)
-        tag_case = str(ob.get_active_spec().get("panel_tag_case", "paren_lower")).lower()
-        if tag_raw.startswith("("):
-            tag_txt = tag_raw
-        elif tag_case == "lower_bold":
-            tag_txt = tag_raw.lower()
-        elif tag_case == "upper_bold":
-            tag_txt = tag_raw.upper()
-        else:
-            tag_txt = f"({tag_raw})"
-        ob.add_page_text_label(
-            op,
-            gp,
-            gl_p,
-            cur_lay_num,
-            f"GridTag{p_idx+1}",
-            tag_txt,
-            max(1.5, rect[0] - 5.0),
-            max(1.8, rect[1] - 3.8),
-            fontsize=19.0,
-            pos_scatter=0,
-            format_math=False,
-        )
+        if panel_tags_mode != "none":
+            tag_raw = panel.tag or chr(ord("a") + p_idx)
+            tag_txt = _format_panel_tag_text(tag_raw, tag_case)
+            if pl is not None and rect_in is not None:
+                s_f_tag = max(0.22, float(spec.get("axis_title_pt", 28.0)) / 28.0)
+                tx_pct, ty_pct = _resolve_layout_tag_pct(pl, rect_in, layout_plan, s_f_tag)
+            else:
+                tx_pct = max(1.5, rect[0] - 5.0)
+                ty_pct = max(1.8, rect[1] - 3.8)
+            ob.add_page_text_label(
+                op,
+                gp,
+                gl_p,
+                cur_lay_num,
+                f"GridTag{p_idx+1}",
+                tag_txt,
+                tx_pct,
+                ty_pct,
+                fontsize=tag_pt_use,
+                pos_scatter=0,
+                format_math=False,
+            )
 
+    if layout_plan is not None:
+        if legend_mode in ("shared_top", "shared_bottom") and shared_leg_all:
+            dedup_leg = _dedup_legend_entries(shared_leg_all)
+            if dedup_leg:
+                leg_rect_in = layout_plan.legend_rect_in
+                if leg_rect_in is None:
+                    ml, mr, mt, _mb = layout_plan.margins_in
+                    leg_rect_in = (ml, max(0.04, mt * 0.25), max(0.5, page_w - ml - mr), max(0.16, 0.35 * (ax_pt_use / 28.0)))
+                leg_rect_pct = ot.rect_in_to_page_pct(*leg_rect_in, page_w, page_h)
+                ob.configure_custom_legend(
+                    gp[0],
+                    dedup_leg,
+                    fontsize=leg_pt_use,
+                    horizontal=True,
+                    pos_mode="shared_band",
+                    layer_rect_pct=leg_rect_pct,
+                    use_explicit_rect=True,
+                    op=op,
+                    gp=gp,
+                    layer_num_1based=1,
+                )
+
+        if layout_plan.placements and (shared_x_title or shared_y_title):
+            env_l = min(float(p.rect_in[0]) for p in layout_plan.placements)
+            env_t = min(float(p.rect_in[1]) for p in layout_plan.placements)
+            env_r = max(float(p.rect_in[0] + p.rect_in[2]) for p in layout_plan.placements)
+            env_b = max(float(p.rect_in[1] + p.rect_in[3]) for p in layout_plan.placements)
+            env_w_p = ((env_r - env_l) / page_w) * 100.0
+            env_h_p = ((env_b - env_t) / page_h) * 100.0
+            ink_shared = ot.hex_to_origin_rgb_int(str(spec.get("ink_color") or "#111111"))
+            active_ax_spec_pt = float(spec.get("axis_title_pt", 28.0))
+            if shared_x_title:
+                off_xb, pad_xb = ob.compute_axis_title_offset_in(
+                    "XB",
+                    pw_in=page_w,
+                    ph_in=page_h,
+                    w_p=env_w_p,
+                    h_p=env_h_p,
+                    axis_title_pt=active_ax_spec_pt,
+                    orig_fs=ax_pt_use,
+                )
+                y_sx_in = min(page_h - max(0.06, pad_xb), env_b + off_xb)
+                ob.add_page_text_label(
+                    op,
+                    gp,
+                    gp[0],
+                    1,
+                    "SharedXB",
+                    str(shared_x_title),
+                    ((0.5 * (env_l + env_r)) / page_w) * 100.0,
+                    (y_sx_in / page_h) * 100.0,
+                    fontsize=ax_pt_use,
+                    color_int=ink_shared,
+                    rotate=0,
+                    pos_scatter=0,
+                    format_math=True,
+                )
+            if shared_y_title:
+                off_yl, pad_yl = ob.compute_axis_title_offset_in(
+                    "YL",
+                    pw_in=page_w,
+                    ph_in=page_h,
+                    w_p=env_w_p,
+                    h_p=env_h_p,
+                    axis_title_pt=active_ax_spec_pt,
+                    orig_fs=ax_pt_use,
+                )
+                x_sy_in = max(max(0.06, pad_yl), env_l - off_yl)
+                ob.add_page_text_label(
+                    op,
+                    gp,
+                    gp[0],
+                    1,
+                    "SharedYL",
+                    str(shared_y_title),
+                    (x_sy_in / page_w) * 100.0,
+                    ((0.5 * (env_t + env_b)) / page_h) * 100.0,
+                    fontsize=ax_pt_use,
+                    color_int=ink_shared,
+                    rotate=90,
+                    pos_scatter=0,
+                    format_math=True,
+                )
+
+    _record_graph_render_meta(gp.name, comp_panel_layers, comp_axis_targets)
     return gp
 
 
@@ -5564,6 +7103,28 @@ def _render_xy_fit_and_band_page(
     gl.set_ylim(yf0, yf1)
     gl.lt_exec(f"layer.x.from={xf0}; layer.x.to={xf1}; layer.y.from={yf0}; layer.y.to={yf1};")
 
+    _xyf_targets: List[Dict[str, Any]] = [
+        _norm_axis_target(
+            1,
+            "x",
+            invert=bool(panel.x_axis.invert),
+            scale=("log10" if panel.x_axis.scale == "log10" else "linear"),
+            limits=panel.x_axis.limits,
+        ),
+        _norm_axis_target(
+            1,
+            "y",
+            invert=bool(panel.y1_axis.invert),
+            scale=("log10" if panel.y1_axis.scale == "log10" else "linear"),
+            limits=panel.y1_axis.limits,
+            auto_padded=(not is_4pl),
+        ),
+    ]
+    _record_graph_render_meta(
+        gp.name,
+        {panel.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None}},
+        _xyf_targets,
+    )
     return gp
 
 
@@ -5577,24 +7138,60 @@ def _render_bode_dual_panel_page(
     fig_spec: cg.FigureSpec,
     page_lname: str,
     pal_tmp_dir: Path,
+    *,
+    layout_plan: Optional[Any] = None,
 ) -> Any:
     """
     Mode 21: `bode_dual_panel`
     Exact Family A outer envelope (`9.20 x 6.90 in` canvas; Upper `(1.65, 0.58, 6.00, 2.10) in`,
     Lower `(1.65, 2.98, 6.00, 2.10) in` -> outer top `0.58 in` & bottom `5.08 in` match all single panels to 0 px!).
+    When `layout_plan` is supplied (v8.6), honors exact solved `LayoutPlan` canvas, rects, shared axes, and typography.
     """
     spec = ob.get_active_spec()
-    page_w, page_h = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
-    li = float(spec["box_rect_left_in"])
-    wi = float(spec["box_rect_w_in"])
-    top1_in = float(spec["bode_top_in"])
-    sub_h_in = float(spec["bode_sub_h_in"])
-    gap_in = float(spec["bode_gap_in"])
-    top2_in = round(top1_in + sub_h_in + gap_in, 4)
+    layout_spec = getattr(fig_spec, "layout", None)
+    panels = fig_spec.panels
+    p_top = panels[0]
+    p_bot = panels[1] if len(panels) > 1 else panels[0]
 
-    r_top = ot.rect_in_to_page_pct(li, top1_in, wi, sub_h_in, page_w, page_h)
-    r_bot = ot.rect_in_to_page_pct(li, top2_in, wi, sub_h_in, page_w, page_h)
-    comp_bode_tk = ot.compensate_origin_layer_pt(float(spec["tick_label_pt"]), wi, sub_h_in, page_w, page_h)
+    pl_top = layout_plan.placement_by_id(p_top.panel_id) if layout_plan is not None else None
+    pl_bot = layout_plan.placement_by_id(p_bot.panel_id) if layout_plan is not None else None
+
+    if layout_plan is not None and pl_top is not None and pl_bot is not None:
+        page_w, page_h = float(layout_plan.page_w_in), float(layout_plan.page_h_in)
+        snapped_bode = _snap_layout_rects_for_origin(layout_plan)
+        r_in_top, r_top = snapped_bode.get(p_top.panel_id, (tuple(float(v) for v in pl_top.rect_in), tuple(float(v) for v in pl_top.rect_pct)))
+        r_in_bot, r_bot = snapped_bode.get(p_bot.panel_id, (tuple(float(v) for v in pl_bot.rect_in), tuple(float(v) for v in pl_bot.rect_pct)))
+        li1, top1_in, wi1, sub_h1_in = r_in_top
+        li2, top2_in, wi2, sub_h2_in = r_in_bot
+        ax_pt_use, tk_pt_use, leg_pt_use, tag_pt_use = _resolve_layout_font_pts(
+            spec, fig_spec.nrows, fig_spec.ncols, layout_plan.placements
+        )
+        comp_bode_tk_top = tk_pt_use
+        comp_bode_tk_bot = tk_pt_use
+        bode_fixed_clause = "layer.fixed=1; layer.factor=1; "
+        top_yl_fs = ax_pt_use
+        bot_yl_fs = ax_pt_use
+        bot_xb_fs = ax_pt_use
+    else:
+        page_w, page_h = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
+        li1 = li2 = float(spec["box_rect_left_in"])
+        wi1 = wi2 = float(spec["box_rect_w_in"])
+        top1_in = float(spec["bode_top_in"])
+        sub_h1_in = sub_h2_in = float(spec["bode_sub_h_in"])
+        gap_in = float(spec["bode_gap_in"])
+        top2_in = round(top1_in + sub_h1_in + gap_in, 4)
+        r_top = ot.rect_in_to_page_pct(li1, top1_in, wi1, sub_h1_in, page_w, page_h)
+        r_bot = ot.rect_in_to_page_pct(li2, top2_in, wi2, sub_h2_in, page_w, page_h)
+        comp_bode_tk_top = comp_bode_tk_bot = ot.compensate_origin_layer_pt(
+            float(spec["tick_label_pt"]), wi1, sub_h1_in, page_w, page_h
+        )
+        bode_fixed_clause = ""
+        ax_pt_use = float(spec["axis_title_pt"])
+        leg_pt_use = float(spec["legend_pt"])
+        tag_pt_use = float(spec.get("panel_tag_pt", ax_pt_use))
+        top_yl_fs = 25.0
+        bot_yl_fs = 25.0
+        bot_xb_fs = float(spec["axis_title_pt"])
 
     gp = op.new_graph(lname=page_lname)
     ob.set_graph_page_inches(gp, page_w, page_h)
@@ -5606,18 +7203,17 @@ def _render_bode_dual_panel_page(
     font_clause = f"layer.x.label.font={f_id}; layer.y.label.font={f_id}; " if f_id > 0 else ""
     ink_int = ot.hex_to_origin_rgb_int("#111111")
 
-    panels = fig_spec.panels
-    p_top = panels[0]
-    p_bot = panels[1] if len(panels) > 1 else panels[0]
-
     freq_vals: List[float] = []
     zmag_vals: List[float] = []
     phase_vals: List[float] = []
+    mk_sz_bode = (
+        min(6.0, float(spec["marker_size_pt"])) if layout_plan is not None else 6.0
+    )
     for pnl_i, pnl in enumerate((p_top, p_bot)):
         for ly in pnl.layers:
             for s in ly.series:
                 s.marker_style = "circle_solid"
-                s.marker_size_pt = 6.0
+                s.marker_size_pt = mk_sz_bode
                 s.line_width_pt = float(spec["curve_lw_pt"])
                 if s.x:
                     freq_vals.extend([float(v) for v in s.x if isinstance(v, (int, float)) and float(v) > 0])
@@ -5645,10 +7241,15 @@ def _render_bode_dual_panel_page(
 
     bt = float(spec["box_lw_pt"])
     y_is_log_top = p_top.y1_axis.scale == "log10"
+    top_x_mode = _normalize_axis_label_mode(pl_top.x_plan.label_mode) if pl_top is not None else "ticks_only"
+    top_x_ticks = 0 if top_x_mode == "hide" else 5
+    top_x_show_lbl = 1 if top_x_mode == "show" else 0
+    top_x_minor = 0 if top_x_mode == "hide" else 8
 
     ob.activate_layer(op, gp, 1)
     gl_top.lt_exec(
-        f"layer.unit=2; layer.left={li}; layer.top={top1_in}; layer.width={wi}; layer.height={sub_h_in}; "
+        f"layer.unit=2; layer.left={li1}; layer.top={top1_in}; layer.width={wi1}; layer.height={sub_h1_in}; "
+        f"{bode_fixed_clause}"
         f"layer.x.grid.show=0; layer.y.grid.show=0; "
         f"layer.x.type=2; layer.y.type={2 if y_is_log_top else 1}; "
         f"layer.x.showAxes=3; layer.y.showAxes=3; "
@@ -5657,20 +7258,31 @@ def _render_bode_dual_panel_page(
         f"layer.x.color={ink_int}; layer.y.color={ink_int}; "
         f"layer.x2.color={ink_int}; layer.y2.color={ink_int}; "
         f"layer.x.label.color={ink_int}; layer.y.label.color={ink_int}; "
-        f"layer.x.ticks=5; layer.x2.ticks=0; "
+        f"layer.x.ticks={top_x_ticks}; layer.x2.ticks=0; "
         f"layer.y.ticks={5 if y_is_log_top else 1}; layer.y2.ticks=0; "
         f"{font_clause}"
-        f"layer.x.label.pt={comp_bode_tk}; layer.y.label.pt={comp_bode_tk}; "
+        f"layer.x.label.pt={comp_bode_tk_top}; layer.y.label.pt={comp_bode_tk_top}; "
         f"layer.x.label.bold={bold_i}; layer.y.label.bold={bold_i}; "
-        f"layer.x.showLabels=0;"
+        f"layer.x.showLabels={top_x_show_lbl};"
     )
     gl_top.rescale()
-    fx0 = float(p_top.x_axis.limits[0]) if p_top.x_axis.limits else f_lo
-    fx1 = float(p_top.x_axis.limits[1]) if p_top.x_axis.limits else f_hi
+    if pl_top is not None and pl_top.x_plan.limits is not None:
+        fx0, fx1 = float(pl_top.x_plan.limits[0]), float(pl_top.x_plan.limits[1])
+    else:
+        fx0 = float(p_top.x_axis.limits[0]) if p_top.x_axis.limits else f_lo
+        fx1 = float(p_top.x_axis.limits[1]) if p_top.x_axis.limits else f_hi
     n_dec_fx = round(math.log10(max(fx1 / max(fx0, 1e-30), 10.0)))
     x_inc_bode = 2 if n_dec_fx >= 6 else 1
     gl_top.set_xlim(fx0, fx1)
-    gl_top.lt_exec(f"layer.x.from={fx0}; layer.x.to={fx1}; layer.x.inc={x_inc_bode}; layer.x.ticks=5; layer.x.minorTicks=8;")
+    gl_top.lt_exec(
+        f"layer.x.from={fx0}; layer.x.to={fx1}; layer.x.inc={x_inc_bode}; "
+        f"layer.x.ticks={top_x_ticks}; layer.x.minorTicks={top_x_minor};"
+    )
+    if top_x_ticks == 0:
+        gl_top.lt_exec("layer.x.showMinorTicks=0;")
+    elif top_x_show_lbl:
+        gl_top.lt_exec("layer.x.label.numFormat=2;")
+
     if p_top.y1_axis.limits is not None:
         gl_top.set_ylim(float(p_top.y1_axis.limits[0]), float(p_top.y1_axis.limits[1]))
     elif y_is_log_top and zmag_vals:
@@ -5688,8 +7300,25 @@ def _render_bode_dual_panel_page(
         )
 
     top_yl_lbl = (p_top.y1_axis.label or "|\\i(Z)| (\\g(W))").replace("Ω", "\\g(W)").replace("|Z|", "|\\i(Z)|")
-    ob.style_origin_native_axis_title(gl_top, "XB", "", fontsize=25.0, color_int=ink_int, op=op, gp=gp, layer_num_1based=1)
-    ob.style_origin_native_axis_title(gl_top, "YL", top_yl_lbl, fontsize=25.0, color_int=ink_int, op=op, gp=gp, layer_num_1based=1)
+    top_xb_lbl = (
+        (p_top.x_axis.origin_rich_label or p_top.x_axis.label or "")
+        if (pl_top is not None and pl_top.x_plan.show_title and top_x_mode == "show")
+        else ""
+    )
+    ob.style_origin_native_axis_title(
+        gl_top, "XB", top_xb_lbl, fontsize=top_yl_fs, color_int=ink_int, op=op, gp=gp, layer_num_1based=1
+    )
+    ob.style_origin_native_axis_title(
+        gl_top,
+        "YL",
+        top_yl_lbl if (pl_top is None or pl_top.y1_plan.show_title) else "",
+        fontsize=top_yl_fs,
+        color_int=ink_int,
+        align_group=(pl_top.yl_align_group if pl_top is not None else None),
+        op=op,
+        gp=gp,
+        layer_num_1based=1,
+    )
     ob.sanitize_layer_frames_and_grids(gl_top, remove_default_legend=True, op=op, gp=gp, layer_num_1based=1)
 
     # --- Lower Layer: -Phase ---
@@ -5699,10 +7328,15 @@ def _render_bode_dual_panel_page(
         bot_leg.extend(_plot_layer_into_glayer(op, gp, gl_bot, 2, ly, p_bot, wb, used_sheets, pal_tmp_dir))
 
     y_is_log_bot = p_bot.y1_axis.scale == "log10"
+    bot_x_mode = _normalize_axis_label_mode(pl_bot.x_plan.label_mode) if pl_bot is not None else "show"
+    bot_x_ticks = 0 if bot_x_mode == "hide" else 5
+    bot_x_show_lbl = 1 if bot_x_mode == "show" else 0
+    bot_x_minor = 0 if bot_x_mode == "hide" else 8
 
     ob.activate_layer(op, gp, 2)
     gl_bot.lt_exec(
-        f"layer.unit=2; layer.left={li}; layer.top={top2_in}; layer.width={wi}; layer.height={sub_h_in}; "
+        f"layer.unit=2; layer.left={li2}; layer.top={top2_in}; layer.width={wi2}; layer.height={sub_h2_in}; "
+        f"{bode_fixed_clause}"
         f"layer.x.grid.show=0; layer.y.grid.show=0; "
         f"layer.x.type=2; layer.y.type={2 if y_is_log_bot else 1}; "
         f"layer.x.showAxes=3; layer.y.showAxes=3; "
@@ -5711,21 +7345,25 @@ def _render_bode_dual_panel_page(
         f"layer.x.color={ink_int}; layer.y.color={ink_int}; "
         f"layer.x2.color={ink_int}; layer.y2.color={ink_int}; "
         f"layer.x.label.color={ink_int}; layer.y.label.color={ink_int}; "
-        f"layer.x.ticks=5; layer.x2.ticks=0; "
+        f"layer.x.ticks={bot_x_ticks}; layer.x2.ticks=0; layer.x.showLabels={bot_x_show_lbl}; "
         f"layer.y.ticks={5 if y_is_log_bot else 1}; layer.y2.ticks=0; "
         f"{font_clause}"
-        f"layer.x.label.pt={comp_bode_tk}; layer.y.label.pt={comp_bode_tk}; "
+        f"layer.x.label.pt={comp_bode_tk_bot}; layer.y.label.pt={comp_bode_tk_bot}; "
         f"layer.x.label.bold={bold_i}; layer.y.label.bold={bold_i}; "
         f"layer.x.label.numFormat=2;"
     )
     gl_bot.rescale()
-    bx0 = float(p_bot.x_axis.limits[0]) if p_bot.x_axis.limits else fx0
-    bx1 = float(p_bot.x_axis.limits[1]) if p_bot.x_axis.limits else fx1
+    if pl_bot is not None and pl_bot.x_plan.limits is not None:
+        bx0, bx1 = float(pl_bot.x_plan.limits[0]), float(pl_bot.x_plan.limits[1])
+    else:
+        bx0 = float(p_bot.x_axis.limits[0]) if p_bot.x_axis.limits else fx0
+        bx1 = float(p_bot.x_axis.limits[1]) if p_bot.x_axis.limits else fx1
     n_dec_bx = round(math.log10(max(bx1 / max(bx0, 1e-30), 10.0)))
     bx_inc_bode = 2 if n_dec_bx >= 6 else 1
     gl_bot.set_xlim(bx0, bx1)
     gl_bot.lt_exec(
-        f"layer.x.from={bx0}; layer.x.to={bx1}; layer.x.inc={bx_inc_bode}; layer.x.ticks=5; layer.x.minorTicks=8; "
+        f"layer.x.from={bx0}; layer.x.to={bx1}; layer.x.inc={bx_inc_bode}; "
+        f"layer.x.ticks={bot_x_ticks}; layer.x.minorTicks={bot_x_minor}; "
         f"layer.x.label.numFormat=2;"
     )
     if p_bot.y1_axis.limits is not None:
@@ -5738,22 +7376,121 @@ def _render_bode_dual_panel_page(
 
     x_label = p_bot.x_axis.origin_rich_label or p_bot.x_axis.label or "Frequency (Hz)"
     ob.style_origin_native_axis_title(
-        gl_bot, "XB", x_label, fontsize=float(spec["axis_title_pt"]), color_int=ink_int, op=op, gp=gp, layer_num_1based=2
+        gl_bot,
+        "XB",
+        x_label if (pl_bot is None or (pl_bot.x_plan.show_title and bot_x_mode == "show")) else "",
+        fontsize=bot_xb_fs,
+        color_int=ink_int,
+        op=op,
+        gp=gp,
+        layer_num_1based=2,
     )
     ob.style_origin_native_axis_title(
-        gl_bot, "YL", p_bot.y1_axis.label or "-Phase (deg.)", fontsize=25.0, color_int=ink_int, op=op, gp=gp, layer_num_1based=2
+        gl_bot,
+        "YL",
+        (p_bot.y1_axis.label or "-Phase (deg.)") if (pl_bot is None or pl_bot.y1_plan.show_title) else "",
+        fontsize=bot_yl_fs,
+        color_int=ink_int,
+        align_group=(pl_bot.yl_align_group if pl_bot is not None else None),
+        op=op,
+        gp=gp,
+        layer_num_1based=2,
     )
     ob.sanitize_layer_frames_and_grids(gl_bot, remove_default_legend=True, op=op, gp=gp, layer_num_1based=2)
+    if layout_plan is not None and pl_bot is not None:
+        _suppress_touching_seam_end_ticks(op, gp, 2, pl_bot, layout_plan)
 
-    # Shared legend: horizontal, centered INSIDE top headroom of upper frame!
-    all_leg = top_leg or bot_leg
-    if all_leg:
-        ob.configure_custom_legend(
-            gl_top, all_leg, fontsize=(20.0 if len(all_leg) >= 3 else float(spec["legend_pt"])), horizontal=True,
-            pos_mode="interior_top", layer_rect_pct=r_top,
-            op=op, gp=gp, layer_num_1based=1,
-        )
+    all_leg = _dedup_legend_entries(list(top_leg) + list(bot_leg)) if layout_plan is not None else (top_leg or bot_leg)
+    legend_mode = str(getattr(layout_spec, "legend", "per_panel") or "per_panel").strip().lower() if layout_plan is not None else "per_panel"
+    if all_leg and legend_mode != "none":
+        if layout_plan is not None and legend_mode in ("shared_top", "shared_bottom") and layout_plan.legend_rect_in is not None:
+            leg_rect_pct = ot.rect_in_to_page_pct(*layout_plan.legend_rect_in, page_w, page_h)
+            ob.configure_custom_legend(
+                gl_top,
+                all_leg,
+                fontsize=leg_pt_use,
+                horizontal=True,
+                pos_mode="shared_band",
+                layer_rect_pct=leg_rect_pct,
+                use_explicit_rect=True,
+                op=op,
+                gp=gp,
+                layer_num_1based=1,
+            )
+        else:
+            bode_leg_fs = leg_pt_use if layout_plan is not None else (20.0 if len(all_leg) >= 3 else float(spec["legend_pt"]))
+            ob.configure_custom_legend(
+                gl_top,
+                all_leg,
+                fontsize=bode_leg_fs,
+                horizontal=True,
+                pos_mode="interior_top",
+                layer_rect_pct=r_top,
+                op=op,
+                gp=gp,
+                layer_num_1based=1,
+            )
 
+    if layout_plan is not None and pl_top is not None and pl_bot is not None:
+        panel_tags_mode = str(getattr(layout_spec, "panel_tags", "top_left") or "top_left").strip().lower()
+        if panel_tags_mode != "none":
+            tag_case = str(spec.get("panel_tag_case", "paren_lower"))
+            s_f_bode = max(0.22, float(spec.get("axis_title_pt", 28.0)) / 28.0)
+            for t_idx, (tpnl, tpl, t_rin, tgl, tlay) in enumerate(
+                ((p_top, pl_top, (li1, top1_in, wi1, sub_h1_in), gl_top, 1), (p_bot, pl_bot, (li2, top2_in, wi2, sub_h2_in), gl_bot, 2))
+            ):
+                t_txt = _format_panel_tag_text(tpnl.tag or chr(ord("a") + t_idx), tag_case)
+                if t_txt:
+                    tx_b, ty_b = _resolve_layout_tag_pct(tpl, t_rin, layout_plan, s_f_bode)
+                    ob.add_page_text_label(
+                        op, gp, tgl, tlay, f"BodeTag{t_idx+1}", t_txt,
+                        tx_b, ty_b,
+                        fontsize=tag_pt_use, pos_scatter=0, format_math=False,
+                    )
+
+    _bode_panel_layers: Dict[str, Dict[str, Any]] = {
+        p_top.panel_id: {
+            "primary": 1,
+            "y2": None,
+            "geometry_target_in": ([li1, top1_in, wi1, sub_h1_in] if layout_plan is not None else None),
+        },
+        p_bot.panel_id: {
+            "primary": 2,
+            "y2": None,
+            "geometry_target_in": ([li2, top2_in, wi2, sub_h2_in] if layout_plan is not None else None),
+        },
+    }
+    _bode_targets: List[Dict[str, Any]] = [
+        _norm_axis_target(
+            1,
+            "x",
+            invert=False,
+            scale="log10",
+            limits=(pl_top.x_plan.limits if (pl_top is not None and pl_top.x_plan.limits is not None) else p_top.x_axis.limits),
+        ),
+        _norm_axis_target(
+            1,
+            "y",
+            invert=bool(p_top.y1_axis.invert),
+            scale=("log10" if y_is_log_top else "linear"),
+            limits=p_top.y1_axis.limits,
+        ),
+        _norm_axis_target(
+            2,
+            "x",
+            invert=False,
+            scale="log10",
+            limits=(pl_bot.x_plan.limits if (pl_bot is not None and pl_bot.x_plan.limits is not None) else p_bot.x_axis.limits),
+        ),
+        _norm_axis_target(
+            2,
+            "y",
+            invert=bool(p_bot.y1_axis.invert),
+            scale=("log10" if y_is_log_bot else "linear"),
+            limits=p_bot.y1_axis.limits,
+        ),
+    ]
+    _record_graph_render_meta(gp.name, _bode_panel_layers, _bode_targets)
     return gp
 
 
@@ -5763,12 +7500,16 @@ def render_figure_spec_origin(
     out_opju: Optional[str | Path] = None,
     export_images: bool = True,
     export_pdf: Optional[bool] = None,
+    *,
+    origin_extension: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Render a validated `FigureSpec` natively in OriginPro (2018-2026+ native & <2018 `.opj` fallback):
+    - Applies optional validated L3 `origin_extension` strictly at stage `'before_export'`
+    - Exports 300/600 DPI lossless LZW `.tif` + optional `.png` / vector `.pdf` + `<=960 px` `_qa_previews/*_preview.jpg`
+      via `export_origin_publication_figures` strictly AFTER all styling/Theme/Overlay commits finish
     - Saves full editable `.opju` (or `.opj` on Origin < 9.5) project (`out_opju` when `fig_spec.build_opju` is True)
-    - Exports 300 DPI lossless LZW `.tif` + optional `.png` / vector `.pdf` + `<=960 px` `_qa_previews/*_preview.jpg`
-      via `export_origin_publication_figures` strictly AFTER all styling/Theme/Overlay commits finish.
+    - Captures uniform post-render `opju_snapshot` inside the same COM session (zero extra COM cost).
     """
     spec = fig_spec if isinstance(fig_spec, cg.FigureSpec) else cg.FigureSpec.from_dict(fig_spec)
     style_ov = (spec.theme or {}).get("style_overrides") if isinstance(spec.theme, dict) else None
@@ -5777,6 +7518,12 @@ def render_figure_spec_origin(
         style_overrides=style_ov,
         journal_spec=spec.journal_spec,
     )
+    layout_spec = getattr(spec, "layout", None)
+    layout_plan: Optional[Any] = None
+    if layout_spec is not None:
+        _validate_layout_coord_compatibility(spec)
+        layout_plan = cg.solve_figure_layout_inches(spec, ob.get_active_spec())
+
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
     exp_spec = ot.resolve_export_spec(
@@ -5785,7 +7532,7 @@ def render_figure_spec_origin(
     )
     want_pdf = bool(export_pdf) if export_pdf is not None else bool(exp_spec["export_pdf"])
     exp_kw: Dict[str, Any] = {
-        "width_in": float(exp_spec["target_width_in"]),
+        "width_in": float(layout_plan.page_w_in) if layout_plan is not None else float(exp_spec["target_width_in"]),
         "make_qa_preview": bool(exp_spec["make_qa_preview"]),
         "export_pdf": want_pdf,
         "tif_dpi": int(exp_spec["dpi"]),
@@ -5801,6 +7548,10 @@ def render_figure_spec_origin(
     panel_figures: Dict[str, Dict[str, str]] = {}
     all_exported_files: List[str] = []
     graph_names: List[str] = []
+    primary_figures: Dict[str, str] = {}
+    ext_receipt: Optional[Dict[str, Any]] = None
+    opju_snapshot: Optional[Dict[str, Any]] = None
+    session_diags: List[Dict[str, Any]] = []
 
     is_bode_dual = (
         spec.mode == "bode_dual_panel"
@@ -5818,10 +7569,13 @@ def render_figure_spec_origin(
         )
     )
 
+    _clear_graph_render_meta()
     with tempfile.TemporaryDirectory(prefix="sciorigin_pal_") as tmp_dir_str:
         pal_tmp_dir = Path(tmp_dir_str)
         with ob.origin_session() as op:
+            oc.clear_session_export_receipts()
             root_pe = op.pe.cd()
+            standalone_pages: List[Tuple[str, str, Any]] = []
 
             if (
                 spec.mode == "contour_pseudocolor_2d"
@@ -5835,76 +7589,78 @@ def render_figure_spec_origin(
                     p for p in spec.panels if any(ly.mark in ("contour_pseudocolor", "matrix_heatmap") for ly in p.layers)
                 )
                 p_side = next(p for p in spec.panels if p.panel_id != p_contour.panel_id)
-                gp_main = _render_contour_2d_page(op, spec, p_contour, p_side, stem, pal_tmp_dir)
+                gp_main = _render_contour_2d_page(
+                    op, spec, p_contour, p_side, stem, pal_tmp_dir, layout_plan=layout_plan
+                )
                 graph_names.append(gp_main.name)
 
-                primary_figures: Dict[str, str] = {}
-                if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
-                    all_exported_files.extend(primary_figures.values())
-
-            elif is_xy_fit_band and len(spec.panels) >= 1:
+            elif is_xy_fit_band and len(spec.panels) >= 1 and (layout_plan is None or len(spec.panels) == 1):
                 gp_main = _render_xy_fit_and_band_page(op, spec.panels[0], stem, pal_tmp_dir)
                 graph_names.append(gp_main.name)
 
-                primary_figures = {}
-                if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
-                    all_exported_files.extend(primary_figures.values())
-
             elif is_bode_dual and len(spec.panels) >= 2:
-                gp_main = _render_bode_dual_panel_page(op, spec, stem, pal_tmp_dir)
+                gp_main = _render_bode_dual_panel_page(op, spec, stem, pal_tmp_dir, layout_plan=layout_plan)
                 graph_names.append(gp_main.name)
-
-                primary_figures = {}
-                if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
-                    all_exported_files.extend(primary_figures.values())
 
             elif is_multi_track and len(spec.panels) >= 1:
-                gp_main = _render_multi_track_page(op, spec, stem, pal_tmp_dir)
+                gp_main = _render_multi_track_page(op, spec, stem, pal_tmp_dir, layout_plan=layout_plan)
                 graph_names.append(gp_main.name)
-
-                primary_figures = {}
-                if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
-                    all_exported_files.extend(primary_figures.values())
 
             elif len(spec.panels) == 1:
-                gp_main = _render_single_panel_page(op, spec.panels[0], stem, pal_tmp_dir)
+                p0 = spec.panels[0]
+                is_non_cart_1 = str(getattr(p0, "coord", "cartesian") or "cartesian").strip().lower() in ("ternary", "polar", "radar")
+                has_2d_1 = any(ly.mark in ("contour_pseudocolor", "matrix_heatmap") for ly in p0.layers)
+                if layout_plan is not None and has_2d_1:
+                    gp_main = _render_contour_2d_page(
+                        op, spec, p0, None, stem, pal_tmp_dir, layout_plan=layout_plan
+                    )
+                elif layout_plan is not None and not is_non_cart_1:
+                    gp_main = _render_multi_panel_composite_page(
+                        op, spec, stem, pal_tmp_dir, layout_plan=layout_plan
+                    )
+                else:
+                    gp_main = _render_single_panel_page(op, p0, stem, pal_tmp_dir)
                 graph_names.append(gp_main.name)
-
-                primary_figures = {}
-                if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
-                    all_exported_files.extend(primary_figures.values())
 
             else:
-                standalone_pages: List[Tuple[str, str, Any]] = []
-                for idx, pnl in enumerate(spec.panels):
-                    op.pe.cd(root_pe)
-                    letter = pnl.tag or chr(ord("a") + idx)
-                    safe_pid = ob.sanitize_origin_short_name(pnl.panel_id, f"P{idx+1}", max_len=16)
-                    sub_f = op.pe.mkdir(f"Panel_{letter}_{safe_pid}", True)
-                    op.pe.cd(sub_f)
-                    gp_sub = _render_single_panel_page(op, pnl, f"{stem}_{pnl.panel_id}", pal_tmp_dir)
-                    graph_names.append(gp_sub.name)
-                    sub_stem = (
-                        f"{stem}_QV"
-                        if (spec.subtype == "galvanostatic_dqdv" and idx == 0)
-                        else (
-                            f"{stem}_dQdV"
-                            if (spec.subtype == "galvanostatic_dqdv" and idx == 1)
-                            else f"{stem}_{pnl.panel_id}"
+                export_standalone = True if layout_spec is None else bool(getattr(layout_spec, "export_standalone_panels", False))
+                if export_standalone:
+                    for idx, pnl in enumerate(spec.panels):
+                        op.pe.cd(root_pe)
+                        letter = pnl.tag or chr(ord("a") + idx)
+                        safe_pid = ob.sanitize_origin_short_name(pnl.panel_id, f"P{idx+1}", max_len=16)
+                        sub_f = op.pe.mkdir(f"Panel_{letter}_{safe_pid}", True)
+                        op.pe.cd(sub_f)
+                        gp_sub = _render_single_panel_page(op, pnl, f"{stem}_{pnl.panel_id}", pal_tmp_dir)
+                        graph_names.append(gp_sub.name)
+                        sub_stem = (
+                            f"{stem}_QV"
+                            if (spec.subtype == "galvanostatic_dqdv" and idx == 0)
+                            else (
+                                f"{stem}_dQdV"
+                                if (spec.subtype == "galvanostatic_dqdv" and idx == 1)
+                                else f"{stem}_{pnl.panel_id}"
+                            )
                         )
-                    )
-                    standalone_pages.append((pnl.panel_id, sub_stem, gp_sub))
+                        standalone_pages.append((pnl.panel_id, sub_stem, gp_sub))
 
                 op.pe.cd(root_pe)
-                gp_main = _render_multi_panel_composite_page(op, spec, stem, pal_tmp_dir)
+                gp_main = _render_multi_panel_composite_page(
+                    op, spec, stem, pal_tmp_dir, layout_plan=layout_plan
+                )
                 graph_names.append(gp_main.name)
 
-                primary_figures = {}
+            # Controlled L3 extension strictly at stage='before_export' (fail-fast before export on error)
+            ext_failed = False
+            if origin_extension is not None:
+                ext_gps = [gp_main, *(gp_sub for _, _, gp_sub in standalone_pages)]
+                ext_receipt = apply_origin_extension_plan(op, ext_gps, origin_extension)
+                ext_failed = ext_receipt.get("status") in ("rejected", "failed")
+
+            if ext_failed:
+                saved_opju = None
+                opju_snapshot = None
+            else:
                 if export_images:
                     primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
                     all_exported_files.extend(primary_figures.values())
@@ -5913,21 +7669,2766 @@ def render_figure_spec_origin(
                         panel_figures[pid] = p_figs
                         all_exported_files.extend(p_figs.values())
 
-            op.pe.cd(root_pe)
-            saved_opju = ob._safe_save_opju(op, opju_target) if spec.build_opju else None
+                op.pe.cd(root_pe)
+                saved_opju = ob._safe_save_opju(op, opju_target) if spec.build_opju else None
+
+                # Capture uniform post-render `opju_snapshot` inside the same COM session
+                snap_entries: List[Dict[str, Any]] = []
+                ordered_snap_targets: List[Tuple[str, str]] = [(gp_main.name, "primary")]
+                for _pid, _sub_stem, gp_sub in standalone_pages:
+                    ordered_snap_targets.append((gp_sub.name, "standalone"))
+                for gname_s, grole in ordered_snap_targets:
+                    gp_live = op.find_graph(gname_s)
+                    if gp_live is None:
+                        continue
+                    g_bind = ob.snapshot_graph_bindings(op, gp_live)
+                    meta_g = _GRAPH_RENDER_META.get(gname_s) or {}
+                    snap_entries.append(
+                        {
+                            **g_bind,
+                            "role": grole,
+                            "panel_layers": dict(meta_g.get("panel_layers") or {}),
+                            "axis_targets": list(meta_g.get("axis_targets") or []),
+                        }
+                    )
+                opju_snapshot = _build_opju_snapshot(
+                    capture="live_post_render",
+                    project_path=saved_opju,
+                    reopen_verified=None,
+                    primary_graph=gp_main.name,
+                    graph_entries=snap_entries,
+                    exports=oc.get_session_export_receipts(),
+                )
+
             caps_final = oc.get_session_capabilities()
             compat_warns = oc.get_session_compat_warnings()
+            session_diags = oc.get_session_diagnostics()
 
-    return {
+    result_out: Dict[str, Any] = {
         "opju": saved_opju,
         "primary_figures": primary_figures,
         "panel_figures": panel_figures,
         "all_exported_files": all_exported_files,
         "graph_pages": graph_names,
+        "opju_snapshot": opju_snapshot,
         "style_provenance": ob.get_active_spec().get("_provenance", {}),
         "export_spec": exp_spec,
         "origin_compat": {
             **caps_final.to_dict(),
             "warnings": compat_warns,
+            "diagnostics": session_diags,
         },
     }
+    if ext_receipt is not None:
+        result_out["origin_extension"] = ext_receipt
+        if ext_failed:
+            result_out["status"] = "error"
+            result_out["error_code"] = str(ext_receipt.get("error_code") or "ERR_EXTENSION_EXECUTION")
+    if layout_plan is not None:
+        result_out["layout_plan"] = layout_plan.to_dict()
+    return result_out
+
+
+# ---------------------------------------------------------------------------
+# v8.5 Native Workflows: `render_template_origin` & `update_existing_origin`
+# (ZERO optional discipline-pack imports)
+# ---------------------------------------------------------------------------
+
+def _extract_error_code(exc: BaseException, default_code: str) -> str:
+    msg = str(exc or "").strip()
+    m = re.match(r"^(ERR_[A-Z0-9_]+)\b", msg)
+    if m:
+        return m.group(1)
+    m_any = re.search(r"\b(ERR_[A-Z0-9_]+)\b", msg)
+    return m_any.group(1) if m_any else default_code
+
+
+def _resolve_asset_path(raw: Optional[str | Path], base_dir: Optional[Path] = None) -> Optional[Path]:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    p = Path(s)
+    if not p.is_absolute() and base_dir is not None:
+        return (base_dir / p).resolve()
+    return p.resolve()
+
+
+def _apply_axis_overrides_preserve(op: Any, gp: Any, axes_cfg: Sequence[Dict[str, Any]]) -> None:
+    """Apply explicit `axes` overrides onto a template/theme graph without altering template styling."""
+    seen: set[Tuple[int, str]] = set()
+    for ax_item in axes_cfg:
+        lay_1 = int(ax_item.get("layer", 1))
+        ax_nm = str(ax_item.get("axis", "")).strip().lower()
+        if ax_nm not in ("x", "x2", "y", "y2"):
+            raise ValueError(f"ERR_TEMPLATE_LAYER_MISMATCH: Unsupported axis {ax_nm!r}; expected x|x2|y|y2.")
+        if lay_1 < 1 or lay_1 > len(gp):
+            raise ValueError(
+                f"ERR_TEMPLATE_LAYER_MISMATCH: Axis override references layer {lay_1}, but graph has {len(gp)} layer(s)."
+            )
+        if (lay_1, ax_nm) in seen:
+            raise ValueError(f"Duplicate axis override for (layer={lay_1}, axis={ax_nm!r}).")
+        seen.add((lay_1, ax_nm))
+
+        gl = gp[lay_1 - 1]
+        ob.activate_layer(op, gp, lay_1)
+        ax_obj = gl.axis(ax_nm)
+        if ax_item.get("limits") is not None:
+            lims = ax_item["limits"]
+            if not isinstance(lims, (list, tuple)) or len(lims) != 2:
+                raise ValueError(f"Axis override limits must be [lo, hi], got {lims!r}.")
+            lo, hi = float(lims[0]), float(lims[1])
+            if not (math.isfinite(lo) and math.isfinite(hi)) or lo >= hi:
+                raise ValueError(f"Axis override limits must be strictly ascending finite [lo, hi], got [{lo}, {hi}].")
+            scale_code = int(ax_obj.scale)
+            if scale_code in (2, 8, 9) and lo <= 0.0:
+                raise ValueError(f"Log axis ({ax_nm}) limits require lo > 0, got [{lo}, {hi}].")
+            cur_from, cur_to = float(ax_obj.sfrom), float(ax_obj.sto)
+            is_inverted = cur_from > cur_to
+            if is_inverted:
+                ax_obj.set_limits(hi, lo)
+            else:
+                ax_obj.set_limits(lo, hi)
+        if ax_item.get("title") is not None:
+            ax_obj.title = str(ax_item["title"])
+
+
+def _verify_cloneable_bindings(
+    snap: Dict[str, Any],
+    bindings: Sequence[Dict[str, Any]],
+    wb_report: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Verify readback plot DataRanges on a cloneable template graph against the `bindings` contract."""
+    results: List[Dict[str, Any]] = []
+    sheets_rep = wb_report.get("sheets") or {}
+    layers = snap.get("layers") or []
+
+    # Assign sequential default plot indices per layer when `plot` is omitted
+    next_slot_per_layer: Dict[int, int] = {}
+    for b in bindings:
+        lay_1 = int(b["layer"])
+        if lay_1 < 1 or lay_1 > len(layers):
+            raise RuntimeError(
+                f"ERR_CLONEABLE_BINDING_MISMATCH: Binding expects layer {lay_1}, but cloned graph has {len(layers)} layer(s)."
+            )
+        ly = layers[lay_1 - 1]
+        prim_plots = [p for p in (ly.get("plots") or []) if not p.get("is_error_bar")]
+        slot_1 = int(b["plot"]) if b.get("plot") is not None else next_slot_per_layer.get(lay_1, 1)
+        next_slot_per_layer[lay_1] = max(next_slot_per_layer.get(lay_1, 1), slot_1 + 1)
+
+        if slot_1 < 1 or slot_1 > len(prim_plots):
+            raise RuntimeError(
+                f"ERR_CLONEABLE_BINDING_MISMATCH: Binding expects plot slot {slot_1} on layer {lay_1}, "
+                f"but layer {lay_1} has only {len(prim_plots)} primary plot(s)."
+            )
+        actual_p = prim_plots[slot_1 - 1]
+        sh_id = str(b["sheet"])
+        sh_info = sheets_rep.get(sh_id)
+        if not sh_info:
+            raise RuntimeError(f"ERR_CLONEABLE_BINDING_MISMATCH: Unknown sheet {sh_id!r} in binding.")
+        exp_sheet = str(sh_info["sheet_name"])
+        col_by_id = {c["requested_id"]: c for c in sh_info["columns"]}
+        exp_x = str(col_by_id[b["x"]]["short_name"]) if b.get("x") in col_by_id else str(b.get("x") or "")
+        exp_y = str(col_by_id[b["y"]]["short_name"]) if b.get("y") in col_by_id else str(b.get("y") or "")
+
+        act_sheet = str(actual_p.get("sheet") or "")
+        act_x = str(actual_p.get("x_col") or "")
+        act_y = str(actual_p.get("y_col") or "")
+        valid_pts = int(actual_p.get("valid_point_count") or 0)
+
+        sheet_ok = (act_sheet.lower() == exp_sheet.lower()) if act_sheet else False
+        y_ok = (act_y.lower() == exp_y.lower()) if exp_y else True
+        x_ok = (act_x.lower() == exp_x.lower()) if (exp_x and act_x) else (not exp_x)
+
+        rec = {
+            "layer": lay_1,
+            "plot": slot_1,
+            "expected": {"sheet": exp_sheet, "x": exp_x, "y": exp_y},
+            "actual": {
+                "sheet": act_sheet,
+                "x": act_x,
+                "y": act_y,
+                "range_string": actual_p.get("range_string", ""),
+                "valid_point_count": valid_pts,
+            },
+            "matched": bool(sheet_ok and x_ok and y_ok and valid_pts > 0),
+        }
+        results.append(rec)
+        if not rec["matched"]:
+            raise RuntimeError(
+                f"ERR_CLONEABLE_BINDING_MISMATCH: Layer {lay_1} plot {slot_1} expected "
+                f"{exp_sheet}!({exp_x},{exp_y}) with >0 valid pts, got "
+                f"{act_sheet}!({act_x},{act_y}) (range={actual_p.get('range_string')!r}, valid_pts={valid_pts})."
+            )
+    return results
+
+
+def render_template_origin(
+    cfg: Dict[str, Any],
+    loaded_tables: Dict[str, Any],
+    out_dir: str | Path,
+    *,
+    out_opju: Optional[str | Path] = None,
+    export_spec: Optional[Dict[str, Any]] = None,
+    origin_extension: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    v8.5/v8.7 Native `.otpu`/`.otp` Graph Template (`standard` or `cloneable`) & `.oth` Graph Theme
+    workflow with strict data injection, optional validated L3 `origin_extension`, non-destructive
+    `prepare_page="preserve"` export, uniform `opju_snapshot`, and in-session read-only reopen
+    verification. Imports ZERO optional discipline packs.
+    """
+    out_p = Path(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    base_dir = Path(cfg["_config_dir"]).resolve() if cfg.get("_config_dir") else None
+
+    title = str(cfg.get("title") or "SciOrigin_Template").strip() or "SciOrigin_Template"
+    stem = _sanitize_file_stem(title, default="SciOrigin_Template")
+    opju_target = Path(out_opju).resolve() if out_opju is not None else (out_p / f"{stem}.opju")
+
+    exp_spec = (
+        dict(export_spec)
+        if isinstance(export_spec, dict)
+        else ot.resolve_export_spec(cfg, journal_spec=cfg.get("journal_spec"))
+    )
+    exp_kw: Dict[str, Any] = {
+        "width_in": float(exp_spec.get("target_width_in", 0.0)),
+        "make_qa_preview": bool(exp_spec.get("make_qa_preview", True)),
+        "export_pdf": bool(exp_spec.get("export_pdf", False)),
+        "tif_dpi": int(exp_spec.get("dpi", 300)),
+        "margin_mode": int(exp_spec.get("margin_mode", 3)),
+        "export_tif": bool(exp_spec.get("export_tif", True)),
+        "tif_compression": str(exp_spec.get("compression", "lzw")),
+        "export_png": bool(exp_spec.get("export_png", False)),
+        "prepare_page": "preserve",
+    }
+
+    findings: List[Dict[str, Any]] = []
+    blocking_errors: List[Dict[str, Any]] = []
+    warnings_out: List[Dict[str, Any]] = []
+    template_sha256: Optional[str] = None
+    template_kind: str = "theme_only"
+    tpl_path: Optional[Path] = None
+    legacy_path: Optional[Path] = None
+    theme_path: Optional[Path] = None
+    theme_receipt_dict: Optional[Dict[str, Any]] = None
+    pre_export_snapshot: Optional[Dict[str, Any]] = None
+    reopen_snapshot: Optional[Dict[str, Any]] = None
+    reopen_verified = False
+    binding_verification: List[Dict[str, Any]] = []
+    primary_figures: Dict[str, str] = {}
+    figures_by_graph: Dict[str, Dict[str, str]] = {}
+    all_exported_files: List[str] = []
+    graph_pages: List[str] = []
+    saved_opju: Optional[str] = None
+    style_provenance: Dict[str, Any] = {}
+    ext_receipt: Optional[Dict[str, Any]] = None
+    opju_snapshot: Optional[Dict[str, Any]] = None
+    session_diags: List[Dict[str, Any]] = []
+
+    def _fail(code: str, detail: str, caps_dict: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        err_item = {"level": code, "code": code, "detail": detail}
+        blocking_errors.append(err_item)
+        findings.append(err_item)
+        out_f: Dict[str, Any] = {
+            "status": "error",
+            "error_code": code,
+            "opju": saved_opju,
+            "primary_figures": primary_figures,
+            "figures": figures_by_graph,
+            "graph_pages": graph_pages,
+            "all_exported_files": all_exported_files,
+            "template_kind": template_kind,
+            "template_path": str(tpl_path) if tpl_path else None,
+            "template_sha256": template_sha256,
+            "theme_receipt": theme_receipt_dict,
+            "pre_export_snapshot": pre_export_snapshot,
+            "reopen_snapshot": reopen_snapshot,
+            "reopen_verified": reopen_verified,
+            "opju_snapshot": opju_snapshot,
+            "binding_verification": binding_verification,
+            "style_provenance": style_provenance,
+            "export_spec": exp_spec,
+            "findings": findings,
+            "blocking_errors": blocking_errors,
+            "warnings": warnings_out,
+            "origin_compat": caps_dict or {
+                **oc.get_session_capabilities().to_dict(),
+                "diagnostics": session_diags or oc.get_session_diagnostics(),
+            },
+        }
+        if ext_receipt is not None:
+            out_f["origin_extension"] = ext_receipt
+        return out_f
+
+    # --- Preflight validation & hashing before launching Origin ---
+    raw_tpl = cfg.get("template")
+    raw_thm = cfg.get("theme")
+    if raw_tpl is None and raw_thm is None:
+        return _fail(
+            "ERR_TEMPLATE_OR_THEME_REQUIRED",
+            "render_template requires at least one of 'template' (.otpu/.otp) or 'theme' (.oth).",
+        )
+
+    if raw_tpl is not None:
+        if isinstance(raw_tpl, (str, Path)):
+            tpl_cfg = {"path": str(raw_tpl), "kind": "standard", "legacy_path": None}
+        elif isinstance(raw_tpl, dict):
+            tpl_cfg = dict(raw_tpl)
+        else:
+            return _fail("ERR_TEMPLATE_LOAD_FAILED", f"Invalid template config type: {type(raw_tpl).__name__}")
+        template_kind = str(tpl_cfg.get("kind") or "standard").strip().lower()
+        if template_kind not in ("standard", "cloneable"):
+            return _fail(
+                "ERR_TEMPLATE_LOAD_FAILED",
+                f"Unsupported template.kind {template_kind!r}; expected 'standard' or 'cloneable'.",
+            )
+        tpl_path = _resolve_asset_path(tpl_cfg.get("path"), base_dir=base_dir)
+        legacy_path = _resolve_asset_path(tpl_cfg.get("legacy_path"), base_dir=base_dir)
+        if tpl_path is None:
+            return _fail("ERR_ASSET_NOT_FOUND", "template.path is required when template is specified.")
+        if tpl_path.exists() and tpl_path.is_file():
+            template_sha256 = oc.sha256_file(tpl_path)
+
+    if raw_thm is not None:
+        theme_path = _resolve_asset_path(raw_thm, base_dir=base_dir)
+        if theme_path is None or not theme_path.exists():
+            return _fail("ERR_ASSET_NOT_FOUND", f"Graph theme file not found: {raw_thm}")
+
+    # Optional paper_style resolution via single style center (only applied when explicitly requested)
+    paper_style_norm: Optional[Dict[str, Any]] = None
+    if cfg.get("paper_style") is not None:
+        try:
+            paper_style_norm = ot.load_paper_style(cfg["paper_style"], base_dir=base_dir)
+        except Exception as exc:
+            return _fail("ERR_ASSET_NOT_FOUND", f"Failed to load paper_style: {exc}")
+
+    if any(cfg.get(k) is not None for k in ("style_preset", "paper_style", "journal_spec", "style_overrides")):
+        rt_spec = ot.resolve_runtime_spec(
+            cfg.get("style_preset"),
+            paper_style=paper_style_norm,
+            style_overrides=cfg.get("style_overrides"),
+            journal_spec=cfg.get("journal_spec"),
+        )
+        style_provenance = dict(rt_spec.get("_provenance") or {})
+
+    data_block = cfg.get("data") if isinstance(cfg.get("data"), dict) else {}
+    sheets_spec = list(data_block.get("sheets") or [])
+    bindings = list(cfg.get("bindings") or [])
+    plots_per_layer = cfg.get("plots_per_layer")
+    rescale_mode = str(cfg.get("rescale") or "auto").strip().lower()
+    missing_policy = str(cfg.get("missing") or "error").strip().lower()
+    axes_cfg = list(cfg.get("axes") or [])
+    verify_reopen = _require_strict_bool(cfg.get("verify_reopen"), "verify_reopen", True)
+    verify_bindings = _require_strict_bool(cfg.get("verify_bindings"), "verify_bindings", True)
+    apply_ps_colors = _require_strict_bool(cfg.get("apply_paper_style_colors"), "apply_paper_style_colors", False)
+
+    if template_kind in ("standard", "theme_only") and not bindings:
+        return _fail(
+            "ERR_TEMPLATE_LAYER_MISMATCH",
+            f"render_template ({template_kind}) requires non-empty 'bindings'.",
+        )
+
+    try:
+        with ob.origin_session() as op:
+            wb, wb_report = ob.populate_template_workbook(
+                op,
+                sheets_spec,
+                loaded_tables,
+                book_lname=f"{stem}_Data",
+                missing=missing_policy,
+            )
+            wks_by_id: Dict[str, Any] = {}
+            for s_idx, sh_sp in enumerate(sheets_spec):
+                wks_by_id[str(sh_sp["id"]).strip()] = wb[s_idx]
+
+            # --- Create / Populate Graph ---
+            if template_kind == "cloneable":
+                assert tpl_path is not None
+                first_sh_id = str(bindings[0]["sheet"]) if bindings else str(sheets_spec[0]["id"]).strip()
+                if first_sh_id not in wks_by_id:
+                    raise KeyError(f"ERR_WORKSHEET_NOT_FOUND: Cloneable source sheet {first_sh_id!r} not in data.sheets.")
+                gp = oc.plot_cloneable_exact(
+                    op,
+                    wks_by_id[first_sh_id],
+                    tpl_path,
+                    lname=title,
+                    legacy_path=legacy_path,
+                )
+                clone_snap = ob.snapshot_graph_bindings(op, gp)
+                if plots_per_layer is not None:
+                    if clone_snap["layer_count"] != len(plots_per_layer):
+                        raise RuntimeError(
+                            f"ERR_TEMPLATE_LAYER_MISMATCH: Expected {len(plots_per_layer)} layer(s) via plots_per_layer, "
+                            f"but cloneable template produced {clone_snap['layer_count']}."
+                        )
+                    for i_l, exp_cnt in enumerate(plots_per_layer):
+                        act_cnt = int(clone_snap["layers"][i_l]["primary_plot_count"])
+                        if act_cnt != int(exp_cnt):
+                            raise RuntimeError(
+                                f"ERR_TEMPLATE_LAYER_MISMATCH: Layer {i_l + 1} expected {exp_cnt} primary plot(s), got {act_cnt}."
+                            )
+                if bindings and verify_bindings:
+                    binding_verification = _verify_cloneable_bindings(clone_snap, bindings, wb_report)
+            else:
+                if tpl_path is not None:
+                    gp = oc.open_graph_template_exact(op, tpl_path, lname=title, legacy_path=legacy_path)
+                else:
+                    gp = op.new_graph(lname=title)
+                    if gp is None or len(gp) == 0:
+                        raise RuntimeError("ERR_TEMPLATE_LOAD_FAILED: Failed to create blank native graph for theme-only mode.")
+                    try:
+                        gp.lname = title
+                    except Exception:
+                        pass
+
+                n_layers = len(gp)
+                if plots_per_layer is not None:
+                    if n_layers != len(plots_per_layer):
+                        raise RuntimeError(
+                            f"ERR_TEMPLATE_LAYER_MISMATCH: Template has {n_layers} layer(s), "
+                            f"but plots_per_layer specifies {len(plots_per_layer)}."
+                        )
+                max_b_layer = max(int(b["layer"]) for b in bindings)
+                if max_b_layer > n_layers:
+                    raise RuntimeError(
+                        f"ERR_TEMPLATE_LAYER_MISMATCH: Binding targets layer {max_b_layer}, "
+                        f"but template has only {n_layers} layer(s)."
+                    )
+
+                # Bind slots in deterministic `(layer, plot)` order
+                ordered_bindings = [
+                    b
+                    for _orig_i, b in sorted(
+                        enumerate(bindings),
+                        key=lambda pair: (
+                            int(pair[1]["layer"]),
+                            int(pair[1]["plot"]) if pair[1].get("plot") is not None else (pair[0] + 1),
+                            pair[0],
+                        ),
+                    )
+                ]
+                sheets_rep = wb_report["sheets"]
+                for b_item in ordered_bindings:
+                    lay_1 = int(b_item["layer"])
+                    sh_id = str(b_item["sheet"])
+                    if sh_id not in wks_by_id:
+                        raise KeyError(f"ERR_WORKSHEET_NOT_FOUND: Binding references unknown sheet {sh_id!r}.")
+                    wks_b = wks_by_id[sh_id]
+                    col_map = sheets_rep[sh_id]["col_map"]
+                    x_id = str(b_item["x"])
+                    y_id = str(b_item["y"])
+                    if x_id not in col_map:
+                        raise KeyError(f"ERR_COLUMN_NOT_FOUND: Binding x={x_id!r} not found in sheet {sh_id!r}.")
+                    if y_id not in col_map:
+                        raise KeyError(f"ERR_COLUMN_NOT_FOUND: Binding y={y_id!r} not found in sheet {sh_id!r}.")
+                    x_idx = col_map[x_id]
+                    y_idx = col_map[y_id]
+                    yerr_idx = -1
+                    xerr_idx = -1
+                    if b_item.get("y_error") is not None:
+                        ye_id = str(b_item["y_error"])
+                        if ye_id not in col_map:
+                            raise KeyError(f"ERR_COLUMN_NOT_FOUND: Binding y_error={ye_id!r} not found in sheet {sh_id!r}.")
+                        yerr_idx = col_map[ye_id]
+                    if b_item.get("x_error") is not None:
+                        xe_id = str(b_item["x_error"])
+                        if xe_id not in col_map:
+                            raise KeyError(f"ERR_COLUMN_NOT_FOUND: Binding x_error={xe_id!r} not found in sheet {sh_id!r}.")
+                        xerr_idx = col_map[xe_id]
+
+                    p_type = b_item.get("plot_type", b_item.get("type", "?"))
+                    if p_type is None or p_type == "":
+                        p_type = "?"
+
+                    gl = gp[lay_1 - 1]
+                    ob.activate_layer(op, gp, lay_1)
+                    if yerr_idx >= 0 and xerr_idx >= 0:
+                        dp = gl.add_plot(wks_b.to_xy_range(x_idx, y_idx, yerr_idx, xerr_idx), type=p_type)
+                    elif yerr_idx >= 0:
+                        dp = gl.add_plot(wks_b.to_xy_range(x_idx, y_idx, yerr_idx), type=p_type)
+                    elif xerr_idx >= 0:
+                        dp = gl.add_plot(wks_b, coly=y_idx, colx=x_idx, colxerr=xerr_idx, type=p_type)
+                    else:
+                        dp = gl.add_plot(wks_b, coly=y_idx, colx=x_idx, type=p_type)
+                    if dp is None:
+                        raise RuntimeError(
+                            f"ERR_TEMPLATE_LOAD_FAILED: Failed to bind ({sh_id}!{x_id},{y_id}) into layer {lay_1} (type={p_type!r})."
+                        )
+
+                    # Apply explicit requested color leaf only (preserving template styling by default)
+                    req_color = b_item.get("color")
+                    if not req_color and apply_ps_colors and paper_style_norm is not None and b_item.get("name"):
+                        sv = ot.resolve_sample_visual_spec(str(b_item["name"]), paper_style_norm)
+                        if sv and sv.get("color"):
+                            req_color = sv["color"]
+                    if req_color:
+                        dp.color = ob._hex_to_origin_color(op, ot.normalize_hex(str(req_color)))
+
+                if plots_per_layer is not None:
+                    post_bind_snap = ob.snapshot_graph_bindings(op, gp)
+                    for i_l, exp_cnt in enumerate(plots_per_layer):
+                        act_cnt = int(post_bind_snap["layers"][i_l]["primary_plot_count"])
+                        if act_cnt != int(exp_cnt):
+                            raise RuntimeError(
+                                f"ERR_TEMPLATE_LAYER_MISMATCH: Layer {i_l + 1} expected {exp_cnt} primary plot(s) after binding, got {act_cnt}."
+                            )
+
+            # --- Apply optional .oth Graph Theme ---
+            if theme_path is not None:
+                receipt = oc.apply_graph_theme_file(op, gp, theme_path)
+                theme_receipt_dict = receipt.to_dict()
+                for w_msg in receipt.warnings:
+                    w_it = {"code": "WARN_THEME_COMPAT", "detail": w_msg}
+                    warnings_out.append(w_it)
+                    findings.append(w_it)
+
+            # --- Apply Rescale ---
+            # Note: `GLayer.rescale(skip)` skips the named axis (`"y"` rescales X only; `"x"` rescales Y only).
+            if rescale_mode in ("auto", "x", "y"):
+                for l_idx in range(len(gp)):
+                    gl_r = gp[l_idx]
+                    if len(gl_r.plot_list()) == 0:
+                        continue
+                    ob.activate_layer(op, gp, l_idx + 1)
+                    if rescale_mode == "auto":
+                        gl_r.rescale()
+                    elif rescale_mode == "x":
+                        gl_r.rescale("y")
+                    elif rescale_mode == "y":
+                        gl_r.rescale("x")
+
+            # --- Apply explicit axes overrides ---
+            if axes_cfg:
+                _apply_axis_overrides_preserve(op, gp, axes_cfg)
+
+            # --- Controlled L3 extension strictly at stage='before_export' ---
+            if origin_extension is not None:
+                ext_receipt = apply_origin_extension_plan(op, [gp], origin_extension)
+                if ext_receipt.get("status") in ("rejected", "failed"):
+                    err_ext_code = str(ext_receipt.get("error_code") or "ERR_EXTENSION_EXECUTION")
+                    err_ext_detail = "; ".join(
+                        str(d.get("error") or d) for d in (ext_receipt.get("details") or [])
+                    ) or f"origin_extension failed ({err_ext_code})."
+                    caps_final = oc.get_session_capabilities()
+                    compat_warns = oc.get_session_compat_warnings()
+                    session_diags = oc.get_session_diagnostics()
+                    return _fail(
+                        err_ext_code,
+                        err_ext_detail,
+                        caps_dict={
+                            **caps_final.to_dict(),
+                            "warnings": compat_warns,
+                            "diagnostics": session_diags,
+                        },
+                    )
+
+            # --- Snapshot & non-empty plot validation ---
+            oc.clear_session_export_receipts()
+            gp_short_name = gp.name
+            graph_pages.append(gp_short_name)
+            pre_export_snapshot = ob.snapshot_graph_bindings(op, gp)
+            for ly_s in pre_export_snapshot["layers"]:
+                for pt_s in ly_s["plots"]:
+                    if not pt_s.get("is_error_bar") and int(pt_s.get("valid_point_count") or 0) <= 0:
+                        raise RuntimeError(
+                            f"ERR_MISSING_VALUE: Plot {pt_s['plot_num']} on layer {ly_s['layer_num']} has 0 valid finite points."
+                        )
+
+            # --- Non-destructive native export (`prepare_page="preserve"`) ---
+            primary_figures = export_origin_publication_figures(op, gp, out_p, stem, **exp_kw)
+            figures_by_graph[gp_short_name] = dict(primary_figures)
+            all_exported_files.extend(primary_figures.values())
+
+            # --- Save `.opju` (or `.opj`) ---
+            if bool(exp_spec.get("build_opju", True)):
+                saved_opju = ob._safe_save_opju(op, opju_target)
+
+            # --- In-session read-only reopen verification ---
+            if verify_reopen and saved_opju:
+                ob.open_working_project(op, Path(saved_opju), readonly=True)
+                gp_re = op.find_graph(gp_short_name)
+                if gp_re is None:
+                    raise RuntimeError(
+                        f"ERR_REOPEN_VERIFY_FAILED: Reopened project '{saved_opju}' missing graph '{gp_short_name}'."
+                    )
+                reopen_snapshot = ob.snapshot_graph_bindings(op, gp_re)
+                if reopen_snapshot["layer_count"] != pre_export_snapshot["layer_count"]:
+                    raise RuntimeError(
+                        f"ERR_REOPEN_VERIFY_FAILED: Layer count changed on reopen "
+                        f"({pre_export_snapshot['layer_count']} -> {reopen_snapshot['layer_count']})."
+                    )
+                for ly_pre, ly_re in zip(pre_export_snapshot["layers"], reopen_snapshot["layers"]):
+                    if ly_re["plot_count"] != ly_pre["plot_count"]:
+                        raise RuntimeError(
+                            f"ERR_REOPEN_VERIFY_FAILED: Layer {ly_pre['layer_num']} plot count changed on reopen "
+                            f"({ly_pre['plot_count']} -> {ly_re['plot_count']})."
+                        )
+                    for pt_pre, pt_re in zip(ly_pre["plots"], ly_re["plots"]):
+                        if not pt_pre.get("is_error_bar"):
+                            if pt_re.get("broken") or int(pt_re.get("valid_point_count") or 0) <= 0:
+                                raise RuntimeError(
+                                    f"ERR_REOPEN_VERIFY_FAILED: Layer {ly_pre['layer_num']} plot {pt_pre['plot_num']} "
+                                    f"broken after reopen (range={pt_re.get('range_string')!r}, valid_pts={pt_re.get('valid_point_count')})."
+                                )
+                reopen_verified = True
+
+            # --- Assemble uniform post-render `opju_snapshot` inside the same COM session ---
+            tpl_axis_targets: List[Dict[str, Any]] = []
+            for ax_it in axes_cfg:
+                if ax_it.get("limits") is not None:
+                    tpl_axis_targets.append(
+                        _norm_axis_target(
+                            int(ax_it.get("layer", 1)),
+                            str(ax_it.get("axis", "")).strip().lower(),
+                            limits=ax_it.get("limits"),
+                        )
+                    )
+            if reopen_verified and reopen_snapshot is not None:
+                snap_g_tpl = dict(reopen_snapshot)
+                cap_mode_tpl = "reopen_verified"
+            else:
+                gp_live_tpl = op.find_graph(gp_short_name)
+                snap_g_tpl = ob.snapshot_graph_bindings(op, gp_live_tpl) if gp_live_tpl is not None else dict(pre_export_snapshot)
+                cap_mode_tpl = "live_post_render"
+            opju_snapshot = _build_opju_snapshot(
+                capture=cap_mode_tpl,
+                project_path=saved_opju,
+                reopen_verified=reopen_verified,
+                primary_graph=gp_short_name,
+                graph_entries=[
+                    {
+                        **snap_g_tpl,
+                        "role": "primary",
+                        "panel_layers": {},
+                        "axis_targets": tpl_axis_targets,
+                    }
+                ],
+                exports=oc.get_session_export_receipts(),
+            )
+
+            caps_final = oc.get_session_capabilities()
+            compat_warns = oc.get_session_compat_warnings()
+            session_diags = oc.get_session_diagnostics()
+    except Exception as exc:
+        code = _extract_error_code(exc, "ERR_TEMPLATE_LOAD_FAILED")
+        return _fail(code, str(exc))
+
+    out_ok: Dict[str, Any] = {
+        "status": "ok",
+        "error_code": None,
+        "opju": saved_opju,
+        "primary_figures": primary_figures,
+        "figures": figures_by_graph,
+        "graph_pages": graph_pages,
+        "all_exported_files": all_exported_files,
+        "template_kind": template_kind,
+        "template_path": str(tpl_path) if tpl_path else None,
+        "template_sha256": template_sha256,
+        "theme_receipt": theme_receipt_dict,
+        "pre_export_snapshot": pre_export_snapshot,
+        "reopen_snapshot": reopen_snapshot,
+        "reopen_verified": reopen_verified,
+        "opju_snapshot": opju_snapshot,
+        "binding_verification": binding_verification,
+        "style_provenance": style_provenance,
+        "export_spec": exp_spec,
+        "findings": findings,
+        "blocking_errors": blocking_errors,
+        "warnings": warnings_out,
+        "origin_compat": {
+            **caps_final.to_dict(),
+            "warnings": compat_warns,
+            "diagnostics": session_diags,
+        },
+    }
+    if ext_receipt is not None:
+        out_ok["origin_extension"] = ext_receipt
+    return out_ok
+
+
+def _builtin_audit_project_update(
+    before_state: Dict[str, Any],
+    after_state: Dict[str, Any],
+    update_report: Dict[str, Any],
+    *,
+    rescale: str = "preserve",
+    clipping: str = "warn",
+) -> Dict[str, Any]:
+    """
+    Built-in audit fallback matching the exact `validator.audit_project_update` contract
+    (used only if `validator.audit_project_update` is not yet present).
+    """
+    blocking_errors: List[Dict[str, Any]] = []
+    warnings_out: List[Dict[str, Any]] = []
+    diffs: List[Dict[str, Any]] = []
+    clipping_report: List[Dict[str, Any]] = []
+
+    for w in (update_report.get("warnings") or ()):
+        if isinstance(w, dict):
+            warnings_out.append(dict(w))
+
+    # 1. Trailing clear & metadata verification on updated columns
+    updated_col_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for uc in (update_report.get("updated_columns") or ()):
+        key = (str(uc["book"]).lower(), str(uc["sheet"]).lower(), str(uc["target"]).lower())
+        updated_col_map[key] = uc
+        obj_id = f"[{uc['book']}]{uc['sheet']}!{uc['target']}"
+        diffs.append(
+            {
+                "object_id": obj_id,
+                "field": "row_count",
+                "before": uc.get("old_row_count"),
+                "after": uc.get("new_row_count"),
+                "allowed": True,
+                "code": "INFO_COLUMN_UPDATED",
+            }
+        )
+        if not uc.get("trailing_cleared_verified", True):
+            blocking_errors.append(
+                {
+                    "code": "ERR_ROW_COUNT_MISMATCH",
+                    "object_id": obj_id,
+                    "detail": f"Trailing rows after truncation were not cleanly cleared for '{obj_id}'.",
+                }
+            )
+        if not uc.get("metadata_preserved", True):
+            warnings_out.append(
+                {
+                    "code": "WARN_METADATA_DRIFT",
+                    "object_id": obj_id,
+                    "detail": f"Column metadata (L/U/C/designation) drifted for '{obj_id}'.",
+                }
+            )
+
+    # 2. Formula & operation recalc audit
+    recalc_policy = str(update_report.get("recalc_policy") or "auto_only")
+    before_wb = before_state.get("workbooks") or {}
+    after_wb = after_state.get("workbooks") or {}
+    for bname, b_after in after_wb.items():
+        b_before = before_wb.get(bname) or {}
+        for sname, s_after in (b_after.get("sheets") or {}).items():
+            s_before = (b_before.get("sheets") or {}).get(sname) or {}
+            pre_cols = {c["short_name"]: c for c in (s_before.get("columns") or [])}
+            for c_after in (s_after.get("columns") or []):
+                if not c_after.get("formula"):
+                    continue
+                c_pre = pre_cols.get(c_after["short_name"])
+                if c_pre and int(c_pre.get("finite_count", 0)) > 0 and int(c_after.get("finite_count", 0)) == 0:
+                    obj_id = f"[{bname}]{sname}!{c_after['short_name']}"
+                    blocking_errors.append(
+                        {
+                            "code": "ERR_RECALC_FAILED",
+                            "object_id": obj_id,
+                            "detail": f"Formula column '{obj_id}' ({c_after['formula']!r}) became empty/all-NaN after recalculation.",
+                        }
+                    )
+
+    for op_after in (after_state.get("operations") or ()):
+        if op_after.get("state") == "invalid":
+            blocking_errors.append(
+                {
+                    "code": "ERR_RECALC_FAILED",
+                    "object_id": f"op:{op_after.get('uid')}",
+                    "detail": f"Operation UID {op_after.get('uid')} ({op_after.get('name')}) is in invalid state after update.",
+                }
+            )
+        elif op_after.get("state") == "dirty" and op_after.get("recalc_mode") == "auto" and recalc_policy != "none":
+            blocking_errors.append(
+                {
+                    "code": "ERR_RECALC_FAILED",
+                    "object_id": f"op:{op_after.get('uid')}",
+                    "detail": f"Auto-recalc operation UID {op_after.get('uid')} remained dirty after op.wait('r').",
+                }
+            )
+
+    # 3. Graph integrity, fixed plot row-window, and axis clipping audit
+    before_graphs = before_state.get("graphs") or {}
+    after_graphs = after_state.get("graphs") or {}
+    for gname, g_before in before_graphs.items():
+        g_after = after_graphs.get(gname)
+        if g_after is None:
+            blocking_errors.append(
+                {
+                    "code": "ERR_BROKEN_PLOT_BINDING",
+                    "object_id": gname,
+                    "detail": f"Graph '{gname}' vanished after worksheet update.",
+                }
+            )
+            continue
+        if g_after.get("layer_count") != g_before.get("layer_count"):
+            blocking_errors.append(
+                {
+                    "code": "ERR_UNEXPECTED_OBJECT_DELTA",
+                    "object_id": gname,
+                    "detail": f"Graph '{gname}' layer count changed ({g_before.get('layer_count')} -> {g_after.get('layer_count')}).",
+                }
+            )
+            continue
+
+        for ly_b, ly_a in zip(g_before.get("layers") or [], g_after.get("layers") or []):
+            lid = f"{gname}[L{ly_b['layer_num']}]"
+            if ly_a.get("object_count") != ly_b.get("object_count"):
+                err = {
+                    "code": "ERR_UNEXPECTED_OBJECT_DELTA",
+                    "object_id": lid,
+                    "detail": f"GraphObjects count changed on {lid} ({ly_b.get('object_count')} -> {ly_a.get('object_count')}).",
+                }
+                blocking_errors.append(err)
+                diffs.append(
+                    {
+                        "object_id": lid,
+                        "field": "object_count",
+                        "before": ly_b.get("object_count"),
+                        "after": ly_a.get("object_count"),
+                        "allowed": False,
+                        "code": "ERR_UNEXPECTED_OBJECT_DELTA",
+                    }
+                )
+            if ly_a.get("plot_count") != ly_b.get("plot_count"):
+                blocking_errors.append(
+                    {
+                        "code": "ERR_BROKEN_PLOT_BINDING",
+                        "object_id": lid,
+                        "detail": f"Plot count changed on {lid} ({ly_b.get('plot_count')} -> {ly_a.get('plot_count')}).",
+                    }
+                )
+
+            for pt_a in (ly_a.get("plots") or []):
+                pid = f"{lid}!P{pt_a['plot_num']}"
+                if pt_a.get("broken"):
+                    blocking_errors.append(
+                        {
+                            "code": "ERR_BROKEN_PLOT_BINDING",
+                            "object_id": pid,
+                            "detail": f"Plot {pid} ({pt_a.get('range_string')}) is broken or has 0 valid points.",
+                        }
+                    )
+
+                # Fixed row-window audit against updated columns
+                fw = pt_a.get("fixed_row_window")
+                if fw and len(fw) == 2 and pt_a.get("book") and pt_a.get("sheet"):
+                    r1, r2 = int(fw[0]), int(fw[1])
+                    for cname in (pt_a.get("x_col"), pt_a.get("y_col")):
+                        if not cname:
+                            continue
+                        uc_hit = updated_col_map.get(
+                            (str(pt_a["book"]).lower(), str(pt_a["sheet"]).lower(), str(cname).lower())
+                        )
+                        if uc_hit is not None:
+                            new_n = int(uc_hit.get("new_row_count") or 0)
+                            if (r2 > 0 and r2 < new_n) or (r2 > new_n) or (r1 > 1):
+                                warnings_out.append(
+                                    {
+                                        "code": "WARN_FIXED_PLOT_ROW_WINDOW",
+                                        "object_id": pid,
+                                        "detail": (
+                                            f"Plot {pid} uses fixed row window [{r1}:{r2}] on updated column "
+                                            f"[{pt_a['book']}]{pt_a['sheet']}!{cname} (new_row_count={new_n})."
+                                        ),
+                                    }
+                                )
+                                break
+
+                cx = int(pt_a.get("clipped_x_count") or 0)
+                cy = int(pt_a.get("clipped_y_count") or 0)
+                if cx > 0 or cy > 0:
+                    clip_rec = {
+                        "graph_name": gname,
+                        "layer_num": ly_a["layer_num"],
+                        "plot_num": pt_a["plot_num"],
+                        "range_string": pt_a.get("range_string", ""),
+                        "clipped_x_count": cx,
+                        "clipped_y_count": cy,
+                        "pre_xlim": ly_b.get("xlim"),
+                        "post_xlim": ly_a.get("xlim"),
+                        "pre_ylim": ly_b.get("ylim"),
+                        "post_ylim": ly_a.get("ylim"),
+                        "x_data_bounds": pt_a.get("x_data_bounds"),
+                        "y_data_bounds": pt_a.get("y_data_bounds"),
+                    }
+                    clipping_report.append(clip_rec)
+                    if str(clipping or "warn").strip().lower() == "error":
+                        blocking_errors.append(
+                            {
+                                "code": "ERR_AXIS_CLIPPED_AFTER_UPDATE",
+                                "object_id": pid,
+                                "detail": f"Plot {pid} has clipped points after update (clipped_x={cx}, clipped_y={cy}).",
+                            }
+                        )
+                    else:
+                        warnings_out.append(
+                            {
+                                "code": "WARN_AXIS_CLIPPED_AFTER_UPDATE",
+                                "object_id": pid,
+                                "detail": f"Plot {pid} has clipped points under rescale={rescale!r} (clipped_x={cx}, clipped_y={cy}).",
+                            }
+                        )
+
+    return {
+        "passed": len(blocking_errors) == 0,
+        "blocking_errors": blocking_errors,
+        "warnings": warnings_out,
+        "diffs": diffs,
+        "clipping_report": clipping_report,
+    }
+
+
+def _select_graphs_to_export(
+    after_state: Dict[str, Any],
+    graphs_cfg: Any,
+    affected_graphs: Sequence[str],
+) -> List[str]:
+    """Resolve `graphs` selector (`"affected"` | `"all"` | list of page names or `{folder, page}` dicts)."""
+    all_graphs = after_state.get("graphs") or {}
+    if graphs_cfg is None or graphs_cfg == "affected":
+        return [g for g in affected_graphs if g in all_graphs]
+    if graphs_cfg == "all":
+        return list(all_graphs.keys())
+    if isinstance(graphs_cfg, str):
+        return [graphs_cfg] if graphs_cfg in all_graphs else []
+    if isinstance(graphs_cfg, (list, tuple)):
+        selected: List[str] = []
+        for entry in graphs_cfg:
+            if isinstance(entry, str):
+                if entry in all_graphs and entry not in selected:
+                    selected.append(entry)
+            elif isinstance(entry, dict):
+                pg = str(entry.get("page") or entry.get("graph") or "").strip()
+                fld = str(entry.get("folder") or "").strip()
+                if pg in all_graphs:
+                    if fld:
+                        actual_fld = str(all_graphs[pg].get("folder") or "").rstrip("/")
+                        want_fld = fld.rstrip("/")
+                        if not (actual_fld == want_fld or actual_fld.endswith(want_fld)):
+                            continue
+                    if pg not in selected:
+                        selected.append(pg)
+        return selected
+    return list(affected_graphs)
+
+
+def update_existing_origin(
+    cfg: Dict[str, Any],
+    loaded_tables: Dict[str, Any],
+    out_dir: str | Path,
+    *,
+    export_spec: Optional[Dict[str, Any]] = None,
+    origin_extension: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    v8.5/v8.7 Copy-First Safe `.opju`/`.opj` Data Refresh Engine:
+      1. Hash + `samefile` guard + clone `source_opju` -> `working_opju` inside `out_dir` (NEVER opens source rw).
+      2. Open ONLY `working_opju` -> capture `before_state` -> transactional `apply_worksheet_column_updates`
+         (`formula_policy="protect"`, `strategy="replace_truncate"`, metadata preserved).
+      3. Run `recalc` policy (`auto_only` | `listed` | `none`) & `rescale` (`preserve` | `fit_affected`).
+      4. Capture `after_state` -> run `validator.audit_project_update` (or equivalent built-in audit).
+      5. Apply optional validated L3 `origin_extension` (mutually exclusive with `writeback.enabled=true`),
+         export selected graphs with `prepare_page="preserve"`, save `working_opju`, reopen read-only to verify,
+         and build uniform `opju_snapshot`.
+      6. Run `validator.audit_rendered_deliverables(...)` BEFORE optional gated atomic `writeback`;
+         refuse writeback on any blocking deliverable/visual QA error while preserving `source_opju` SHA-256.
+    """
+    out_p = Path(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    base_dir = Path(cfg["_config_dir"]).resolve() if cfg.get("_config_dir") else None
+
+    exp_spec = (
+        dict(export_spec)
+        if isinstance(export_spec, dict)
+        else ot.resolve_export_spec(cfg, journal_spec=cfg.get("journal_spec"))
+    )
+    exp_kw: Dict[str, Any] = {
+        "width_in": float(exp_spec.get("target_width_in", 0.0)),
+        "make_qa_preview": bool(exp_spec.get("make_qa_preview", True)),
+        "export_pdf": bool(exp_spec.get("export_pdf", False)),
+        "tif_dpi": int(exp_spec.get("dpi", 300)),
+        "margin_mode": int(exp_spec.get("margin_mode", 3)),
+        "export_tif": bool(exp_spec.get("export_tif", True)),
+        "tif_compression": str(exp_spec.get("compression", "lzw")),
+        "export_png": bool(exp_spec.get("export_png", False)),
+        "prepare_page": "preserve",
+    }
+
+    source_raw = cfg.get("source_opju")
+    source_path = _resolve_asset_path(source_raw, base_dir=base_dir)
+    formula_policy = str(cfg.get("formula_policy") or "protect").strip().lower()
+    missing_policy = str(cfg.get("missing") or "error").strip().lower()
+    recalc_cfg = cfg.get("recalc") if isinstance(cfg.get("recalc"), dict) else {"policy": "auto_only"}
+    recalc_policy = str(recalc_cfg.get("policy") or "auto_only").strip().lower()
+    rescale_mode = str(cfg.get("rescale") or "preserve").strip().lower()
+    clipping_mode = str(cfg.get("clipping") or "warn").strip().lower()
+    graphs_cfg = cfg.get("graphs", "affected")
+    verify_reopen = _require_strict_bool(cfg.get("verify_reopen"), "verify_reopen", True)
+    raw_wb_cfg = cfg.get("writeback")
+    if raw_wb_cfg is None:
+        writeback_cfg: Dict[str, Any] = {"enabled": False}
+    elif isinstance(raw_wb_cfg, dict):
+        writeback_cfg = dict(raw_wb_cfg)
+    else:
+        raise TypeError(
+            f"ERR_INVALID_CONFIG: Field 'writeback' must be a JSON object, got {type(raw_wb_cfg).__name__}."
+        )
+    wb_enabled = _require_strict_bool(writeback_cfg.get("enabled"), "writeback.enabled", False)
+    allow_clipped_wb = _require_strict_bool(
+        writeback_cfg.get("allow_clipped_writeback"), "writeback.allow_clipped_writeback", False
+    )
+    allow_fixed_row_wb = _require_strict_bool(
+        writeback_cfg.get("allow_fixed_row_window_writeback"),
+        "writeback.allow_fixed_row_window_writeback",
+        False,
+    )
+    allow_fixed_alias_wb = _require_strict_bool(
+        writeback_cfg.get("allow_fixed_window_writeback"),
+        "writeback.allow_fixed_window_writeback",
+        False,
+    )
+
+    findings: List[Dict[str, Any]] = []
+    blocking_errors: List[Dict[str, Any]] = []
+    warnings_out: List[Dict[str, Any]] = []
+    source_sha256: Optional[str] = None
+    source_unchanged: Optional[bool] = None
+    working_opju_str: Optional[str] = None
+    saved_working_opju: Optional[str] = None
+    before_state: Optional[Dict[str, Any]] = None
+    after_state: Optional[Dict[str, Any]] = None
+    update_report: Optional[Dict[str, Any]] = None
+    audit_res: Optional[Dict[str, Any]] = None
+    rendered_audit: Optional[Dict[str, Any]] = None
+    reopen_snapshot: Optional[Dict[str, Any]] = None
+    opju_snapshot: Optional[Dict[str, Any]] = None
+    ext_receipt: Optional[Dict[str, Any]] = None
+    session_diags: List[Dict[str, Any]] = []
+    reopen_verified = False
+    figures_by_graph: Dict[str, Dict[str, str]] = {}
+    primary_figures: Dict[str, str] = {}
+    all_exported_files: List[str] = []
+    graph_pages: List[str] = []
+    writeback_res: Dict[str, Any] = {
+        "enabled": wb_enabled,
+        "performed": False,
+        "backup_path": None,
+        "backup_sha256": None,
+        "pre_swap_sha256": None,
+        "post_swap_sha256": None,
+        "error_code": None,
+        "detail": "Writeback disabled (copy-first default); original source project untouched.",
+    }
+
+    def _build_payload(status: str, error_code: Optional[str], caps_dict: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        out_p_dict: Dict[str, Any] = {
+            "status": status,
+            "error_code": error_code,
+            "opju": saved_working_opju or working_opju_str,
+            "working_opju": saved_working_opju or working_opju_str,
+            "source_opju": str(source_path) if source_path else str(source_raw or ""),
+            "source_sha256": source_sha256,
+            "source_unchanged": source_unchanged,
+            "figures": figures_by_graph,
+            "primary_figures": primary_figures,
+            "graph_pages": graph_pages,
+            "all_exported_files": all_exported_files,
+            "before_state": before_state,
+            "after_state": after_state,
+            "update_report": update_report,
+            "audit": audit_res,
+            "rendered_audit": rendered_audit,
+            "reopen_verified": reopen_verified,
+            "reopen_snapshot": reopen_snapshot,
+            "opju_snapshot": opju_snapshot,
+            "writeback": writeback_res,
+            "export_spec": exp_spec,
+            "findings": findings,
+            "blocking_errors": blocking_errors,
+            "warnings": warnings_out,
+            "origin_compat": caps_dict or {
+                **oc.get_session_capabilities().to_dict(),
+                "diagnostics": session_diags or oc.get_session_diagnostics(),
+            },
+        }
+        if ext_receipt is not None:
+            out_p_dict["origin_extension"] = ext_receipt
+        return out_p_dict
+
+    def _fail(code: str, detail: str, caps_dict: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        err_it = {"level": code, "code": code, "detail": detail}
+        blocking_errors.append(err_it)
+        findings.append(err_it)
+        if source_path and source_path.exists() and source_sha256:
+            try:
+                nonlocal source_unchanged
+                source_unchanged = oc.sha256_file(source_path) == source_sha256
+            except OSError:
+                pass
+        return _build_payload("error", code, caps_dict=caps_dict)
+
+    if origin_extension is not None and wb_enabled:
+        return _fail(
+            "ERR_EXTENSION_WRITEBACK_CONFLICT",
+            "origin_extension is mutually exclusive with update_existing writeback.enabled=true.",
+        )
+
+    if wb_enabled and not verify_reopen:
+        writeback_res["error_code"] = "ERR_WRITEBACK_AUDIT_FAILED"
+        writeback_res["detail"] = "Refused writeback: writeback.enabled=true requires verify_reopen=true."
+        return _fail(
+            "ERR_WRITEBACK_AUDIT_FAILED",
+            "writeback.enabled=true is forbidden when verify_reopen=false; post-save reopen verification is mandatory.",
+        )
+
+    if source_path is None:
+        return _fail("ERR_SOURCE_NOT_FOUND", "update_existing requires 'source_opju'.")
+
+    # 1. Copy-first clone & hash guard (BEFORE launching Origin)
+    try:
+        copy_info = ob.prepare_working_opju_copy(
+            source_path,
+            out_p,
+            output_opju_name=cfg.get("output_opju_name"),
+        )
+    except Exception as exc:
+        return _fail(_extract_error_code(exc, "ERR_SOURCE_BUSY"), str(exc))
+
+    source_sha256 = copy_info["source_sha256"]
+    working_opju_str = copy_info["working_opju"]
+    working_path = Path(working_opju_str)
+
+    # 2. Resolve bindings plan with concrete values from `loaded_tables` BEFORE opening Origin
+    bindings_plan: List[Dict[str, Any]] = []
+    target_sheets: List[Tuple[str, str]] = []
+    try:
+        for b_cfg in (cfg.get("bindings") or ()):
+            src_key = str(b_cfg.get("source") or "")
+            if src_key not in loaded_tables:
+                raise KeyError(f"ERR_WORKSHEET_NOT_FOUND: Loaded table missing for data source key {src_key!r}.")
+            tbl = loaded_tables[src_key]
+            book_n = str(b_cfg["book"]).strip()
+            sheet_n = str(b_cfg["sheet"]).strip()
+            if (book_n, sheet_n) not in target_sheets:
+                target_sheets.append((book_n, sheet_n))
+            resolved_cols: List[Dict[str, Any]] = []
+            for c_cfg in (b_cfg.get("columns") or ()):
+                raw_tgt = c_cfg.get("target")
+                if not isinstance(raw_tgt, str) or not raw_tgt.strip():
+                    raise ValueError(
+                        f"ERR_COLUMN_NOT_FOUND: Target column in '[{book_n}]{sheet_n}' must be a non-empty short-name string, got {raw_tgt!r}."
+                    )
+                vals = ob._extract_strict_column_values(tbl, c_cfg["from"])
+                resolved_cols.append(
+                    {
+                        "target": raw_tgt.strip(),
+                        "from": c_cfg["from"],
+                        "values": vals,
+                        "missing": str(c_cfg.get("missing") or b_cfg.get("missing") or missing_policy),
+                    }
+                )
+            bindings_plan.append(
+                {
+                    "book": book_n,
+                    "sheet": sheet_n,
+                    "source": src_key,
+                    "strategy": b_cfg.get("strategy", "replace_truncate"),
+                    "preserve_metadata": b_cfg.get("preserve_metadata", True),
+                    "update_metadata": b_cfg.get("update_metadata", False),
+                    "missing": b_cfg.get("missing", missing_policy),
+                    "columns": resolved_cols,
+                }
+            )
+    except Exception as exc:
+        return _fail(_extract_error_code(exc, "ERR_COLUMN_NOT_FOUND"), str(exc))
+
+    # 3. Execute all Origin operations strictly inside working_path
+    ext_fail_tuple: Optional[Tuple[str, str, Dict[str, Any]]] = None
+    try:
+        with ob.origin_session() as op:
+            ob.open_working_project(op, working_path, readonly=False)
+            before_state = ob.snapshot_origin_project(op, target_sheets=target_sheets)
+
+            update_report = ob.apply_worksheet_column_updates(
+                op,
+                bindings_plan,
+                formula_policy=formula_policy,
+            )
+
+            # Recalc policy
+            ran_uids: List[int] = []
+            if recalc_policy == "auto_only":
+                op.wait("r")
+            elif recalc_policy == "listed":
+                req_uids = [int(u) for u in (recalc_cfg.get("operation_uids") or ())]
+                known_uids = {int(o["uid"]) for o in (before_state.get("operations") or ())}
+                for uid in req_uids:
+                    if known_uids and uid not in known_uids:
+                        raise RuntimeError(
+                            f"ERR_RECALC_FAILED: Listed operation UID {uid} does not exist in project operations."
+                        )
+                    op.lt_exec(f"run -p aui {uid};")
+                    ran_uids.append(uid)
+                op.wait("r")
+            elif recalc_policy == "none":
+                pass
+            else:
+                raise ValueError(f"ERR_RECALC_FAILED: Unsupported recalc policy {recalc_policy!r}.")
+
+            update_report["recalc_policy"] = recalc_policy
+            update_report["recalc_ran_uids"] = ran_uids
+
+            # Rescale policy (`preserve` leaves limits untouched; `fit_affected` fits affected layers preserving scale & invert)
+            if rescale_mode == "fit_affected":
+                for gname in update_report.get("affected_graphs") or ():
+                    gp_aff = op.find_graph(gname)
+                    if gp_aff is None:
+                        continue
+                    for l_idx in range(len(gp_aff)):
+                        gl_a = gp_aff[l_idx]
+                        if len(gl_a.plot_list()) == 0:
+                            continue
+                        ob.activate_layer(op, gp_aff, l_idx + 1)
+                        try:
+                            x_ax = gl_a.axis("x")
+                            y_ax = gl_a.axis("y")
+                            x_inv = float(x_ax.sfrom) > float(x_ax.sto)
+                            y_inv = float(y_ax.sfrom) > float(y_ax.sto)
+                        except Exception:
+                            x_inv, y_inv = False, False
+                        gl_a.rescale()
+                        if x_inv:
+                            xf, xt = float(gl_a.axis("x").sfrom), float(gl_a.axis("x").sto)
+                            if xf < xt:
+                                gl_a.axis("x").set_limits(xt, xf)
+                        if y_inv:
+                            yf, yt = float(gl_a.axis("y").sfrom), float(gl_a.axis("y").sto)
+                            if yf < yt:
+                                gl_a.axis("y").set_limits(yt, yf)
+
+            after_state = ob.snapshot_origin_project(op, target_sheets=target_sheets)
+
+            # Audit via `validator.audit_project_update` when available, else built-in equivalent
+            audit_fn = None
+            try:
+                import validator as _val_mod
+
+                audit_fn = getattr(_val_mod, "audit_project_update", None)
+            except Exception:
+                audit_fn = None
+
+            if callable(audit_fn):
+                audit_res = audit_fn(
+                    before_state,
+                    after_state,
+                    update_report,
+                    rescale=rescale_mode,
+                    clipping=clipping_mode,
+                )
+            else:
+                audit_res = _builtin_audit_project_update(
+                    before_state,
+                    after_state,
+                    update_report,
+                    rescale=rescale_mode,
+                    clipping=clipping_mode,
+                )
+
+            for be in (audit_res.get("blocking_errors") or ()):
+                be_dict = dict(be) if isinstance(be, dict) else {"code": "ERR_WRITEBACK_AUDIT_FAILED", "detail": str(be)}
+                blocking_errors.append(be_dict)
+                findings.append(be_dict)
+            for wa in (audit_res.get("warnings") or ()):
+                wa_dict = dict(wa) if isinstance(wa, dict) else {"code": "WARN_UPDATE_AUDIT", "detail": str(wa)}
+                warnings_out.append(wa_dict)
+                findings.append(wa_dict)
+
+            # Export requested graphs using `prepare_page="preserve"`
+            oc.clear_session_export_receipts()
+            export_graphs = _select_graphs_to_export(
+                after_state, graphs_cfg, update_report.get("affected_graphs") or ()
+            )
+
+            # Controlled L3 extension strictly at stage='before_export' (fail-fast before export on error)
+            if origin_extension is not None:
+                ext_target_gps = [op.find_graph(gn) for gn in export_graphs if op.find_graph(gn) is not None]
+                if not ext_target_gps:
+                    ext_target_gps = list(op.pages("g"))
+                ext_receipt = apply_origin_extension_plan(op, ext_target_gps, origin_extension)
+                if ext_receipt.get("status") in ("rejected", "failed"):
+                    err_ext_code = str(ext_receipt.get("error_code") or "ERR_EXTENSION_EXECUTION")
+                    err_ext_detail = "; ".join(
+                        str(d.get("error") or d) for d in (ext_receipt.get("details") or [])
+                    ) or f"origin_extension failed ({err_ext_code})."
+                    if isinstance(audit_res, dict):
+                        audit_res["passed"] = False
+                    caps_final = oc.get_session_capabilities()
+                    compat_warns = oc.get_session_compat_warnings()
+                    session_diags = oc.get_session_diagnostics()
+                    ext_fail_tuple = (
+                        err_ext_code,
+                        err_ext_detail,
+                        {
+                            **caps_final.to_dict(),
+                            "warnings": compat_warns,
+                            "diagnostics": session_diags,
+                        },
+                    )
+
+            if ext_fail_tuple is None:
+                title_prefix = _sanitize_file_stem(str(cfg.get("title") or source_path.stem), default="Updated")
+                for gname in export_graphs:
+                    gp_ex = op.find_graph(gname)
+                    if gp_ex is None:
+                        continue
+                    g_stem = _sanitize_file_stem(f"{title_prefix}_{gname}", default=gname)
+                    figs = export_origin_publication_figures(op, gp_ex, out_p, g_stem, **exp_kw)
+                    figures_by_graph[gname] = dict(figs)
+                    if not primary_figures:
+                        primary_figures = dict(figs)
+                    all_exported_files.extend(figs.values())
+                    graph_pages.append(gname)
+
+                # Save working copy directly (without self-lock rename), enforcing source non-alias after redirect
+                saved_working_opju = ob.save_working_project(op, working_path, forbidden_paths=(source_path,))
+
+                # In-session read-only reopen verification
+                if verify_reopen and saved_working_opju:
+                    ob.open_working_project(op, Path(saved_working_opju), readonly=True)
+                    reopen_snapshot = ob.snapshot_origin_project(op, target_sheets=target_sheets)
+                    reopen_ok = True
+                    # Verify updated column row counts persisted
+                    re_wbs = reopen_snapshot.get("workbooks") or {}
+                    for uc in (update_report.get("updated_columns") or ()):
+                        sh_re = ((re_wbs.get(uc["book"]) or {}).get("sheets") or {}).get(uc["sheet"])
+                        if sh_re is None:
+                            reopen_ok = False
+                            break
+                        c_re = next((c for c in sh_re.get("columns") or [] if c["short_name"] == uc["target"]), None)
+                        if c_re is None or int(c_re.get("row_count", -1)) != int(uc["new_row_count"]):
+                            reopen_ok = False
+                            break
+                    # Verify all graphs remain intact: layer/plot/object counts, non-broken plots,
+                    # exact non-error-bar plot bindings, and non-None layer axis scale/invert
+                    if reopen_ok:
+                        for gname, g_after in (after_state.get("graphs") or {}).items():
+                            g_re = (reopen_snapshot.get("graphs") or {}).get(gname)
+                            if g_re is None or g_re.get("layer_count") != g_after.get("layer_count"):
+                                reopen_ok = False
+                                break
+                            for ly_a, ly_r in zip(g_after.get("layers") or [], g_re.get("layers") or []):
+                                if ly_r.get("plot_count") != ly_a.get("plot_count") or ly_r.get("object_count") != ly_a.get("object_count"):
+                                    reopen_ok = False
+                                    break
+                                if any(pt.get("broken") for pt in (ly_r.get("plots") or [])):
+                                    reopen_ok = False
+                                    break
+                                # Compare non-error-bar plot bindings (book, sheet, x_col, y_col, data_kind)
+                                non_err_a = [pt for pt in (ly_a.get("plots") or []) if not pt.get("is_error_bar")]
+                                non_err_r = [pt for pt in (ly_r.get("plots") or []) if not pt.get("is_error_bar")]
+                                if len(non_err_a) != len(non_err_r):
+                                    reopen_ok = False
+                                    break
+                                for pt_a, pt_r in zip(non_err_a, non_err_r):
+                                    sig_a = (
+                                        str(pt_a.get("book") or ""),
+                                        str(pt_a.get("sheet") or ""),
+                                        str(pt_a.get("x_col") or ""),
+                                        str(pt_a.get("y_col") or ""),
+                                        str(pt_a.get("data_kind") or ""),
+                                    )
+                                    sig_r = (
+                                        str(pt_r.get("book") or ""),
+                                        str(pt_r.get("sheet") or ""),
+                                        str(pt_r.get("x_col") or ""),
+                                        str(pt_r.get("y_col") or ""),
+                                        str(pt_r.get("data_kind") or ""),
+                                    )
+                                    if sig_a != sig_r:
+                                        reopen_ok = False
+                                        break
+                                if not reopen_ok:
+                                    break
+                                # Compare non-None axes.{x,y}.{scale,invert} on non-overlay layers
+                                if not ly_a.get("is_typography_overlay"):
+                                    axes_a = ly_a.get("axes") if isinstance(ly_a.get("axes"), dict) else {}
+                                    axes_r = ly_r.get("axes") if isinstance(ly_r.get("axes"), dict) else {}
+                                    for ax_nm in ("x", "y"):
+                                        ax_a = axes_a.get(ax_nm) if isinstance(axes_a.get(ax_nm), dict) else {}
+                                        ax_r = axes_r.get(ax_nm) if isinstance(axes_r.get(ax_nm), dict) else {}
+                                        sc_a, sc_r = ax_a.get("scale"), ax_r.get("scale")
+                                        if sc_a is not None and sc_r is not None and str(sc_a) != str(sc_r):
+                                            reopen_ok = False
+                                            break
+                                        inv_a, inv_r = ax_a.get("invert"), ax_r.get("invert")
+                                        if inv_a is not None and inv_r is not None and bool(inv_a) != bool(inv_r):
+                                            reopen_ok = False
+                                            break
+                                    if not reopen_ok:
+                                        break
+                            if not reopen_ok:
+                                break
+                    reopen_verified = reopen_ok
+                    if not reopen_verified:
+                        err_re = {
+                            "level": "ERR_REOPEN_VERIFY_FAILED",
+                            "code": "ERR_REOPEN_VERIFY_FAILED",
+                            "detail": f"Post-save read-only reopen verification failed for '{saved_working_opju}'.",
+                        }
+                        blocking_errors.append(err_re)
+                        findings.append(err_re)
+                        if isinstance(audit_res, dict):
+                            audit_res["passed"] = False
+
+                # Build uniform `opju_snapshot` inside the same COM session
+                snap_graphs_upd: List[Dict[str, Any]] = []
+                after_graphs_map = (after_state.get("graphs") or {}) if isinstance(after_state, dict) else {}
+                if reopen_verified and isinstance(reopen_snapshot, dict):
+                    src_g_map = reopen_snapshot.get("graphs") or {}
+                    cap_mode_upd = "reopen_verified"
+                    ordered_gnames = list(graph_pages) if graph_pages else list(src_g_map.keys())
+                    for g_i, gn_u in enumerate(ordered_gnames):
+                        g_snap_u = src_g_map.get(gn_u)
+                        if isinstance(g_snap_u, dict):
+                            snap_graphs_upd.append(
+                                {
+                                    **g_snap_u,
+                                    "role": ("primary" if g_i == 0 else "selected"),
+                                    "panel_layers": {},
+                                    "axis_targets": _build_axis_targets_from_graph_snap(after_graphs_map.get(gn_u)),
+                                }
+                            )
+                else:
+                    cap_mode_upd = "live_post_render"
+                    ordered_gnames = list(graph_pages) if graph_pages else list(after_graphs_map.keys())
+                    for g_i, gn_u in enumerate(ordered_gnames):
+                        gp_lu = op.find_graph(gn_u)
+                        g_snap_u = (
+                            ob.snapshot_graph_bindings(op, gp_lu)
+                            if gp_lu is not None
+                            else after_graphs_map.get(gn_u)
+                        )
+                        if isinstance(g_snap_u, dict):
+                            snap_graphs_upd.append(
+                                {
+                                    **g_snap_u,
+                                    "role": ("primary" if g_i == 0 else "selected"),
+                                    "panel_layers": {},
+                                    "axis_targets": _build_axis_targets_from_graph_snap(after_graphs_map.get(gn_u)),
+                                }
+                            )
+                opju_snapshot = _build_opju_snapshot(
+                    capture=cap_mode_upd,
+                    project_path=(saved_working_opju or working_opju_str),
+                    reopen_verified=reopen_verified,
+                    primary_graph=(graph_pages[0] if graph_pages else (snap_graphs_upd[0]["graph_name"] if snap_graphs_upd else None)),
+                    graph_entries=snap_graphs_upd,
+                    exports=oc.get_session_export_receipts(),
+                )
+
+                caps_final = oc.get_session_capabilities()
+                compat_warns = oc.get_session_compat_warnings()
+                session_diags = oc.get_session_diagnostics()
+    except Exception as exc:
+        return _fail(_extract_error_code(exc, "ERR_RECALC_FAILED"), str(exc))
+
+    # Cleanly remove unsaved working clone AFTER Origin COM exited if L3 extension failed before save
+    if ext_fail_tuple is not None:
+        try:
+            if working_path.exists():
+                working_path.unlink()
+                working_opju_str = None
+        except OSError:
+            pass
+        return _fail(ext_fail_tuple[0], ext_fail_tuple[1], caps_dict=ext_fail_tuple[2])
+
+    # 4. Pre-writeback rendered deliverable & visual QA closed-loop audit (ZERO extra COM sessions)
+    # Include `saved_working_opju` so `.opju` header integrity is always audited even with 0 exported images.
+    audit_rendered_fn = None
+    try:
+        import validator as _val_mod_r
+
+        audit_rendered_fn = getattr(_val_mod_r, "audit_rendered_deliverables", None)
+    except Exception:
+        audit_rendered_fn = None
+
+    pre_wb_files: List[str] = list(all_exported_files)
+    if saved_working_opju and saved_working_opju not in pre_wb_files:
+        pre_wb_files.append(saved_working_opju)
+
+    if callable(audit_rendered_fn):
+        rendered_audit = audit_rendered_fn(
+            pre_wb_files,
+            export_spec=exp_spec,
+            opju_snapshot=opju_snapshot,
+        )
+        if isinstance(rendered_audit, dict):
+            for be_r in (rendered_audit.get("blocking_errors") or ()):
+                be_rd = dict(be_r) if isinstance(be_r, dict) else {"code": "ERR_WRITEBACK_AUDIT_FAILED", "detail": str(be_r)}
+                blocking_errors.append(be_rd)
+                findings.append(be_rd)
+            for wa_r in (rendered_audit.get("warnings") or ()):
+                wa_rd = dict(wa_r) if isinstance(wa_r, dict) else {"code": "WARN_RENDERED_AUDIT", "detail": str(wa_r)}
+                warnings_out.append(wa_rd)
+                findings.append(wa_rd)
+
+    # 5. Post-session source immutability check & optional gated atomic writeback
+    try:
+        source_unchanged = oc.sha256_file(source_path) == source_sha256
+    except OSError:
+        source_unchanged = False
+
+    caps_payload = {**caps_final.to_dict(), "warnings": compat_warns, "diagnostics": session_diags}
+
+    if wb_enabled:
+        effective_audit = dict(audit_res or {"passed": False, "blocking_errors": []})
+        eff_errs = list(effective_audit.get("blocking_errors") or [])
+        if not reopen_verified:
+            effective_audit["passed"] = False
+            eff_errs.append(
+                {
+                    "code": "ERR_REOPEN_VERIFY_FAILED",
+                    "detail": "Writeback refused: post-save read-only reopen verification did not succeed.",
+                }
+            )
+        if isinstance(rendered_audit, dict) and (
+            not rendered_audit.get("passed", True) or len(rendered_audit.get("blocking_errors") or ()) > 0
+        ):
+            effective_audit["passed"] = False
+            eff_errs.extend(rendered_audit.get("blocking_errors") or [])
+        effective_audit["blocking_errors"] = eff_errs
+        writeback_res = ob.execute_safe_opju_writeback(
+            source_path,
+            Path(saved_working_opju or working_opju_str),
+            expected_sha256=writeback_cfg.get("expected_sha256"),
+            preflight_sha256=source_sha256,
+            audit=effective_audit,
+            allow_clipped_writeback=allow_clipped_wb,
+            allow_fixed_row_window_writeback=(allow_fixed_row_wb or allow_fixed_alias_wb),
+        )
+        if writeback_res.get("performed"):
+            source_unchanged = False
+        else:
+            wb_code = str(writeback_res.get("error_code") or "ERR_WRITEBACK_AUDIT_FAILED")
+            err_wb = {"level": wb_code, "code": wb_code, "detail": str(writeback_res.get("detail") or "")}
+            blocking_errors.append(err_wb)
+            findings.append(err_wb)
+
+    if blocking_errors:
+        first_code = str(blocking_errors[0].get("code") or blocking_errors[0].get("level") or "ERR_WRITEBACK_AUDIT_FAILED")
+        return _build_payload("error", first_code, caps_dict=caps_payload)
+
+    return _build_payload("ok", None, caps_dict=caps_payload)
+
+
+# ---------------------------------------------------------------------------
+# v9.0 Cross-OPJU Native LayoutPage Composition (`compose_figure_origin`)
+# ---------------------------------------------------------------------------
+
+
+class _ComposeLayoutPageAdapter:
+    """Thin adapter exposing `.name` and `.obj` so `oc.safe_expgraph_*` can export an Origin LayoutPage."""
+
+    def __init__(self, name: str, com_obj: Any):
+        self.name = str(name)
+        self.obj = com_obj
+
+
+def _parse_svg_intrinsic_wh(svg_path: Path) -> Optional[Tuple[float, float]]:
+    """Parse positive `(width, height)` from an SVG's root attributes or `viewBox` (stdlib XML only)."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(svg_path.read_text(encoding="utf-8", errors="strict"))
+    except Exception as exc:
+        raise ValueError(f"ERR_COMPOSE_IMAGE: Invalid SVG file '{svg_path}': {exc}") from exc
+
+    tag_local = root.tag.split("}")[-1].lower() if isinstance(root.tag, str) else ""
+    if tag_local != "svg":
+        raise ValueError(f"ERR_COMPOSE_IMAGE: SVG root element must be <svg>, got <{tag_local}> in '{svg_path}'.")
+
+    def _num_attr(raw: Optional[str]) -> Optional[float]:
+        if not raw:
+            return None
+        s = str(raw).strip()
+        if s.endswith("%"):
+            return None
+        m = re.match(r"^([0-9]+(?:\.[0-9]+)?)", s)
+        if not m:
+            return None
+        v = float(m.group(1))
+        return v if (math.isfinite(v) and v > 0.0) else None
+
+    w_a = _num_attr(root.attrib.get("width"))
+    h_a = _num_attr(root.attrib.get("height"))
+    if w_a is not None and h_a is not None:
+        return (w_a, h_a)
+
+    vb = str(root.attrib.get("viewBox") or root.attrib.get("viewbox") or "").strip()
+    if vb:
+        toks = [t for t in re.split(r"[\s,]+", vb) if t]
+        if len(toks) == 4:
+            try:
+                vw, vh = float(toks[2]), float(toks[3])
+                if math.isfinite(vw) and math.isfinite(vh) and vw > 0.0 and vh > 0.0:
+                    return (vw, vh)
+            except ValueError:
+                pass
+    return None
+
+
+def _read_image_intrinsic_wh(img_path: Path) -> Optional[Tuple[float, float]]:
+    """Validate an image panel file and return `(w, h)` (or `None` only for dimensionless SVGs)."""
+    suf = img_path.suffix.lower()
+    if suf not in (".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp", ".svg"):
+        raise ValueError(f"ERR_COMPOSE_IMAGE: Unsupported image format {suf!r} for '{img_path}'.")
+    if suf == ".svg":
+        return _parse_svg_intrinsic_wh(img_path)
+    from PIL import Image
+
+    try:
+        with Image.open(img_path) as im:
+            im.load()
+            w, h = im.size
+    except Exception as exc:
+        raise ValueError(f"ERR_COMPOSE_IMAGE: Corrupt or unreadable raster image '{img_path}': {exc}") from exc
+    if w <= 0 or h <= 0:
+        raise ValueError(f"ERR_COMPOSE_IMAGE: Image '{img_path}' has non-positive size ({w}x{h}).")
+    return (float(w), float(h))
+
+
+def _hex_to_rgb_tuple(hex_color: str) -> Tuple[int, int, int]:
+    s = str(hex_color or "#000000").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", s):
+        return (0, 0, 0)
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
+def _sanitize_origin_short_name(raw: str, default: str = "ComposeFig", max_len: int = 13) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_]+", "_", str(raw or "").strip()).strip("_")
+    if not clean or not clean[0].isalpha():
+        clean = f"{default}_{clean}" if clean else default
+    return clean[:max_len]
+
+
+def _resolve_graph_selector(
+    pre_graphs: Sequence[Dict[str, Any]],
+    panel: Dict[str, Any],
+    source_label: str,
+) -> Dict[str, Any]:
+    """Deterministically resolve a panel's target GraphPage against sorted pre-import source graphs."""
+    pid = str(panel.get("panel_id") or "")
+    g_name = panel.get("graph_name")
+    g_idx = panel.get("graph_index")
+
+    if g_name is not None and g_idx is not None:
+        raise ValueError(
+            f"ERR_COMPOSE_CONFIG: Panel '{pid}' cannot specify both graph_name and graph_index."
+        )
+    if not pre_graphs:
+        raise RuntimeError(
+            f"ERR_COMPOSE_GRAPH_SELECT: Source '{source_label}' contains 0 GraphPages (cannot satisfy panel '{pid}')."
+        )
+
+    if g_name is not None:
+        g_name_s = str(g_name).strip()
+        for g in pre_graphs:
+            if str(g.get("name") or "").strip().lower() == g_name_s.lower():
+                return dict(g)
+        avail = [str(g.get("name") or "") for g in pre_graphs]
+        raise KeyError(
+            f"ERR_COMPOSE_GRAPH_SELECT: Panel '{pid}' requested graph_name={g_name_s!r} not found in "
+            f"'{source_label}' (available: {avail})."
+        )
+
+    if g_idx is not None:
+        if isinstance(g_idx, bool) or not isinstance(g_idx, (int, np.integer)) or int(g_idx) < 0:
+            raise ValueError(
+                f"ERR_COMPOSE_CONFIG: Panel '{pid}' graph_index must be a non-negative integer, got {g_idx!r}."
+            )
+        idx_i = int(g_idx)
+        if idx_i >= len(pre_graphs):
+            avail = [str(g.get("name") or "") for g in pre_graphs]
+            raise IndexError(
+                f"ERR_COMPOSE_GRAPH_SELECT: Panel '{pid}' graph_index={idx_i} out of range for "
+                f"'{source_label}' ({len(pre_graphs)} graphs: {avail})."
+            )
+        return dict(pre_graphs[idx_i])
+
+    if len(pre_graphs) == 1:
+        return dict(pre_graphs[0])
+
+    avail = [str(g.get("name") or "") for g in pre_graphs]
+    raise ValueError(
+        f"ERR_COMPOSE_GRAPH_SELECT: Source '{source_label}' has {len(pre_graphs)} GraphPages ({avail}); "
+        f"panel '{pid}' must specify explicit graph_name or graph_index."
+    )
+
+
+def _format_graph_snap_for_compose(
+    snap: Dict[str, Any],
+    *,
+    graph_name: str,
+    pe_folder: str,
+) -> Dict[str, Any]:
+    """Normalize `ob.snapshot_graph_bindings` output into `opju_snapshot['graphs']` with plot/broken counts."""
+    layers = list(snap.get("layers") or []) if isinstance(snap, dict) else []
+    total_plots = 0
+    valid_plots = 0
+    for ly in layers:
+        for pl in (ly.get("plots") or ()):
+            total_plots += 1
+            if pl.get("book") or pl.get("data_kind") == "matrix":
+                valid_plots += 1
+    out = dict(snap) if isinstance(snap, dict) else {}
+    out["graph_name"] = str(out.get("graph_name") or graph_name)
+    out["pe_folder"] = str(pe_folder or "/")
+    out["plot_count"] = int(total_plots)
+    out["valid_bound_plots"] = int(valid_plots)
+    out["broken_plots"] = int(max(0, total_plots - valid_plots))
+    return out
+
+
+def _build_svg_tag_markup(
+    tag_text: str,
+    *,
+    font: str = "Arial",
+    bold: bool = True,
+    size_pt: float = 10.0,
+    color: str = "#000000",
+) -> Tuple[str, int, int]:
+    """
+    Build a tight, zero-overline vector SVG panel tag (`GROBJ_TN_PATHS`, oc_type_id=34) with
+    exact physical logical-unit dimensions (`1/1000 in`) and generous descender / parentheses
+    breathing room so `(a), (b), (g), (m)` in Times New Roman Bold and `A, B, M, W` in Arial Bold
+    render crisply with zero clipping.
+
+    Returns `(svg_body, tag_w_lu, tag_h_lu)`.
+    """
+    import xml.sax.saxutils as _saxutils
+
+    clean_txt = str(tag_text or "").strip()
+    clean_font = str(font or "Arial").strip() or "Arial"
+    pt_val = max(4.0, float(size_pt or 10.0))
+    pt_to_lu = 1000.0 / 72.0
+    vb_font = 100.0
+    vb_h = 136.0
+    baseline_y = 100.0
+
+    def _char_em(ch: str) -> float:
+        if ch in "MW":
+            return 1.00
+        if ch in "mw":
+            return 0.90
+        if ch.isupper():
+            return 0.80
+        if ch in "()[]":
+            return 0.42
+        if ch in "ilI1.,;:!| ":
+            return 0.38
+        return 0.64
+
+    w_em = sum(_char_em(ch) for ch in clean_txt) + 0.28
+    vb_w = max(96.0, round(vb_font * w_em, 2))
+    tag_h_lu = max(40, int(round(pt_val * pt_to_lu * (vb_h / vb_font))))
+    tag_w_lu = max(30, int(round(tag_h_lu * (vb_w / vb_h))))
+
+    font_xml = _saxutils.escape(clean_font, {'"': "&quot;", "'": "&apos;"})
+    txt_xml = _saxutils.escape(clean_txt)
+    weight_xml = "bold" if bold else "normal"
+    fl = clean_font.lower()
+    if any(tok in fl for tok in ("times", "serif", "georgia", "garamond", "palatino", "cambria", "book")):
+        font_stack = f"{font_xml}, serif"
+    elif fl == "arial":
+        font_stack = f"{font_xml}, sans-serif"
+    else:
+        font_stack = f"{font_xml}, Arial, sans-serif"
+
+    svg_body = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{vb_w:.2f}" height="{vb_h:.2f}" '
+        f'viewBox="0 0 {vb_w:.2f} {vb_h:.2f}">'
+        f'<text x="6" y="{baseline_y:.1f}" font-family="{font_stack}" '
+        f'font-size="{vb_font:.1f}" font-weight="{weight_xml}" '
+        f'fill="{color}">{txt_xml}</text></svg>'
+    )
+    return svg_body, tag_w_lu, tag_h_lu
+
+
+def compose_figure_origin(
+    cfg: Dict[str, Any],
+    out_dir: str | Path,
+    *,
+    out_opju: Optional[str | Path] = None,
+    export_spec: Optional[Dict[str, Any]] = None,
+    layout_plan: Optional[Dict[str, Any]] = None,
+    inline_specs: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    OriginPro native cross-OPJU figure composition engine (`mode == 'compose_figure'`).
+
+    Assembles live-linked external `.opju`/`.opj` `GraphPage`s, optional `inline_chart_grammar`
+    panels, and external raster/SVG images onto a single Origin `LayoutPage` with zero mutation
+    of source projects, exact `page.unit=1` (1/1000 in) shared-edge quantized geometry,
+    `ATTACH_TO_PAGE` (`attach=1`) panel tags, 24-bit RGB LZW TIFF export enforcement, and
+    closed-loop `readonly=True` reopen verification.
+    """
+    import tempfile as _tf
+
+    out_p = Path(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    title = str(cfg.get("title") or "ComposeFig").strip() or "ComposeFig"
+    file_stem = _sanitize_file_stem(title, default="ComposeFig")
+    layout_name_req = _sanitize_origin_short_name(
+        str(cfg.get("layout_name") or title or "ComposeFig"),
+        default="ComposeFig",
+        max_len=13,
+    )
+
+    verify_reopen = _require_strict_bool(cfg.get("verify_reopen", True), "verify_reopen", True)
+
+    panels_cfg = list(cfg.get("panels") or [])
+    canvas_cfg = dict(cfg.get("canvas") or {})
+    layout_cfg = dict(cfg.get("layout") or {})
+    panel_tags_cfg = dict(cfg.get("panel_tags") or {})
+
+    # Resolve export specification with compose defaults
+    if export_spec is not None:
+        exp_spec = dict(export_spec)
+    else:
+        exp_spec = ot.resolve_export_spec(cfg, journal_spec=cfg.get("journal_spec"))
+        raw_exp = cfg.get("export") or cfg.get("export_spec") or {}
+        if isinstance(raw_exp, dict) and "crop" not in raw_exp and "margin_mode" not in cfg:
+            exp_spec["crop"] = "page"
+            exp_spec["margin_mode"] = 0
+        if not exp_spec.get("target_width_mm") and canvas_cfg.get("width_mm"):
+            exp_spec["target_width_mm"] = float(canvas_cfg["width_mm"])
+    exp_formats = [str(f).strip().lower() for f in (exp_spec.get("formats") or ["tif"])]
+    export_tif = "tif" in exp_formats
+    export_png = "png" in exp_formats
+    export_pdf = "pdf" in exp_formats
+    tif_dpi = int(exp_spec.get("dpi") or 300)
+    tif_compression = str(exp_spec.get("compression") or "lzw").strip().lower()
+    make_qa_preview = bool(exp_spec.get("make_qa_preview", True))
+    build_opju_flag = bool(exp_spec.get("build_opju", True))
+    crop_mode = str(exp_spec.get("crop") or "page").strip().lower()
+    margin_mode = 0 if crop_mode == "page" else int(exp_spec.get("margin_mode", 0))
+
+    # Determine output `.opju` path
+    if out_opju is not None:
+        out_opju_path = Path(out_opju).resolve()
+    else:
+        custom_nm = str(cfg.get("output_opju_name") or "").strip()
+        if custom_nm:
+            if not custom_nm.lower().endswith((".opju", ".opj")):
+                custom_nm = f"{custom_nm}.opju"
+            out_opju_path = (out_p / custom_nm).resolve()
+        else:
+            out_opju_path = (out_p / f"{file_stem}.opju").resolve()
+
+    blocking_errors: List[Dict[str, Any]] = []
+    warnings_out: List[Dict[str, Any]] = []
+    findings: List[Dict[str, Any]] = []
+
+    def _fail(code: str, detail: str, *, caps_dict: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        err_item = {"level": "error", "code": code, "detail": detail}
+        blocking_errors.append(err_item)
+        findings.append(err_item)
+        return {
+            "status": "error",
+            "error_code": code,
+            "mode": "compose_figure",
+            "title": title,
+            "opju": None,
+            "figures": {},
+            "primary_figures": {},
+            "all_exported_files": [],
+            "opju_snapshot": None,
+            "compose_receipt": None,
+            "origin_compat": caps_dict or oc.get_session_capabilities().to_dict(),
+            "reopen_verified": False,
+            "blocking_errors": list(blocking_errors),
+            "warnings": list(warnings_out),
+            "findings": list(findings),
+        }
+
+    # --- 1. Stage & Deduplicate External Sources + Guard Output Aliasing ---
+    try:
+        # F7 defense-in-depth for direct `compose_figure_origin()` callers
+        raw_exp_in = cfg.get("export") if isinstance(cfg.get("export"), dict) else (
+            cfg.get("export_spec") if isinstance(cfg.get("export_spec"), dict) else {}
+        )
+        for bk in ("build_opju", "make_qa_preview", "preview_png", "export_pdf", "export_png"):
+            if bk in raw_exp_in and raw_exp_in[bk] is not None and not isinstance(raw_exp_in[bk], bool):
+                raise ValueError(
+                    f"ERR_COMPOSE_CONFIG: export.{bk} must be a strict boolean, got {raw_exp_in[bk]!r}."
+                )
+            if bk in cfg and cfg[bk] is not None and not isinstance(cfg[bk], bool):
+                raise ValueError(
+                    f"ERR_COMPOSE_CONFIG: {bk} must be a strict boolean, got {cfg[bk]!r}."
+                )
+        if export_tif and tif_compression != "lzw":
+            raise ValueError(
+                f"ERR_COMPOSE_CONFIG: compose_figure TIFF export requires compression='lzw', got {tif_compression!r}."
+            )
+        if not panels_cfg:
+            raise ValueError("ERR_COMPOSE_CONFIG: compose_figure requires at least one panel in panels[].")
+        if layout_plan is None:
+            layout_plan = cg.solve_compose_layout_mm(
+                canvas_cfg,
+                layout_cfg,
+                panels_cfg,
+                panel_tags=panel_tags_cfg,
+            )
+    except Exception as exc:
+        return _fail(_extract_error_code(exc, "ERR_COMPOSE_CONFIG"), str(exc))
+
+    with _tf.TemporaryDirectory(prefix="sciorigin_compose_") as tmp_root_s:
+        tmp_root = Path(tmp_root_s).resolve()
+        stage_dir = tmp_root / "staged_sources"
+        inline_dir = tmp_root / "inline_renders"
+        oc_dir = tmp_root / "oc_work"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        inline_dir.mkdir(parents=True, exist_ok=True)
+        oc_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            stage_info = ob.deduplicate_and_stage_compose_sources(panels_cfg, stage_dir)
+        except Exception as exc:
+            return _fail(_extract_error_code(exc, "ERR_COMPOSE_SOURCE"), str(exc))
+
+        all_source_opjus: List[str] = list(stage_info["all_source_opju_paths"])
+
+        # Validate & read image intrinsic dimensions + pre-session SHA-256 up front (F1)
+        intrinsic_sizes: Dict[str, Tuple[float, float]] = {}
+        svg_needs_post_insert_size: set[str] = set()
+        all_source_images: List[str] = []
+        image_source_records: List[Dict[str, Any]] = []
+        seen_img_keys: set[str] = set()
+        for p in panels_cfg:
+            pid = str(p.get("panel_id") or "")
+            if str(p.get("kind") or "").strip().lower() == "image":
+                img_p = Path(str(p.get("source_image") or "")).resolve()
+                try:
+                    wh = _read_image_intrinsic_wh(img_p)
+                    img_sha = oc.sha256_file(img_p)
+                except Exception as exc:
+                    return _fail(_extract_error_code(exc, "ERR_COMPOSE_IMAGE"), str(exc))
+                img_s = str(img_p)
+                all_source_images.append(img_s)
+                img_k = img_s.lower()
+                if img_k not in seen_img_keys:
+                    seen_img_keys.add(img_k)
+                    image_source_records.append(
+                        {
+                            "source_id": f"IMG{len(image_source_records) + 1:02d}",
+                            "kind": "image",
+                            "path": img_s,
+                            "sha256_before": img_sha,
+                            "sha256_after": None,
+                            "import_folder": None,
+                            "graph_map": {},
+                            "pruned_graphs": [],
+                        }
+                    )
+                if wh is not None:
+                    intrinsic_sizes[pid] = wh
+                else:
+                    svg_needs_post_insert_size.add(pid)
+
+        # F1: Block ALL candidate output artifacts (.opju/.opj + tif/tiff/png/pdf + qa preview)
+        # against EVERY protected external source (.opju AND source_image)!
+        all_protected_sources: List[str] = list(all_source_opjus) + list(all_source_images)
+        out_candidates = [
+            out_opju_path,
+            out_opju_path.with_suffix(".opju"),
+            out_opju_path.with_suffix(".opj"),
+            (out_p / f"{file_stem}.tif").resolve(),
+            (out_p / f"{file_stem}.tiff").resolve(),
+            (out_p / f"{file_stem}.png").resolve(),
+            (out_p / f"{file_stem}.pdf").resolve(),
+            (out_p / "_qa_previews" / f"{file_stem}_preview.jpg").resolve(),
+        ]
+        for cand_out in out_candidates:
+            aliased = ob._path_aliases_any(cand_out, all_protected_sources)
+            if aliased is not None:
+                return _fail(
+                    "ERR_COMPOSE_SOURCE_ALIAS",
+                    f"ERR_COMPOSE_SOURCE_ALIAS: Output artifact '{cand_out}' aliases protected source '{aliased}'.",
+                )
+
+        # F5: Preflight collision check on normalized Origin object & tag names across all panels
+        preflight_panel_objs: Dict[str, str] = {}
+        preflight_tag_objs: Dict[str, str] = {}
+        for p in panels_cfg:
+            pid = str(p.get("panel_id") or "")
+            p_obj_norm = _sanitize_origin_short_name(f"Panel_{pid}", default="Panel", max_len=24).lower()
+            t_obj_norm = _sanitize_origin_short_name(f"Tag_{pid}", default="Tag", max_len=24).lower()
+            if p_obj_norm in preflight_panel_objs:
+                return _fail(
+                    "ERR_COMPOSE_CONFIG",
+                    (
+                        f"ERR_COMPOSE_CONFIG: panel_id {pid!r} collides with {preflight_panel_objs[p_obj_norm]!r} "
+                        f"on normalized Origin object name '{p_obj_norm}'."
+                    ),
+                )
+            if t_obj_norm in preflight_tag_objs:
+                return _fail(
+                    "ERR_COMPOSE_CONFIG",
+                    (
+                        f"ERR_COMPOSE_CONFIG: panel_id {pid!r} collides with {preflight_tag_objs[t_obj_norm]!r} "
+                        f"on normalized Origin tag name '{t_obj_norm}'."
+                    ),
+                )
+            preflight_panel_objs[p_obj_norm] = pid
+            preflight_tag_objs[t_obj_norm] = pid
+
+        # --- 2. Pre-Render `inline_chart_grammar` Panels into Isolated Temp `.opju`s ---
+        staged_sources: List[Dict[str, Any]] = list(stage_info["sources"])
+        panel_to_source_id: Dict[str, str] = dict(stage_info["panel_to_source_id"])
+        inline_pre_rendered: Dict[str, Dict[str, Any]] = {}
+
+        for p in panels_cfg:
+            pid = str(p.get("panel_id") or "")
+            if str(p.get("kind") or "").strip().lower() != "inline_chart_grammar":
+                continue
+            try:
+                spec_obj = (inline_specs or {}).get(pid)
+                if spec_obj is None:
+                    raw_spec = p.get("spec")
+                    if not isinstance(raw_spec, dict):
+                        raise ValueError(
+                            f"ERR_COMPOSE_INLINE: Inline panel '{pid}' requires a dict 'spec'."
+                        )
+                    if str(raw_spec.get("mode") or "").strip().lower() == "compose_figure":
+                        raise ValueError(
+                            f"ERR_COMPOSE_INLINE: Inline panel '{pid}' cannot nest mode='compose_figure'."
+                        )
+                    if raw_spec.get("save_standalone_opju") is True:
+                        raise ValueError(
+                            f"ERR_COMPOSE_INLINE: Inline panel '{pid}' cannot set save_standalone_opju=true."
+                        )
+                    sub_cfg = dict(raw_spec)
+                    if "paper_style" not in sub_cfg and cfg.get("paper_style") is not None:
+                        sub_cfg["paper_style"] = cfg.get("paper_style")
+                    if "style_preset" not in sub_cfg and cfg.get("style_preset") is not None:
+                        sub_cfg["style_preset"] = cfg.get("style_preset")
+                    if "locale" not in sub_cfg and cfg.get("locale") is not None:
+                        sub_cfg["locale"] = cfg.get("locale")
+                    # F6: Internal temp .opju is a required transport artifact for `doc -a`
+                    sub_cfg["build_opju"] = True
+                    if isinstance(sub_cfg.get("export"), dict):
+                        sub_cfg["export"] = {**sub_cfg["export"], "build_opju": True}
+                    if isinstance(sub_cfg.get("export_spec"), dict):
+                        sub_cfg["export_spec"] = {**sub_cfg["export_spec"], "build_opju": True}
+                    spec_obj = cg.compile_config_to_figure_spec(sub_cfg)
+                elif isinstance(spec_obj, dict):
+                    sub_cfg = dict(spec_obj)
+                    sub_cfg["build_opju"] = True
+                    if isinstance(sub_cfg.get("export"), dict):
+                        sub_cfg["export"] = {**sub_cfg["export"], "build_opju": True}
+                    if isinstance(sub_cfg.get("export_spec"), dict):
+                        sub_cfg["export_spec"] = {**sub_cfg["export_spec"], "build_opju": True}
+                    spec_obj = cg.compile_config_to_figure_spec(sub_cfg)
+
+                # F6: Always force build_opju=True on the compiled FigureSpec before internal temp pre-render
+                spec_obj.build_opju = True
+                if isinstance(getattr(spec_obj, "meta", None), dict) and isinstance(
+                    spec_obj.meta.get("export_spec"), dict
+                ):
+                    spec_obj.meta["export_spec"] = {**spec_obj.meta["export_spec"], "build_opju": True}
+
+                p_in_dir = inline_dir / f"in_{pid}"
+                p_in_dir.mkdir(parents=True, exist_ok=True)
+                p_in_opju = p_in_dir / f"inline_{pid}.opju"
+                in_res = render_figure_spec_origin(
+                    spec_obj,
+                    p_in_dir,
+                    out_opju=p_in_opju,
+                    export_images=False,
+                )
+                in_opju_actual = Path(str(in_res.get("opju") or p_in_opju)).resolve()
+                if not in_opju_actual.exists():
+                    raise RuntimeError(
+                        f"ERR_COMPOSE_INLINE: Pre-render for inline panel '{pid}' did not produce .opju."
+                    )
+                in_sha = oc.sha256_file(in_opju_actual)
+                s_idx = len(staged_sources) + 1
+                source_id = f"S{s_idx:02d}"
+                safe_sub = f"{source_id}_Inline_{pid}"[:28]
+                src_rec = {
+                    "source_id": source_id,
+                    "kind": "inline_chart_grammar",
+                    "original_path": str(in_opju_actual),
+                    "staged_path": str(in_opju_actual),
+                    "sha256_before": in_sha,
+                    "pe_subfolder": safe_sub,
+                    "prune_unselected_graphs": True,
+                    "panel_ids": [pid],
+                }
+                staged_sources.append(src_rec)
+                panel_to_source_id[pid] = source_id
+                inline_pre_rendered[pid] = {"opju": str(in_opju_actual), "source_id": source_id}
+            except Exception as exc:
+                return _fail(_extract_error_code(exc, "ERR_COMPOSE_INLINE"), str(exc))
+
+        # --- 3. Master OriginPro Native LayoutPage Session ---
+        source_by_id: Dict[str, Dict[str, Any]] = {s["source_id"]: s for s in staged_sources}
+        panel_by_id: Dict[str, Dict[str, Any]] = {str(p["panel_id"]): dict(p) for p in panels_cfg}
+
+        saved_opju: Optional[str] = None
+        figures_out: Dict[str, str] = {}
+        all_exported_files: List[str] = []
+        reopen_verified = False
+        layout_snap: Optional[Dict[str, Any]] = None
+        graph_snaps: List[Dict[str, Any]] = []
+        compose_receipt: Optional[Dict[str, Any]] = None
+        opju_snapshot: Optional[Dict[str, Any]] = None
+        caps_final: Optional[oc.OriginCapabilities] = None
+        compat_warns: List[str] = []
+        session_diags: List[Dict[str, Any]] = []
+        export_receipts: List[Dict[str, Any]] = []
+        panel_runtime_meta: Dict[str, Dict[str, Any]] = {}
+        source_receipts: List[Dict[str, Any]] = []
+
+        try:
+            with ob.origin_session() as op:
+                oc.clear_session_export_receipts()
+                caps_live = oc.get_session_capabilities()
+                if not caps_live.supports_layout_compose:
+                    raise RuntimeError(
+                        f"ERR_COMPOSE_CAPABILITY: {caps_live.release_name} does not support native LayoutPage composition."
+                    )
+
+                # Load Origin C LayoutPage bridge once and verify compilation
+                oc.ensure_compose_oc_loaded(op, oc_dir)
+
+                # 3a. Pre-inspect each unique staged source (readonly=True) to lock deterministic graph inventory
+                pre_graphs_by_sid: Dict[str, List[Dict[str, Any]]] = {}
+                selected_orig_by_panel: Dict[str, Dict[str, Any]] = {}
+
+                for srec in staged_sources:
+                    sid = srec["source_id"]
+                    ob.open_working_project(op, Path(srec["staged_path"]), readonly=True)
+                    bfs_src = ob.list_project_pages_bfs(op, oc_dir)
+                    src_graphs = [r for r in bfs_src if int(r["oc_type"]) == 3]
+                    pre_graphs_by_sid[sid] = src_graphs
+
+                    for pid in srec["panel_ids"]:
+                        p_cfg = panel_by_id[pid]
+                        sel_g = _resolve_graph_selector(
+                            src_graphs,
+                            p_cfg,
+                            Path(srec["original_path"]).name,
+                        )
+                        selected_orig_by_panel[pid] = sel_g
+                        # Capture live intrinsic aspect ratio of source GraphPage
+                        pw_g = float(sel_g.get("page_width") or 0.0)
+                        ph_g = float(sel_g.get("page_height") or 0.0)
+                        if pw_g > 0.0 and ph_g > 0.0:
+                            intrinsic_sizes[pid] = (pw_g, ph_g)
+
+                # 3b. Create clean master composite project and import each unique source into `/Panels/<sid>_<stem>`
+                op.new()
+                oc.ensure_compose_oc_loaded(op, oc_dir)
+
+                imported_graph_records: List[Dict[str, Any]] = []
+                imported_graph_seen_ci: set[str] = set()
+
+                for srec in staged_sources:
+                    sid = srec["source_id"]
+                    pre_gs = pre_graphs_by_sid[sid]
+                    imp = ob.import_staged_opju_into_pe_folder(
+                        op,
+                        srec["staged_path"],
+                        srec["pe_subfolder"],
+                        oc_dir,
+                        pre_import_graphs=pre_gs,
+                    )
+                    g_details = imp["graph_details_by_orig"]
+                    keep_imported_names_ci: set[str] = set()
+
+                    for pid in srec["panel_ids"]:
+                        orig_g_name = str(selected_orig_by_panel[pid]["name"])
+                        mapped_g = g_details.get(orig_g_name)
+                        if mapped_g is None:
+                            raise RuntimeError(
+                                f"ERR_COMPOSE_IMPORT: Imported graph mapping missing for '{orig_g_name}' (panel '{pid}')."
+                            )
+                        imp_gname = str(mapped_g["name"])
+                        imp_gfolder = str(mapped_g.get("pe_folder") or imp["import_folder"])
+                        keep_imported_names_ci.add(imp_gname.lower())
+                        panel_runtime_meta[pid] = {
+                            "source_id": sid,
+                            "orig_graph_name": orig_g_name,
+                            "graph_name": imp_gname,
+                            "graph_pe_folder": imp_gfolder,
+                            "object_name": _sanitize_origin_short_name(f"Panel_{pid}", default="Panel", max_len=24),
+                        }
+                        if imp_gname.lower() not in imported_graph_seen_ci:
+                            imported_graph_seen_ci.add(imp_gname.lower())
+                            imported_graph_records.append(
+                                {"graph_name": imp_gname, "pe_folder": imp_gfolder, "source_id": sid}
+                            )
+
+                        # Fallback intrinsic aspect ratio if pre-inspect returned 0
+                        if pid not in intrinsic_sizes:
+                            pw_i = float(mapped_g.get("page_width") or 0.0)
+                            ph_i = float(mapped_g.get("page_height") or 0.0)
+                            if pw_i > 0.0 and ph_i > 0.0:
+                                intrinsic_sizes[pid] = (pw_i, ph_i)
+
+                    pruned_graphs: List[str] = []
+                    if srec["prune_unselected_graphs"]:
+                        for ag in imp["added_graphs"]:
+                            agn = str(ag["name"])
+                            if agn.lower() not in keep_imported_names_ci:
+                                agf = str(ag.get("pe_folder") or "/")
+                                oc._set_lt_str_safe(op, "__so_pcd$", agf)
+                                op.lt_exec(f'pe_cd "%(__so_pcd$)"; win -c "{agn}";')
+                                pruned_graphs.append(agn)
+                        try:
+                            op.lt_exec("del -vs __so_pcd$;")
+                        except Exception:
+                            pass
+
+                    source_receipts.append(
+                        {
+                            "source_id": sid,
+                            "kind": srec["kind"],
+                            "path": srec["original_path"],
+                            "sha256_before": srec["sha256_before"],
+                            "sha256_after": None,
+                            "import_folder": imp["import_folder"],
+                            "graph_map": imp["graph_map"],
+                            "pruned_graphs": pruned_graphs,
+                        }
+                    )
+
+                # 3c. Create root LayoutPage & set exact `page.unit=1` logical 1/1000-inch dimensions
+                op.lt_exec("pe_cd /;")
+                op.lt_exec(f'win -t layout Layout "{layout_name_req}";')
+                actual_layout_name = oc._get_lt_str_safe(op, "%H").strip() or layout_name_req
+
+                # Ensure initial canvas_lu from layout_plan
+                plan_canvas_lu = layout_plan["canvas_lu"]
+                page_w_lu = int(plan_canvas_lu["width_lu"])
+                page_h_lu = int(plan_canvas_lu["height_lu"])
+                op.lt_exec(
+                    f'win -a "{actual_layout_name}"; '
+                    f"page.unit = 1; "
+                    f"page.width = {page_w_lu}; "
+                    f"page.height = {page_h_lu};"
+                )
+
+                # 3d. Insert dimensionless SVGs first if any so we can read their post-insert natural rect
+                pre_inserted_image_objs: Dict[str, str] = {}
+                for pid in sorted(svg_needs_post_insert_size):
+                    img_p = Path(str(panel_by_id[pid]["source_image"])).resolve()
+                    oc._set_lt_str_safe(op, "__so_imgf$", str(img_p))
+                    op.lt_exec(
+                        f'win -a "{actual_layout_name}"; string __so_imgo$ = ""; '
+                        f'insertImg2g ipg:="{actual_layout_name}" fname:="%(__so_imgf$)" type:=img xyp:=page oname:=__so_imgo$;'
+                    )
+                    imgo = oc._get_lt_str_safe(op, "__so_imgo$").strip()
+                    try:
+                        op.lt_exec("del -vs __so_imgf$; del -vs __so_imgo$;")
+                    except Exception:
+                        pass
+                    if not imgo:
+                        raise RuntimeError(
+                            f"ERR_COMPOSE_IMAGE: Origin insertImg2g failed for SVG '{img_p}' (panel '{pid}')."
+                        )
+                    _, _, nat_w, nat_h = oc.compose_layout_get_obj_rect(op, actual_layout_name, imgo, oc_dir)
+                    if nat_w <= 0 or nat_h <= 0:
+                        raise RuntimeError(
+                            f"ERR_COMPOSE_IMAGE: SVG '{img_p}' inserted with non-positive bounds ({nat_w}x{nat_h})."
+                        )
+                    intrinsic_sizes[pid] = (float(nat_w), float(nat_h))
+                    pre_inserted_image_objs[pid] = imgo
+
+                # 3e. Pass 2 Layout Geometry Solve with COMPLETE live intrinsic_sizes
+                final_plan = cg.solve_compose_layout_mm(
+                    canvas_cfg,
+                    layout_cfg,
+                    panels_cfg,
+                    panel_tags=panel_tags_cfg,
+                    intrinsic_sizes=intrinsic_sizes,
+                )
+                for adv in (final_plan.get("advisories") or ()):
+                    w_item = {"level": "warning", "code": "WARN_COMPOSE_ADVISORY", "detail": str(adv)}
+                    warnings_out.append(w_item)
+                    findings.append(w_item)
+
+                # Re-assert exact final page_w_lu / page_h_lu (guaranteed identical to Pass 1)
+                page_w_lu = int(final_plan["canvas_lu"]["width_lu"])
+                page_h_lu = int(final_plan["canvas_lu"]["height_lu"])
+                op.lt_exec(
+                    f'win -a "{actual_layout_name}"; '
+                    f"page.unit = 1; "
+                    f"page.width = {page_w_lu}; "
+                    f"page.height = {page_h_lu};"
+                )
+
+                # 3f. Pass 1: Insert & position ALL panels in `panels[]` order (deterministic z-order!)
+                placements_by_id = final_plan["placements_by_id"]
+                panel_receipts: List[Dict[str, Any]] = []
+                deferred_tags: List[Dict[str, Any]] = []
+                used_obj_names_ci: set[str] = set()
+                used_tag_names_ci: set[str] = set()
+
+                pt_eff = dict(final_plan.get("panel_tags") or {}) if isinstance(final_plan.get("panel_tags"), dict) else {}
+                pt_eff.update({k: v for k, v in panel_tags_cfg.items() if v is not None})
+                tag_enabled_global = bool(pt_eff.get("enabled", True))
+                tag_font = str(pt_eff.get("font") or "Arial").strip() or "Arial"
+                tag_bold = bool(pt_eff.get("bold", True))
+                tag_size_pt = float(pt_eff.get("size_pt") or 10.0)
+                tag_color_hex = str(pt_eff.get("color") or "#000000").strip()
+                tag_r, tag_g, tag_b = _hex_to_rgb_tuple(tag_color_hex)
+                tag_color_norm = f"#{tag_r:02X}{tag_g:02X}{tag_b:02X}"
+                tag_font_id = ob.get_font_id(op, tag_font)
+
+                for p_cfg in panels_cfg:
+                    pid = str(p_cfg["panel_id"])
+                    p_kind = str(p_cfg["kind"]).strip().lower()
+                    pl = placements_by_id[pid]
+                    obj_lu = [int(x) for x in pl["object_lu"]]
+
+                    if p_kind in ("opju_graph", "inline_chart_grammar"):
+                        rt = panel_runtime_meta[pid]
+                        obj_name = rt["object_name"]
+                        if obj_name.lower() in used_obj_names_ci:
+                            raise ValueError(
+                                f"ERR_COMPOSE_CONFIG: Duplicate LayoutPage object name '{obj_name}' for panel '{pid}'."
+                            )
+                        used_obj_names_ci.add(obj_name.lower())
+                        g_name = rt["graph_name"]
+                        g_fld = rt["graph_pe_folder"]
+                        sid = rt["source_id"]
+                        oc.compose_layout_insert_graph(
+                            op,
+                            actual_layout_name,
+                            g_name,
+                            obj_name,
+                            obj_lu,
+                            oc_dir,
+                        )
+                    elif p_kind == "image":
+                        img_p = Path(str(p_cfg["source_image"])).resolve()
+                        if pid in pre_inserted_image_objs:
+                            obj_name = pre_inserted_image_objs[pid]
+                        else:
+                            oc._set_lt_str_safe(op, "__so_imgf$", str(img_p))
+                            op.lt_exec(
+                                f'win -a "{actual_layout_name}"; string __so_imgo$ = ""; '
+                                f'insertImg2g ipg:="{actual_layout_name}" fname:="%(__so_imgf$)" type:=img xyp:=page oname:=__so_imgo$;'
+                            )
+                            obj_name = oc._get_lt_str_safe(op, "__so_imgo$").strip()
+                            try:
+                                op.lt_exec("del -vs __so_imgf$; del -vs __so_imgo$;")
+                            except Exception:
+                                pass
+                            if not obj_name:
+                                raise RuntimeError(
+                                    f"ERR_COMPOSE_IMAGE: Origin insertImg2g failed for '{img_p}' (panel '{pid}')."
+                                )
+                        if obj_name.lower() in used_obj_names_ci:
+                            raise ValueError(
+                                f"ERR_COMPOSE_CONFIG: Duplicate LayoutPage image object name '{obj_name}' for panel '{pid}'."
+                            )
+                        used_obj_names_ci.add(obj_name.lower())
+                        oc.compose_layout_set_obj_rect(
+                            op,
+                            actual_layout_name,
+                            obj_name,
+                            obj_lu,
+                            oc_dir,
+                        )
+                        # F4: Pre-inserted dimensionless SVGs were created before earlier panels;
+                        # raise them at their exact `panels[]` z-order position!
+                        if pid in pre_inserted_image_objs:
+                            oc.compose_layout_bring_to_front(op, actual_layout_name, obj_name, oc_dir)
+                        g_name = None
+                        g_fld = None
+                        sid = None
+                    else:
+                        raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported panel kind {p_kind!r} for '{pid}'.")
+
+                    tag_text = str(pl.get("tag") or "").strip() if tag_enabled_global else ""
+                    tag_obj_name: Optional[str] = None
+                    tag_anchor_lu = pl.get("tag_anchor_lu")
+                    p_rec: Dict[str, Any] = {
+                        "panel_id": pid,
+                        "kind": p_kind,
+                        "source_id": sid,
+                        "object_name": obj_name,
+                        "graph_name": g_name,
+                        "graph_pe_folder": g_fld,
+                        "slot_mm": list(pl["slot_mm"]),
+                        "slot_lu": list(pl["slot_lu"]),
+                        "object_mm": list(pl["object_mm"]),
+                        "object_lu": obj_lu,
+                        "intrinsic_size": list(intrinsic_sizes[pid]) if pid in intrinsic_sizes else None,
+                        "fit_mode": pl.get("fit_mode", "contain"),
+                        "align": pl.get("align", "center"),
+                        "distortion_ratio": pl.get("distortion_ratio", 1.0),
+                        "tag": tag_text,
+                        "tag_object_name": None,
+                        "tag_anchor_lu": list(tag_anchor_lu) if tag_anchor_lu else None,
+                        "tag_bold": bool(tag_bold) if tag_text else None,
+                    }
+                    panel_receipts.append(p_rec)
+                    if tag_text:
+                        deferred_tags.append(
+                            {
+                                "panel_id": pid,
+                                "tag_text": tag_text,
+                                "tag_anchor_lu": tag_anchor_lu,
+                                "obj_lu": obj_lu,
+                                "receipt_ref": p_rec,
+                            }
+                        )
+
+                # 3f-Pass 2: Create ALL panel tags strictly AFTER all panels & raise via MoveObject(MO_TOP)
+                # Use crisp zero-overline native vector SVG (`GROBJ_TN_PATHS`, oc_type_id=34) so panel tags
+                # never inherit OriginPro 2024's `GROBJ_TN_TEXT` horizontal overline artifact and always
+                # render cleanly ON TOP of `insertImg2g` PNG/TIFF images!
+                tag_svg_dir = oc_dir / "tag_svgs"
+                tag_svg_dir.mkdir(parents=True, exist_ok=True)
+                for td_item in deferred_tags:
+                    pid = td_item["panel_id"]
+                    tag_text = td_item["tag_text"]
+                    tag_anchor_lu = td_item["tag_anchor_lu"]
+                    obj_lu = td_item["obj_lu"]
+                    p_rec = td_item["receipt_ref"]
+
+                    tag_obj_name = _sanitize_origin_short_name(f"Tag_{pid}", default="Tag", max_len=24)
+                    if tag_obj_name.lower() in used_tag_names_ci or tag_obj_name.lower() in used_obj_names_ci:
+                        raise ValueError(
+                            f"ERR_COMPOSE_CONFIG: Duplicate LayoutPage tag object name '{tag_obj_name}' for panel '{pid}'."
+                        )
+                    used_tag_names_ci.add(tag_obj_name.lower())
+                    svg_body, tag_w_lu, tag_h_lu = _build_svg_tag_markup(
+                        tag_text,
+                        font=tag_font,
+                        bold=tag_bold,
+                        size_pt=tag_size_pt,
+                        color=tag_color_norm,
+                    )
+
+                    tx_lu = int(tag_anchor_lu[0]) if tag_anchor_lu else int(obj_lu[0])
+                    ty_lu = int(tag_anchor_lu[1]) if tag_anchor_lu else int(obj_lu[1])
+                    tx_lu = max(0, min(tx_lu, max(0, page_w_lu - tag_w_lu)))
+                    ty_lu = max(0, min(ty_lu, max(0, page_h_lu - tag_h_lu)))
+
+                    svg_inserted = False
+                    try:
+                        svg_path = tag_svg_dir / f"{tag_obj_name}.svg"
+                        svg_path.write_text(svg_body, encoding="utf-8")
+
+                        oc._set_lt_str_safe(op, "__so_tsvg$", str(svg_path))
+                        op.lt_exec(
+                            f'win -a "{actual_layout_name}"; string __so_tso$ = ""; '
+                            f'insertImg2g ipg:="{actual_layout_name}" fname:="%(__so_tsvg$)" type:=img xyp:=page oname:=__so_tso$;'
+                        )
+                        raw_svg_obj = oc._get_lt_str_safe(op, "__so_tso$").strip()
+                        try:
+                            op.lt_exec("del -vs __so_tsvg$; del -vs __so_tso$;")
+                        except Exception:
+                            pass
+                        if raw_svg_obj:
+                            safe_meta_txt = tag_text.replace(";", ",")
+                            safe_meta_font = tag_font.replace(";", ",")
+                            meta_str = f"SCITAG;{safe_meta_txt};{safe_meta_font};{1 if tag_bold else 0};{tag_size_pt:.3f};{tag_color_norm}"
+                            oc.compose_layout_finalize_svg_tag(
+                                op,
+                                actual_layout_name,
+                                raw_svg_obj,
+                                tag_obj_name,
+                                meta_str,
+                                [tx_lu, ty_lu, tag_w_lu, tag_h_lu],
+                                oc_dir,
+                            )
+                            svg_inserted = True
+                    except Exception:
+                        svg_inserted = False
+
+                    if not svg_inserted:
+                        # Fallback for older Origin versions without SVG `insertImg2g`: native `label -s` + MO_TOP
+                        safe_tag_lt = tag_text.replace('"', '""')
+                        tag_payload_lt = f"\\b({safe_tag_lt})" if tag_bold else safe_tag_lt
+                        font_clause = f"{tag_obj_name}.font = {tag_font_id}; " if tag_font_id > 0 else ""
+                        op.lt_exec(
+                            f'win -a "{actual_layout_name}"; '
+                            f'label -s -n {tag_obj_name} "{tag_payload_lt}"; '
+                            f"{font_clause}"
+                            f"{tag_obj_name}.fsize = {tag_size_pt:.3f}; "
+                            f"{tag_obj_name}.color = color({tag_r},{tag_g},{tag_b}); "
+                            f"{tag_obj_name}.background = 0; "
+                            f"{tag_obj_name}.attach = 1; "
+                            f"{tag_obj_name}.left = {tx_lu}; "
+                            f"{tag_obj_name}.top = {ty_lu};"
+                        )
+                        try:
+                            oc.compose_layout_bring_to_front(op, actual_layout_name, tag_obj_name, oc_dir)
+                        except Exception:
+                            pass
+
+                    p_rec["tag_object_name"] = tag_obj_name
+                    p_rec["tag_anchor_lu"] = [tx_lu, ty_lu]
+                    p_rec["tag_backend"] = "svg_vector" if svg_inserted else "grobj_text"
+
+                # 3g. Export Publication Figures from LayoutPage (`expGraph` + 24-bit RGB LZW TIFF guard!)
+                op.lt_exec(f'pe_cd /; win -a "{actual_layout_name}";')
+                lay_com = op.po.Pages(actual_layout_name)
+                lay_adapter = _ComposeLayoutPageAdapter(actual_layout_name, lay_com)
+                target_w_mm = float(exp_spec.get("target_width_mm") or final_plan["canvas_mm"]["width_mm"])
+                target_w_in = target_w_mm / 25.4
+
+                if export_tif or export_png:
+                    exp_res = oc.safe_expgraph_tif_and_png(
+                        op,
+                        lay_adapter,
+                        out_p,
+                        file_stem,
+                        width_in=target_w_in,
+                        tif_dpi=tif_dpi,
+                        margin_mode=margin_mode,
+                        export_tif=export_tif,
+                        tif_compression=tif_compression,
+                        export_png=export_png,
+                        caps=oc.get_session_capabilities(),
+                        enforce_rgb_tif=True,
+                    )
+                    for fk in ("tif", "png"):
+                        if exp_res.get(fk):
+                            figures_out[fk] = exp_res[fk]
+                            all_exported_files.append(exp_res[fk])
+
+                if export_pdf:
+                    op.lt_exec(f'pe_cd /; win -a "{actual_layout_name}";')
+                    pdf_p = oc.safe_expgraph_pdf(
+                        op,
+                        lay_adapter,
+                        out_p,
+                        file_stem,
+                        width_in=target_w_in,
+                        margin_mode=margin_mode,
+                        caps=oc.get_session_capabilities(),
+                    )
+                    figures_out["pdf"] = pdf_p
+                    all_exported_files.append(pdf_p)
+
+                qa_src = figures_out.get("png") or figures_out.get("tif")
+                if make_qa_preview and qa_src:
+                    from PIL import Image
+
+                    qa_dir = out_p / "_qa_previews"
+                    qa_dir.mkdir(parents=True, exist_ok=True)
+                    qa_path = (qa_dir / f"{file_stem}_preview.jpg").resolve()
+                    with Image.open(qa_src) as im_q:
+                        im_rgb = im_q.convert("RGB")
+                        im_rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
+                        im_rgb.save(qa_path, format="JPEG", quality=82, optimize=True)
+                    figures_out["qa_preview_jpg"] = str(qa_path)
+                    oc.record_export_receipt(
+                        {
+                            "graph_name": actual_layout_name,
+                            "format": "qa_preview_jpg",
+                            "path": str(qa_path),
+                            "requested": True,
+                            "backend": "preview",
+                            "requested_margin": margin_mode,
+                            "effective_margin": None,
+                            "requested_width_in": None,
+                            "requested_dpi": None,
+                        }
+                    )
+
+                overlap_pairs_eff = list(final_plan.get("overlap_pairs") or [])
+
+                # 3h. Save composed project & perform closed-loop readonly reopen verification!
+                if build_opju_flag:
+                    saved_opju = ob.save_working_project(
+                        op,
+                        out_opju_path,
+                        forbidden_paths=all_protected_sources,
+                    )
+
+                if verify_reopen and saved_opju:
+                    ob.open_working_project(op, Path(saved_opju), readonly=True)
+                    oc.ensure_compose_oc_loaded(op, oc_dir)
+                    reopen_bfs = ob.list_project_pages_bfs(op, oc_dir)
+                    reopen_folder_by_graph = {
+                        str(r["name"]).lower(): str(r["pe_folder"])
+                        for r in reopen_bfs
+                        if int(r["oc_type"]) == 3
+                    }
+                    reopen_lay_entry = next(
+                        (
+                            r
+                            for r in reopen_bfs
+                            if int(r["oc_type"]) == 11 and str(r["name"]).lower() == actual_layout_name.lower()
+                        ),
+                        None,
+                    )
+                    if reopen_lay_entry is None:
+                        raise RuntimeError(
+                            f"ERR_COMPOSE_REOPEN: Primary LayoutPage '{actual_layout_name}' missing after readonly reopen."
+                        )
+                    layout_snap = ob.dump_layout_page_state(
+                        op,
+                        actual_layout_name,
+                        oc_dir,
+                        pe_folder=str(reopen_lay_entry.get("pe_folder") or "/"),
+                        overlap_pairs=overlap_pairs_eff,
+                    )
+                    for ig in imported_graph_records:
+                        gn = ig["graph_name"]
+                        gf = reopen_folder_by_graph.get(gn.lower(), ig["pe_folder"])
+                        oc._set_lt_str_safe(op, "__so_rcd$", gf)
+                        op.lt_exec('pe_cd "%(__so_rcd$)";')
+                        gp_r = op.find_graph(gn)
+                        if gp_r is None:
+                            raise RuntimeError(
+                                f"ERR_COMPOSE_REOPEN: Imported GraphPage '{gn}' not found in '{gf}' after readonly reopen."
+                            )
+                        g_b = ob.snapshot_graph_bindings(op, gp_r)
+                        graph_snaps.append(_format_graph_snap_for_compose(g_b, graph_name=gn, pe_folder=gf))
+                    try:
+                        op.lt_exec("del -vs __so_rcd$;")
+                    except Exception:
+                        pass
+                    reopen_verified = True
+                else:
+                    layout_snap = ob.dump_layout_page_state(
+                        op,
+                        actual_layout_name,
+                        oc_dir,
+                        pe_folder="/",
+                        overlap_pairs=overlap_pairs_eff,
+                    )
+                    for ig in imported_graph_records:
+                        gn = ig["graph_name"]
+                        gf = ig["pe_folder"]
+                        oc._set_lt_str_safe(op, "__so_rcd$", gf)
+                        op.lt_exec('pe_cd "%(__so_rcd$)";')
+                        gp_i = op.find_graph(gn)
+                        g_b = ob.snapshot_graph_bindings(op, gp_i) if gp_i is not None else {}
+                        graph_snaps.append(_format_graph_snap_for_compose(g_b, graph_name=gn, pe_folder=gf))
+                    try:
+                        op.lt_exec("del -vs __so_rcd$;")
+                    except Exception:
+                        pass
+
+                caps_final = oc.get_session_capabilities()
+                compat_warns = oc.get_session_compat_warnings()
+                session_diags = oc.get_session_diagnostics()
+                export_receipts = oc.get_session_export_receipts()
+
+        except Exception as exc:
+            err_c = _extract_error_code(exc, "ERR_COMPOSE_IMPORT")
+            caps_err = {
+                **oc.get_session_capabilities().to_dict(),
+                "warnings": oc.get_session_compat_warnings(),
+                "diagnostics": oc.get_session_diagnostics(),
+            }
+            return _fail(err_c, str(exc), caps_dict=caps_err)
+
+        # --- 4. Post-Session Source Immutability Verification (SHA-256 on ALL external .opju AND source_image) ---
+        source_receipts.extend(image_source_records)
+        source_hashes_unchanged = True
+        for sr in source_receipts:
+            if sr["kind"] not in ("opju_graph", "image"):
+                sr["sha256_after"] = sr["sha256_before"]
+                continue
+            sp = Path(sr["path"])
+            try:
+                sha_now = oc.sha256_file(sp)
+            except OSError:
+                sha_now = ""
+            sr["sha256_after"] = sha_now
+            if sha_now != sr["sha256_before"]:
+                source_hashes_unchanged = False
+                err_mut = {
+                    "level": "error",
+                    "code": "ERR_COMPOSE_SOURCE_MUTATED",
+                    "detail": (
+                        f"ERR_COMPOSE_SOURCE_MUTATED: Protected source '{sp}' ({sr['kind']}) hash changed "
+                        f"({sr['sha256_before'][:12]} -> {sha_now[:12]})."
+                    ),
+                }
+                blocking_errors.append(err_mut)
+                findings.append(err_mut)
+
+        # Build backward-compatible v1 `opju_snapshot` + `compose_receipt`
+        prim_layout_entry = {
+            "name": str((layout_snap or {}).get("name") or actual_layout_name),
+            "pe_folder": str((layout_snap or {}).get("pe_folder") or "/"),
+        }
+        opju_snapshot = _build_opju_snapshot(
+            capture=("reopen_readonly" if reopen_verified else "in_session"),
+            project_path=saved_opju,
+            reopen_verified=(True if reopen_verified else (False if verify_reopen else None)),
+            primary_graph=None,
+            graph_entries=graph_snaps,
+            exports=export_receipts,
+            primary_layout=prim_layout_entry,
+            layouts=([layout_snap] if layout_snap is not None else []),
+        )
+        compose_receipt = {
+            "schema_version": 1,
+            "layout_name": prim_layout_entry["name"],
+            "canvas_mm": dict(final_plan["canvas_mm"]),
+            "canvas_lu": dict(final_plan["canvas_lu"]),
+            "journal_spec": cfg.get("journal_spec"),
+            "overlap_pairs": list(final_plan.get("overlap_pairs") or []),
+            "sources": source_receipts,
+            "panels": panel_receipts,
+            "reopen_verified": bool(reopen_verified),
+            "source_hashes_unchanged": bool(source_hashes_unchanged),
+        }
+
+        caps_payload = {
+            **(caps_final.to_dict() if caps_final is not None else oc.get_session_capabilities().to_dict()),
+            "warnings": compat_warns,
+            "diagnostics": session_diags,
+        }
+
+        if blocking_errors:
+            first_code = str(blocking_errors[0].get("code") or "ERR_COMPOSE_SOURCE_MUTATED")
+            return {
+                "status": "error",
+                "error_code": first_code,
+                "mode": "compose_figure",
+                "title": title,
+                "opju": saved_opju,
+                "figures": figures_out,
+                "primary_figures": dict(figures_out),
+                "all_exported_files": list(all_exported_files),
+                "opju_snapshot": opju_snapshot,
+                "compose_receipt": compose_receipt,
+                "origin_compat": caps_payload,
+                "reopen_verified": bool(reopen_verified),
+                "blocking_errors": list(blocking_errors),
+                "warnings": list(warnings_out),
+                "findings": list(findings),
+            }
+
+        return {
+            "status": "ok",
+            "error_code": None,
+            "mode": "compose_figure",
+            "title": title,
+            "opju": saved_opju,
+            "figures": figures_out,
+            "primary_figures": dict(figures_out),
+            "all_exported_files": list(all_exported_files),
+            "opju_snapshot": opju_snapshot,
+            "compose_receipt": compose_receipt,
+            "origin_compat": caps_payload,
+            "reopen_verified": bool(reopen_verified),
+            "blocking_errors": [],
+            "warnings": list(warnings_out),
+            "findings": list(findings),
+        }
+

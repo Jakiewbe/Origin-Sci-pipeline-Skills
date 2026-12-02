@@ -763,33 +763,23 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
     return flat
 
 
-def apply_style_overrides_to_theme(
-    theme_dict: Dict[str, Any],
-    style_overrides: Optional[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """
-    Layer L3 `style_overrides` (`typography`, `axes`, `colors`, `plots` or flat keys) onto a loaded
-    theme dictionary so downstream compilers inherit custom fonts, palettes, and stroke sizes.
-    """
-    out = copy.deepcopy(theme_dict)
-    if not isinstance(style_overrides, dict) or not style_overrides:
-        return out
-
-    merged_ov = copy.deepcopy(out.get("style_overrides") or {})
-    for k, v in style_overrides.items():
-        if isinstance(v, dict) and isinstance(merged_ov.get(k), dict):
-            merged_ov[k].update(copy.deepcopy(v))
-        else:
-            merged_ov[k] = copy.deepcopy(v)
-    out["style_overrides"] = merged_ov
-
-    flat = _extract_flat_style_overrides(merged_ov)
+def _apply_flat_overrides_to_theme_inplace(
+    out: Dict[str, Any],
+    flat: Dict[str, Any],
+    *,
+    is_figure_override: bool = False,
+) -> None:
+    """Apply normalized flat style override keys onto a theme dictionary in place."""
+    if not flat:
+        return
     on = out.setdefault("origin_native", {})
 
     if "font_family" in flat:
         out["font_family"] = flat["font_family"]
     if "font_weight" in flat:
         out["font_weight"] = flat["font_weight"]
+    elif "bold" in flat:
+        out["font_weight"] = "bold" if bool(flat["bold"]) else "regular"
     if "box_lw_pt" in flat:
         out["figure_box_linewidth"] = flat["box_lw_pt"]
         out["tick_width"] = flat["box_lw_pt"]
@@ -830,8 +820,11 @@ def apply_style_overrides_to_theme(
     if "inset_marker_size_pt" in flat:
         on["inset_marker_size_pt"] = flat["inset_marker_size_pt"]
     if "series_palette" in flat:
-        out["series_palette"] = list(flat["series_palette"])
-        out["_custom_palette_override"] = list(flat["series_palette"])
+        pal_norm = [normalize_hex(c) for c in flat["series_palette"]]
+        out["series_palette"] = list(pal_norm)
+        out["_custom_palette_override"] = list(pal_norm)
+        if is_figure_override:
+            out["_figure_palette_override"] = list(pal_norm)
     if "color_scheme" in flat:
         out["color_scheme"] = flat["color_scheme"]
         out["_color_scheme_override"] = flat["color_scheme"]
@@ -840,7 +833,469 @@ def apply_style_overrides_to_theme(
     for ax_k in ("axis_frame", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log"):
         if ax_k in flat:
             out[ax_k] = flat[ax_k]
+
+
+def apply_style_overrides_to_theme(
+    theme_dict: Dict[str, Any],
+    style_overrides: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Layer figure-level `style_overrides` (`typography`, `axes`, `colors`, `plots` or flat keys)
+    onto a loaded theme dictionary so downstream compilers inherit custom fonts, palettes, and stroke sizes.
+    """
+    out = copy.deepcopy(theme_dict)
+    if not isinstance(style_overrides, dict) or not style_overrides:
+        return out
+
+    merged_ov = copy.deepcopy(out.get("style_overrides") or {})
+    for k, v in style_overrides.items():
+        if isinstance(v, dict) and isinstance(merged_ov.get(k), dict):
+            merged_ov[k].update(copy.deepcopy(v))
+        else:
+            merged_ov[k] = copy.deepcopy(v)
+    out["style_overrides"] = merged_ov
+
+    flat = _extract_flat_style_overrides(merged_ov)
+    _apply_flat_overrides_to_theme_inplace(out, flat, is_figure_override=True)
     return out
+
+
+def _normalize_sample_visual_entry(
+    sample_id: str,
+    raw_entry: Any,
+    paper_id: str,
+) -> Dict[str, Any]:
+    """Normalize a single sample entry inside `paper_style.samples`."""
+    sid = str(sample_id or "").strip()
+    if not sid:
+        raise ValueError("paper_style sample_id must be a non-empty string.")
+    if isinstance(raw_entry, str):
+        return {
+            "sample_id": sid,
+            "canonical_name": sid,
+            "aliases": [],
+            "color": normalize_hex(raw_entry),
+            "line_style": None,
+            "line_width_pt": None,
+            "marker_style": None,
+            "marker_size_pt": None,
+            "role": None,
+            "paper_id": paper_id,
+        }
+    if not isinstance(raw_entry, dict):
+        raise TypeError(
+            f"paper_style.samples[{sid!r}] must be a dict or hex color string, got {type(raw_entry).__name__}"
+        )
+
+    canonical_name = str(
+        raw_entry.get("canonical_name") or raw_entry.get("name") or sid
+    ).strip() or sid
+
+    raw_aliases = raw_entry.get("aliases")
+    aliases: List[str] = []
+    if isinstance(raw_aliases, str):
+        raw_aliases = [raw_aliases]
+    if isinstance(raw_aliases, (list, tuple)):
+        seen_a: set[str] = set()
+        for a in raw_aliases:
+            a_s = str(a or "").strip()
+            if a_s and a_s not in seen_a:
+                seen_a.add(a_s)
+                aliases.append(a_s)
+
+    raw_color = raw_entry.get("color")
+    color = normalize_hex(str(raw_color)) if raw_color is not None and str(raw_color).strip() else None
+
+    raw_ls = raw_entry.get("line_style", raw_entry.get("linestyle"))
+    line_style = str(raw_ls).strip().lower() if raw_ls is not None and str(raw_ls).strip() else None
+
+    raw_lw = raw_entry.get("line_width_pt", raw_entry.get("linewidth_pt"))
+    line_width_pt = float(raw_lw) if raw_lw is not None else None
+
+    raw_ms = raw_entry.get("marker_style", raw_entry.get("marker"))
+    marker_style = str(raw_ms).strip() if raw_ms is not None and str(raw_ms).strip() else None
+
+    raw_msz = raw_entry.get("marker_size_pt", raw_entry.get("markersize_pt"))
+    marker_size_pt = float(raw_msz) if raw_msz is not None else None
+
+    raw_role = raw_entry.get("role")
+    role = str(raw_role).strip() if raw_role is not None and str(raw_role).strip() else None
+
+    return {
+        "sample_id": sid,
+        "canonical_name": canonical_name,
+        "aliases": aliases,
+        "color": color,
+        "line_style": line_style,
+        "line_width_pt": line_width_pt,
+        "marker_style": marker_style,
+        "marker_size_pt": marker_size_pt,
+        "role": role,
+        "paper_id": paper_id,
+    }
+
+
+def load_paper_style(
+    path_or_dict: Dict[str, Any] | str | Path,
+    *,
+    base_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """
+    Load and normalize a paper-level visual consistency specification (`paper_style.json` path
+    or inline dict).
+
+    Supported schema fields:
+      - `paper_id`: identifier recorded in `_provenance` (`"paper_style:<paper_id>"`)
+      - `base_theme` / `style_preset`: paper default base theme preset
+      - `journal_spec`: optional paper-level journal physical layout spec
+      - `style_overrides`: global `typography`, `axes`, `colors`, `plots` (or flat keys)
+      - `color_cycle` / `palette`: ordered hex/semantic color cycle for unmatched series
+      - `color_scheme`: optional fallback semantic color scheme
+      - `samples`: mapping (`sample_id -> {canonical_name, aliases, color, line_style,
+        line_width_pt, marker_style, marker_size_pt, role}`) or list of sample spec dicts
+    """
+    source_path: Optional[str] = None
+    file_stem: Optional[str] = None
+
+    if isinstance(path_or_dict, dict):
+        if path_or_dict.get("_normalized") is True:
+            return copy.deepcopy(path_or_dict)
+        raw = copy.deepcopy(path_or_dict)
+    elif isinstance(path_or_dict, (str, Path)):
+        raw_str = str(path_or_dict).strip()
+        if not raw_str:
+            raise ValueError("paper_style path cannot be empty.")
+        cand = Path(raw_str)
+        target: Optional[Path] = None
+        if cand.is_absolute() and cand.exists():
+            target = cand.resolve()
+        elif base_dir is not None and (Path(base_dir) / cand).exists():
+            target = (Path(base_dir) / cand).resolve()
+        elif cand.exists():
+            target = cand.resolve()
+        elif (PRESET_DIR / raw_str).exists():
+            target = (PRESET_DIR / raw_str).resolve()
+        elif (PRESET_DIR / f"{raw_str}.json").exists():
+            target = (PRESET_DIR / f"{raw_str}.json").resolve()
+        if target is None:
+            raise FileNotFoundError(f"Paper style file not found: {path_or_dict}")
+        loaded_obj = json.loads(target.read_text(encoding="utf-8-sig"))
+        if not isinstance(loaded_obj, dict):
+            raise ValueError(
+                f"Paper style file {target} must contain a JSON object, got {type(loaded_obj).__name__}"
+            )
+        raw = loaded_obj
+        source_path = str(target)
+        file_stem = target.stem
+    else:
+        raise TypeError(
+            f"load_paper_style expects a dict or path, got {type(path_or_dict).__name__}"
+        )
+
+    paper_id = str(
+        raw.get("paper_id") or raw.get("id") or file_stem or "inline"
+    ).strip() or "inline"
+
+    raw_base_theme = raw.get("base_theme") or raw.get("style_preset")
+    base_theme = str(raw_base_theme).strip() if raw_base_theme is not None and str(raw_base_theme).strip() else None
+
+    raw_js = raw.get("journal_spec")
+    journal_spec: Optional[str] = None
+    if raw_js is not None and str(raw_js).strip():
+        js_tok = str(raw_js).strip()
+        journal_spec = _JOURNAL_SPEC_ALIASES.get(js_tok.lower(), js_tok)
+
+    # Merge optional top-level structured blocks (`typography`, `axes`, `colors`, `plots`) with `style_overrides`
+    merged_so: Dict[str, Any] = {}
+    for sec_k in ("typography", "axes", "colors", "plots"):
+        if isinstance(raw.get(sec_k), dict):
+            merged_so[sec_k] = copy.deepcopy(raw[sec_k])
+    raw_so = raw.get("style_overrides")
+    if isinstance(raw_so, dict):
+        for k, v in raw_so.items():
+            if isinstance(v, dict) and isinstance(merged_so.get(k), dict):
+                merged_so[k].update(copy.deepcopy(v))
+            else:
+                merged_so[k] = copy.deepcopy(v)
+
+    # Normalize top-level `color_cycle` / `palette` / `series_palette` & `color_scheme`
+    raw_cycle = (
+        raw.get("color_cycle")
+        if isinstance(raw.get("color_cycle"), (list, tuple)) and raw.get("color_cycle")
+        else (
+            raw.get("palette")
+            if isinstance(raw.get("palette"), (list, tuple)) and raw.get("palette")
+            else (
+                raw.get("series_palette")
+                if isinstance(raw.get("series_palette"), (list, tuple)) and raw.get("series_palette")
+                else None
+            )
+        )
+    )
+    so_colors = merged_so.get("colors") if isinstance(merged_so.get("colors"), dict) else {}
+    so_pal = so_colors.get("palette", so_colors.get("series_palette"))
+    if raw_cycle is None and isinstance(so_pal, (list, tuple)) and so_pal:
+        raw_cycle = so_pal
+    color_cycle: Optional[List[str]] = (
+        [normalize_hex(str(c)) for c in raw_cycle] if raw_cycle else None
+    )
+    if color_cycle is not None:
+        merged_so.setdefault("colors", {})
+        if isinstance(merged_so["colors"], dict) and not merged_so["colors"].get("palette") and not merged_so["colors"].get("series_palette"):
+            merged_so["colors"]["palette"] = list(color_cycle)
+        elif isinstance(merged_so["colors"], dict) and merged_so["colors"].get("palette"):
+            merged_so["colors"]["palette"] = [normalize_hex(str(c)) for c in merged_so["colors"]["palette"]]
+            color_cycle = list(merged_so["colors"]["palette"])
+
+    raw_cs = raw.get("color_scheme") or so_colors.get("color_scheme")
+    color_scheme = str(raw_cs).strip() if raw_cs is not None and str(raw_cs).strip() else None
+    if color_scheme:
+        merged_so.setdefault("colors", {})
+        if isinstance(merged_so["colors"], dict) and not merged_so["colors"].get("color_scheme"):
+            merged_so["colors"]["color_scheme"] = color_scheme
+
+    # Normalize `samples` mapping (supports both dict and list-of-dicts)
+    samples_norm: Dict[str, Dict[str, Any]] = {}
+    raw_samples = raw.get("samples")
+    if isinstance(raw_samples, dict):
+        for sid, entry in raw_samples.items():
+            norm_e = _normalize_sample_visual_entry(str(sid), entry, paper_id)
+            samples_norm[norm_e["sample_id"]] = norm_e
+    elif isinstance(raw_samples, (list, tuple)):
+        for idx, entry in enumerate(raw_samples):
+            if not isinstance(entry, dict):
+                raise TypeError(
+                    f"paper_style.samples[{idx}] must be a dict, got {type(entry).__name__}"
+                )
+            sid = str(
+                entry.get("sample_id") or entry.get("id") or entry.get("canonical_name") or entry.get("name") or ""
+            ).strip()
+            if not sid:
+                raise ValueError(f"paper_style.samples[{idx}] requires 'sample_id', 'id', or 'canonical_name'.")
+            norm_e = _normalize_sample_visual_entry(sid, entry, paper_id)
+            samples_norm[norm_e["sample_id"]] = norm_e
+    elif raw_samples is not None:
+        raise TypeError(
+            f"paper_style.samples must be a dict or list, got {type(raw_samples).__name__}"
+        )
+
+    out: Dict[str, Any] = {
+        "paper_id": paper_id,
+        "base_theme": base_theme,
+        "style_preset": base_theme,
+        "journal_spec": journal_spec,
+        "style_overrides": merged_so,
+        "color_cycle": color_cycle,
+        "palette": list(color_cycle) if color_cycle is not None else None,
+        "color_scheme": color_scheme,
+        "samples": samples_norm,
+        "_normalized": True,
+    }
+    if source_path is not None:
+        out["_source_path"] = source_path
+    return out
+
+
+def _extract_paper_style_flat_overrides(paper_style: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Extract canonical flat runtime override keys declared directly by a normalized `paper_style`."""
+    if not isinstance(paper_style, dict) or not paper_style:
+        return {}
+    ps = paper_style if paper_style.get("_normalized") is True else load_paper_style(paper_style)
+    flat = _extract_flat_style_overrides(ps.get("style_overrides"))
+    if ps.get("color_cycle") and "series_palette" not in flat:
+        flat["series_palette"] = [normalize_hex(c) for c in ps["color_cycle"]]
+    elif "series_palette" in flat:
+        flat["series_palette"] = [normalize_hex(c) for c in flat["series_palette"]]
+    if ps.get("color_scheme") and "color_scheme" not in flat:
+        flat["color_scheme"] = str(ps["color_scheme"])
+    return flat
+
+
+def _extract_theme_runtime_snapshot(theme_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Snapshot core runtime keys from a theme dict for diffing `paper_style.base_theme` overrides."""
+    on = theme_dict.get("origin_native") or {}
+    wt = str(theme_dict.get("font_weight") or "bold").strip().lower()
+    snap: Dict[str, Any] = {
+        "font_family": str(theme_dict.get("font_family") or UNIFIED_SPEC["font_family"]).strip(),
+        "bold": wt in ("bold", "700", "800", "900", "semibold", "demi"),
+        "box_lw_pt": float(theme_dict.get("figure_box_linewidth", on.get("box_linewidth_pt", UNIFIED_SPEC["box_lw_pt"]))),
+        "inset_box_lw_pt": float(theme_dict.get("inset_box_linewidth", on.get("inset_box_linewidth_pt", UNIFIED_SPEC["inset_box_lw_pt"]))),
+        "bar_border_lw_pt": float(on.get("bar_border_linewidth_pt", UNIFIED_SPEC["bar_border_lw_pt"])),
+        "curve_lw_pt": float(theme_dict.get("curve_linewidth", UNIFIED_SPEC["curve_lw_pt"])),
+        "sub_lw_pt": float(theme_dict.get("guide_linewidth", UNIFIED_SPEC["sub_lw_pt"])),
+        "axis_title_pt": float(theme_dict.get("axis_label_size", on.get("axis_title_pt", UNIFIED_SPEC["axis_title_pt"]))),
+        "tick_label_pt": float(theme_dict.get("tick_label_size", on.get("tick_label_pt", UNIFIED_SPEC["tick_label_pt"]))),
+        "legend_pt": float(theme_dict.get("title_annot_size", on.get("legend_pt", UNIFIED_SPEC["legend_pt"]))),
+        "callout_pt": float(theme_dict.get("callout_font_size", on.get("value_label_pt", UNIFIED_SPEC["callout_pt"]))),
+        "inset_tick_pt": float(on.get("inset_tick_label_pt", UNIFIED_SPEC["inset_tick_pt"])),
+        "inset_title_pt": float(on.get("inset_title_pt", UNIFIED_SPEC["inset_title_pt"])),
+        "marker_size_pt": float(on.get("marker_size_pt", UNIFIED_SPEC["marker_size_pt"])),
+        "inset_marker_size_pt": float(on.get("inset_marker_size_pt", UNIFIED_SPEC["inset_marker_size_pt"])),
+    }
+    for ax_k in ("axis_frame", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color"):
+        if ax_k in theme_dict:
+            snap[ax_k] = theme_dict[ax_k]
+    if isinstance(theme_dict.get("series_palette"), list):
+        snap["series_palette"] = list(theme_dict["series_palette"])
+    return snap
+
+
+def apply_paper_style_to_theme(
+    theme_dict: Dict[str, Any],
+    paper_style: Optional[Dict[str, Any] | str | Path],
+) -> Dict[str, Any]:
+    """
+    Layer a `paper_style` (`paper_style.json` path or dict) onto `theme_dict` cleanly inside the
+    single precedence chain:
+        `Engine Defaults < Base Theme (preset) < Paper Style < Journal Spec < Figure Style Overrides`.
+
+    Does NOT pollute `theme_dict["style_overrides"]` (reserved for Figure Style Overrides).
+    If `theme_dict` already has an applied `journal_spec` or figure `style_overrides`, those
+    higher-precedence layers are preserved on top of `paper_style`.
+    """
+    out = copy.deepcopy(theme_dict)
+    if paper_style is None or (isinstance(paper_style, dict) and not paper_style):
+        return out
+
+    ps = load_paper_style(paper_style)
+    existing_js = out.get("_journal_spec_applied") or out.get("journal_spec")
+    existing_fig_ov = copy.deepcopy(out.get("style_overrides")) if isinstance(out.get("style_overrides"), dict) else None
+    orig_preset_id = out.get("preset_id")
+
+    ps_flat: Dict[str, Any] = {}
+
+    # If paper_style specifies a `base_theme` that differs from the current preset, merge its differences as paper_style layer
+    if ps.get("base_theme"):
+        ps_base = load_theme(ps["base_theme"])
+        if ps_base.get("preset_id") != orig_preset_id:
+            before_snap = _extract_theme_runtime_snapshot(out)
+            after_snap = _extract_theme_runtime_snapshot(ps_base)
+            for k, v_after in after_snap.items():
+                if before_snap.get(k) != v_after:
+                    ps_flat[k] = copy.deepcopy(v_after)
+            for k, v in ps_base.items():
+                if k in ("preset_id", "journal_spec", "_journal_spec_applied", "style_overrides"):
+                    continue
+                if isinstance(v, dict) and isinstance(out.get(k), dict):
+                    out[k].update(copy.deepcopy(v))
+                else:
+                    out[k] = copy.deepcopy(v)
+            if orig_preset_id:
+                out["preset_id"] = orig_preset_id
+
+    ov_flat = _extract_paper_style_flat_overrides(ps)
+    ps_flat.update(ov_flat)
+    _apply_flat_overrides_to_theme_inplace(out, ov_flat, is_figure_override=False)
+
+    out["paper_style"] = ps
+    out["_paper_style_id"] = ps["paper_id"]
+    out["_paper_style_applied"] = ps["paper_id"]
+    out["_paper_style_flat"] = copy.deepcopy(ps_flat)
+    if ps.get("color_cycle"):
+        out["_paper_style_palette"] = list(ps["color_cycle"])
+
+    # Enforce strict precedence: Paper Style < Journal Spec < Figure Style Overrides
+    eff_js = existing_js or ps.get("journal_spec")
+    if eff_js:
+        out.pop("_journal_spec_applied", None)
+        out = apply_journal_spec(out, str(eff_js))
+    if existing_fig_ov:
+        out["style_overrides"] = existing_fig_ov
+        _apply_flat_overrides_to_theme_inplace(
+            out, _extract_flat_style_overrides(existing_fig_ov), is_figure_override=True
+        )
+    return out
+
+
+def resolve_sample_visual_spec(
+    sample_name: Optional[str],
+    paper_style: Optional[Dict[str, Any] | str | Path],
+) -> Optional[Dict[str, Any]]:
+    """
+    Resolve a sample's canonical visual identity (`canonical_name`, `color`, `line_style`,
+    `line_width_pt`, `marker_style`, `marker_size_pt`, `role`) from `paper_style.samples`.
+
+    Matching priority:
+      1. Exact match on `sample_id` or `canonical_name`
+      2. Trimmed match on `sample_id` or `canonical_name`
+      3. Exact or trimmed match on `aliases`
+      4. Case-insensitive trimmed match on `sample_id` or `canonical_name`
+      5. Case-insensitive trimmed match on `aliases`
+      6. `clean_semantic_sample_name` match (`strip_prefix=False`, then `strip_prefix=True`)
+         across `sample_id`, `canonical_name`, and `aliases` (exact then case-insensitive)
+    """
+    if sample_name is None or paper_style is None:
+        return None
+    raw_name = str(sample_name)
+    s_trim = raw_name.strip()
+    if not s_trim:
+        return None
+    if isinstance(paper_style, dict) and not paper_style:
+        return None
+
+    ps = paper_style if (isinstance(paper_style, dict) and paper_style.get("_normalized") is True) else load_paper_style(paper_style)
+    samples = ps.get("samples")
+    if not isinstance(samples, dict) or not samples:
+        return None
+
+    entries = list(samples.values())
+
+    def _emit(entry: Dict[str, Any], matched_by: str) -> Dict[str, Any]:
+        res = copy.deepcopy(entry)
+        res["matched_by"] = matched_by
+        return res
+
+    # 1. Exact match on sample_id or canonical_name
+    for e in entries:
+        if raw_name == e["sample_id"] or raw_name == e["canonical_name"]:
+            return _emit(e, "exact")
+
+    # 2. Trimmed match on sample_id or canonical_name
+    for e in entries:
+        if s_trim == e["sample_id"].strip() or s_trim == e["canonical_name"].strip():
+            return _emit(e, "trimmed")
+
+    # 3. Exact or trimmed match on aliases
+    for e in entries:
+        for a in e.get("aliases") or ():
+            if raw_name == a or s_trim == a.strip():
+                return _emit(e, "alias")
+
+    s_low = s_trim.lower()
+
+    # 4. Case-insensitive trimmed match on sample_id or canonical_name
+    for e in entries:
+        if s_low == e["sample_id"].strip().lower() or s_low == e["canonical_name"].strip().lower():
+            return _emit(e, "case_insensitive")
+
+    # 5. Case-insensitive trimmed match on aliases
+    for e in entries:
+        for a in e.get("aliases") or ():
+            if s_low == a.strip().lower():
+                return _emit(e, "alias_case_insensitive")
+
+    # 6. clean_semantic_sample_name matching (preserve colons first, then strip legacy slot prefixes)
+    for strip_pfx in (False, True):
+        s_clean = clean_semantic_sample_name(s_trim, strip_prefix=strip_pfx).strip()
+        if not s_clean:
+            continue
+        s_clean_low = s_clean.lower()
+        # 6a. Exact cleaned match against primary keys / aliases
+        for e in entries:
+            cand_keys = [e["sample_id"], e["canonical_name"], *(e.get("aliases") or ())]
+            for ck in cand_keys:
+                ck_clean = clean_semantic_sample_name(ck, strip_prefix=strip_pfx).strip()
+                if s_clean == ck.strip() or (ck_clean and s_clean == ck_clean):
+                    return _emit(e, "clean_semantic")
+        # 6b. Case-insensitive cleaned match against primary keys / aliases
+        for e in entries:
+            cand_keys = [e["sample_id"], e["canonical_name"], *(e.get("aliases") or ())]
+            for ck in cand_keys:
+                ck_clean = clean_semantic_sample_name(ck, strip_prefix=strip_pfx).strip()
+                if s_clean_low == ck.strip().lower() or (ck_clean and s_clean_low == ck_clean.lower()):
+                    return _emit(e, "clean_semantic")
+
+    return None
 
 
 def load_journal_specs() -> Dict[str, Dict[str, Any]]:
@@ -979,33 +1434,60 @@ def apply_journal_spec(theme_dict: Dict[str, Any], journal_spec: Optional[str]) 
 def resolve_runtime_spec(
     theme_or_name: Optional[Dict[str, Any] | str | Path] = None,
     *,
+    paper_style: Optional[Dict[str, Any] | str | Path] = None,
     style_overrides: Optional[Dict[str, Any]] = None,
     journal_spec: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Resolve a complete runtime layout/typography/stroke specification dictionary with strict
-    4-layer precedence (`default < preset < journal_spec < style_overrides`) and `_provenance`.
+    5-layer precedence (`default < preset < paper_style < journal_spec < style_overrides`)
+    and exact `_provenance` tracking.
     """
     spec = copy.deepcopy(UNIFIED_SPEC)
     prov: Dict[str, str] = {k: "default" for k in spec.keys()}
-    if theme_or_name is None and not style_overrides and not journal_spec:
+    if theme_or_name is None and not paper_style and not style_overrides and not journal_spec:
         spec["_provenance"] = prov
         return spec
 
-    th = (
-        copy.deepcopy(theme_or_name)
-        if isinstance(theme_or_name, dict)
-        else load_theme(theme_or_name)
-    )
+    kw_ps: Optional[Dict[str, Any]] = None
+    if paper_style is not None and not (isinstance(paper_style, dict) and not paper_style):
+        kw_ps = load_paper_style(paper_style)
+
+    if isinstance(theme_or_name, dict):
+        th = copy.deepcopy(theme_or_name)
+    elif theme_or_name is not None:
+        th = load_theme(theme_or_name)
+    else:
+        th = load_theme(kw_ps.get("base_theme") if kw_ps else None)
+
     preset_id = str(th.get("preset_id") or DEFAULT_STYLE_PRESET)
     preset_tag = f"preset:{preset_id}"
 
-    eff_js = journal_spec if journal_spec else th.get("journal_spec")
-    if eff_js and th.get("_journal_spec_applied") != eff_js:
-        th = apply_journal_spec(th, eff_js)
+    # Layer L2: Paper Style (strictly above Base Theme, strictly below Journal Spec & Figure Overrides)
+    if kw_ps is not None:
+        if th.get("_paper_style_applied") != kw_ps["paper_id"] or th.get("paper_style") != kw_ps:
+            th = apply_paper_style_to_theme(th, kw_ps)
+    elif isinstance(th.get("paper_style"), dict) and th["paper_style"] and not th.get("_paper_style_applied"):
+        th = apply_paper_style_to_theme(th, th["paper_style"])
+
+    eff_ps = th.get("paper_style") if isinstance(th.get("paper_style"), dict) and th["paper_style"] else None
+    ps_id = str(th.get("_paper_style_id") or (eff_ps.get("paper_id") if eff_ps else "") or "").strip()
+    ps_tag = f"paper_style:{ps_id}" if ps_id else ""
+    ps_flat: Dict[str, Any] = (
+        dict(th.get("_paper_style_flat") or {})
+        if isinstance(th.get("_paper_style_flat"), dict)
+        else (_extract_paper_style_flat_overrides(eff_ps) if eff_ps else {})
+    )
+
+    # Layer L3: Journal Spec (strictly above Paper Style, strictly below Figure Overrides)
+    eff_js = journal_spec if journal_spec else (th.get("journal_spec") or (eff_ps.get("journal_spec") if eff_ps else None))
+    if eff_js:
+        eff_js_norm = _JOURNAL_SPEC_ALIASES.get(str(eff_js).strip().lower(), str(eff_js).strip())
+        if th.get("_journal_spec_applied") != eff_js_norm:
+            th = apply_journal_spec(th, eff_js)
     applied_js = str(th.get("_journal_spec_applied") or th.get("journal_spec") or "")
 
-    # Track preset-sourced keys
+    # Track Layer L1 (preset-sourced) keys
     on = th.get("origin_native") or {}
     if th.get("font_family"):
         prov["font_family"] = preset_tag
@@ -1053,7 +1535,24 @@ def resolve_runtime_spec(
     for ax_k in ("axis_frame", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color"):
         if ax_k in th:
             prov[ax_k] = preset_tag
+    if isinstance(th.get("series_palette"), list):
+        prov["series_palette"] = preset_tag
 
+    # Track Layer L2 (paper_style-sourced) keys
+    if ps_tag:
+        prov["paper_id"] = ps_tag
+        for pk in ps_flat:
+            if pk == "font_weight":
+                continue
+            prov[pk] = ps_tag
+            if pk == "bold":
+                prov["bold_int"] = ps_tag
+            elif pk == "curve_lw_pt":
+                prov["curve_w_units"] = ps_tag
+            elif pk == "sub_lw_pt":
+                prov["sub_w_units"] = ps_tag
+
+    # Track Layer L3 (journal_spec-sourced) keys
     if applied_js and applied_js != "presentation_4_3":
         js_tag = f"journal_spec:{applied_js}"
         for jk in (
@@ -1108,6 +1607,7 @@ def resolve_runtime_spec(
     spec.update(
         {
             "preset_id": preset_id,
+            "paper_id": ps_id or None,
             "journal_spec": th.get("journal_spec"),
             "panel_tag_case": str(th.get("panel_tag_case") or "lower_bold"),
             "font_family": fam,
@@ -1150,12 +1650,10 @@ def resolve_runtime_spec(
             "series_palette": list(th["series_palette"]) if isinstance(th.get("series_palette"), list) else None,
         }
     )
-    if th.get("style_overrides") and isinstance(th.get("series_palette"), list):
-        prov["series_palette"] = "override"
-    elif isinstance(th.get("series_palette"), list):
-        prov["series_palette"] = preset_tag
+    if th.get("color_scheme"):
+        spec["color_scheme"] = str(th["color_scheme"])
 
-    # Layer L3: explicit style_overrides (from theme dict first, then explicit kwarg)
+    # Layer L4: explicit Figure Style Overrides (from theme dict first, then explicit kwarg)
     merged_ov_flat: Dict[str, Any] = {}
     if isinstance(th.get("style_overrides"), dict):
         merged_ov_flat.update(_extract_flat_style_overrides(th["style_overrides"]))
@@ -1165,7 +1663,7 @@ def resolve_runtime_spec(
     for ok, ov in merged_ov_flat.items():
         if ok == "font_weight":
             continue
-        spec[ok] = ov
+        spec[ok] = [normalize_hex(c) for c in ov] if ok == "series_palette" else ov
         prov[ok] = "override"
         if ok == "bold":
             spec["bold_int"] = 1 if bool(ov) else 0
@@ -2296,6 +2794,8 @@ def resolve_export_spec(
     `build_opju`, `tif_dpi`, `margin_mode`).
     """
     c = dict(cfg) if isinstance(cfg, dict) else {}
+    if isinstance(c.get("export"), dict) and isinstance(c.get("export_spec"), dict):
+        raise ValueError("Specify either 'export' or 'export_spec', not both.")
     nested = c.get("export") if isinstance(c.get("export"), dict) else (
         c.get("export_spec") if isinstance(c.get("export_spec"), dict) else {}
     )
@@ -2307,14 +2807,17 @@ def resolve_export_spec(
     if isinstance(raw_fmts, str):
         raw_fmts = [raw_fmts]
     formats: List[str] = []
+    explicit_opju_in_fmts = False
     if isinstance(raw_fmts, (list, tuple)):
         for f in raw_fmts:
             tok = str(f or "").strip().lower()
             if tok == "tiff":
                 tok = "tif"
-            if tok in ("tif", "png", "pdf") and tok not in formats:
+            if tok in ("opju", "opj"):
+                explicit_opju_in_fmts = True
+            elif tok in ("tif", "png", "pdf") and tok not in formats:
                 formats.append(tok)
-    if not formats:
+    if not formats and not explicit_opju_in_fmts:
         formats = ["tif"]
 
     leg_pdf = c.get("export_pdf")
@@ -2357,14 +2860,55 @@ def resolve_export_spec(
     raw_qa = nested.get("make_qa_preview", c.get("make_qa_preview", True))
     make_qa_preview = True if raw_qa is None else bool(raw_qa)
 
+    is_normalized_passthrough = (
+        not isinstance(c.get("export"), dict)
+        and not isinstance(c.get("export_spec"), dict)
+        and all(k in c for k in ("formats", "export_tif", "margin_mode", "advisories"))
+    )
+
     tw_mm_raw = nested.get("target_width_mm", c.get("target_width_mm"))
+    tw_in_raw = nested.get("target_width_in", c.get("target_width_in"))
     target_width_mm: Optional[float] = None
     target_width_in: float = 0.0
+
+    tw_mm_pos: Optional[float] = None
     if tw_mm_raw is not None:
+        if isinstance(tw_mm_raw, bool):
+            raise ValueError("export.target_width_mm must be a positive finite number, not bool.")
         tw_val = float(tw_mm_raw)
+        if not math.isfinite(tw_val) or tw_val < 0.0:
+            raise ValueError(f"export.target_width_mm must be positive and finite, got {tw_mm_raw!r}.")
         if tw_val > 0.0:
-            target_width_mm = round(tw_val, 3)
-            target_width_in = round(tw_val / 25.4, 4)
+            tw_mm_pos = tw_val
+
+    tw_in_pos: Optional[float] = None
+    if tw_in_raw is not None:
+        if isinstance(tw_in_raw, bool):
+            raise ValueError("export.target_width_in must be a positive finite number, not bool.")
+        ti_val = float(tw_in_raw)
+        if not math.isfinite(ti_val):
+            raise ValueError(f"export.target_width_in must be positive and finite, got {tw_in_raw!r}.")
+        if ti_val == 0.0 and is_normalized_passthrough and tw_mm_pos is None:
+            tw_in_pos = None
+        elif ti_val <= 0.0:
+            raise ValueError(f"export.target_width_in must be strictly positive, got {tw_in_raw!r}.")
+        else:
+            tw_in_pos = ti_val
+
+    if tw_mm_pos is not None and tw_in_pos is not None:
+        if abs(tw_mm_pos - tw_in_pos * 25.4) > 0.01:
+            raise ValueError(
+                f"Conflicting export widths: target_width_mm={tw_mm_pos:g} mm vs "
+                f"target_width_in={tw_in_pos:g} in ({tw_in_pos * 25.4:.3f} mm, tolerance 0.01 mm)."
+            )
+        target_width_mm = round(tw_mm_pos, 3)
+        target_width_in = round(tw_mm_pos / 25.4, 4)
+    elif tw_mm_pos is not None:
+        target_width_mm = round(tw_mm_pos, 3)
+        target_width_in = round(tw_mm_pos / 25.4, 4)
+    elif tw_in_pos is not None:
+        target_width_mm = round(tw_in_pos * 25.4, 3)
+        target_width_in = round(tw_in_pos, 4)
 
     advisories: List[str] = []
     if target_width_mm is not None and margin_mode in (1, 3):

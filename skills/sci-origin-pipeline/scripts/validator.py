@@ -4,7 +4,7 @@ import math
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -863,8 +863,24 @@ def validate_plot_data_contract(
                                 "detail": f"Series `{sname}` has empty `y` array.",
                             }
                         )
-                    if mark in ("box", "violin", "box_dot", "stat_violin_raincloud"):
-                        fin_n = sum(1 for v in ys if _is_num(v) and math.isfinite(float(v)))
+                    if mark in (
+                        "stat_distribution",
+                        "violin_box",
+                        "bar_dot_error",
+                        "stat_box_jitter",
+                        "box",
+                        "violin",
+                        "box_dot",
+                        "stat_violin_raincloud",
+                    ):
+                        s_meta = s.get("meta") if isinstance(s.get("meta"), dict) else {}
+                        raw_pts = s_meta.get("raw_points")
+                        if isinstance(raw_pts, (list, tuple)):
+                            fin_n = sum(1 for v in raw_pts if _is_num(v) and math.isfinite(float(v)))
+                        elif _is_num(s_meta.get("n")) and math.isfinite(float(s_meta["n"])):
+                            fin_n = int(s_meta["n"])
+                        else:
+                            fin_n = sum(1 for v in ys if _is_num(v) and math.isfinite(float(v)))
                         if fin_n < 3:
                             findings.append(
                                 {
@@ -949,3 +965,2976 @@ def validate_plot_data_contract(
                         )
 
     return findings
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_ORIGIN_RANGE_PREFIX_RE = re.compile(r"^\[([^\]]+)\](?:\"([^\"]+)\"|([^!]+))!(.*)$")
+_ORIGIN_FIXED_WINDOW_RE = re.compile(
+    r"(?:col\(\s*([^)]+?)\s*\)|(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]*|\d+))\s*\[\s*(\d+)\s*:\s*(\d+|end|\*)\s*\]",
+    re.IGNORECASE,
+)
+
+
+def _norm_sheet_key(book: Any, sheet: Any) -> str:
+    b = str(book or "").strip()
+    s = str(sheet or "").strip().strip('"')
+    return f"[{b}]{s}".lower()
+
+
+def _extract_worksheets_index(state: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Index worksheets by normalized `[book]sheet` key from flexible list/dict snapshots."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(state, dict):
+        return out
+
+    raw_ws = state.get("worksheets")
+    if raw_ws is None:
+        raw_ws = state.get("sheets")
+
+    entries: List[Dict[str, Any]] = []
+    if isinstance(raw_ws, list):
+        entries.extend(w for w in raw_ws if isinstance(w, dict))
+    elif isinstance(raw_ws, dict):
+        for k, v in raw_ws.items():
+            if isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("_key", str(k))
+                entries.append(item)
+
+    for books_key in ("workbooks", "books"):
+        raw_books = state.get(books_key)
+        if isinstance(raw_books, list):
+            for b in raw_books:
+                if not isinstance(b, dict):
+                    continue
+                bname = b.get("name") or b.get("book") or b.get("short_name") or ""
+                shs = b.get("sheets") or b.get("worksheets") or []
+                if isinstance(shs, dict):
+                    for sname, sh in shs.items():
+                        if isinstance(sh, dict):
+                            item = dict(sh)
+                            item.setdefault("book", bname)
+                            item.setdefault("sheet", sname)
+                            entries.append(item)
+                elif isinstance(shs, list):
+                    for sh in shs:
+                        if isinstance(sh, dict):
+                            item = dict(sh)
+                            item.setdefault("book", bname)
+                            entries.append(item)
+        elif isinstance(raw_books, dict):
+            for bname, b in raw_books.items():
+                if isinstance(b, dict):
+                    shs = b.get("sheets") or b.get("worksheets") or []
+                    if isinstance(shs, dict):
+                        for sname, sh in shs.items():
+                            if isinstance(sh, dict):
+                                item = dict(sh)
+                                item.setdefault("book", bname)
+                                item.setdefault("sheet", sname)
+                                entries.append(item)
+                    elif isinstance(shs, list):
+                        for sh in shs:
+                            if isinstance(sh, dict):
+                                item = dict(sh)
+                                item.setdefault("book", bname)
+                                entries.append(item)
+
+    for w in entries:
+        book = w.get("book") or w.get("book_name") or ""
+        sheet = w.get("sheet") or w.get("sheet_name") or w.get("name") or ""
+        raw_key = str(w.get("key") or w.get("_key") or "").strip()
+        if (not book or not sheet) and raw_key:
+            m = re.match(r"^\[([^\]]+)\](?:\"([^\"]+)\"|(.+))$", raw_key)
+            if m:
+                book = book or m.group(1)
+                sheet = sheet or (m.group(2) or m.group(3) or "")
+            elif "!" in raw_key:
+                p_b, p_s = raw_key.split("!", 1)
+                book = book or p_b.strip("[]")
+                sheet = sheet or p_s.strip('"')
+        sk = _norm_sheet_key(book, sheet) if (book or sheet) else raw_key.lower()
+        if not sk:
+            continue
+
+        cols_map: Dict[str, Dict[str, Any]] = {}
+        raw_cols = w.get("columns")
+        if isinstance(raw_cols, dict):
+            for ck, cv in raw_cols.items():
+                if isinstance(cv, dict):
+                    c_item = dict(cv)
+                    cname = str(c_item.get("short_name") or c_item.get("name") or c_item.get("col") or ck).strip()
+                    c_item["short_name"] = cname
+                    cols_map[cname.lower()] = c_item
+        elif isinstance(raw_cols, list):
+            for idx, cv in enumerate(raw_cols):
+                if not isinstance(cv, dict):
+                    continue
+                c_item = dict(cv)
+                cname = str(
+                    c_item.get("short_name")
+                    or c_item.get("name")
+                    or c_item.get("col")
+                    or c_item.get("id")
+                    or f"col_{idx}"
+                ).strip()
+                c_item["short_name"] = cname
+                c_item.setdefault("index", idx)
+                cols_map[cname.lower()] = c_item
+
+        out[sk] = {
+            "book": str(book).strip(),
+            "sheet": str(sheet).strip().strip('"'),
+            "key": f"[{str(book).strip()}]{str(sheet).strip().strip(chr(34))}",
+            "rows": w.get("rows", w.get("row_count")),
+            "columns": cols_map,
+        }
+    return out
+
+
+def _extract_graphs_index(state: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Index graph pages by normalized name from flexible list/dict snapshots."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(state, dict):
+        return out
+    raw_gs = state.get("graphs")
+    if raw_gs is None:
+        raw_gs = state.get("graph_pages")
+
+    entries: List[Dict[str, Any]] = []
+    if isinstance(raw_gs, list):
+        entries.extend(g for g in raw_gs if isinstance(g, dict))
+    elif isinstance(raw_gs, dict):
+        for k, v in raw_gs.items():
+            if isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("graph_name", str(k))
+                item.setdefault("name", str(k))
+                entries.append(item)
+
+    for g in entries:
+        gname = str(g.get("graph_name") or g.get("name") or g.get("page") or g.get("short_name") or "").strip()
+        if not gname:
+            continue
+        out[gname.lower()] = dict(g)
+        out[gname.lower()]["_display_name"] = gname
+    return out
+
+
+def _extract_operations_index(state: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Index Origin analysis operation locks by string UID."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not isinstance(state, dict):
+        return out
+    raw_ops = state.get("operations")
+    if raw_ops is None:
+        raw_ops = state.get("operation_locks")
+    if isinstance(raw_ops, list):
+        for op_d in raw_ops:
+            if isinstance(op_d, dict) and op_d.get("uid") is not None:
+                out[str(op_d["uid"])] = dict(op_d)
+    elif isinstance(raw_ops, dict):
+        for k, v in raw_ops.items():
+            if isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("uid", k)
+                out[str(item["uid"])] = item
+    return out
+
+
+def _parse_datarange_windows(datarange: str) -> Dict[str, Any]:
+    """Parse book/sheet and any explicit fixed row windows `col[r1:r2]` from an Origin DataRange string."""
+    text = str(datarange or "").strip()
+    book = ""
+    sheet = ""
+    body = text
+    m = _ORIGIN_RANGE_PREFIX_RE.match(text)
+    if m:
+        book = m.group(1).strip()
+        sheet = (m.group(2) or m.group(3) or "").strip()
+        body = m.group(4)
+
+    windows: List[Dict[str, Any]] = []
+    for wm in _ORIGIN_FIXED_WINDOW_RE.finditer(body):
+        col_tok = (wm.group(1) or wm.group(2) or "").strip().strip('"').strip("'")
+        r1 = int(wm.group(3))
+        r2_raw = wm.group(4).strip().lower()
+        if r2_raw in ("end", "*") or int(r2_raw) == 0:
+            r2: Optional[int] = None
+        else:
+            r2 = int(r2_raw)
+        if r1 > 1 or r2 is not None:
+            windows.append({"col": col_tok, "r1": r1, "r2": r2})
+
+    return {"book": book, "sheet": sheet, "sheet_key": _norm_sheet_key(book, sheet) if (book or sheet) else "", "windows": windows, "raw": text}
+
+
+def _col_has_formula(col_d: Dict[str, Any]) -> bool:
+    f_val = col_d.get("formula")
+    if f_val is None:
+        f_val = col_d.get("F")
+    return bool((f_val is not None and str(f_val).strip() != "") or col_d.get("has_cell_formula"))
+
+
+def _col_is_locked(col_d: Dict[str, Any]) -> bool:
+    return bool(
+        col_d.get("locked")
+        or col_d.get("is_locked")
+        or col_d.get("operation_lock")
+        or col_d.get("locked_by_op")
+        or col_d.get("locked_op_uids")
+        or col_d.get("connector_lock")
+        or col_d.get("connector_locked")
+    )
+
+
+def _col_valid_count(col_d: Dict[str, Any]) -> Optional[int]:
+    for k in ("valid_count", "valid_len", "finite_count", "nonempty_count"):
+        v = col_d.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return int(v)
+    lnr = col_d.get("last_nonempty_row")
+    if lnr is None:
+        lnr = col_d.get("last_row")
+    if isinstance(lnr, (int, float)) and not isinstance(lnr, bool):
+        return max(0, int(lnr))
+    return None
+
+
+def _norm_limits_pair(raw: Any) -> Optional[List[float]]:
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        a, b = raw[0], raw[1]
+        if (
+            isinstance(a, (int, float))
+            and not isinstance(a, bool)
+            and isinstance(b, (int, float))
+            and not isinstance(b, bool)
+            and math.isfinite(float(a))
+            and math.isfinite(float(b))
+        ):
+            return [float(a), float(b)]
+    return None
+
+
+def _count_clipped_values(
+    lims: Optional[List[float]],
+    *,
+    explicit_count: Any = None,
+    values: Any = None,
+    vmin: Any = None,
+    vmax: Any = None,
+) -> int:
+    if isinstance(explicit_count, (int, float)) and not isinstance(explicit_count, bool):
+        return max(0, int(explicit_count))
+    if lims is None:
+        return 0
+    lo, hi = min(lims[0], lims[1]), max(lims[0], lims[1])
+    tol = max(1e-9, 1e-6 * max(hi - lo, 1.0))
+    if isinstance(values, (list, tuple)) and values:
+        cnt = 0
+        for v in values:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                fv = float(v)
+                if fv < lo - tol or fv > hi + tol:
+                    cnt += 1
+        return cnt
+    cnt = 0
+    if isinstance(vmin, (int, float)) and not isinstance(vmin, bool) and math.isfinite(float(vmin)):
+        if float(vmin) < lo - tol:
+            cnt += 1
+    if isinstance(vmax, (int, float)) and not isinstance(vmax, bool) and math.isfinite(float(vmax)):
+        if float(vmax) > hi + tol:
+            cnt += 1
+    return cnt
+
+
+def audit_project_update(
+    before_state: Dict[str, Any],
+    after_state: Dict[str, Any],
+    update_report: Dict[str, Any],
+    *,
+    rescale: str = "preserve",
+    clipping: str = "warn",
+    writeback_cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Audit a copy-first Origin `.opju`/`.opj` project update (`update_existing`) per locked v8.5 contract.
+
+    Checks:
+      1. Formula & operation/connector lock protection (`formula_policy`: protect | skip | overwrite)
+         and bounded trailing-row truncation / row-count / metadata preservation.
+      2. Recalc & dependent formula/operation lock integrity (`ERR_RECALC_FAILED`).
+      3. Plot-binding integrity, graph page/layer/plot counts, `GraphObjects.Count`, and layer inch rect stability.
+      4. Fixed plot row-window bounds (`WARN_FIXED_PLOT_ROW_WINDOW`).
+      5. Axis rescale & data clipping audit (`WARN_AXIS_CLIPPED_AFTER_UPDATE` / `ERR_AXIS_CLIPPED_AFTER_UPDATE`).
+      6. Reopen verification & source-file immutability (`ERR_REOPEN_VERIFY_FAILED`, `ERR_SOURCE_MODIFIED_CONCURRENTLY`).
+      7. Opt-in writeback eligibility & gating (`expected_sha256`, extension match, audit/clipping/window gates).
+
+    Returns:
+      {
+        "passed": bool,
+        "blocking_errors": [...],
+        "warnings": [...],
+        "findings": [...],
+        "diffs": [{"object_id", "field", "before", "after", "allowed", "code"}],
+        "clipping_report": [...],
+        "writeback_eligible": bool,
+        "writeback_blockers": [...],
+      }
+    """
+    before = before_state if isinstance(before_state, dict) else {}
+    after = after_state if isinstance(after_state, dict) else {}
+    rep = update_report if isinstance(update_report, dict) else {}
+
+    rescale_mode = str(rescale or "preserve").strip().lower()
+    clipping_mode = str(clipping or "warn").strip().lower()
+    formula_policy = str(rep.get("formula_policy") or "protect").strip().lower()
+    recalc_blk = rep.get("recalc") if isinstance(rep.get("recalc"), dict) else {}
+    recalc_policy = str(recalc_blk.get("policy") or rep.get("recalc_policy") or "auto_only").strip().lower()
+
+    blocking_errors: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, Any]] = []
+    diffs: List[Dict[str, Any]] = []
+    clipping_report: List[Dict[str, Any]] = []
+
+    def _add_error(code: str, region: str, detail: str) -> None:
+        blocking_errors.append({"level": code, "code": code, "region": region, "detail": detail})
+
+    def _add_warn(code: str, region: str, detail: str) -> None:
+        warnings.append({"level": code, "code": code, "region": region, "detail": detail})
+
+    def _add_diff(object_id: str, field: str, b_val: Any, a_val: Any, allowed: bool, code: str) -> None:
+        diffs.append(
+            {
+                "object_id": object_id,
+                "field": field,
+                "before": b_val,
+                "after": a_val,
+                "allowed": bool(allowed),
+                "code": code,
+            }
+        )
+
+    ws_before = _extract_worksheets_index(before)
+    ws_after = _extract_worksheets_index(after)
+    gs_before = _extract_graphs_index(before)
+    gs_after = _extract_graphs_index(after)
+    ops_before = _extract_operations_index(before)
+    ops_after = _extract_operations_index(after)
+
+    # Index updated & skipped columns from update_report
+    raw_col_updates = (
+        rep.get("updated_columns")
+        if isinstance(rep.get("updated_columns"), list)
+        else (
+            rep.get("column_updates")
+            if isinstance(rep.get("column_updates"), list)
+            else (rep.get("columns") if isinstance(rep.get("columns"), list) else [])
+        )
+    )
+    raw_skipped_cols = rep.get("skipped_columns") if isinstance(rep.get("skipped_columns"), list) else []
+    combined_col_updates: List[Dict[str, Any]] = [c for c in raw_col_updates if isinstance(c, dict)]
+    for sc in raw_skipped_cols:
+        if isinstance(sc, dict):
+            sc_copy = dict(sc)
+            sc_copy.setdefault("skipped", True)
+            combined_col_updates.append(sc_copy)
+
+    updated_cols_by_sheet: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    overwritten_formula_cols: set[tuple[str, str]] = set()
+
+    # 1. Formula & lock protection + truncation / row-count / metadata checks
+    for cu in combined_col_updates:
+        book = str(cu.get("book") or "").strip()
+        sheet = str(cu.get("sheet") or "").strip()
+        col_nm = str(cu.get("column") or cu.get("target") or cu.get("col") or "").strip()
+        sk = _norm_sheet_key(book, sheet)
+        ck = col_nm.lower()
+        obj_id = f"[{book}]{sheet}!{col_nm}" if (book or sheet) else col_nm
+        updated_cols_by_sheet.setdefault(sk, {})[ck] = cu
+
+        b_col = (ws_before.get(sk) or {}).get("columns", {}).get(ck, {})
+        a_col = (ws_after.get(sk) or {}).get("columns", {}).get(ck, {})
+
+        had_formula = bool(cu.get("was_formula") or cu.get("had_formula") or _col_has_formula(b_col))
+        was_locked = bool(cu.get("was_locked") or _col_is_locked(b_col))
+        cu_status = str(cu.get("status") or "").strip().lower()
+        skipped = bool(cu.get("skipped", False)) or (cu_status == "skipped")
+        col_policy = str(cu.get("formula_policy") or formula_policy).strip().lower()
+
+        if cu.get("formula_protected_violation") or ((had_formula or was_locked) and not skipped and col_policy != "overwrite"):
+            _add_error(
+                "ERR_FORMULA_COLUMN_PROTECTED",
+                obj_id,
+                f"Target column '{obj_id}' has formula/lock protection (formula={had_formula}, locked={was_locked}) "
+                f"under formula_policy={col_policy!r}.",
+            )
+            _add_diff(obj_id, "formula_protection", b_col.get("formula") or was_locked, "written", False, "ERR_FORMULA_COLUMN_PROTECTED")
+        elif (had_formula or was_locked) and skipped:
+            _add_warn(
+                "WARN_FORMULA_COLUMN_SKIPPED",
+                obj_id,
+                f"Skipped protected formula/locked column '{obj_id}' under formula_policy={col_policy!r}.",
+            )
+            _add_diff(obj_id, "formula_protection", "protected", "skipped", True, "WARN_FORMULA_COLUMN_SKIPPED")
+        elif (had_formula or was_locked) and (cu.get("formula_overwritten") or (not skipped and col_policy == "overwrite")):
+            overwritten_formula_cols.add((sk, ck))
+            _add_warn(
+                "WARN_FORMULA_COLUMN_OVERWRITTEN",
+                obj_id,
+                f"Explicitly overwrote formula/locked column '{obj_id}' under formula_policy='overwrite'.",
+            )
+            _add_diff(obj_id, "formula", b_col.get("formula"), a_col.get("formula"), True, "WARN_FORMULA_COLUMN_OVERWRITTEN")
+
+        if skipped:
+            continue
+
+        strategy = str(cu.get("strategy") or "replace_truncate").strip().lower()
+        old_len = cu.get("old_len", cu.get("old_valid_len", cu.get("old_row_count", _col_valid_count(b_col))))
+        new_len = cu.get("new_len", cu.get("new_valid_len", cu.get("new_row_count")))
+        after_len = _col_valid_count(a_col)
+
+        if cu.get("row_count_mismatch") or (
+            strategy in ("replace_exact", "replace")
+            and isinstance(old_len, int)
+            and isinstance(new_len, int)
+            and old_len != new_len
+        ):
+            _add_error(
+                "ERR_ROW_COUNT_MISMATCH",
+                obj_id,
+                f"Column '{obj_id}' strategy={strategy!r} requires equal row count (old={old_len}, new={new_len}).",
+            )
+            _add_diff(obj_id, "valid_len", old_len, new_len, False, "ERR_ROW_COUNT_MISMATCH")
+
+        if cu.get("trailing_cleared_verified") is False or (
+            strategy == "replace_truncate"
+            and isinstance(old_len, int)
+            and isinstance(new_len, int)
+            and new_len < old_len
+            and isinstance(after_len, int)
+            and after_len > new_len
+        ):
+            _add_error(
+                "ERR_TRUNCATION_ZOMBIE_ROWS",
+                obj_id,
+                f"Column '{obj_id}' shrank from {old_len} to {new_len} rows, but trailing cells were not cleanly cleared (after_len={after_len}, trailing_cleared_verified={cu.get('trailing_cleared_verified')}).",
+            )
+            _add_diff(obj_id, "valid_len", old_len, after_len, False, "ERR_TRUNCATION_ZOMBIE_ROWS")
+        elif isinstance(old_len, int) and isinstance(new_len, int) and old_len != new_len:
+            _add_diff(obj_id, "valid_len", old_len, new_len, True, "INFO_ROW_COUNT_UPDATED")
+
+        preserve_meta = bool(cu.get("preserve_metadata", True)) and not bool(cu.get("update_metadata", False))
+        if cu.get("metadata_preserved") is False and preserve_meta:
+            _add_warn(
+                "WARN_METADATA_DRIFT",
+                obj_id,
+                f"Column '{obj_id}' reported metadata_preserved=False despite preserve_metadata=True.",
+            )
+            _add_diff(obj_id, "metadata_preserved", True, False, False, "WARN_METADATA_DRIFT")
+        if preserve_meta and b_col and a_col:
+            for m_field, alias in (("long_name", "L"), ("units", "U"), ("comments", "C"), ("designation", "axis")):
+                bv = b_col.get(m_field, b_col.get(alias))
+                av = a_col.get(m_field, a_col.get(alias))
+                if bv is not None and av is not None and str(bv) != str(av):
+                    _add_warn(
+                        "WARN_METADATA_DRIFT",
+                        obj_id,
+                        f"Column '{obj_id}' metadata '{m_field}' changed unexpectedly ({bv!r} -> {av!r}) with preserve_metadata=True.",
+                    )
+                    _add_diff(obj_id, m_field, bv, av, False, "WARN_METADATA_DRIFT")
+
+    # Detect accidental formula loss or failed recalc across ALL columns in before_state / after_state
+    for sk, b_ws in ws_before.items():
+        a_ws = ws_after.get(sk)
+        if a_ws is None:
+            _add_error("ERR_WORKSHEET_NOT_FOUND", b_ws["key"], f"Worksheet '{b_ws['key']}' disappeared after update.")
+            _add_diff(b_ws["key"], "exists", True, False, False, "ERR_WORKSHEET_NOT_FOUND")
+            continue
+        for ck, b_col in b_ws["columns"].items():
+            a_col = a_ws["columns"].get(ck)
+            obj_id = f"{b_ws['key']}!{b_col['short_name']}"
+            if a_col is None:
+                _add_error("ERR_COLUMN_NOT_FOUND", obj_id, f"Column '{obj_id}' disappeared after update.")
+                _add_diff(obj_id, "exists", True, False, False, "ERR_COLUMN_NOT_FOUND")
+                continue
+
+            if _col_has_formula(b_col) and (sk, ck) not in overwritten_formula_cols:
+                if not _col_has_formula(a_col):
+                    _add_error(
+                        "ERR_FORMULA_COLUMN_PROTECTED",
+                        obj_id,
+                        f"Column '{obj_id}' lost its column/cell formula unexpectedly during update.",
+                    )
+                    _add_diff(obj_id, "formula", b_col.get("formula"), a_col.get("formula"), False, "ERR_FORMULA_COLUMN_PROTECTED")
+                elif recalc_policy != "none":
+                    b_vc = _col_valid_count(b_col)
+                    a_vc = _col_valid_count(a_col)
+                    if b_vc is not None and b_vc > 0 and a_vc is not None and a_vc == 0:
+                        _add_error(
+                            "ERR_RECALC_FAILED",
+                            obj_id,
+                            f"Formula column '{obj_id}' had {b_vc} valid values before update but 0 valid values after recalc.",
+                        )
+                        _add_diff(obj_id, "valid_count", b_vc, a_vc, False, "ERR_RECALC_FAILED")
+
+    # 2. Operation lock & recalc verification
+    if rep.get("recalc_ok") is False or recalc_blk.get("ok") is False:
+        _add_error("ERR_RECALC_FAILED", "recalc", str(recalc_blk.get("error") or rep.get("recalc_error") or "Recalc execution reported failure."))
+    failed_uids = recalc_blk.get("failed_uids") or rep.get("failed_operation_uids") or []
+    if isinstance(failed_uids, list) and failed_uids:
+        _add_error("ERR_RECALC_FAILED", "recalc", f"Recalc failed for operation UID(s): {failed_uids}.")
+
+    for uid, b_op in ops_before.items():
+        a_op = ops_after.get(uid)
+        obj_id = f"operation:{uid}"
+        if a_op is None:
+            _add_error("ERR_RECALC_FAILED", obj_id, f"Analysis operation lock UID={uid} disappeared or was unlocked during update.")
+            _add_diff(obj_id, "exists", True, False, False, "ERR_RECALC_FAILED")
+            continue
+        op_mode = str(a_op.get("recalc_mode") or b_op.get("recalc_mode") or "auto").strip().lower()
+        op_state = str(a_op.get("state") or "").strip().lower()
+        is_blocked = bool(a_op.get("blocked")) or (op_state == "invalid")
+        is_dirty = bool(a_op.get("dirty")) or (op_state == "dirty")
+        if is_blocked:
+            _add_error("ERR_RECALC_FAILED", obj_id, f"Analysis operation UID={uid} is blocked/invalid after update (state={op_state or 'blocked'}).")
+            _add_diff(obj_id, "state", b_op.get("state", "clean"), op_state or "blocked", False, "ERR_RECALC_FAILED")
+        elif is_dirty:
+            if op_mode == "manual" and recalc_policy == "auto_only":
+                _add_warn(
+                    "WARN_MANUAL_OP_DIRTY",
+                    obj_id,
+                    f"Manual-recalc operation UID={uid} is marked dirty under recalc policy='auto_only'.",
+                )
+            elif recalc_policy != "none":
+                _add_error("ERR_RECALC_FAILED", obj_id, f"Operation UID={uid} (mode={op_mode}) remained dirty after recalc.")
+                _add_diff(obj_id, "state", b_op.get("state", "clean"), op_state or "dirty", False, "ERR_RECALC_FAILED")
+
+    # 3, 4 & 5. Graph page stability, plot-binding integrity, fixed row windows & axis clipping
+    for gkey, b_g in gs_before.items():
+        gname = b_g["_display_name"]
+        a_g = gs_after.get(gkey)
+        if a_g is None:
+            _add_error("ERR_BROKEN_PLOT_BINDING", gname, f"Graph page '{gname}' disappeared after update.")
+            _add_diff(gname, "exists", True, False, False, "ERR_BROKEN_PLOT_BINDING")
+            continue
+
+        # Native page units & geometry preservation (prevents cm/mm page corruption)
+        b_pu = b_g.get("page_units")
+        a_pu = a_g.get("page_units")
+        if b_pu is not None and a_pu is not None and b_pu != a_pu:
+            _add_error(
+                "ERR_UNEXPECTED_OBJECT_DELTA",
+                gname,
+                f"Graph '{gname}' page_units changed unexpectedly ({b_pu!r} -> {a_pu!r}).",
+            )
+            _add_diff(gname, "page_units", b_pu, a_pu, False, "ERR_UNEXPECTED_OBJECT_DELTA")
+        for dim_k in ("page_width", "page_height"):
+            bd = b_g.get(dim_k)
+            ad = a_g.get(dim_k)
+            if isinstance(bd, (int, float)) and isinstance(ad, (int, float)) and abs(float(bd) - float(ad)) > 1e-3:
+                _add_error(
+                    "ERR_UNEXPECTED_OBJECT_DELTA",
+                    gname,
+                    f"Graph '{gname}' {dim_k} changed unexpectedly ({bd} -> {ad}).",
+                )
+                _add_diff(gname, dim_k, float(bd), float(ad), False, "ERR_UNEXPECTED_OBJECT_DELTA")
+
+        b_oc = b_g.get("graph_objects_count", b_g.get("object_count", b_g.get("objects_count")))
+        a_oc = a_g.get("graph_objects_count", a_g.get("object_count", a_g.get("objects_count")))
+        if b_oc is not None and a_oc is not None and int(b_oc) != int(a_oc):
+            _add_error(
+                "ERR_UNEXPECTED_OBJECT_DELTA",
+                gname,
+                f"Graph '{gname}' GraphObjects count changed unexpectedly ({b_oc} -> {a_oc}).",
+            )
+            _add_diff(gname, "graph_objects_count", int(b_oc), int(a_oc), False, "ERR_UNEXPECTED_OBJECT_DELTA")
+
+        b_layers = [ly for ly in (b_g.get("layers") or []) if isinstance(ly, dict)]
+        a_layers = [ly for ly in (a_g.get("layers") or []) if isinstance(ly, dict)]
+        if len(b_layers) != len(a_layers):
+            _add_error(
+                "ERR_BROKEN_PLOT_BINDING",
+                gname,
+                f"Graph '{gname}' layer count changed unexpectedly ({len(b_layers)} -> {len(a_layers)}).",
+            )
+            _add_diff(gname, "layer_count", len(b_layers), len(a_layers), False, "ERR_BROKEN_PLOT_BINDING")
+            continue
+
+        for l_idx, (b_ly, a_ly) in enumerate(zip(b_layers, a_layers), start=1):
+            l_num = int(a_ly.get("layer_num", b_ly.get("layer_num", b_ly.get("index", l_idx))))
+            l_reg = f"{gname}.L{l_num}"
+
+            # Per-layer GraphObjects count stability (e.g. hidden axis titles / user annotations)
+            b_loc = b_ly.get("object_count", b_ly.get("graph_objects_count", b_ly.get("objects_count")))
+            a_loc = a_ly.get("object_count", a_ly.get("graph_objects_count", a_ly.get("objects_count")))
+            if b_loc is not None and a_loc is not None and int(b_loc) != int(a_loc):
+                _add_error(
+                    "ERR_UNEXPECTED_OBJECT_DELTA",
+                    l_reg,
+                    f"Layer '{l_reg}' GraphObjects count changed unexpectedly ({b_loc} -> {a_loc}).",
+                )
+                _add_diff(l_reg, "object_count", int(b_loc), int(a_loc), False, "ERR_UNEXPECTED_OBJECT_DELTA")
+
+            # Layer inch geometry stability
+            b_rect = b_ly.get("rect_in")
+            a_rect = a_ly.get("rect_in")
+            if (
+                isinstance(b_rect, (list, tuple))
+                and isinstance(a_rect, (list, tuple))
+                and len(b_rect) == 4
+                and len(a_rect) == 4
+            ):
+                max_delta = max(abs(float(x) - float(y)) for x, y in zip(b_rect, a_rect))
+                if max_delta > 1e-3:
+                    _add_error(
+                        "ERR_UNEXPECTED_OBJECT_DELTA",
+                        l_reg,
+                        f"Layer '{l_reg}' physical rect_in drifted by {max_delta:.4f} in (> 0.001 in).",
+                    )
+                    _add_diff(l_reg, "rect_in", list(b_rect), list(a_rect), False, "ERR_UNEXPECTED_OBJECT_DELTA")
+
+            # Axis scale/invert stability + limits drift under rescale='preserve'
+            for ax_attr in ("x_scale", "y_scale", "x_invert", "y_invert"):
+                bv = b_ly.get(ax_attr)
+                av = a_ly.get(ax_attr)
+                if bv is not None and av is not None and bv != av:
+                    _add_error(
+                        "ERR_UNEXPECTED_OBJECT_DELTA",
+                        f"{l_reg}.{ax_attr}",
+                        f"Axis property '{ax_attr}' changed unexpectedly ({bv!r} -> {av!r}).",
+                    )
+                    _add_diff(l_reg, ax_attr, bv, av, False, "ERR_UNEXPECTED_OBJECT_DELTA")
+
+            pre_xlim = _norm_limits_pair(b_ly.get("x_limits", b_ly.get("xlim")))
+            post_xlim = _norm_limits_pair(a_ly.get("x_limits", a_ly.get("xlim")))
+            pre_ylim = _norm_limits_pair(b_ly.get("y_limits", b_ly.get("ylim")))
+            post_ylim = _norm_limits_pair(a_ly.get("y_limits", a_ly.get("ylim")))
+
+            if rescale_mode == "preserve":
+                for lim_name, pre_l, post_l in (("x_limits", pre_xlim, post_xlim), ("y_limits", pre_ylim, post_ylim)):
+                    if pre_l and post_l and (abs(pre_l[0] - post_l[0]) > 1e-6 or abs(pre_l[1] - post_l[1]) > 1e-6):
+                        _add_warn(
+                            "WARN_AXIS_LIMITS_DRIFT",
+                            f"{l_reg}.{lim_name}",
+                            f"Axis '{lim_name}' changed ({pre_l} -> {post_l}) despite rescale='preserve'.",
+                        )
+                        _add_diff(l_reg, lim_name, pre_l, post_l, False, "WARN_AXIS_LIMITS_DRIFT")
+
+            # Plot binding integrity, fixed row window audit & clipping
+            b_plots = [p for p in (b_ly.get("plots") or []) if isinstance(p, dict)]
+            a_plots = [p for p in (a_ly.get("plots") or []) if isinstance(p, dict)]
+            if len(b_plots) != len(a_plots):
+                _add_error(
+                    "ERR_BROKEN_PLOT_BINDING",
+                    l_reg,
+                    f"Layer '{l_reg}' plot count changed unexpectedly ({len(b_plots)} -> {len(a_plots)}).",
+                )
+                _add_diff(l_reg, "plot_count", len(b_plots), len(a_plots), False, "ERR_BROKEN_PLOT_BINDING")
+                continue
+
+            for p_idx, (b_pl, a_pl) in enumerate(zip(b_plots, a_plots), start=1):
+                p_num = int(a_pl.get("plot_num", a_pl.get("index", b_pl.get("plot_num", b_pl.get("index", p_idx)))))
+                p_reg = f"{l_reg}.P{p_num}"
+                b_dr = str(
+                    b_pl.get("range_with_rows")
+                    or b_pl.get("range_string")
+                    or b_pl.get("datarange")
+                    or b_pl.get("data_range")
+                    or b_pl.get("range_str")
+                    or ""
+                ).strip()
+                a_dr = str(
+                    a_pl.get("range_with_rows")
+                    or a_pl.get("range_string")
+                    or a_pl.get("datarange")
+                    or a_pl.get("data_range")
+                    or a_pl.get("range_str")
+                    or ""
+                ).strip()
+                b_vp = b_pl.get("valid_point_count", b_pl.get("valid_points", b_pl.get("valid_count", b_pl.get("point_count"))))
+                a_vp = a_pl.get("valid_point_count", a_pl.get("valid_points", a_pl.get("valid_count", a_pl.get("point_count"))))
+
+                if (
+                    bool(a_pl.get("broken", False))
+                    or (b_dr and not a_dr)
+                    or (
+                        isinstance(b_vp, (int, float))
+                        and int(b_vp) > 0
+                        and isinstance(a_vp, (int, float))
+                        and int(a_vp) <= 0
+                    )
+                ):
+                    _add_error(
+                        "ERR_BROKEN_PLOT_BINDING",
+                        p_reg,
+                        f"Plot '{p_reg}' lost valid data binding (broken={bool(a_pl.get('broken', False))}, datarange: {b_dr!r} -> {a_dr!r}, valid_points: {b_vp} -> {a_vp}).",
+                    )
+                    _add_diff(p_reg, "plot_binding", {"datarange": b_dr, "valid_points": b_vp}, {"datarange": a_dr, "valid_points": a_vp, "broken": bool(a_pl.get("broken", False))}, False, "ERR_BROKEN_PLOT_BINDING")
+
+                # Fixed plot row-window audit: when `fixed_row_window`/`row_window` is present on
+                # the snapshot plot dict, treat it as authoritative (`None` => auto-range, do not
+                # re-parse `range_with_rows` which always carries `[1:N]` from Origin's NTYPE_ADD_ROW_RANGE).
+                parsed_dr = _parse_datarange_windows(a_dr or b_dr)
+                pl_book = str(a_pl.get("book") or b_pl.get("book") or parsed_dr["book"] or "").strip()
+                pl_sheet = str(a_pl.get("sheet") or b_pl.get("sheet") or parsed_dr["sheet"] or "").strip()
+                pl_sheet_key = _norm_sheet_key(pl_book, pl_sheet) if (pl_book or pl_sheet) else parsed_dr["sheet_key"]
+                has_explicit_frw_key = ("fixed_row_window" in a_pl) or ("row_window" in a_pl)
+                if has_explicit_frw_key:
+                    raw_frw = a_pl["fixed_row_window"] if "fixed_row_window" in a_pl else a_pl["row_window"]
+                    windows: List[Dict[str, Any]] = []
+                    if isinstance(raw_frw, (list, tuple)) and len(raw_frw) == 2:
+                        rw0, rw1 = int(raw_frw[0]), raw_frw[1]
+                        rw_end = int(rw1) if (rw1 is not None and int(rw1) > 0) else None
+                        pl_cols = [c for c in (a_pl.get("x_col"), a_pl.get("y_col"), *(a_pl.get("err_cols") or ())) if c]
+                        if pl_cols:
+                            for pc in pl_cols:
+                                windows.append({"col": str(pc), "r1": rw0, "r2": rw_end})
+                        else:
+                            windows.append({"col": "*", "r1": rw0, "r2": rw_end})
+                else:
+                    windows = list(parsed_dr["windows"])
+
+                if windows:
+                    sheet_updates = updated_cols_by_sheet.get(pl_sheet_key, {})
+                    if not sheet_updates and len(updated_cols_by_sheet) == 1 and not pl_sheet_key:
+                        sheet_updates = next(iter(updated_cols_by_sheet.values()))
+                    seen_win_keys: set[tuple[str, str]] = set()
+                    for win in windows:
+                        w_col = str(win["col"]).lower()
+                        matched_cus = (
+                            [sheet_updates[w_col]]
+                            if w_col in sheet_updates
+                            else (list(sheet_updates.values()) if w_col == "*" else [])
+                        )
+                        for m_cu in matched_cus:
+                            if m_cu.get("skipped") or str(m_cu.get("status") or "").strip().lower() == "skipped":
+                                continue
+                            # Compare fixed row window against physical row count first (preserves `missing="keep"` rows)
+                            new_len = (
+                                m_cu["new_row_count"]
+                                if m_cu.get("new_row_count") is not None
+                                else (
+                                    m_cu["new_len"]
+                                    if m_cu.get("new_len") is not None
+                                    else m_cu.get("new_valid_len")
+                                )
+                            )
+                            if not isinstance(new_len, int) or isinstance(new_len, bool):
+                                continue
+                            r1 = int(win["r1"])
+                            r2 = win["r2"]
+                            win_txt = f"[{r1}:{r2 if r2 is not None else 'end'}]"
+                            wk = (str(m_cu.get("target") or m_cu.get("column") or w_col).lower(), win_txt)
+                            if wk in seen_win_keys:
+                                continue
+                            if (r2 is not None and new_len != r2) or (r1 > new_len):
+                                seen_win_keys.add(wk)
+                                _add_warn(
+                                    "WARN_FIXED_PLOT_ROW_WINDOW",
+                                    p_reg,
+                                    f"Plot '{p_reg}' uses fixed row window {win_txt} on column '{win['col']}', "
+                                    f"which does not match updated length {new_len} rows.",
+                                )
+                                _add_diff(p_reg, "fixed_row_window", win_txt, new_len, False, "WARN_FIXED_PLOT_ROW_WINDOW")
+
+                # Axis clipping check (supports explicit counts, x/y_data_bounds, x/y_min/max, or raw x/y_values)
+                xb = _norm_limits_pair(a_pl.get("x_data_bounds"))
+                yb = _norm_limits_pair(a_pl.get("y_data_bounds"))
+                x_min_v = a_pl.get("x_min") if a_pl.get("x_min") is not None else (xb[0] if xb else None)
+                x_max_v = a_pl.get("x_max") if a_pl.get("x_max") is not None else (xb[1] if xb else None)
+                y_min_v = a_pl.get("y_min") if a_pl.get("y_min") is not None else (yb[0] if yb else None)
+                y_max_v = a_pl.get("y_max") if a_pl.get("y_max") is not None else (yb[1] if yb else None)
+                has_clip_inputs = any(
+                    v is not None
+                    for v in (
+                        a_pl.get("clipped_x_count"),
+                        a_pl.get("clipped_y_count"),
+                        a_pl.get("x_values"),
+                        a_pl.get("y_values"),
+                        x_min_v,
+                        x_max_v,
+                        y_min_v,
+                        y_max_v,
+                    )
+                )
+                if has_clip_inputs and (post_xlim is not None or post_ylim is not None):
+                    cx = _count_clipped_values(
+                        post_xlim,
+                        explicit_count=a_pl.get("clipped_x_count"),
+                        values=a_pl.get("x_values"),
+                        vmin=x_min_v,
+                        vmax=x_max_v,
+                    )
+                    cy = _count_clipped_values(
+                        post_ylim,
+                        explicit_count=a_pl.get("clipped_y_count"),
+                        values=a_pl.get("y_values"),
+                        vmin=y_min_v,
+                        vmax=y_max_v,
+                    )
+                    x_vals = a_pl.get("x_values")
+                    y_vals = a_pl.get("y_values")
+                    dx_lo = x_min_v if x_min_v is not None else (min(x_vals) if isinstance(x_vals, (list, tuple)) and x_vals else None)
+                    dx_hi = x_max_v if x_max_v is not None else (max(x_vals) if isinstance(x_vals, (list, tuple)) and x_vals else None)
+                    dy_lo = y_min_v if y_min_v is not None else (min(y_vals) if isinstance(y_vals, (list, tuple)) and y_vals else None)
+                    dy_hi = y_max_v if y_max_v is not None else (max(y_vals) if isinstance(y_vals, (list, tuple)) and y_vals else None)
+                    clipping_report.append(
+                        {
+                            "graph": gname,
+                            "layer": l_num,
+                            "plot": p_num,
+                            "datarange": a_dr or b_dr,
+                            "clipped_x_count": cx,
+                            "clipped_y_count": cy,
+                            "pre_xlim": pre_xlim,
+                            "post_xlim": post_xlim,
+                            "pre_ylim": pre_ylim,
+                            "post_ylim": post_ylim,
+                            "data_x_range": [dx_lo, dx_hi] if (dx_lo is not None and dx_hi is not None) else None,
+                            "data_y_range": [dy_lo, dy_hi] if (dy_lo is not None and dy_hi is not None) else None,
+                        }
+                    )
+                    if cx > 0 or cy > 0:
+                        msg = (
+                            f"Updated data in '{p_reg}' exceeds axis limits "
+                            f"(clipped_x={cx}, clipped_y={cy}, post_xlim={post_xlim}, post_ylim={post_ylim})."
+                        )
+                        if clipping_mode == "error":
+                            _add_error("ERR_AXIS_CLIPPED_AFTER_UPDATE", p_reg, msg)
+                            _add_diff(p_reg, "axis_clipping", 0, {"x": cx, "y": cy}, False, "ERR_AXIS_CLIPPED_AFTER_UPDATE")
+                        else:
+                            _add_warn("WARN_AXIS_CLIPPED_AFTER_UPDATE", p_reg, msg)
+                            _add_diff(p_reg, "axis_clipping", 0, {"x": cx, "y": cy}, True, "WARN_AXIS_CLIPPED_AFTER_UPDATE")
+
+    # 6. Reopen verification & optional source-hash integrity guard (also enforced at swap time in origin_builder)
+    if rep.get("reopen_verified") is False:
+        _add_error("ERR_REOPEN_VERIFY_FAILED", "working_opju", "Read-only reopen verification of updated working .opju failed.")
+    src_sha = str(rep.get("source_sha256") or before.get("source_sha256") or "").strip().lower()
+    src_sha_after = str(rep.get("source_sha256_after") or rep.get("live_source_sha256") or after.get("source_sha256") or "").strip().lower()
+    if rep.get("source_unchanged") is False or (src_sha and src_sha_after and src_sha != src_sha_after):
+        _add_error(
+            "ERR_SOURCE_MODIFIED_CONCURRENTLY",
+            "source_opju",
+            f"Source project SHA-256 changed concurrently ({src_sha[:12]}... -> {src_sha_after[:12]}...).",
+        )
+
+    # 7. Writeback eligibility & gating
+    wb_cfg = writeback_cfg if isinstance(writeback_cfg, dict) else (rep.get("writeback") if isinstance(rep.get("writeback"), dict) else {})
+    wb_enabled = bool(wb_cfg.get("enabled", False))
+    allow_clipped_wb = bool(wb_cfg.get("allow_clipped_writeback", False))
+    allow_fixed_win_wb = bool(
+        wb_cfg.get("allow_fixed_row_window_writeback", wb_cfg.get("allow_fixed_window_writeback", False))
+    )
+
+    wb_blockers: List[str] = []
+
+    def _add_wb_blocker(code: str) -> None:
+        if code not in wb_blockers:
+            wb_blockers.append(code)
+
+    if blocking_errors:
+        _add_wb_blocker("ERR_WRITEBACK_AUDIT_FAILED")
+
+    has_fixed_win = any(w["code"] == "WARN_FIXED_PLOT_ROW_WINDOW" for w in warnings)
+    if has_fixed_win and not allow_fixed_win_wb:
+        _add_wb_blocker("WARN_FIXED_PLOT_ROW_WINDOW")
+
+    has_clipping = any((c["clipped_x_count"] > 0 or c["clipped_y_count"] > 0) for c in clipping_report)
+    if has_clipping and not allow_clipped_wb:
+        _add_wb_blocker("WARN_AXIS_CLIPPED_AFTER_UPDATE")
+
+    src_ext = str(rep.get("source_ext") or "").strip().lower()
+    wrk_ext = str(rep.get("working_ext") or "").strip().lower()
+    if src_ext and wrk_ext and src_ext != wrk_ext:
+        _add_wb_blocker("ERR_WRITEBACK_EXT_MISMATCH")
+        if wb_enabled:
+            _add_error(
+                "ERR_WRITEBACK_EXT_MISMATCH",
+                "writeback",
+                f"Cannot write back across different Origin project extensions ({src_ext!r} vs {wrk_ext!r}).",
+            )
+
+    if wb_enabled:
+        exp_sha = str(wb_cfg.get("expected_sha256") or "").strip()
+        if not _SHA256_HEX_RE.match(exp_sha):
+            _add_wb_blocker("ERR_WRITEBACK_HASH_REQUIRED")
+            _add_error(
+                "ERR_WRITEBACK_HASH_REQUIRED",
+                "writeback.expected_sha256",
+                "writeback.enabled=True requires a 64-character lowercase hex `expected_sha256`.",
+            )
+        else:
+            if (src_sha and exp_sha != src_sha) or (src_sha_after and exp_sha != src_sha_after):
+                _add_wb_blocker("ERR_SOURCE_MODIFIED_CONCURRENTLY")
+                _add_error(
+                    "ERR_SOURCE_MODIFIED_CONCURRENTLY",
+                    "writeback.expected_sha256",
+                    "writeback expected_sha256 does not match source project SHA-256.",
+                )
+        if wb_blockers and not any(e["code"] in wb_blockers for e in blocking_errors):
+            _add_error(
+                "ERR_WRITEBACK_AUDIT_FAILED",
+                "writeback",
+                f"Opt-in writeback refused due to audit/safety blocker(s): {', '.join(wb_blockers)}.",
+            )
+
+    passed = len(blocking_errors) == 0
+    return {
+        "passed": passed,
+        "blocking_errors": blocking_errors,
+        "warnings": warnings,
+        "findings": [*blocking_errors, *warnings],
+        "diffs": diffs,
+        "clipping_report": clipping_report,
+        "has_clipping": has_clipping,
+        "has_fixed_row_window": has_fixed_win,
+        "writeback_eligible": len(wb_blockers) == 0 and passed,
+        "writeback_blockers": wb_blockers,
+    }
+
+
+def _obj_to_plain_dict(obj: Any) -> Optional[Dict[str, Any]]:
+    """Convert dataclass or object with `.to_dict()` or plain `dict` into a dictionary."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        res = obj.to_dict()
+        if isinstance(res, dict):
+            return res
+    try:
+        from dataclasses import asdict, is_dataclass
+
+        if is_dataclass(obj) and not isinstance(obj, type):
+            return asdict(obj)
+    except Exception:
+        pass
+    return None
+
+
+def _norm_axis_scale_tok(raw: Any) -> str:
+    s = str(raw or "linear").strip().lower()
+    return "log10" if s == "log" else s
+
+
+def _norm_share_mode(raw: Any) -> str:
+    if isinstance(raw, bool):
+        return "all" if raw else "none"
+    s = str(raw or "none").strip().lower()
+    if s in ("true", "1", "yes"):
+        return "all"
+    if s in ("false", "0", "no", ""):
+        return "none"
+    return s
+
+
+def _norm_gap_pair_mm(raw: Any) -> tuple[float, float]:
+    if raw is None:
+        return (5.0, 5.0)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        v = float(raw)
+        return (v, v)
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        return (float(raw[0]), float(raw[1]))
+    if isinstance(raw, dict):
+        r = float(raw.get("row", raw.get("row_gap_mm", 5.0)))
+        c = float(raw.get("col", raw.get("col_gap_mm", 5.0)))
+        return (r, c)
+    return (5.0, 5.0)
+
+
+def _norm_inner_label_mode(raw: Any) -> str:
+    s = str(raw or "auto").strip().lower()
+    if s in ("hidden", "hide", "none"):
+        return "hide"
+    return s
+
+
+def audit_figure_layout(
+    fig_spec: Any,
+    layout_plan: Any = None,
+    *,
+    align_tol_in: float = 1e-4,
+    min_panel_in: float = 0.25,
+) -> List[Dict[str, str]]:
+    """
+    Audit v8.6 unified `layout` specifications (`FigureSpec.layout`) and solved `LayoutPlan`:
+      1. Shared-axis compatibility (scale, invert, axis_kind, unit, categorical order, log10 positivity,
+         explicit limit conflicts, and unsupported coordinate systems like polar/ternary in shared groups).
+      2. Positive finite panel dimensions (`> 0` and `> min_panel_in`) and page containment.
+      3. Non-overlapping cell geometry (both grid cell occupancy and physical inch `rect_in` boxes,
+         allowing exact touching edges for `gap_mm == 0`).
+      4. `plot_area` coordinate alignment tolerance (`<= align_tol_in`, default `1e-4 in`) across panels
+         sharing column/row edges and against `col_tracks_in`/`row_tracks_in`, plus unified `AxisPlan` checks.
+      5. Tight-gap label collision advisories (`gap_mm == 0` with `inner_*_labels == "show"`).
+
+    Returns a list of `{"level", "region", "detail"}` findings (empty when layout is absent or clean).
+    """
+    findings: List[Dict[str, str]] = []
+    fig_d = _obj_to_plain_dict(fig_spec)
+    plan_d = _obj_to_plain_dict(layout_plan)
+    if fig_d is None and plan_d is None:
+        return findings
+
+    layout_raw = fig_d.get("layout") if isinstance(fig_d, dict) else None
+    if layout_raw is None and hasattr(fig_spec, "layout"):
+        layout_raw = getattr(fig_spec, "layout")
+    layout_d = _obj_to_plain_dict(layout_raw)
+
+    if layout_d is None and plan_d is None:
+        return findings
+
+    def _add(level: str, region: str, detail: str) -> None:
+        findings.append({"level": level, "region": region, "detail": detail})
+
+    panels_raw = (fig_d.get("panels") if isinstance(fig_d, dict) else None) or []
+    panels: List[Dict[str, Any]] = [p for p in panels_raw if isinstance(p, dict)]
+    panel_by_id: Dict[str, Dict[str, Any]] = {}
+    panel_order_ids: List[str] = []
+    for idx, pnl in enumerate(panels):
+        pid = str(pnl.get("panel_id") or f"panel_{idx + 1}")
+        panel_by_id[pid] = pnl
+        panel_order_ids.append(pid)
+
+    # Resolve logical grid placements (row, col, row_span, col_span) for static grid + alignment checks
+    l_type = str((layout_d or {}).get("type") or "grid").strip().lower()
+    l_dir = str((layout_d or {}).get("direction") or ("vertical" if l_type == "stack" else "")).strip().lower()
+    share_x_mode = _norm_share_mode((layout_d or {}).get("share_x", "none"))
+    share_y_mode = _norm_share_mode((layout_d or {}).get("share_y", "none"))
+    align_mode = str((layout_d or {}).get("align") or "plot_area").strip().lower()
+    row_gap_mm, col_gap_mm = _norm_gap_pair_mm((layout_d or {}).get("gap_mm"))
+    inner_x_mode = _norm_inner_label_mode((layout_d or {}).get("inner_x_labels", "auto"))
+    inner_y_mode = _norm_inner_label_mode((layout_d or {}).get("inner_y_labels", "auto"))
+
+    if layout_d is not None:
+        if not math.isfinite(row_gap_mm) or not math.isfinite(col_gap_mm) or row_gap_mm < 0.0 or col_gap_mm < 0.0:
+            _add("ERROR_LAYOUT_INVALID_GAP", "layout.gap_mm", f"gap_mm must be finite and >= 0 (got row={row_gap_mm}, col={col_gap_mm}).")
+
+    panel_grid: Dict[str, tuple[int, int, int, int]] = {}
+    if panels:
+        if l_type == "stack":
+            for idx, pid in enumerate(panel_order_ids):
+                r, c = (idx, 0) if l_dir != "horizontal" else (0, idx)
+                panel_grid[pid] = (r, c, 1, 1)
+            nrows = len(panels) if l_dir != "horizontal" else 1
+            ncols = 1 if l_dir != "horizontal" else len(panels)
+        else:
+            raw_nr = (layout_d or {}).get("nrows") or (fig_d or {}).get("nrows")
+            raw_nc = (layout_d or {}).get("ncols") or (fig_d or {}).get("ncols")
+            has_explicit_coords = any(
+                (p.get("row") is not None and p.get("col") is not None)
+                and not (int(p.get("row", 0)) == 0 and int(p.get("col", 0)) == 0 and len(panels) > 1)
+                for p in panels
+            )
+            if raw_nr is not None and raw_nc is not None:
+                nrows, ncols = int(raw_nr), int(raw_nc)
+            elif has_explicit_coords:
+                nrows = max(int(p.get("row", 0)) + max(1, int(p.get("row_span", 1))) for p in panels)
+                ncols = max(int(p.get("col", 0)) + max(1, int(p.get("col_span", 1))) for p in panels)
+            elif raw_nc is not None:
+                ncols = max(1, int(raw_nc))
+                nrows = max(1, math.ceil(len(panels) / ncols))
+            elif raw_nr is not None:
+                nrows = max(1, int(raw_nr))
+                ncols = max(1, math.ceil(len(panels) / nrows))
+            else:
+                nrows, ncols = 1, max(1, len(panels))
+
+            occupied: Dict[tuple[int, int], str] = {}
+            all_zero_default = len(panels) > 1 and all(
+                int(p.get("row", 0) or 0) == 0 and int(p.get("col", 0) or 0) == 0 for p in panels
+            )
+            for idx, (pid, pnl) in enumerate(zip(panel_order_ids, panels)):
+                rs = max(1, int(pnl.get("row_span", 1) or 1))
+                cs = max(1, int(pnl.get("col_span", 1) or 1))
+                if all_zero_default or (pnl.get("row") is None and pnl.get("col") is None):
+                    r, c = divmod(idx, max(1, ncols))
+                else:
+                    r = int(pnl.get("row", 0) or 0)
+                    c = int(pnl.get("col", 0) or 0)
+                panel_grid[pid] = (r, c, rs, cs)
+                if r < 0 or c < 0 or (r + rs) > nrows or (c + cs) > ncols:
+                    _add(
+                        "ERROR_LAYOUT_OUT_OF_BOUNDS",
+                        pid,
+                        f"Panel '{pid}' grid cell ({r}..{r+rs-1}, {c}..{c+cs-1}) exceeds grid bounds ({nrows}x{ncols}).",
+                    )
+                for rr in range(r, r + rs):
+                    for cc in range(c, c + cs):
+                        prev = occupied.get((rr, cc))
+                        if prev is not None:
+                            _add(
+                                "ERROR_LAYOUT_PANEL_OVERLAP",
+                                f"{prev}+{pid}",
+                                f"Panels '{prev}' and '{pid}' overlap on grid cell ({rr}, {cc}).",
+                            )
+                        else:
+                            occupied[(rr, cc)] = pid
+
+    # 1. Shared-axis compatibility checks via Union-Find
+    def _build_share_groups(axis_which: str) -> List[List[str]]:
+        if not panel_order_ids:
+            return []
+        parent: Dict[str, str] = {pid: pid for pid in panel_order_ids}
+
+        def _find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(a: str, b: str) -> None:
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        mode = share_x_mode if axis_which == "x" else share_y_mode
+        if mode == "all" and len(panel_order_ids) >= 2:
+            for pid in panel_order_ids[1:]:
+                _union(panel_order_ids[0], pid)
+        elif axis_which == "x" and mode == "col":
+            by_col_span: Dict[tuple[int, int], List[str]] = {}
+            for pid, (_r, c, _rs, cs) in panel_grid.items():
+                by_col_span.setdefault((c, c + cs), []).append(pid)
+            for grp in by_col_span.values():
+                for pid in grp[1:]:
+                    _union(grp[0], pid)
+        elif axis_which == "y" and mode == "row":
+            by_row_span: Dict[tuple[int, int], List[str]] = {}
+            for pid, (r, _c, rs, _cs) in panel_grid.items():
+                by_row_span.setdefault((r, r + rs), []).append(pid)
+            for grp in by_row_span.values():
+                for pid in grp[1:]:
+                    _union(grp[0], pid)
+
+        edge_key = "share_x_with" if axis_which == "x" else "share_y_with"
+        for pid, pnl in panel_by_id.items():
+            ref = pnl.get(edge_key)
+            if ref is None or str(ref).strip() == "":
+                continue
+            ref_s = str(ref).strip()
+            if ref_s == pid:
+                _add("ERROR_LAYOUT_SHARED_AXIS_CONFLICT", f"{pid}.{edge_key}", f"Panel '{pid}' cannot self-reference in `{edge_key}`.")
+            elif ref_s not in panel_by_id:
+                _add("ERROR_LAYOUT_SHARED_AXIS_CONFLICT", f"{pid}.{edge_key}", f"Panel '{pid}' references unknown panel {ref_s!r} in `{edge_key}`.")
+            else:
+                _union(pid, ref_s)
+
+        # Also incorporate explicit share groups from solved LayoutPlan if supplied
+        if isinstance(plan_d, dict) and isinstance(plan_d.get("placements"), (list, tuple)):
+            plan_grps: Dict[str, List[str]] = {}
+            ax_plan_key = "x_plan" if axis_which == "x" else "y1_plan"
+            for pl in plan_d["placements"]:
+                pl_d = _obj_to_plain_dict(pl)
+                if not pl_d:
+                    continue
+                pid = str(pl_d.get("panel_id") or "")
+                ax_p = _obj_to_plain_dict(pl_d.get(ax_plan_key))
+                sg = (ax_p or {}).get("share_group")
+                if pid in parent and sg:
+                    plan_grps.setdefault(str(sg), []).append(pid)
+            for grp in plan_grps.values():
+                for pid in grp[1:]:
+                    _union(grp[0], pid)
+
+        buckets: Dict[str, List[str]] = {}
+        for pid in panel_order_ids:
+            buckets.setdefault(_find(pid), []).append(pid)
+        return [grp for grp in buckets.values() if len(grp) >= 2]
+
+    for axis_which, ax_key in (("x", "x_axis"), ("y", "y1_axis")):
+        for grp in _build_share_groups(axis_which):
+            grp_reg = f"share_{axis_which}({','.join(grp)})"
+            scales: set[str] = set()
+            inverts: set[bool] = set()
+            kinds: set[str] = set()
+            units: set[str] = set()
+            cats_seen: List[tuple[str, tuple[str, ...]]] = []
+            explicit_lims: List[tuple[str, List[float]]] = []
+
+            for pid in grp:
+                pnl = panel_by_id[pid]
+                coord = str(pnl.get("coord") or "cartesian").strip().lower()
+                if coord in ("polar", "ternary"):
+                    _add(
+                        "ERROR_LAYOUT_UNSUPPORTED",
+                        f"{pid}.coord",
+                        f"Coordinate system {coord!r} on panel '{pid}' does not support shared {axis_which}-axis layout.",
+                    )
+                ax = pnl.get(ax_key) if isinstance(pnl.get(ax_key), dict) else {}
+                sc = _norm_axis_scale_tok(ax.get("scale"))
+                inv = bool(ax.get("invert", False))
+                raw_kind = str(ax.get("axis_kind") or "quantitative").strip().lower()
+                kind = "quantitative" if raw_kind in ("dual_y_left", "dual_y_right", "numeric", "") else raw_kind
+                unit = str(ax.get("unit") or "").strip()
+                scales.add(sc)
+                inverts.add(inv)
+                kinds.add(kind)
+                if unit:
+                    units.add(unit)
+                if kind == "categorical" and isinstance(ax.get("categories"), (list, tuple)):
+                    cats_seen.append((pid, tuple(str(c) for c in ax["categories"])))
+                lims = _norm_limits_pair(ax.get("limits"))
+                if lims is not None:
+                    lo, hi = min(lims[0], lims[1]), max(lims[0], lims[1])
+                    if sc == "log10" and lo <= 0.0:
+                        _add(
+                            "ERROR_LAYOUT_SHARED_AXIS_CONFLICT",
+                            f"{pid}.{ax_key}",
+                            f"Shared log10 axis on '{pid}' has non-positive lower limit {lo}.",
+                        )
+                    explicit_lims.append((pid, [lo, hi]))
+
+            if len(scales) > 1:
+                _add("ERROR_LAYOUT_SHARED_AXIS_CONFLICT", grp_reg, f"Incompatible axis scales in {grp_reg}: {sorted(scales)}.")
+            if len(inverts) > 1:
+                _add("ERROR_LAYOUT_SHARED_AXIS_CONFLICT", grp_reg, f"Incompatible axis invert flags in {grp_reg}: {sorted(inverts)}.")
+            if len(kinds) > 1:
+                _add("ERROR_LAYOUT_SHARED_AXIS_CONFLICT", grp_reg, f"Incompatible axis_kind values in {grp_reg}: {sorted(kinds)}.")
+            if len(cats_seen) >= 2:
+                base_c = cats_seen[0][1]
+                if any(c != base_c for _p, c in cats_seen[1:]):
+                    _add("ERROR_LAYOUT_SHARED_AXIS_CONFLICT", grp_reg, f"Incompatible categorical axis order in {grp_reg}.")
+            if len(explicit_lims) >= 2:
+                b_lo, b_hi = explicit_lims[0][1]
+                for p_id, (lo, hi) in explicit_lims[1:]:
+                    if abs(lo - b_lo) > 1e-6 or abs(hi - b_hi) > 1e-6:
+                        _add(
+                            "ERROR_LAYOUT_SHARED_AXIS_CONFLICT",
+                            grp_reg,
+                            f"Conflicting explicit limits in {grp_reg}: {explicit_lims[0][0]}={[b_lo, b_hi]} vs {p_id}={[lo, hi]}.",
+                        )
+                        break
+            if len(units) > 1:
+                _add(
+                    "WARN_LAYOUT_SHARED_AXIS_UNIT_MISMATCH",
+                    grp_reg,
+                    f"Shared {axis_which}-axis panels declare different units in {grp_reg}: {sorted(units)}.",
+                )
+
+    # Tight-gap advisory checks
+    if layout_d is not None:
+        if row_gap_mm == 0.0 and share_x_mode != "none" and inner_x_mode == "show":
+            _add(
+                "WARN_LAYOUT_TIGHT_GAP_LABELS",
+                "layout.inner_x_labels",
+                "gap_mm=0 with shared X-axis and inner_x_labels='show' risks tick-label collision; use 'ticks_only' or 'hide'.",
+            )
+        if col_gap_mm == 0.0 and share_y_mode != "none" and inner_y_mode == "show":
+            _add(
+                "WARN_LAYOUT_TIGHT_GAP_LABELS",
+                "layout.inner_y_labels",
+                "gap_mm=0 with shared Y-axis and inner_y_labels='show' risks tick-label collision; use 'ticks_only' or 'hide'.",
+            )
+
+    # 2, 3 & 4. Solved LayoutPlan physical inch geometry, overlap & alignment tolerance (`<= align_tol_in`)
+    if isinstance(plan_d, dict):
+        pw_raw = plan_d.get("page_w_in")
+        ph_raw = plan_d.get("page_h_in")
+        pw = float(pw_raw) if isinstance(pw_raw, (int, float)) and not isinstance(pw_raw, bool) else 0.0
+        ph = float(ph_raw) if isinstance(ph_raw, (int, float)) and not isinstance(ph_raw, bool) else 0.0
+        if not math.isfinite(pw) or not math.isfinite(ph) or pw <= 0.0 or ph <= 0.0:
+            _add("ERROR_LAYOUT_INSUFFICIENT_SPACE", "layout_plan.page", f"Invalid non-positive page dimensions ({pw} x {ph} in).")
+
+        placements_raw = plan_d.get("placements") or []
+        placed: List[Dict[str, Any]] = []
+        for idx, pl in enumerate(placements_raw):
+            pl_d = _obj_to_plain_dict(pl)
+            if not pl_d:
+                continue
+            pid = str(pl_d.get("panel_id") or f"panel_{idx + 1}")
+            rect = pl_d.get("rect_in")
+            if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+                _add("ERROR_LAYOUT_NONPOSITIVE_PANEL", pid, f"Placement '{pid}' is missing a 4-tuple `rect_in`.")
+                continue
+            vals = [float(v) for v in rect]
+            l_in, t_in, w_in, h_in = vals
+            if any(not math.isfinite(v) for v in vals) or w_in <= 0.0 or h_in <= 0.0:
+                _add("ERROR_LAYOUT_NONPOSITIVE_PANEL", pid, f"Panel '{pid}' has non-positive or non-finite rect_in={vals}.")
+                continue
+            if w_in <= min_panel_in or h_in <= min_panel_in:
+                _add(
+                    "ERROR_LAYOUT_INSUFFICIENT_SPACE",
+                    pid,
+                    f"Panel '{pid}' physical size ({w_in:.3f} x {h_in:.3f} in) is <= minimum {min_panel_in:.2f} in.",
+                )
+            if pw > 0.0 and ph > 0.0:
+                if l_in < -align_tol_in or t_in < -align_tol_in or (l_in + w_in) > pw + align_tol_in or (t_in + h_in) > ph + align_tol_in:
+                    _add(
+                        "ERROR_LAYOUT_OUT_OF_BOUNDS",
+                        pid,
+                        f"Panel '{pid}' rect_in={vals} extends outside page bounds ({pw:.3f} x {ph:.3f} in).",
+                    )
+            placed.append({"panel_id": pid, "rect": (l_in, t_in, w_in, h_in), "plan": pl_d})
+
+        # Pairwise physical overlap check (strictly `> align_tol_in` so touching gap_mm=0 edges pass cleanly)
+        for i in range(len(placed)):
+            p1 = placed[i]
+            l1, t1, w1, h1 = p1["rect"]
+            for j in range(i + 1, len(placed)):
+                p2 = placed[j]
+                l2, t2, w2, h2 = p2["rect"]
+                ox = min(l1 + w1, l2 + w2) - max(l1, l2)
+                oy = min(t1 + h1, t2 + h2) - max(t1, t2)
+                if ox > align_tol_in and oy > align_tol_in:
+                    _add(
+                        "ERROR_LAYOUT_PANEL_OVERLAP",
+                        f"{p1['panel_id']}+{p2['panel_id']}",
+                        f"Panels '{p1['panel_id']}' and '{p2['panel_id']}' overlap physically by {ox:.4f} x {oy:.4f} in.",
+                    )
+
+        # Shared legend band bounds & non-overlap check
+        leg_rect = plan_d.get("legend_rect_in")
+        if isinstance(leg_rect, (list, tuple)) and len(leg_rect) == 4:
+            ll, lt, lw, lh = [float(v) for v in leg_rect]
+            if not all(math.isfinite(v) for v in (ll, lt, lw, lh)) or lw <= 0.0 or lh <= 0.0:
+                _add("ERROR_LAYOUT_NONPOSITIVE_PANEL", "layout_plan.legend", f"Invalid shared legend_rect_in={list(leg_rect)}.")
+            else:
+                if pw > 0.0 and ph > 0.0 and (ll < -align_tol_in or lt < -align_tol_in or ll + lw > pw + align_tol_in or lt + lh > ph + align_tol_in):
+                    _add("ERROR_LAYOUT_OUT_OF_BOUNDS", "layout_plan.legend", f"Shared legend rect {list(leg_rect)} exceeds page bounds ({pw:.3f} x {ph:.3f} in).")
+                for p_it in placed:
+                    pl_l, pl_t, pl_w, pl_h = p_it["rect"]
+                    ox = min(ll + lw, pl_l + pl_w) - max(ll, pl_l)
+                    oy = min(lt + lh, pl_t + pl_h) - max(lt, pl_t)
+                    if ox > align_tol_in and oy > align_tol_in:
+                        _add(
+                            "ERROR_LAYOUT_PANEL_OVERLAP",
+                            f"legend+{p_it['panel_id']}",
+                            f"Shared legend overlaps panel '{p_it['panel_id']}' by {ox:.4f} x {oy:.4f} in.",
+                        )
+
+        # plot_area alignment tolerance checks (`<= align_tol_in`) across shared column/row tracks
+        if align_mode == "plot_area" and len(placed) >= 2:
+            by_col_left: Dict[int, List[tuple[str, float]]] = {}
+            by_col_right: Dict[int, List[tuple[str, float]]] = {}
+            by_row_top: Dict[int, List[tuple[str, float]]] = {}
+            by_row_bottom: Dict[int, List[tuple[str, float]]] = {}
+
+            col_tracks = plan_d.get("col_tracks_in")
+            row_tracks = plan_d.get("row_tracks_in")
+
+            for p_it in placed:
+                pid = p_it["panel_id"]
+                l_in, t_in, w_in, h_in = p_it["rect"]
+                pl_d = p_it["plan"]
+                if isinstance(pl_d, dict) and pl_d.get("row") is not None and pl_d.get("col") is not None:
+                    grid_pos = (
+                        int(pl_d["row"]),
+                        int(pl_d["col"]),
+                        max(1, int(pl_d.get("row_span", 1) or 1)),
+                        max(1, int(pl_d.get("col_span", 1) or 1)),
+                    )
+                else:
+                    grid_pos = panel_grid.get(pid)
+                if grid_pos is None:
+                    continue
+                r, c, rs, cs = grid_pos
+                by_col_left.setdefault(c, []).append((pid, l_in))
+                by_col_right.setdefault(c + cs, []).append((pid, l_in + w_in))
+                by_row_top.setdefault(r, []).append((pid, t_in))
+                by_row_bottom.setdefault(r + rs, []).append((pid, t_in + h_in))
+
+                if isinstance(col_tracks, (list, tuple)) and 0 <= c and (c + cs - 1) < len(col_tracks):
+                    exp_l = float(col_tracks[c][0])
+                    exp_r = float(col_tracks[c + cs - 1][0]) + float(col_tracks[c + cs - 1][1])
+                    if abs(l_in - exp_l) > align_tol_in or abs((l_in + w_in) - exp_r) > align_tol_in:
+                        _add(
+                            "ERROR_LAYOUT_ALIGNMENT_DRIFT",
+                            pid,
+                            f"Panel '{pid}' X bounds [{l_in:.5f}, {l_in+w_in:.5f}] drifted from col_tracks [{exp_l:.5f}, {exp_r:.5f}] (> {align_tol_in} in).",
+                        )
+                if isinstance(row_tracks, (list, tuple)) and 0 <= r and (r + rs - 1) < len(row_tracks):
+                    exp_t = float(row_tracks[r][0])
+                    exp_b = float(row_tracks[r + rs - 1][0]) + float(row_tracks[r + rs - 1][1])
+                    if abs(t_in - exp_t) > align_tol_in or abs((t_in + h_in) - exp_b) > align_tol_in:
+                        _add(
+                            "ERROR_LAYOUT_ALIGNMENT_DRIFT",
+                            pid,
+                            f"Panel '{pid}' Y bounds [{t_in:.5f}, {t_in+h_in:.5f}] drifted from row_tracks [{exp_t:.5f}, {exp_b:.5f}] (> {align_tol_in} in).",
+                        )
+
+            for edge_label, edge_map in (
+                ("col_left", by_col_left),
+                ("col_right", by_col_right),
+                ("row_top", by_row_top),
+                ("row_bottom", by_row_bottom),
+            ):
+                for idx_k, members in edge_map.items():
+                    if len(members) < 2:
+                        continue
+                    vals_e = [v for _, v in members]
+                    drift = max(vals_e) - min(vals_e)
+                    if drift > align_tol_in:
+                        names = ",".join(m for m, _ in members)
+                        _add(
+                            "ERROR_LAYOUT_ALIGNMENT_DRIFT",
+                            f"{edge_label}[{idx_k}]",
+                            f"plot_area alignment drift of {drift:.5f} in (> {align_tol_in} in) across {names}.",
+                        )
+
+        # Verify solved AxisPlan consistency within each share group
+        for axis_which, ax_plan_key in (("x", "x_plan"), ("y", "y1_plan")):
+            by_sg: Dict[str, List[tuple[str, Dict[str, Any]]]] = {}
+            for p_it in placed:
+                ax_p = _obj_to_plain_dict(p_it["plan"].get(ax_plan_key))
+                if ax_p and ax_p.get("share_group"):
+                    by_sg.setdefault(str(ax_p["share_group"]), []).append((p_it["panel_id"], ax_p))
+            for sg, items in by_sg.items():
+                if len(items) < 2:
+                    continue
+                ref_pid, ref_ax = items[0]
+                ref_lim = _norm_limits_pair(ref_ax.get("limits"))
+                ref_sc = _norm_axis_scale_tok(ref_ax.get("scale"))
+                ref_inv = bool(ref_ax.get("invert", False))
+                for pid, ax_p in items[1:]:
+                    cur_lim = _norm_limits_pair(ax_p.get("limits"))
+                    if ref_lim and cur_lim and (abs(ref_lim[0] - cur_lim[0]) > 1e-6 or abs(ref_lim[1] - cur_lim[1]) > 1e-6):
+                        _add(
+                            "ERROR_LAYOUT_SHARED_AXIS_CONFLICT",
+                            f"{sg}:{ref_pid}+{pid}",
+                            f"Solved shared {axis_which}-axis limits differ in group '{sg}': {ref_pid}={ref_lim} vs {pid}={cur_lim}.",
+                        )
+                    if _norm_axis_scale_tok(ax_p.get("scale")) != ref_sc or bool(ax_p.get("invert", False)) != ref_inv:
+                        _add(
+                            "ERROR_LAYOUT_SHARED_AXIS_CONFLICT",
+                            f"{sg}:{ref_pid}+{pid}",
+                            f"Solved shared {axis_which}-axis scale/invert differs in group '{sg}'.",
+                        )
+
+    return findings
+
+
+def _flatten_exported_file_paths(raw: Any) -> List[Path]:
+    """Recursively collect file paths from a path, sequence of paths, or nested mapping."""
+    out: List[Path] = []
+    if raw is None:
+        return out
+    if isinstance(raw, (str, Path)):
+        s = str(raw).strip()
+        if s:
+            out.append(Path(s))
+        return out
+    if isinstance(raw, Mapping):
+        for v in raw.values():
+            out.extend(_flatten_exported_file_paths(v))
+        return out
+    if isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            out.extend(_flatten_exported_file_paths(item))
+        return out
+    return out
+
+
+def _read_image_dpi_pair(im: Any) -> Optional[tuple[float, float]]:
+    """Extract `(dpi_x, dpi_y)` from Pillow `.info['dpi']` or TIFF XResolution/YResolution tags."""
+    raw_dpi = im.info.get("dpi")
+    if isinstance(raw_dpi, (list, tuple)) and len(raw_dpi) >= 2:
+        try:
+            dx, dy = float(raw_dpi[0]), float(raw_dpi[1])
+            if math.isfinite(dx) and math.isfinite(dy) and dx > 0.0 and dy > 0.0:
+                return (dx, dy)
+        except (TypeError, ValueError):
+            pass
+    if hasattr(im, "tag_v2"):
+        try:
+            xr = im.tag_v2.get(282)
+            yr = im.tag_v2.get(283)
+            unit = int(im.tag_v2.get(296, 2) or 2)
+            if xr is not None and yr is not None:
+                dx, dy = float(xr), float(yr)
+                if unit == 3:  # pixels per centimeter -> DPI
+                    dx *= 2.54
+                    dy *= 2.54
+                if math.isfinite(dx) and math.isfinite(dy) and dx > 0.0 and dy > 0.0:
+                    return (dx, dy)
+        except Exception:
+            pass
+    return None
+
+
+def _is_full_bleed_matrix_fig(fig_d: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(fig_d, dict):
+        return False
+    for pnl in fig_d.get("panels") or []:
+        if not isinstance(pnl, dict):
+            continue
+        for ly in pnl.get("layers") or []:
+            if isinstance(ly, dict) and str(ly.get("mark") or "").strip().lower() in (
+                "contour_pseudocolor",
+                "matrix_heatmap",
+                "heatmap",
+            ):
+                return True
+    return False
+
+
+def _detect_isolated_stray_border_line(
+    rgb_u8: Any,
+    fg_mask: Any,
+    bg_rgb: Any,
+) -> Optional[str]:
+    """
+    Detect an axis-aligned dark (`gray < 45`) 1-4 px line spanning >= 90% of canvas width/height
+    with >= 98% solid continuity that is isolated from the main ink body by a completely blank band
+    of >= max(6 px, 2% short_edge). Returns a short description or None.
+    """
+    import numpy as np
+
+    h, w = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
+    if h < 24 or w < 24:
+        return None
+    bg_gray = float(0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2])
+    if bg_gray <= 180.0:
+        return None
+
+    gray = 0.299 * rgb_u8[:, :, 0] + 0.587 * rgb_u8[:, :, 1] + 0.114 * rgb_u8[:, :, 2]
+    dark = gray < 45.0
+    iso_gap = max(6, int(round(0.02 * min(h, w))))
+
+    def _scan_axis(dark_2d: Any, fg_2d: Any, axis_label: str) -> Optional[str]:
+        n_rows, n_cols = int(dark_2d.shape[0]), int(dark_2d.shape[1])
+        row_dark_frac = dark_2d.mean(axis=1)
+        row_has_fg = fg_2d.any(axis=1)
+        cand_rows = np.where(row_dark_frac >= 0.90)[0]
+        if cand_rows.size == 0:
+            return None
+
+        # Group contiguous candidate rows into bands
+        runs: List[tuple[int, int]] = []
+        r_start = int(cand_rows[0])
+        r_prev = r_start
+        for r_val in cand_rows[1:]:
+            rv = int(r_val)
+            if rv == r_prev + 1:
+                r_prev = rv
+            else:
+                runs.append((r_start, r_prev))
+                r_start = rv
+                r_prev = rv
+        runs.append((r_start, r_prev))
+
+        for r0, r1 in runs:
+            thickness = r1 - r0 + 1
+            if thickness < 1 or thickness > 4:
+                continue
+            # Check >= 90% span with >= 98% solid continuity across the band
+            band_any_dark = dark_2d[r0 : r1 + 1, :].any(axis=0)
+            xs = np.where(band_any_dark)[0]
+            if xs.size == 0:
+                continue
+            span = int(xs[-1] - xs[0] + 1)
+            if span < int(round(0.90 * n_cols)):
+                continue
+            solidity = float(band_any_dark[xs[0] : xs[-1] + 1].mean())
+            if solidity < 0.98:
+                continue
+
+            # Check isolation: a completely blank band of >= iso_gap on either side separating another ink body
+            # Side 1: band near top, blank gap below it, and content further below
+            below_start = r1 + 1
+            below_end = min(n_rows, below_start + iso_gap)
+            if (below_end - below_start) >= iso_gap and (not row_has_fg[below_start:below_end].any()):
+                if below_end < n_rows and row_has_fg[below_end:].any():
+                    return f"isolated {axis_label} dark line ({thickness}px, span={100.0 * span / n_cols:.1f}%) at pos {r0}..{r1}"
+            # Side 2: band near bottom, blank gap above it, and content further above
+            above_end = r0
+            above_start = max(0, above_end - iso_gap)
+            if (above_end - above_start) >= iso_gap and (not row_has_fg[above_start:above_end].any()):
+                if above_start > 0 and row_has_fg[:above_start].any():
+                    return f"isolated {axis_label} dark line ({thickness}px, span={100.0 * span / n_cols:.1f}%) at pos {r0}..{r1}"
+        return None
+
+    hit_h = _scan_axis(dark, fg_mask, "horizontal")
+    if hit_h:
+        return hit_h
+    return _scan_axis(dark.T, fg_mask.T, "vertical")
+
+
+def _extract_canvas_lu_pair(raw: Any) -> Optional[tuple[int, int]]:
+    """Parse `[W, H]` or `{'width_lu': W, 'height_lu': H}` into `(W, H)` integers."""
+    if isinstance(raw, Mapping):
+        w = raw.get("width_lu")
+        h = raw.get("height_lu")
+        if w is not None and h is not None and not isinstance(w, bool) and not isinstance(h, bool):
+            try:
+                wf, hf = float(w), float(h)
+                if math.isfinite(wf) and math.isfinite(hf):
+                    return int(round(wf)), int(round(hf))
+            except (TypeError, ValueError, OverflowError):
+                return None
+    elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+        if not isinstance(raw[0], bool) and not isinstance(raw[1], bool):
+            try:
+                wf, hf = float(raw[0]), float(raw[1])
+                if math.isfinite(wf) and math.isfinite(hf):
+                    return int(round(wf)), int(round(hf))
+            except (TypeError, ValueError, OverflowError):
+                return None
+    return None
+
+
+def _norm_rect_lu(raw: Any) -> Optional[tuple[int, int, int, int]]:
+    """Parse `[L, T, W, H]` into 4 finite integer logical units (`1/1000 in`)."""
+    if isinstance(raw, (list, tuple)) and len(raw) == 4:
+        if any(isinstance(v, bool) for v in raw):
+            return None
+        try:
+            vals = [float(v) for v in raw]
+            if all(math.isfinite(v) for v in vals):
+                return (
+                    int(round(vals[0])),
+                    int(round(vals[1])),
+                    int(round(vals[2])),
+                    int(round(vals[3])),
+                )
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
+
+
+def audit_compose_layout(
+    opju_snapshot: Mapping[str, Any],
+    *,
+    compose_plan: Optional[Mapping[str, Any]] = None,
+    compose_receipt: Optional[Mapping[str, Any]] = None,
+    tol_lu: int = 2,
+) -> Dict[str, Any]:
+    """
+    Audit an OriginPro native `LayoutPage` composition snapshot (`mode == 'compose_figure'`).
+    Pure stdlib only (zero discipline-pack imports, zero Origin COM).
+
+    Checks:
+      1. `primary_layout` exists in `opju_snapshot['layouts']`, `page_unit == 1` (1/1000 in),
+         positive canvas dims within `±tol_lu` of planned `canvas_lu`.
+      2. Every planned panel object exists (`oc_type_id == 18` with non-empty `linked_graph`
+         matching an imported graph in `graphs[]` for `opju_graph`/`inline_chart_grammar`;
+         non-graph/non-tag image object for `image`), positive `W/H`, strictly within canvas
+         bounds (`±tol_lu`), and aligned to planned `object_lu` (`±max(tol_lu, 4)` LU).
+      3. Zero unintended panel-to-panel bbox overlaps (`> tol_lu` in both X and Y),
+         respecting explicit `overlap_pairs`.
+      4. Every enabled tag (`oc_type_id in (2, 34)`: native vector SVG `GROBJ_TN_PATHS=34` or
+         `GROBJ_TN_TEXT=2` fallback) exists with matching text, `bold == True`
+         (when requested), `attach == 1` (`ATTACH_TO_PAGE`), inside canvas bounds.
+      5. Every referenced `GraphPage` in `graphs[]` has `plot_count > 0` and `broken_plots == 0`.
+    """
+    blocking_errors: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, Any]] = []
+    layouts_meta: Dict[str, Dict[str, Any]] = {}
+    tol = max(0, int(tol_lu))
+    bbox_tol = max(tol, 4)
+
+    def _add_err(code: str, detail: str, **extra: Any) -> None:
+        item: Dict[str, Any] = {"level": "error", "code": code, "detail": detail}
+        for k, v in extra.items():
+            if v is not None:
+                item[k] = v
+        blocking_errors.append(item)
+
+    def _add_warn(code: str, detail: str, **extra: Any) -> None:
+        item: Dict[str, Any] = {"level": "warning", "code": code, "detail": detail}
+        for k, v in extra.items():
+            if v is not None:
+                item[k] = v
+        warnings.append(item)
+
+    snap_d = dict(opju_snapshot) if isinstance(opju_snapshot, Mapping) else {}
+    plan_d = dict(compose_plan) if isinstance(compose_plan, Mapping) else {}
+    rec_d = dict(compose_receipt) if isinstance(compose_receipt, Mapping) else {}
+
+    # Build graph inventory lookup from opju_snapshot['graphs']
+    graphs_by_ci: Dict[str, Dict[str, Any]] = {}
+    raw_graphs = snap_d.get("graphs")
+    if isinstance(raw_graphs, (list, tuple)):
+        for g in raw_graphs:
+            if isinstance(g, Mapping):
+                gn = str(g.get("graph_name") or "").strip()
+                if gn:
+                    graphs_by_ci[gn.lower()] = dict(g)
+    elif isinstance(raw_graphs, Mapping):
+        for gk, gv in raw_graphs.items():
+            if isinstance(gv, Mapping):
+                gd = dict(gv)
+                gn = str(gd.get("graph_name") or gk).strip()
+                if gn:
+                    graphs_by_ci[gn.lower()] = gd
+
+    raw_layouts = snap_d.get("layouts")
+    layout_list: List[Dict[str, Any]] = (
+        [dict(ly) for ly in raw_layouts if isinstance(ly, Mapping)]
+        if isinstance(raw_layouts, (list, tuple))
+        else []
+    )
+    prim_lay = snap_d.get("primary_layout")
+    prim_name = (
+        str(prim_lay.get("name") or "").strip()
+        if isinstance(prim_lay, Mapping)
+        else (str(prim_lay).strip() if isinstance(prim_lay, str) else "")
+    )
+    if not prim_name and rec_d.get("layout_name"):
+        prim_name = str(rec_d["layout_name"]).strip()
+
+    if not layout_list:
+        _add_err(
+            "ERR_COMPOSE_LAYOUT",
+            f"Compose snapshot is missing LayoutPage inventory (`layouts[]` empty; expected primary layout {prim_name!r}).",
+        )
+        return {
+            "schema_version": 1,
+            "status": "error",
+            "passed": False,
+            "blocking_errors": blocking_errors,
+            "warnings": warnings,
+            "findings": [*blocking_errors, *warnings],
+            "layouts": layouts_meta,
+        }
+
+    if prim_name:
+        if not any(str(ly.get("name") or "").strip().lower() == prim_name.lower() for ly in layout_list):
+            _add_err(
+                "ERR_COMPOSE_LAYOUT",
+                f"Primary LayoutPage {prim_name!r} not found in opju_snapshot['layouts'].",
+            )
+
+    planned_canvas_lu = _extract_canvas_lu_pair(rec_d.get("canvas_lu")) or _extract_canvas_lu_pair(plan_d.get("canvas_lu"))
+    planned_panels_raw = rec_d.get("panels")
+    if not isinstance(planned_panels_raw, (list, tuple)):
+        planned_panels_raw = plan_d.get("placements")
+    planned_panels: List[Dict[str, Any]] = (
+        [dict(p) for p in planned_panels_raw if isinstance(p, Mapping)]
+        if isinstance(planned_panels_raw, (list, tuple))
+        else []
+    )
+
+    # Map panel_id <-> object_name (case-insensitive) for overlap_pairs normalization
+    id_to_aliases: Dict[str, set[str]] = {}
+    obj_to_pid: Dict[str, str] = {}
+    for p_exp in planned_panels:
+        pid = str(p_exp.get("panel_id") or "").strip()
+        onm = str(p_exp.get("object_name") or "").strip()
+        if pid:
+            s_al = id_to_aliases.setdefault(pid.lower(), {pid.lower()})
+            if onm:
+                s_al.add(onm.lower())
+                obj_to_pid[onm.lower()] = pid
+        if onm:
+            s_al2 = id_to_aliases.setdefault(onm.lower(), {onm.lower()})
+            if pid:
+                s_al2.add(pid.lower())
+
+    def _build_allowed_overlap_set(extra_pairs: Any) -> set[tuple[str, str]]:
+        out_set: set[tuple[str, str]] = set()
+        for src_pairs in (plan_d.get("overlap_pairs"), rec_d.get("overlap_pairs"), extra_pairs):
+            if not isinstance(src_pairs, (list, tuple)):
+                continue
+            for pair in src_pairs:
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    continue
+                a_k = str(pair[0] or "").strip().lower()
+                b_k = str(pair[1] or "").strip().lower()
+                if not a_k or not b_k or a_k == b_k:
+                    continue
+                a_set = id_to_aliases.get(a_k, {a_k})
+                b_set = id_to_aliases.get(b_k, {b_k})
+                for x in a_set:
+                    for y in b_set:
+                        out_set.add((x, y))
+                        out_set.add((y, x))
+        return out_set
+
+    referenced_graphs_ci: set[str] = set()
+
+    for ly in layout_list:
+        lname = str(ly.get("name") or "Layout").strip()
+        is_primary_lay = (not prim_name) or (lname.lower() == prim_name.lower())
+        page_unit = ly.get("page_unit")
+        if isinstance(page_unit, bool) or page_unit != 1:
+            _add_err(
+                "ERR_COMPOSE_LAYOUT",
+                f"LayoutPage '{lname}' must use logical page_unit=1 (1/1000 in), got {page_unit!r}.",
+                graph=lname,
+            )
+
+        raw_cw = ly.get("width_lu")
+        raw_ch = ly.get("height_lu")
+        cw_lu, ch_lu = 0, 0
+        if not isinstance(raw_cw, bool) and not isinstance(raw_ch, bool):
+            try:
+                cwf = float(raw_cw or 0)
+                chf = float(raw_ch or 0)
+                if math.isfinite(cwf) and math.isfinite(chf):
+                    cw_lu, ch_lu = int(round(cwf)), int(round(chf))
+            except (TypeError, ValueError, OverflowError):
+                cw_lu, ch_lu = 0, 0
+        if cw_lu <= 0 or ch_lu <= 0:
+            _add_err(
+                "ERR_COMPOSE_LAYOUT",
+                f"LayoutPage '{lname}' has non-positive logical dimensions ({cw_lu}x{ch_lu} LU).",
+                graph=lname,
+            )
+        elif is_primary_lay and planned_canvas_lu is not None:
+            pw_lu, ph_lu = planned_canvas_lu
+            if abs(cw_lu - pw_lu) > tol or abs(ch_lu - ph_lu) > tol:
+                _add_err(
+                    "ERR_COMPOSE_LAYOUT",
+                    f"LayoutPage '{lname}' canvas ({cw_lu}x{ch_lu} LU) drifted from planned ({pw_lu}x{ph_lu} LU, tol ±{tol}).",
+                    graph=lname,
+                )
+
+        raw_objs = ly.get("objects")
+        objs: List[Dict[str, Any]] = (
+            [dict(o) for o in raw_objs if isinstance(o, Mapping)]
+            if isinstance(raw_objs, (list, tuple))
+            else []
+        )
+        objs_by_ci: Dict[str, Dict[str, Any]] = {}
+        for o in objs:
+            onm = str(o.get("name") or "").strip()
+            if onm:
+                objs_by_ci[onm.lower()] = o
+
+        panel_rects: List[tuple[str, str, tuple[int, int, int, int]]] = []
+        linked_graph_count = 0
+        image_obj_count = 0
+        tag_obj_count = 0
+        checked_obj_names_ci: set[str] = set()
+
+        # Check all objects directly present in layout dump
+        for o in objs:
+            onm = str(o.get("name") or "").strip()
+            onm_ci = onm.lower()
+            oc_tid = o.get("oc_type_id")
+            o_kind = str(o.get("kind") or "").strip().lower()
+            rect_lu = _norm_rect_lu(o.get("rect_lu"))
+            is_tag = (oc_tid == 2) or (o_kind == "tag") or onm_ci.startswith("tag_")
+
+            if is_tag:
+                tag_obj_count += 1
+                attach_v = o.get("attach")
+                if attach_v is not None:
+                    attach_ok = False
+                    if not isinstance(attach_v, bool):
+                        try:
+                            attach_ok = int(attach_v) == 1
+                        except (TypeError, ValueError, OverflowError):
+                            attach_ok = False
+                    if not attach_ok:
+                        _add_err(
+                            "ERR_COMPOSE_LAYOUT",
+                            f"Panel tag '{onm}' on LayoutPage '{lname}' has attach={attach_v!r} (expected 1 = ATTACH_TO_PAGE).",
+                            graph=lname,
+                            panel_id=obj_to_pid.get(onm_ci),
+                        )
+                if rect_lu is None:
+                    _add_err(
+                        "ERR_COMPOSE_LAYOUT",
+                        f"Panel tag '{onm}' on LayoutPage '{lname}' is missing valid 4-element rect_lu.",
+                        graph=lname,
+                        panel_id=obj_to_pid.get(onm_ci),
+                    )
+                else:
+                    tl, tt, tw, th = rect_lu
+                    if tw <= 0 or th <= 0:
+                        _add_err(
+                            "ERR_COMPOSE_LAYOUT",
+                            f"Panel tag '{onm}' on LayoutPage '{lname}' has non-positive size ({tw}x{th} LU).",
+                            graph=lname,
+                            panel_id=obj_to_pid.get(onm_ci),
+                        )
+                    elif cw_lu > 0 and ch_lu > 0:
+                        if tl < -tol or tt < -tol or (tl + tw) > (cw_lu + tol) or (tt + th) > (ch_lu + tol):
+                            _add_err(
+                                "ERR_COMPOSE_LAYOUT",
+                                f"Panel tag '{onm}' on LayoutPage '{lname}' rect_lu={rect_lu} lies outside canvas ({cw_lu}x{ch_lu} LU).",
+                                graph=lname,
+                            )
+                continue
+
+            # Non-tag panel object (live-linked graph or embedded image)
+            if oc_tid == 18 or o_kind == "graph":
+                linked_graph_count += 1
+                if o.get("live_link") is False:
+                    _add_err(
+                        "ERR_COMPOSE_LAYOUT",
+                        f"Graph object '{onm}' (oc_type_id={oc_tid}) on LayoutPage '{lname}' has live_link=False (not live-linked to a GraphPage).",
+                        graph=lname,
+                        panel_id=obj_to_pid.get(onm_ci),
+                    )
+                lg_name = str(o.get("linked_graph") or "").strip()
+                if not lg_name:
+                    _add_err(
+                        "ERR_COMPOSE_LAYOUT",
+                        f"Graph object '{onm}' (oc_type_id=18) on LayoutPage '{lname}' has empty linked_graph target.",
+                        graph=lname,
+                        panel_id=obj_to_pid.get(onm_ci),
+                    )
+                else:
+                    referenced_graphs_ci.add(lg_name.lower())
+                    if lg_name.lower() not in graphs_by_ci:
+                        _add_err(
+                            "ERR_COMPOSE_LAYOUT",
+                            f"Graph object '{onm}' on LayoutPage '{lname}' links to missing GraphPage '{lg_name}' (not in opju_snapshot['graphs']).",
+                            graph=lname,
+                            panel_id=obj_to_pid.get(onm_ci),
+                        )
+            else:
+                image_obj_count += 1
+
+            if rect_lu is None:
+                _add_err(
+                    "ERR_COMPOSE_LAYOUT",
+                    f"Panel object '{onm}' on LayoutPage '{lname}' is missing valid 4-element rect_lu.",
+                    graph=lname,
+                    panel_id=obj_to_pid.get(onm_ci),
+                )
+            else:
+                ol, ot_v, ow, oh = rect_lu
+                if ow <= 0 or oh <= 0:
+                    _add_err(
+                        "ERR_COMPOSE_LAYOUT",
+                        f"Panel object '{onm}' on LayoutPage '{lname}' has non-positive size ({ow}x{oh} LU).",
+                        graph=lname,
+                        panel_id=obj_to_pid.get(onm_ci),
+                    )
+                if cw_lu > 0 and ch_lu > 0:
+                    if ol < -tol or ot_v < -tol or (ol + ow) > (cw_lu + tol) or (ot_v + oh) > (ch_lu + tol):
+                        _add_err(
+                            "ERR_COMPOSE_LAYOUT",
+                            f"Panel object '{onm}' on LayoutPage '{lname}' rect_lu={rect_lu} exceeds canvas ({cw_lu}x{ch_lu} LU, tol ±{tol}).",
+                            graph=lname,
+                            panel_id=obj_to_pid.get(onm_ci),
+                        )
+                panel_rects.append((onm, obj_to_pid.get(onm_ci, onm), rect_lu))
+
+        # Planned panel & tag cross-verification on primary layout
+        if is_primary_lay and planned_panels:
+            for p_exp in planned_panels:
+                pid = str(p_exp.get("panel_id") or "").strip()
+                p_kind = str(p_exp.get("kind") or "").strip().lower()
+                exp_obj_name = str(p_exp.get("object_name") or "").strip()
+                exp_graph_name = str(p_exp.get("graph_name") or "").strip()
+                exp_obj_lu = _norm_rect_lu(p_exp.get("object_lu"))
+
+                matched_obj: Optional[Dict[str, Any]] = None
+                if exp_obj_name:
+                    matched_obj = objs_by_ci.get(exp_obj_name.lower())
+                if matched_obj is None and pid:
+                    # Fallback match by panel_id substring if object_name omitted in plan-only audit
+                    for cand_k, cand_o in objs_by_ci.items():
+                        if (
+                            cand_k in checked_obj_names_ci
+                            or cand_o.get("oc_type_id") == 2
+                            or str(cand_o.get("kind") or "").strip().lower() == "tag"
+                            or cand_k.startswith("tag_")
+                        ):
+                            continue
+                        if cand_k == pid.lower() or cand_k.endswith(f"_{pid.lower()}"):
+                            matched_obj = cand_o
+                            break
+
+                if matched_obj is None:
+                    _add_err(
+                        "ERR_COMPOSE_LAYOUT",
+                        f"Planned panel '{pid}' (object={exp_obj_name or pid!r}) missing on LayoutPage '{lname}'.",
+                        graph=lname,
+                        panel_id=pid or None,
+                    )
+                else:
+                    checked_obj_names_ci.add(str(matched_obj.get("name") or "").strip().lower())
+                    m_tid = matched_obj.get("oc_type_id")
+                    if p_kind in ("opju_graph", "inline_chart_grammar"):
+                        if m_tid != 18:
+                            _add_err(
+                                "ERR_COMPOSE_LAYOUT",
+                                f"Planned {p_kind} panel '{pid}' must be live-linked graph (oc_type_id=18), got oc_type_id={m_tid!r}.",
+                                graph=lname,
+                                panel_id=pid or None,
+                            )
+                        m_lg = str(matched_obj.get("linked_graph") or "").strip()
+                        if exp_graph_name and m_lg and m_lg.lower() != exp_graph_name.lower():
+                            _add_err(
+                                "ERR_COMPOSE_LAYOUT",
+                                f"Panel '{pid}' linked_graph={m_lg!r} does not match expected graph_name={exp_graph_name!r}.",
+                                graph=lname,
+                                panel_id=pid or None,
+                            )
+                    elif p_kind == "image":
+                        if m_tid in (2, 18):
+                            _add_err(
+                                "ERR_COMPOSE_LAYOUT",
+                                f"Planned image panel '{pid}' has unexpected oc_type_id={m_tid!r} on LayoutPage '{lname}'.",
+                                graph=lname,
+                                panel_id=pid or None,
+                            )
+
+                    act_lu = _norm_rect_lu(matched_obj.get("rect_lu"))
+                    if act_lu is not None and exp_obj_lu is not None:
+                        drift = max(abs(a - b) for a, b in zip(act_lu, exp_obj_lu))
+                        if drift > bbox_tol:
+                            _add_err(
+                                "ERR_COMPOSE_LAYOUT",
+                                f"Panel '{pid}' rect_lu={act_lu} drifted by {drift} LU from planned object_lu={exp_obj_lu} (tol ±{bbox_tol} LU).",
+                                graph=lname,
+                                panel_id=pid or None,
+                            )
+
+                # Tag verification
+                exp_tag_txt = str(p_exp.get("tag") or "").strip()
+                if exp_tag_txt:
+                    exp_tag_obj = str(p_exp.get("tag_object_name") or f"Tag_{pid}").strip()
+                    t_obj = objs_by_ci.get(exp_tag_obj.lower())
+                    if t_obj is None:
+                        _add_err(
+                            "ERR_COMPOSE_LAYOUT",
+                            f"Expected panel tag object '{exp_tag_obj}' ({exp_tag_txt!r}) missing on LayoutPage '{lname}'.",
+                            graph=lname,
+                            panel_id=pid or None,
+                        )
+                    else:
+                        if t_obj.get("oc_type_id") is not None and t_obj.get("oc_type_id") not in (2, 34):
+                            _add_err(
+                                "ERR_COMPOSE_LAYOUT",
+                                f"Panel tag '{exp_tag_obj}' has oc_type_id={t_obj.get('oc_type_id')!r} (expected 2 or 34).",
+                                graph=lname,
+                                panel_id=pid or None,
+                            )
+                        act_txt = str(t_obj.get("text") or "").strip()
+                        if act_txt != exp_tag_txt:
+                            _add_err(
+                                "ERR_COMPOSE_LAYOUT",
+                                f"Panel tag '{exp_tag_obj}' text mismatch: expected {exp_tag_txt!r}, got {act_txt!r}.",
+                                graph=lname,
+                                panel_id=pid or None,
+                            )
+                        if isinstance(t_obj.get("attach"), bool) or t_obj.get("attach") != 1:
+                            _add_err(
+                                "ERR_COMPOSE_LAYOUT",
+                                f"Panel tag '{exp_tag_obj}' attach={t_obj.get('attach')!r} (expected 1 = ATTACH_TO_PAGE).",
+                                graph=lname,
+                                panel_id=pid or None,
+                            )
+                        exp_bold = p_exp.get("tag_bold", True)
+                        if exp_bold is True and t_obj.get("bold") is not True:
+                            _add_err(
+                                "ERR_COMPOSE_LAYOUT",
+                                f"Panel tag '{exp_tag_obj}' bold={t_obj.get('bold')!r} (expected True).",
+                                graph=lname,
+                                panel_id=pid or None,
+                            )
+
+        # Unintended panel-to-panel overlap check (respecting overlap_pairs)
+        allowed_ov = _build_allowed_overlap_set(ly.get("overlap_pairs"))
+        for i in range(len(panel_rects)):
+            onm_a, pid_a, ra = panel_rects[i]
+            al, at, aw, ah = ra
+            ar, ab = al + aw, at + ah
+            for j in range(i + 1, len(panel_rects)):
+                onm_b, pid_b, rb = panel_rects[j]
+                bl, bt, bw, bh = rb
+                br, bb = bl + bw, bt + bh
+                ox = min(ar, br) - max(al, bl)
+                oy = min(ab, bb) - max(at, bt)
+                if ox > tol and oy > tol:
+                    ka1, ka2 = onm_a.lower(), pid_a.lower()
+                    kb1, kb2 = onm_b.lower(), pid_b.lower()
+                    is_allowed = any(
+                        (x, y) in allowed_ov
+                        for x in (ka1, ka2)
+                        for y in (kb1, kb2)
+                    )
+                    if not is_allowed:
+                        _add_err(
+                            "ERR_COMPOSE_LAYOUT",
+                            f"Unintended panel overlap ({ox}x{oy} LU) between '{pid_a}' ({ra}) and '{pid_b}' ({rb}) on LayoutPage '{lname}'.",
+                            graph=lname,
+                        )
+
+        layouts_meta[lname] = {
+            "page_unit": page_unit,
+            "width_lu": cw_lu,
+            "height_lu": ch_lu,
+            "object_count": len(objs),
+            "linked_graph_count": linked_graph_count,
+            "image_object_count": image_obj_count,
+            "tag_count": tag_obj_count,
+        }
+
+    # Check every graph referenced by LayoutPage panels has >= 1 valid plot and 0 broken plots
+    for g_ci, g_snap in graphs_by_ci.items():
+        if referenced_graphs_ci and g_ci not in referenced_graphs_ci:
+            continue
+        gname = str(g_snap.get("graph_name") or g_ci)
+        total_plots = 0
+        broken_plots = 0
+        for ly_g in g_snap.get("layers") or []:
+            if not isinstance(ly_g, Mapping) or ly_g.get("is_typography_overlay"):
+                continue
+            for pt in ly_g.get("plots") or []:
+                if not isinstance(pt, Mapping) or pt.get("is_error_bar"):
+                    continue
+                total_plots += 1
+                b_stat = str(pt.get("binding_status") or "").strip().lower()
+                if b_stat == "broken" or (not b_stat and bool(pt.get("broken"))):
+                    broken_plots += 1
+        if total_plots == 0:
+            _add_err(
+                "ERR_COMPOSE_LAYOUT",
+                f"Linked sub-graph '{gname}' on composed LayoutPage has 0 data plots.",
+                graph=gname,
+            )
+        if broken_plots > 0:
+            _add_err(
+                "ERR_RENDER_BROKEN_PLOT",
+                f"Linked sub-graph '{gname}' on composed LayoutPage has {broken_plots} broken data plot(s).",
+                graph=gname,
+            )
+
+    status = "error" if blocking_errors else ("warn" if warnings else "pass")
+    return {
+        "schema_version": 1,
+        "status": status,
+        "passed": status in ("pass", "warn"),
+        "blocking_errors": blocking_errors,
+        "warnings": warnings,
+        "findings": [*blocking_errors, *warnings],
+        "layouts": layouts_meta,
+    }
+
+
+def audit_rendered_deliverables(
+    exported_files: Sequence[str | Path] | Mapping[str, Any],
+    *,
+    fig_spec: Optional[Any] = None,
+    export_spec: Optional[Mapping[str, Any]] = None,
+    opju_snapshot: Optional[Mapping[str, Any]] = None,
+    layout_plan: Optional[Any] = None,
+    compose_plan: Optional[Mapping[str, Any]] = None,
+    compose_receipt: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Post-render deliverable, visual QA, and OPJU snapshot fidelity closed loop (v8.7).
+    Uses ONLY stdlib + Pillow + numpy (zero discipline-pack imports, zero Origin COM).
+
+    Checks:
+      1. File & binary integrity (exists, non-empty, `.opju`/`.opj`/`.pdf` tail/headers, `.xlsx`,
+         full raster pixel decode catching truncated streams, requested `ExportReceipt` completeness).
+      2. Image metadata vs `export_spec` (separating `qa_preview` thumbnails from `primary_raster`;
+         DPI tolerance, TIFF compression tag & RGB/RGBA/indexed-RGB color mode, `crop=='page'` width).
+      3. Calibrated pixel-level visual QA (dimension explosion, flat blank `ERR_VISUAL_BLANK`,
+         ultra-sparse `WARN_VISUAL_NEAR_BLANK`, `WARN_VISUAL_WHITESPACE`, `WARN_VISUAL_EDGE_CLIP`,
+         and isolated stray border line `WARN_VISUAL_STRAY_LINE`).
+      4. OPJU snapshot fidelity (broken non-error-bar plots respecting `data_kind=='matrix'`,
+         declared `axis_targets` direction/scale/limits/unverified readbacks, and rendered layout drift).
+    """
+    import numpy as np
+    from PIL import Image
+
+    blocking_errors: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, Any]] = []
+    files_meta: Dict[str, Dict[str, Any]] = {}
+    graphs_meta: Dict[str, Dict[str, Any]] = {}
+    passed_file_integrity = True
+
+    def _add_err(code: str, detail: str, **extra: Any) -> None:
+        item: Dict[str, Any] = {"level": "error", "code": code, "detail": detail}
+        for k, v in extra.items():
+            if v is not None:
+                item[k] = v
+        blocking_errors.append(item)
+
+    def _add_warn(code: str, detail: str, **extra: Any) -> None:
+        item: Dict[str, Any] = {"level": "warning", "code": code, "detail": detail}
+        for k, v in extra.items():
+            if v is not None:
+                item[k] = v
+        warnings.append(item)
+
+    fig_d = _obj_to_plain_dict(fig_spec)
+    plan_d = _obj_to_plain_dict(layout_plan)
+    exp_d: Dict[str, Any] = dict(export_spec) if isinstance(export_spec, Mapping) else {}
+    snap_d: Dict[str, Any] = dict(opju_snapshot) if isinstance(opju_snapshot, Mapping) else {}
+
+    # Merge explicit exported_files + opju_snapshot["exports"] receipts
+    receipts_by_key: Dict[str, Dict[str, Any]] = {}
+    ordered_paths: List[Path] = []
+    seen_keys: set[str] = set()
+
+    def _path_key(p: Path) -> str:
+        try:
+            return str(p.resolve()).lower()
+        except OSError:
+            return str(p).lower()
+
+    def _register_path(p: Path) -> None:
+        k = _path_key(p)
+        if k not in seen_keys:
+            seen_keys.add(k)
+            ordered_paths.append(p)
+
+    for p in _flatten_exported_file_paths(exported_files):
+        _register_path(p)
+
+    raw_exports = snap_d.get("exports")
+    if isinstance(raw_exports, (list, tuple)):
+        for rec in raw_exports:
+            if not isinstance(rec, Mapping):
+                continue
+            rec_d = dict(rec)
+            r_path = rec_d.get("path")
+            r_req = bool(rec_d.get("requested", False))
+            r_fmt = str(rec_d.get("format") or "").strip().lower()
+            r_graph = rec_d.get("graph_name")
+            if r_path and str(r_path).strip():
+                p = Path(str(r_path).strip())
+                _register_path(p)
+                receipts_by_key[_path_key(p)] = rec_d
+                if r_req and not p.exists():
+                    passed_file_integrity = False
+                    _add_err(
+                        "ERR_EXPORT_FORMAT_MISSING",
+                        f"Requested export format '{r_fmt}' for graph '{r_graph}' did not produce file: {p}",
+                        file=str(p),
+                        graph=str(r_graph) if r_graph else None,
+                    )
+            elif r_req:
+                passed_file_integrity = False
+                _add_err(
+                    "ERR_EXPORT_FORMAT_MISSING",
+                    f"Requested export format '{r_fmt}' for graph '{r_graph}' produced no output path.",
+                    graph=str(r_graph) if r_graph else None,
+                )
+
+    raw_graphs = snap_d.get("graphs")
+    graph_entries: List[Dict[str, Any]] = []
+    if isinstance(raw_graphs, (list, tuple)):
+        graph_entries = [dict(g) for g in raw_graphs if isinstance(g, Mapping)]
+    elif isinstance(raw_graphs, Mapping):
+        for gk, gv in raw_graphs.items():
+            if isinstance(gv, Mapping):
+                gd = dict(gv)
+                gd.setdefault("graph_name", str(gk))
+                graph_entries.append(gd)
+
+    is_compose_layout = bool(snap_d.get("primary_layout") or snap_d.get("layouts"))
+
+    if not ordered_paths and not graph_entries and not is_compose_layout and not blocking_errors:
+        return {
+            "schema_version": 1,
+            "status": "skipped",
+            "passed": True,
+            "passed_file_integrity": True,
+            "blocking_errors": [],
+            "warnings": [],
+            "findings": [],
+            "files": {},
+            "graphs": {},
+        }
+
+    # Determine whether any primary raster exists (for PDF-only QA preview blank check fallback)
+    def _classify_raster_role(p: Path, rec: Optional[Dict[str, Any]]) -> str:
+        if rec and str(rec.get("format") or "").strip().lower() == "qa_preview_jpg":
+            return "qa_preview"
+        ext = p.suffix.lower()
+        if ext in (".jpg", ".jpeg") and ("_preview" in p.stem.lower() or p.parent.name.lower() == "_qa_previews"):
+            return "qa_preview"
+        if ext in (".tif", ".tiff", ".png", ".jpg", ".jpeg"):
+            return "primary_raster"
+        return "deliverable"
+
+    has_primary_raster = any(
+        _classify_raster_role(p, receipts_by_key.get(_path_key(p))) == "primary_raster"
+        for p in ordered_paths
+    )
+    is_matrix_fig = _is_full_bleed_matrix_fig(fig_d)
+
+    req_dpi_global: Optional[float] = None
+    if exp_d.get("dpi") is not None:
+        try:
+            v_dpi = float(exp_d["dpi"])
+            if v_dpi > 0.0:
+                req_dpi_global = v_dpi
+        except (TypeError, ValueError):
+            pass
+    req_comp_global = str(exp_d.get("compression") or "").strip().lower()
+    exp_crop_global = str(exp_d.get("crop") or "").strip().lower()
+    exp_margin_global = exp_d.get("margin_mode")
+    req_w_mm_global: Optional[float] = None
+    if exp_d.get("target_width_mm") is not None and float(exp_d["target_width_mm"]) > 0.0:
+        req_w_mm_global = float(exp_d["target_width_mm"])
+    elif exp_d.get("target_width_in") is not None and float(exp_d["target_width_in"]) > 0.0:
+        req_w_mm_global = float(exp_d["target_width_in"]) * 25.4
+
+    # ------------------------------------------------------------------
+    # Checks 1, 2 & 3: File integrity, Image metadata & Calibrated pixel QA
+    # ------------------------------------------------------------------
+    for p in ordered_paths:
+        p_str = str(p)
+        rec = receipts_by_key.get(_path_key(p))
+        ext = p.suffix.lower()
+        role = _classify_raster_role(p, rec)
+        f_info: Dict[str, Any] = {"role": role, "ext": ext}
+        files_meta[p_str] = f_info
+
+        if not p.exists():
+            passed_file_integrity = False
+            f_info["exists"] = False
+            _add_err("ERR_DELIVERABLE_MISSING", f"Deliverable file does not exist: {p}", file=p_str)
+            continue
+
+        sz = int(p.stat().st_size)
+        f_info["exists"] = True
+        f_info["size_bytes"] = sz
+        if sz == 0:
+            passed_file_integrity = False
+            _add_err("ERR_DELIVERABLE_EMPTY", f"Deliverable file is 0 bytes: {p.name}", file=p_str)
+            continue
+
+        if ext == ".opju":
+            head = p.read_bytes()[:8]
+            if not head.startswith(b"CPYUA") or sz < 512:
+                passed_file_integrity = False
+                _add_err("ERR_DELIVERABLE_CORRUPT", f"Invalid .opju header/size ({head!r}, {sz} B).", file=p_str)
+            continue
+        if ext == ".opj":
+            head = p.read_bytes()[:8]
+            if not head.startswith(b"CPY") or sz < 512:
+                passed_file_integrity = False
+                _add_err("ERR_DELIVERABLE_CORRUPT", f"Invalid .opj header/size ({head!r}, {sz} B).", file=p_str)
+            continue
+        if ext == ".pdf":
+            raw_b = p.read_bytes()
+            tail = raw_b[-4096:]
+            if (not raw_b.startswith(b"%PDF-")) or sz < 512 or (b"%%EOF" not in tail) or (b"startxref" not in raw_b):
+                passed_file_integrity = False
+                _add_err(
+                    "ERR_DELIVERABLE_CORRUPT",
+                    f"PDF deliverable failed header/startxref/%%EOF structural check ({p.name}, {sz} B).",
+                    file=p_str,
+                )
+            continue
+        if ext == ".xlsx":
+            try:
+                import openpyxl
+
+                wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
+                try:
+                    n_sh = len(wb.sheetnames)
+                finally:
+                    wb.close()
+                f_info["sheet_count"] = n_sh
+                if n_sh == 0:
+                    passed_file_integrity = False
+                    _add_err("ERR_DELIVERABLE_CORRUPT", f"Excel workbook has 0 sheets: {p.name}", file=p_str)
+            except Exception as exc:
+                passed_file_integrity = False
+                _add_err("ERR_DELIVERABLE_CORRUPT", f"Excel workbook unreadable ({p.name}): {exc}", file=p_str)
+            continue
+
+        if ext not in (".tif", ".tiff", ".png", ".jpg", ".jpeg"):
+            continue
+
+        # Pre-decode header check (protects against OOM on exploded dimensions)
+        try:
+            with Image.open(p) as im_hdr:
+                w_px, h_px = int(im_hdr.size[0]), int(im_hdr.size[1])
+                im_mode = str(im_hdr.mode)
+                pal_mode = str(im_hdr.palette.mode) if getattr(im_hdr, "palette", None) is not None else None
+                dpi_pair = _read_image_dpi_pair(im_hdr)
+                comp_info = str(im_hdr.info.get("compression") or "").strip().lower()
+                tag_259 = im_hdr.tag_v2.get(259) if hasattr(im_hdr, "tag_v2") else None
+                im_hdr.verify()
+        except Exception as exc:
+            passed_file_integrity = False
+            _add_err("ERR_DELIVERABLE_CORRUPT", f"Image verification failed ({p.name}): {exc}", file=p_str)
+            continue
+
+        f_info.update(
+            {
+                "width_px": w_px,
+                "height_px": h_px,
+                "mode": im_mode,
+                "palette_mode": pal_mode,
+                "dpi": list(dpi_pair) if dpi_pair else None,
+                "compression": comp_info or None,
+                "tiff_compression_tag": int(tag_259) if tag_259 is not None else None,
+            }
+        )
+
+        if max(w_px, h_px) > 12000:
+            _add_err(
+                "ERR_VISUAL_DIMENSIONS",
+                f"Image dimensions exploded ({w_px}x{h_px} px > 12000 px limit): {p.name}",
+                file=p_str,
+            )
+            continue
+
+        # Full pixel stream decode (catches truncated TIFF/PNG/JPEG pixel payloads!)
+        try:
+            with Image.open(p) as im_dec:
+                im_dec.load()
+                if im_dec.mode == "RGBA":
+                    bg_canvas = Image.new("RGB", im_dec.size, (255, 255, 255))
+                    bg_canvas.paste(im_dec, mask=im_dec.split()[3])
+                    rgb_im = bg_canvas
+                elif im_dec.mode == "RGB":
+                    rgb_im = im_dec.copy()
+                else:
+                    rgb_im = im_dec.convert("RGB")
+        except Exception as exc:
+            passed_file_integrity = False
+            _add_err("ERR_DELIVERABLE_CORRUPT", f"Image pixel decode failed / truncated stream ({p.name}): {exc}", file=p_str)
+            continue
+
+        # QA preview handling: check size/dim warnings, skip publication DPI/compression/width
+        if role == "qa_preview":
+            if sz > 180 * 1024 or max(w_px, h_px) > 960:
+                _add_warn(
+                    "WARN_PREVIEW_LARGE",
+                    f"QA preview exceeds thumbnail budget ({sz // 1024} KB, {w_px}x{h_px} px; target <=180 KB & <=960 px).",
+                    file=p_str,
+                )
+            if not has_primary_raster:
+                # PDF-only fallback: verify QA preview is not flat blank
+                arr_full = np.asarray(rgb_im, dtype=np.int16)
+                chan_range = int((arr_full.max(axis=(0, 1)) - arr_full.min(axis=(0, 1))).max())
+                f_info["rgb_channel_range"] = chan_range
+                if chan_range <= 2:
+                    _add_err(
+                        "ERR_VISUAL_BLANK",
+                        f"QA preview (PDF-only fallback) is completely flat/blank (max RGB range={chan_range} <= 2).",
+                        file=p_str,
+                    )
+            continue
+
+        # Primary raster metadata checks vs export_spec / receipt
+        req_dpi = (
+            float(rec["requested_dpi"])
+            if (rec and rec.get("requested_dpi") is not None and float(rec["requested_dpi"]) > 0.0)
+            else req_dpi_global
+        )
+        if req_dpi is not None:
+            tol_dpi = max(1.0, 0.005 * req_dpi)
+            if dpi_pair is None:
+                if ext in (".tif", ".tiff"):
+                    _add_err("ERR_EXPORT_DPI", f"Publication TIFF missing DPI tag (expected {req_dpi:g} DPI): {p.name}", file=p_str)
+                else:
+                    _add_warn("WARN_EXPORT_DPI_UNVERIFIED", f"PNG lacks embedded DPI metadata (expected {req_dpi:g} DPI): {p.name}", file=p_str)
+            else:
+                dx, dy = dpi_pair
+                if abs(dx - req_dpi) > tol_dpi or abs(dy - req_dpi) > tol_dpi:
+                    _add_err(
+                        "ERR_EXPORT_DPI",
+                        f"Raster DPI ({dx:.1f}x{dy:.1f}) deviates from requested {req_dpi:g} DPI (tol ±{tol_dpi:.1f}): {p.name}",
+                        file=p_str,
+                    )
+
+        if ext in (".tif", ".tiff"):
+            # Compose LayoutPage exports unconditionally enforce lossless LZW TIFF compression.
+            eff_req_comp = "lzw" if is_compose_layout else req_comp_global
+            if eff_req_comp:
+                comp_ok = True
+                if eff_req_comp == "lzw":
+                    comp_ok = (tag_259 == 5) or ("lzw" in comp_info)
+                elif eff_req_comp == "packbits":
+                    comp_ok = (tag_259 == 32773) or ("packbits" in comp_info)
+                elif eff_req_comp in ("none", "uncompressed", "raw"):
+                    comp_ok = (tag_259 == 1) or (comp_info in ("raw", "none", ""))
+                if not comp_ok:
+                    _add_err(
+                        "ERR_EXPORT_COMPRESSION",
+                        f"TIFF compression mismatch (expected {eff_req_comp!r}, got tag259={tag_259}, info={comp_info!r}): {p.name}",
+                        file=p_str,
+                    )
+
+            # Compose LayoutPage exports strictly enforce 24-bit RGB LZW TIFF (no paletted mode='P').
+            # Regular single-graph OriginPro 2024 expGraph exports may emit lossless indexed-RGB palette (`mode=='P'` + RGB palette).
+            if is_compose_layout:
+                valid_color_mode = im_mode == "RGB"
+            else:
+                valid_color_mode = (im_mode in ("RGB", "RGBA")) or (im_mode == "P" and pal_mode in ("RGB", "RGBA"))
+            if not valid_color_mode:
+                exp_lbl = "24-bit RGB" if is_compose_layout else "RGB/RGBA"
+                _add_err(
+                    "ERR_EXPORT_COLOR_MODE",
+                    f"Publication TIFF color mode {im_mode!r} (palette={pal_mode!r}) is not {exp_lbl}: {p.name}",
+                    file=p_str,
+                )
+
+        # Effective crop & physical width check (`crop == "page"` / `effective_margin == 0` ONLY)
+        eff_margin = rec.get("effective_margin") if rec is not None else None
+        if eff_margin is None and rec is not None:
+            eff_margin = rec.get("requested_margin")
+        if eff_margin is None:
+            eff_margin = exp_margin_global
+        is_page_crop = (eff_margin == 0) or (eff_margin is None and exp_crop_global == "page")
+
+        req_w_mm: Optional[float] = None
+        if rec and rec.get("requested_width_in") is not None and float(rec["requested_width_in"]) > 0.0:
+            req_w_mm = float(rec["requested_width_in"]) * 25.4
+        elif req_w_mm_global is not None:
+            req_w_mm = req_w_mm_global
+
+        if is_page_crop and req_w_mm is not None and req_w_mm > 0.0 and dpi_pair is not None:
+            actual_w_mm = 25.4 * float(w_px) / float(dpi_pair[0])
+            f_info["actual_width_mm"] = round(actual_w_mm, 3)
+            tol_mm = max(0.25, 0.01 * req_w_mm, 2.0 * 25.4 / float(dpi_pair[0]))
+            if abs(actual_w_mm - req_w_mm) > tol_mm:
+                _add_err(
+                    "ERR_EXPORT_PAGE_WIDTH",
+                    f"Page-cropped raster width {actual_w_mm:.2f} mm differs from target {req_w_mm:.2f} mm (tol ±{tol_mm:.2f} mm): {p.name}",
+                    file=p_str,
+                )
+
+        # Dimension sanity check against expected page dimensions (when known) or aspect ratio
+        exp_page_w_px: Optional[float] = None
+        exp_page_h_px: Optional[float] = None
+        if is_page_crop and dpi_pair is not None:
+            pw_in_hint = (req_w_mm / 25.4) if req_w_mm else (float(plan_d["page_w_in"]) if isinstance(plan_d, dict) and plan_d.get("page_w_in") else None)
+            ph_in_hint = float(plan_d["page_h_in"]) if isinstance(plan_d, dict) and plan_d.get("page_h_in") else None
+            if pw_in_hint and pw_in_hint > 0.0:
+                exp_page_w_px = pw_in_hint * float(dpi_pair[0])
+            if ph_in_hint and ph_in_hint > 0.0:
+                exp_page_h_px = ph_in_hint * float(dpi_pair[1])
+
+        if min(w_px, h_px) < 32:
+            if exp_page_w_px is not None or exp_page_h_px is not None:
+                _add_err("ERR_VISUAL_DIMENSIONS", f"Raster dimensions too small ({w_px}x{h_px} px < 32 px): {p.name}", file=p_str)
+            else:
+                _add_warn("WARN_VISUAL_ASPECT", f"Raster dimensions unusually small ({w_px}x{h_px} px): {p.name}", file=p_str)
+        elif (
+            (exp_page_w_px is not None and w_px > 2.0 * exp_page_w_px and (w_px - exp_page_w_px) >= 512)
+            or (exp_page_h_px is not None and h_px > 2.0 * exp_page_h_px and (h_px - exp_page_h_px) >= 512)
+        ):
+            _add_err(
+                "ERR_VISUAL_DIMENSIONS",
+                f"Raster dimensions ({w_px}x{h_px} px) exceed 2x expected page pixel size ({exp_page_w_px}x{exp_page_h_px}): {p.name}",
+                file=p_str,
+            )
+        elif (max(w_px, h_px) / max(min(w_px, h_px), 1)) > 20.0:
+            _add_warn("WARN_VISUAL_ASPECT", f"Extreme raster aspect ratio ({w_px}x{h_px} px > 20:1): {p.name}", file=p_str)
+
+        # Calibrated pixel-level visual QA
+        arr_full = np.asarray(rgb_im, dtype=np.int16)
+        chan_range = int((arr_full.max(axis=(0, 1)) - arr_full.min(axis=(0, 1))).max())
+        f_info["rgb_channel_range"] = chan_range
+        if chan_range <= 2:
+            _add_err(
+                "ERR_VISUAL_BLANK",
+                f"Rendered raster is flat/blank (max RGB channel range={chan_range} <= 2): {p.name}",
+                file=p_str,
+            )
+            continue
+
+        # Downsample to <= 1024 px long edge for fast calibrated border/whitespace/stray-line stats
+        if max(w_px, h_px) > 1024:
+            scale_f = 1024.0 / float(max(w_px, h_px))
+            an_w = max(16, int(round(w_px * scale_f)))
+            an_h = max(16, int(round(h_px * scale_f)))
+            resample_bilinear = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
+            an_im = rgb_im.resize((an_w, an_h), resample=resample_bilinear)
+            arr_u8 = np.asarray(an_im, dtype=np.uint8)
+        else:
+            arr_u8 = np.asarray(rgb_im, dtype=np.uint8)
+
+        arr_i16 = arr_u8.astype(np.int16)
+        ah, aw = int(arr_u8.shape[0]), int(arr_u8.shape[1])
+
+        border_px = np.concatenate(
+            [arr_i16[0, :, :], arr_i16[-1, :, :], arr_i16[:, 0, :], arr_i16[:, -1, :]],
+            axis=0,
+        )
+        bg_rgb = np.median(border_px, axis=0)
+        border_agree = float((np.abs(border_px - bg_rgb).max(axis=1) <= 15).mean())
+        diff_max = np.abs(arr_i16 - bg_rgb).max(axis=2)
+        fg_mask = diff_max > 20
+        bg_ratio = float((diff_max <= 15).mean())
+        fg_ratio = float(fg_mask.mean())
+        f_info["border_bg_agreement"] = round(border_agree, 4)
+        f_info["foreground_ratio"] = round(fg_ratio, 6)
+
+        if border_agree >= 0.70 and bg_ratio >= 0.999 and fg_ratio < 0.0003:
+            _add_warn(
+                "WARN_VISUAL_NEAR_BLANK",
+                f"Rendered raster has ultra-sparse ink (fg={fg_ratio * 100:.4f}% < 0.03%, bg={bg_ratio * 100:.2f}%): {p.name}",
+                file=p_str,
+            )
+
+        if is_page_crop and border_agree >= 0.70 and fg_mask.any():
+            ys_fg, xs_fg = np.where(fg_mask)
+            y0, y1 = int(ys_fg.min()), int(ys_fg.max())
+            x0, x1 = int(xs_fg.min()), int(xs_fg.max())
+            m_l = x0 / float(aw)
+            m_r = (aw - 1 - x1) / float(aw)
+            m_t = y0 / float(ah)
+            m_b = (ah - 1 - y1) / float(ah)
+            bbox_area = ((x1 - x0 + 1) * (y1 - y0 + 1)) / float(aw * ah)
+            f_info["ink_bbox_area_ratio"] = round(bbox_area, 4)
+            if bbox_area < 0.25 and (
+                (m_l > 0.45 and m_r < 0.08)
+                or (m_r > 0.45 and m_l < 0.08)
+                or (m_t > 0.45 and m_b < 0.08)
+                or (m_b > 0.45 and m_t < 0.08)
+            ):
+                _add_warn(
+                    "WARN_VISUAL_WHITESPACE",
+                    f"Severe asymmetric whitespace on page-cropped raster (bbox={bbox_area * 100:.1f}%, margins L={m_l:.2f}/R={m_r:.2f}/T={m_t:.2f}/B={m_b:.2f}): {p.name}",
+                    file=p_str,
+                )
+
+            if not is_matrix_fig and ah >= 16 and aw >= 16:
+                clipped_edges: List[str] = []
+                if float(fg_mask[:2, :].any(axis=0).mean()) >= 0.15 and float(fg_mask[6:min(ah, 10), :].any(axis=0).mean()) >= 0.05:
+                    clipped_edges.append("top")
+                if float(fg_mask[-2:, :].any(axis=0).mean()) >= 0.15 and float(fg_mask[max(0, ah - 10):ah - 6, :].any(axis=0).mean()) >= 0.05:
+                    clipped_edges.append("bottom")
+                if float(fg_mask[:, :2].any(axis=1).mean()) >= 0.15 and float(fg_mask[:, 6:min(aw, 10)].any(axis=1).mean()) >= 0.05:
+                    clipped_edges.append("left")
+                if float(fg_mask[:, -2:].any(axis=1).mean()) >= 0.15 and float(fg_mask[:, max(0, aw - 10):aw - 6].any(axis=1).mean()) >= 0.05:
+                    clipped_edges.append("right")
+                if clipped_edges:
+                    _add_warn(
+                        "WARN_VISUAL_EDGE_CLIP",
+                        f"Foreground ink touches page-crop canvas boundary ({', '.join(clipped_edges)}): {p.name}",
+                        file=p_str,
+                    )
+
+        if border_agree >= 0.70 and fg_mask.any():
+            stray_hit = _detect_isolated_stray_border_line(arr_u8, fg_mask, bg_rgb)
+            if stray_hit:
+                _add_warn(
+                    "WARN_VISUAL_STRAY_LINE",
+                    f"Detected stray dark border artifact ({stray_hit}): {p.name}",
+                    file=p_str,
+                )
+
+    # ------------------------------------------------------------------
+    # Check 4: OPJU Snapshot Fidelity (broken plots, axis targets & layout drift)
+    # ------------------------------------------------------------------
+    for g in graph_entries:
+        gname = str(g.get("graph_name") or g.get("name") or "Graph")
+        all_layers = [ly for ly in (g.get("layers") or []) if isinstance(ly, Mapping)]
+        data_layers_by_num: Dict[int, Dict[str, Any]] = {}
+        broken_plots = 0
+        total_plots = 0
+
+        for idx, ly in enumerate(all_layers, start=1):
+            if bool(ly.get("is_typography_overlay", False)):
+                continue
+            l_num = int(ly.get("layer_num", ly.get("index", idx)))
+            ly_d = dict(ly)
+            data_layers_by_num[l_num] = ly_d
+            for p_idx, pl in enumerate(ly_d.get("plots") or [], start=1):
+                if not isinstance(pl, Mapping):
+                    continue
+                if bool(pl.get("is_error_bar", False)):
+                    continue
+                total_plots += 1
+                b_stat = str(pl.get("binding_status") or "").strip().lower()
+                is_broken = (b_stat == "broken") or ((not b_stat) and bool(pl.get("broken", False)))
+                if is_broken:
+                    broken_plots += 1
+                    _add_err(
+                        "ERR_RENDER_BROKEN_PLOT",
+                        f"Plot #{pl.get('plot_num', p_idx)} on {gname}.L{l_num} has broken data binding (data_kind={pl.get('data_kind')!r}, range={pl.get('range_string')!r}).",
+                        graph=gname,
+                        layer_num=l_num,
+                    )
+
+        # Resolve axis targets (explicit from snapshot, or single-panel fallback from fig_spec)
+        axis_targets: List[Dict[str, Any]] = [
+            dict(t) for t in (g.get("axis_targets") or []) if isinstance(t, Mapping)
+        ]
+        if not axis_targets and isinstance(fig_d, dict) and g.get("role", "primary") == "primary":
+            f_panels = [p for p in (fig_d.get("panels") or []) if isinstance(p, dict)]
+            if len(f_panels) == 1 and 1 in data_layers_by_num:
+                fp0 = f_panels[0]
+                for ax_k, ax_nm in (("x_axis", "x"), ("y1_axis", "y")):
+                    ax_spec = fp0.get(ax_k)
+                    if isinstance(ax_spec, dict):
+                        axis_targets.append(
+                            {
+                                "layer_num": 1,
+                                "axis": ax_nm,
+                                "invert": bool(ax_spec.get("invert", False)),
+                                "scale": _norm_axis_scale_tok(ax_spec.get("scale")),
+                                "limits": ax_spec.get("limits"),
+                            }
+                        )
+
+        for tgt in axis_targets:
+            t_lnum = int(tgt.get("layer_num", 1))
+            t_ax = str(tgt.get("axis") or "").strip().lower()
+            ly_d = data_layers_by_num.get(t_lnum)
+            if ly_d is None:
+                _add_err(
+                    "ERR_RENDER_LAYER_MISSING",
+                    f"Declared target layer {t_lnum} missing in rendered graph '{gname}'.",
+                    graph=gname,
+                    layer_num=t_lnum,
+                    axis=t_ax or None,
+                )
+                continue
+
+            # Read nullable `axes` block when present (NEVER fake 'linear' on missing readback!)
+            axes_blk = ly_d.get("axes")
+            if isinstance(axes_blk, Mapping) and t_ax in axes_blk and isinstance(axes_blk[t_ax], Mapping):
+                ax_actual = dict(axes_blk[t_ax])
+                act_from = ax_actual.get("from")
+                act_to = ax_actual.get("to")
+                act_scale = ax_actual.get("scale")
+                act_invert = ax_actual.get("invert")
+            elif isinstance(axes_blk, Mapping):
+                act_from = act_to = act_scale = act_invert = None
+            else:
+                # Backward-compatible legacy snapshot fallback (`xlim`/`ylim`/`x_scale`/`y_scale`/`x_invert`/`y_invert`)
+                if t_ax == "x":
+                    xl = _norm_limits_pair(ly_d.get("xlim"))
+                    act_from, act_to = (xl[0], xl[1]) if xl else (None, None)
+                    act_scale = ly_d.get("x_scale")
+                    act_invert = ly_d.get("x_invert")
+                elif t_ax == "y":
+                    yl = _norm_limits_pair(ly_d.get("ylim"))
+                    act_from, act_to = (yl[0], yl[1]) if yl else (None, None)
+                    act_scale = ly_d.get("y_scale")
+                    act_invert = ly_d.get("y_invert")
+                else:
+                    act_from = act_to = act_scale = act_invert = None
+
+            if tgt.get("invert") is not None:
+                if act_invert is None:
+                    _add_warn(
+                        "WARN_RENDER_UNVERIFIED",
+                        f"Axis invert readback unavailable for {gname}.L{t_lnum}.{t_ax}.",
+                        graph=gname,
+                        layer_num=t_lnum,
+                        axis=t_ax,
+                    )
+                elif bool(act_invert) != bool(tgt["invert"]):
+                    _add_err(
+                        "ERR_RENDER_AXIS_DIRECTION",
+                        f"Rendered axis direction mismatch on {gname}.L{t_lnum}.{t_ax}: expected invert={bool(tgt['invert'])}, got {bool(act_invert)}.",
+                        graph=gname,
+                        layer_num=t_lnum,
+                        axis=t_ax,
+                    )
+
+            if tgt.get("scale") is not None:
+                exp_sc = _norm_axis_scale_tok(tgt["scale"])
+                if act_scale is None:
+                    _add_warn(
+                        "WARN_RENDER_UNVERIFIED",
+                        f"Axis scale readback unavailable for {gname}.L{t_lnum}.{t_ax}.",
+                        graph=gname,
+                        layer_num=t_lnum,
+                        axis=t_ax,
+                    )
+                elif _norm_axis_scale_tok(act_scale) != exp_sc:
+                    _add_err(
+                        "ERR_RENDER_AXIS_SCALE",
+                        f"Rendered axis scale mismatch on {gname}.L{t_lnum}.{t_ax}: expected {exp_sc!r}, got {act_scale!r}.",
+                        graph=gname,
+                        layer_num=t_lnum,
+                        axis=t_ax,
+                    )
+
+            tgt_lims = _norm_limits_pair(tgt.get("limits"))
+            if tgt_lims is not None and not bool(tgt.get("auto_padded", False)):
+                if act_from is None or act_to is None:
+                    _add_warn(
+                        "WARN_RENDER_UNVERIFIED",
+                        f"Axis limits readback unavailable for {gname}.L{t_lnum}.{t_ax}.",
+                        graph=gname,
+                        layer_num=t_lnum,
+                        axis=t_ax,
+                    )
+                else:
+                    a_lo, a_hi = min(float(act_from), float(act_to)), max(float(act_from), float(act_to))
+                    t_lo, t_hi = min(tgt_lims[0], tgt_lims[1]), max(tgt_lims[0], tgt_lims[1])
+                    eff_sc = _norm_axis_scale_tok(tgt.get("scale") or act_scale)
+                    if eff_sc == "log10" and a_lo > 0 and a_hi > 0 and t_lo > 0 and t_hi > 0:
+                        lim_ok = (abs(math.log10(a_lo) - math.log10(t_lo)) <= 1e-5) and (
+                            abs(math.log10(a_hi) - math.log10(t_hi)) <= 1e-5
+                        )
+                    else:
+                        tol_lim = max(1e-9, 1e-6 * max(abs(t_lo), abs(t_hi), abs(t_hi - t_lo)))
+                        lim_ok = (abs(a_lo - t_lo) <= tol_lim) and (abs(a_hi - t_hi) <= tol_lim)
+                    if not lim_ok:
+                        _add_err(
+                            "ERR_RENDER_AXIS_LIMITS",
+                            f"Rendered axis limits mismatch on {gname}.L{t_lnum}.{t_ax}: expected [{t_lo}, {t_hi}], got [{a_lo}, {a_hi}].",
+                            graph=gname,
+                            layer_num=t_lnum,
+                            axis=t_ax,
+                        )
+
+        # Rendered Layout Fidelity (`panel_layers` geometry targets + sibling shared-track alignment)
+        panel_layers = g.get("panel_layers") if isinstance(g.get("panel_layers"), Mapping) else {}
+        pw_in = float(g.get("page_width_in") or (plan_d.get("page_w_in") if isinstance(plan_d, dict) else 0.0) or 0.0)
+        ph_in = float(g.get("page_height_in") or (plan_d.get("page_h_in") if isinstance(plan_d, dict) else 0.0) or 0.0)
+        tol_x = max(0.002, 0.0005 * pw_in) if pw_in > 0.0 else 0.002
+        tol_y = max(0.002, 0.0005 * ph_in) if ph_in > 0.0 else 0.002
+
+        rendered_rects_by_pid: Dict[str, tuple[float, float, float, float]] = {}
+        plan_by_pid: Dict[str, Dict[str, Any]] = {}
+        if isinstance(plan_d, dict):
+            for pl_item in plan_d.get("placements") or []:
+                pl_pd = _obj_to_plain_dict(pl_item)
+                if pl_pd and pl_pd.get("panel_id"):
+                    plan_by_pid[str(pl_pd["panel_id"])] = pl_pd
+
+        for pid, pm in panel_layers.items():
+            if not isinstance(pm, Mapping):
+                continue
+            p_lnum = pm.get("primary")
+            if p_lnum is None:
+                continue
+            ly_p = data_layers_by_num.get(int(p_lnum))
+            if ly_p is None:
+                _add_err(
+                    "ERR_RENDER_LAYER_MISSING",
+                    f"Panel '{pid}' primary layer {p_lnum} missing in rendered graph '{gname}'.",
+                    graph=gname,
+                    layer_num=int(p_lnum),
+                    panel_id=str(pid),
+                )
+                continue
+            if ly_p.get("rect_verified") is False:
+                _add_warn(
+                    "WARN_RENDER_UNVERIFIED",
+                    f"Layer rect_in readback unverified for panel '{pid}' ({gname}.L{p_lnum}).",
+                    graph=gname,
+                    layer_num=int(p_lnum),
+                    panel_id=str(pid),
+                )
+                continue
+            r_act = ly_p.get("rect_in")
+            if not isinstance(r_act, (list, tuple)) or len(r_act) != 4:
+                continue
+            ra = (float(r_act[0]), float(r_act[1]), float(r_act[2]), float(r_act[3]))
+            rendered_rects_by_pid[str(pid)] = ra
+
+            r_tgt = pm.get("geometry_target_in")
+            if r_tgt is None and str(pid) in plan_by_pid:
+                r_tgt = plan_by_pid[str(pid)].get("rect_in")
+            if isinstance(r_tgt, (list, tuple)) and len(r_tgt) == 4:
+                rt = (float(r_tgt[0]), float(r_tgt[1]), float(r_tgt[2]), float(r_tgt[3]))
+                if (
+                    abs(ra[0] - rt[0]) > tol_x
+                    or abs(ra[2] - rt[2]) > tol_x
+                    or abs(ra[1] - rt[1]) > tol_y
+                    or abs(ra[3] - rt[3]) > tol_y
+                ):
+                    _add_err(
+                        "ERR_RENDER_LAYOUT_DRIFT",
+                        f"Rendered rect_in {ra} for panel '{pid}' drifted from target {rt} (tol x={tol_x:.4f}, y={tol_y:.4f} in).",
+                        graph=gname,
+                        layer_num=int(p_lnum),
+                        panel_id=str(pid),
+                    )
+
+            # Verify dual-Y twin layer shares identical rect_in (`<= 1e-4 in`)
+            y2_lnum = pm.get("y2")
+            if y2_lnum is not None:
+                ly_y2 = data_layers_by_num.get(int(y2_lnum))
+                if ly_y2 is None:
+                    _add_err(
+                        "ERR_RENDER_LAYER_MISSING",
+                        f"Panel '{pid}' dual-Y twin layer {y2_lnum} missing in rendered graph '{gname}'.",
+                        graph=gname,
+                        layer_num=int(y2_lnum),
+                        panel_id=str(pid),
+                    )
+                elif isinstance(ly_y2.get("rect_in"), (list, tuple)) and len(ly_y2["rect_in"]) == 4:
+                    ry2 = tuple(float(v) for v in ly_y2["rect_in"])
+                    twin_drift = max(abs(a - b) for a, b in zip(ra, ry2))
+                    if twin_drift > 1e-4:
+                        _add_err(
+                            "ERR_RENDER_LAYOUT_DRIFT",
+                            f"Dual-Y twin layer {y2_lnum} drifted by {twin_drift:.5f} in (> 1e-4 in) from primary layer {p_lnum} on panel '{pid}'.",
+                            graph=gname,
+                            layer_num=int(y2_lnum),
+                            panel_id=str(pid),
+                        )
+
+        # Sibling shared-track alignment check (`<= 1e-4 in` across panels sharing col/row edges)
+        if len(rendered_rects_by_pid) >= 2 and plan_by_pid:
+            by_col_l: Dict[int, List[tuple[str, float]]] = {}
+            by_col_r: Dict[int, List[tuple[str, float]]] = {}
+            by_row_t: Dict[int, List[tuple[str, float]]] = {}
+            by_row_b: Dict[int, List[tuple[str, float]]] = {}
+            for pid, ra in rendered_rects_by_pid.items():
+                pl_pd = plan_by_pid.get(pid)
+                if not pl_pd or pl_pd.get("row") is None or pl_pd.get("col") is None:
+                    continue
+                r, c = int(pl_pd["row"]), int(pl_pd["col"])
+                rs = max(1, int(pl_pd.get("row_span", 1) or 1))
+                cs = max(1, int(pl_pd.get("col_span", 1) or 1))
+                by_col_l.setdefault(c, []).append((pid, ra[0]))
+                by_col_r.setdefault(c + cs, []).append((pid, ra[0] + ra[2]))
+                by_row_t.setdefault(r, []).append((pid, ra[1]))
+                by_row_b.setdefault(r + rs, []).append((pid, ra[1] + ra[3]))
+            for edge_lbl, emap in (("col_left", by_col_l), ("col_right", by_col_r), ("row_top", by_row_t), ("row_bottom", by_row_b)):
+                for ek, items in emap.items():
+                    if len(items) < 2:
+                        continue
+                    vals = [v for _, v in items]
+                    drift = max(vals) - min(vals)
+                    if drift > 1e-4:
+                        _add_err(
+                            "ERR_RENDER_LAYOUT_DRIFT",
+                            f"Rendered sibling {edge_lbl}[{ek}] alignment drifted by {drift:.5f} in (> 1e-4 in) across {','.join(k for k, _ in items)}.",
+                            graph=gname,
+                        )
+
+        graphs_meta[gname] = {
+            "data_layer_count": len(data_layers_by_num),
+            "plot_count": total_plots,
+            "broken_plots": broken_plots,
+            "axis_targets_checked": len(axis_targets),
+        }
+
+    # Check 5: Cross-OPJU LayoutPage composition audit (triggered automatically when `primary_layout`/`layouts` present)
+    layouts_meta: Dict[str, Dict[str, Any]] = {}
+    if is_compose_layout:
+        eff_compose_plan = compose_plan
+        if eff_compose_plan is None and isinstance(plan_d, Mapping) and (
+            "canvas_lu" in plan_d or "layout_type" in plan_d
+        ):
+            eff_compose_plan = plan_d
+        comp_res = audit_compose_layout(
+            snap_d,
+            compose_plan=eff_compose_plan,
+            compose_receipt=compose_receipt,
+        )
+        layouts_meta = dict(comp_res.get("layouts") or {})
+        existing_broken_graphs = {
+            str(e.get("graph") or "").lower()
+            for e in blocking_errors
+            if e.get("code") == "ERR_RENDER_BROKEN_PLOT"
+        }
+        for c_err in comp_res.get("blocking_errors") or []:
+            if (
+                c_err.get("code") == "ERR_RENDER_BROKEN_PLOT"
+                and str(c_err.get("graph") or "").lower() in existing_broken_graphs
+            ):
+                continue
+            blocking_errors.append(dict(c_err))
+        for c_warn in comp_res.get("warnings") or []:
+            warnings.append(dict(c_warn))
+
+    status = "error" if (blocking_errors or not passed_file_integrity) else ("warn" if warnings else "pass")
+    result_out: Dict[str, Any] = {
+        "schema_version": 1,
+        "status": status,
+        "passed": status in ("pass", "warn", "skipped"),
+        "passed_file_integrity": passed_file_integrity,
+        "blocking_errors": blocking_errors,
+        "warnings": warnings,
+        "findings": [*blocking_errors, *warnings],
+        "files": files_meta,
+        "graphs": graphs_meta,
+    }
+    if is_compose_layout:
+        result_out["layouts"] = layouts_meta
+    return result_out

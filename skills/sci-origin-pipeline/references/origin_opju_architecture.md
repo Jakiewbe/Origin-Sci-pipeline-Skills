@@ -15,16 +15,16 @@
 | **Origin 9.0–2017** | `< 9.5` | `legacy_opj` | `unverified_legacy`（未在本机实测） | 仅 `.opj`（`supports_opju=False`） | 自动改存 `.opj`（`validator` 校验 `CPY` 头）、`page.unit=0` LabTalk 尺寸回退、`gp.save_fig` + Pillow 300 DPI LZW `.tif` 兜底（需经 `OriginExt`/LabTalk 降级） |
 | **无 Origin 环境** | `—` | `--skip-origin` | `offline_verified` | `—` | 仅输出 `Source_Data_*.xlsx` 与 `pubstyle`/`plotter` 离线预览 |
 
-- **零弹窗版本诊断**：运行 `invoke_sciorigin.ps1 doctor`（或 `check-origin`）只读检查注册表 `HKCR\Origin.ApplicationSI\CLSID`、`Program Files\OriginLab` 安装目录、`originpro`/`OriginExt` 元数据与能力档位，**不会拉起 `Origin64.exe`**。
+- **零弹窗版本诊断（`doctor` / `check-origin` 9 项能力矩阵）**：运行 `invoke_sciorigin.ps1 doctor`（或 `check-origin`）只读检查注册表 `HKCR\Origin.ApplicationSI\CLSID` / `Origin.Application`、`Program Files\OriginLab` 安装目录与 `originpro`/`OriginExt` 元数据，**不会拉起 `Origin64.exe`**。输出保留全部旧键，并附带 `schema_version=1`、`probe_mode="static"`、`ready_for_native_run`、`capability_matrix`（9 键：`native_python`、`legacy_com`、`save_opju`、`save_opj`、`linked_layers`、`tiff_lzw`、`template_otpu`、`theme_oth`、`layout_compose`）与 `diagnostics`（`OriginDiagnostic` + `RemediationHint`）。每个 `CapabilityProbe` 显式区分 `state`（`available|unavailable|unknown`）与 `evidence`（`static|inferred|live|none`）：静态探测绝不将版本号推断冒充 `live`，仅在实际无头会话执行成功后升格为 `live`。常见诊断码：`ERR_ORIGIN_PYTHON_MISSING`、`ERR_ORIGIN_COM_UNREGISTERED`、`ERR_ORIGIN_COM_SERVER_MISSING`、`ERR_ORIGIN_COM_START`、`ERR_ORIGIN_COM_DISCONNECTED`、`ERR_ORIGIN_EXPORT`、`ERR_ORIGIN_SAVE`、`ERR_ORIGIN_SESSION_CLEANUP`、`WARN_ORIGIN_VERSION_MISMATCH`、`WARN_ORIGIN_MULTI_VERSION`、`WARN_ORIGIN_OPJ_SAVE_REMOVED`、`WARN_ORIGIN_LEGACY_FORMAT_ONLY`。
 - **多版本切换 COM 绑定**：若本机装有多个 Origin，按提示以管理员运行 `"<目标Origin目录>\Origin64.exe" /regserver` 即可切换主 COM 服务。
 
 ---
 
 ## 1. 会话生命周期、命名洁净与 3 条 `OriginExt` 崩溃红线
 
-1. **进程零残留铁律（`op.set_show(False)` + `try ... finally: op.exit()`）**：
-   - 在安装有 `originpro` 的 Python 环境（由 `invoke_sciorigin.ps1` 自动探测）中导入 `originpro as op` 会拉起后台 `Origin.ApplicationSI`（`Origin64.exe`）。所有建图与导出逻辑必须包裹在 [origin_builder.py](../scripts/origin_builder.py) / [origin_renderer.py](../scripts/origin_renderer.py) 的会话保护块内；批量处理在单次会话中通过 `op.new()` 切换，严禁频繁冷启动 COM。
-   - 原位更新可能被占用的 `.opju` 时，先备份原文件并 `op.save(tmp_path)`，待 **`op.exit()` 彻底释放句柄后再移动覆盖目标路径**。
+1. **进程零残留铁律（独立 `OriginExt.Application()` + `op.set_show(False)` + `try ... finally: op.exit()`）**：
+   - 在安装有 `originpro` 的 Python 环境（由 `invoke_sciorigin.ps1` 自动探测）中，默认无头路径通过独立 **`OriginExt.Application()`** 拉起隔离的后台 `Origin64.exe` 实例（**不调用 `op.attach()`**；仅显式 `op.attach()` 才会复用桌面 `Origin.ApplicationSI`）。所有建图与导出逻辑必须包裹在 [origin_builder.py](../scripts/origin_builder.py) 的 `origin_session()` 保护块内；启动重试若失败会先调用 `op.exit()` 清理再重试，最终失败记录 `OriginDiagnostic(ERR_ORIGIN_COM_START)`；批量处理在单次会话中通过 `op.new()` 切换，严禁频繁冷启动 COM。
+   - 更新已有 `.opju`（`update_existing`）采用副本优先策略：只在副本工作文件上修改、保存、导图与重开验证，并经 `audit_rendered_deliverables` 全部阻断项通过后，才在 `op.exit()` 彻底释放句柄后按哈希锁执行可选回写。
 2. **内部短名与元数据规范**：
    - `wks.name`、`ms.name` 与图页 `gp.name` **只允许纯 ASCII 字母数字（禁止含下划线 `_`、空格、括号或连字符，长度 `≤ 24`）**，否则 Origin 会静默截断改名导致 `plotxy` 找不到目标；完整科学名称（含样品代号、化学式、括号说明）一律写入 `lname`（Long Name），列名称与单位通过 `wks.set_label(col_idx, text, 'L')` 与 `'U'` 写入。
 3. **3 条致命 `OriginExt` COM 崩溃守卫（实测必避）**：
@@ -160,3 +160,70 @@ ob.configure_custom_legend(
 ### 单页两层物理正方性说明
 
 Bode 双层使用 `layer.unit=1`（% 页面）定位，不用 `layer.unit=2`（物理英寸），因两层各自占页面高度的约 37.5%，宽高比约 2:1，这是 Bode 图的标准宽屏版式（非正方形）。正方形锁定（`layer.unit=2; width=height`）仅用于 Nyquist / DRT 等需要物理 1:1 的图型。
+
+---
+
+## 七、出图后 QA 闭环（`opju_snapshot` & `audit_rendered_deliverables`）
+
+### 7.1 统一 `opju_snapshot` 与 `ExportReceipt`
+三大原生渲染入口（`render_figure_spec_origin`、`render_template_origin`、`update_existing_origin`）均在现有 `origin_session()` 末尾零额外会话开销捕获并返回 `opju_snapshot`：
+- **每图层增强绑定（`snapshot_graph_bindings`）**：保留原有 `xlim`/`ylim`/`rect_in` 等旧键，新增可空 `axes`（`x`/`x2`/`y`/`y2` 的 `from`/`to`/`scale`/`invert`，读回异常记 `null` 绝不伪造 `"linear"`）、`rect_verified`、`is_typography_overlay`，以及每曲线 `data_kind`（`worksheet|matrix|generated|unknown`）与 `binding_status`（`ok|broken|unknown`，彻底消除 2D 矩阵等高线/热图 `broken` 误报）。
+- **图页元数据**：`panel_layers`（1-based 主层 / `y2` 层 / `geometry_target_in`）、`axis_targets`（声明的方向、尺度与显式限值）与 `exports`（`ExportReceipt[]`：`graph_name`、`format`、`path`、`requested`、`backend`、`requested_margin`/`effective_margin`、`requested_width_in`、`requested_dpi`）。
+
+### 7.2 零依赖交付审计（`validator.audit_rendered_deliverables`）
+仅依赖标准库 + Pillow + numpy（零学科包导入、零 COM），结果原样写入返回 JSON 与 `quality_audit.json["rendered_audit"]`（阻断项触发 `status="error"` 及 CLI 退出码 `2`；警告项保持 `status="success"`；`--skip-origin` 记 `status="skipped"`）：
+1. **文件与二进制完整性**：路径去重 + `verify_deliverable_files` + `PIL.Image.verify()` 后重开 `im.load()`（捕获截断 TIFF）+ PDF 头/`startxref`/`%%EOF` 校验 + 核对每个 `requested=true` 回执（`ERR_DELIVERABLE_MISSING`、`ERR_DELIVERABLE_EMPTY`、`ERR_DELIVERABLE_CORRUPT`、`ERR_EXPORT_FORMAT_MISSING`）。
+2. **元数据与预览分离**：`_qa_previews/*_preview.jpg` 仅验解码与 `max(w,h) <= 960`（超 `180 KB` 或 `960 px` 报 `WARN_PREVIEW_LARGE`），**跳过出版 DPI / 压缩 / 页宽检查**；正式 TIFF/PNG 核对 DPI（容差 `max(1, 0.5%)` -> `ERR_EXPORT_DPI`，无 DPI 标签的 PNG 报 `WARN_EXPORT_DPI_UNVERIFIED`）、TIFF 压缩（`lzw->5`/`packbits->32773`/`none->1` -> `ERR_EXPORT_COMPRESSION`）与 `RGB`/`RGBA`/RGB-palette `P` 模式（`ERR_EXPORT_COLOR_MODE`）；仅在正式栅格 + `crop="page"` + 指定正宽度时验 `25.4 * width_px / dpi_x`（容差 `max(0.25 mm, 1%, 2 px)` -> `ERR_EXPORT_PAGE_WIDTH`）。
+3. **校准像素级视觉 QA（`<= 1024 px` 分析图）**：
+   - **尺寸防爆**：原始 `max(w,h) > 12000` 或已知页尺寸偏离 `> 2x` 且 `>= 512 px` 报 `ERR_VISUAL_DIMENSIONS`；无预期页尺寸时短边 `< 32 px` 或长宽比 `> 20` 报 `WARN_VISUAL_ASPECT`。
+   - **空白 vs 近空白**：仅全图 RGB 各通道极差均 `<= 2` 时阻断 `ERR_VISUAL_BLANK`（PDF-only 时检查其预览）；边缘主色一致率 `>= 70%` 下主色占比 `>= 99.9%` 且前景（`max_rgb_diff > 20`）`< 0.03%` 仅发 `WARN_VISUAL_NEAR_BLANK`（不误杀稀疏散点图）。
+   - **留白、贴边与孤立杂线**：`crop="page"` 下单边空白 `> 45%`、对边 `< 8%` 且前景包围盒 `< 25%` 报 `WARN_VISUAL_WHITESPACE`；外缘 `2 px` 连续前景覆盖 `>= 15%` 且内伸过 `6 px`（排除满幅热图）报 `WARN_VISUAL_EDGE_CLIP`；跨度 `>= 90%`、连续度 `>= 98%`、宽 `1–4 px` 且与主体隔开 `>= max(6 px, 2% 短边)` 的孤立暗线报 `WARN_VISUAL_STRAY_LINE`。
+4. **OPJU 忠实度与回写门禁**：忽略 `is_typography_overlay` 后校验破损曲线（`ERR_RENDER_BROKEN_PLOT`）、缺层（`ERR_RENDER_LAYER_MISSING`）、轴方向/尺度/显式限值（`ERR_RENDER_AXIS_DIRECTION`/`SCALE`/`LIMITS`，缺读回记 `WARN_RENDER_UNVERIFIED`）及布局漂移（单边 `max(0.002 in, 0.05%)`、共享边 `<= 1e-4 in` -> `ERR_RENDER_LAYOUT_DRIFT`）。`update_existing_origin` 在 `execute_safe_opju_writeback` **之前**执行本审计；任意阻断项直接拒绝回写（`ERR_WRITEBACK_AUDIT_FAILED`）并保持 `source_opju` SHA-256 不变。
+
+---
+
+## 八、受控 L3 `origin_extension` 扩展协议（v1）
+
+仅适用于 Chart Grammar、`render_template` 与 `update_existing`，默认关闭；开启需同时满足配置声明与 CLI `--allow-origin-extension`。结果与 `quality_audit.json` 均记录完整回执 `{schema_version, kind, path, sha256, stage, graphs, status, applied_count, error_code, details}`。
+
+```json
+"origin_extension": {
+  "schema_version": 1,
+  "kind": "labtalk",
+  "path": "hooks/fine_tune.ogs",
+  "sha256": "<64 lowercase hex>",
+  "stage": "before_export",
+  "graphs": "primary"
+}
+```
+
+- **强制安全门禁**：
+  1. 未传 `--allow-origin-extension` -> `ERR_EXTENSION_OPT_IN_REQUIRED`；
+  2. 与 `--skip-origin` 共用 -> `ERR_EXTENSION_ORIGIN_REQUIRED`；
+  3. 与 `update_existing` `writeback.enabled=true` 互斥 -> `ERR_EXTENSION_WRITEBACK_CONFLICT`；
+  4. `path` 须为配置目录内普通 UTF-8 文件（`<= 64 KiB`，`.ogs`/`.lt` 或 `.py`），严禁 `..` 越界、符号链接/目录联接、核心技能目录 `skills/sci-origin-pipeline/` 内路径或与 `source_opju` 别名 -> `ERR_EXTENSION_PATH`；单次读取字节并校验 `sha256` -> `ERR_EXTENSION_HASH`。
+- **17 项受控样式白名单**（由宿主解析校验并重建安全 LabTalk，严禁变量展开、`%()`、`$`、函数调用、`run`/`save`/`doc`/`exit`/`pe_`/`win` 或文件 I/O，违反报 `ERR_EXTENSION_COMMAND`）：
+  - 轴属性（`layer.{x|x2|y|y2}.*`）：`thickness` (`0.25–12.0`)、`showAxes` (`0–3`)、`ticks` (`0–5`)、`minorTicks` (`0–19`)、`showMinorTicks` (`0|1`)、`showLabels` (`0–3`)、`color` (`0–16777215` 或 `#RRGGBB`)、`grid.show`/`grid.minorShow` (`0|1`)、`grid.majorStyle` (`0–8`)、`grid.majorWidth` (`0.25–6.0`)、`label.rotate` (`-90–90`)、`label.pt` (`4–48`)、`label.bold` (`0|1`)、`label.color` (`0–16777215` 或 `#RRGGBB`)；
+  - 图层属性：`layer.frame` (`0|1`)、`layer.color` (`0–16777215` 或 `#RRGGBB`)。
+- **LabTalk 与隔离 Python 钩子**：
+  - `kind: "labtalk"`：最多 128 条单行赋值，宿主逐行正则解析重建后于 `before_export` 阶段作用于选中图页非覆盖数据层并读回验证。
+  - `kind: "python"`：实现 `customize(context) -> list[dict]`，返回 `{graph, layer, property, value}` 列表。脚本在独立 `python -I -S` 子进程运行（仅含标准库、无 `numpy`/`scipy`，空临时 `cwd`、最小化 `env`、禁用 `os`/`pathlib`/写打开/COM/网络/子进程模块并安装 `sys.addaudithook`、`timeout=10s`、增量截断 `<= 64 KiB` JSON 输出，作为用户显式 opt-in 钩子的纵深防御），所有补丁经宿主白名单校验后再由宿主 COM 会话统一施加（`ERR_EXTENSION_TIMEOUT`、`ERR_EXTENSION_EXECUTION`、`ERR_EXTENSION_COMMAND`）。
+
+---
+
+## 九、跨 OPJU 原生组图架构（`compose_figure` / `LayoutPage`）
+
+`mode == "compose_figure"`（第 44 种模式，零学科包导入）将多个已有 `.opju`/`.opj` 图页、外部图像（`.png`/`.tif`/`.jpg`/`.svg`）及可选行内 Chart Grammar 子图无损拼合为单一可编辑 Origin 工程与出版级整版大图。
+
+- **唯一引擎与物理坐标系**：强制使用 Origin 原生 `LayoutPage`（`page.unit = 1`，即 `1/1000 in` 逻辑单位 LU；禁用扁平化拷贝的 `merge_graph`）。画布与槽位采用共享边整数 LU 量化（`Q(mm) = round_half_up(mm * 1000 / 25.4)`，由量化左右/上下边相减得宽/高），支持 `grid`（含跨行/跨列与自动流式排布）、结构化 `rows`（不等列数/权重如 4+4+3+4）与 `freeform`（显式 `rect_mm` + 可选 `overlap_pairs` 叠放许可），并以 `contain` / `fill` 适配子图固有宽高比。
+- **跨工程隔离导入（绝不修改源文件）**：
+  - 预检阶段校验所有源 `.opju`/`.opj` 存在性及物理路径唯一性，若同一目录存在 `.opj`/`.opju` 同名别名或源路径与目标 `output_opju_name` 冲突，直接阻断（`ERR_COMPOSE_SOURCE_ALIAS`）；
+  - 同一源工程被多个面板引用时仅按物理文件复制一次至隔离临时目录，在新建会话中通过 `doc -a` 追加并利用导入前后 `GraphPages` 差集（BFS 遍历目录树）定位新增图页与工作表；支持按 `graph_name`（忽略大小写唯一匹配）或 0-based `graph_index` 选图，以及可选 `prune_unselected_graphs` 裁剪未引用图页（同一源文件的多面板若该开关冲突则预检拒收）。
+- **原生对象挂载与标注锚定**：
+  - `opju_graph` 与 `inline_chart_grammar` 面板通过 Origin C `Layout::InsertGraph` 挂载为实时链接图对象（`oc_type_id == 18`、`linked_graph` 指向工程内真实 `GraphPage`），在 Origin 中双击子图即可直接修改曲线、坐标轴与源数据；
+  - `image` 面板通过 `insertImg2g` 嵌入布局并同步校正固有宽高比（支持 PNG/TIFF/JPEG 像素头及 SVG `viewBox`/物理尺寸解析，损坏文件报 `ERR_COMPOSE_IMAGE`）；
+  - 子图标注（`a`, `b`, `c` / `(a)` / `A` 等，支持按 `journal_spec` 继承默认字号与风格）通过 `label -s` 创建并强制 `attach = 1`（`ATTACH_TO_PAGE`），确保随画布精确定位。
+- **24-bit RGB 导出与布局审计闭环**：
+  - 默认导出 `formats: ["tif"]`、`dpi: 300`、`compression: "lzw"`、`crop: "page"`、`target_width_mm: canvas.width_mm`；`LayoutPage` 导出的 TIFF 强制验证 24-bit RGB 色彩模式与 LZW 压缩；
+  - 重开保存后的合成 `.opju` 捕获 `opju_snapshot["layouts"]`（`page_unit`、逻辑宽高、全部 `objects[]` 的 `oc_type_id`/`linked_graph`/`rect_lu`/`attach`/`text`/`bold`），由 `validator.audit_compose_layout` 与 `audit_rendered_deliverables` 统一核验画布尺寸、对象类型、位置容差、零非预期重叠、标签绑定及全部关联 `GraphPage` 零破损曲线。
+- **关键错误码**：`ERR_COMPOSE_ORIGIN_REQUIRED`（`--skip-origin` 禁跑）、`ERR_COMPOSE_CONFIG`、`ERR_COMPOSE_LAYOUT`、`ERR_COMPOSE_SOURCE`、`ERR_COMPOSE_SOURCE_ALIAS`、`ERR_COMPOSE_SOURCE_MUTATED`、`ERR_COMPOSE_GRAPH_SELECT`、`ERR_COMPOSE_IMPORT`、`ERR_COMPOSE_IMAGE`、`ERR_COMPOSE_INLINE`、`ERR_COMPOSE_CAPABILITY`、`ERR_COMPOSE_REOPEN`、`ERR_COMPOSE_EXPORT`。

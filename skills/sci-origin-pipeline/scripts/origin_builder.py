@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -35,18 +36,21 @@ _PENDING_DATA_TEXT_ITEMS: Dict[str, List[Dict[str, Any]]] = {}
 _PENDING_LEGENDS: Dict[str, List[Dict[str, Any]]] = {}
 _CUSTOM_Y_LABEL_LAYERS: Dict[Tuple[str, int], float] = {}
 _FLUSHED_PAGES: set[str] = set()
+_PAGE_TARGET_INCHES: Dict[str, Tuple[float, float]] = {}
 
 
 def set_active_style(
     theme_or_name: Optional[Dict[str, Any] | str | Path] = None,
     *,
+    paper_style: Optional[Dict[str, Any] | str | Path] = None,
     style_overrides: Optional[Dict[str, Any]] = None,
     journal_spec: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Set the active style preset (`style_publication_minimal` TNR Bold or `style_arial_clean` Arial Regular) with optional L2/L3 overrides."""
+    """Set the active style preset (`style_publication_minimal` TNR Bold or `style_arial_clean` Arial Regular) with optional paper_style/L2/L3 overrides."""
     global _ACTIVE_SPEC
     _ACTIVE_SPEC = ot.resolve_runtime_spec(
         theme_or_name,
+        paper_style=paper_style,
         style_overrides=style_overrides,
         journal_spec=journal_spec,
     )
@@ -168,6 +172,7 @@ def _reset_session_overlay_state() -> None:
     _PENDING_LEGENDS.clear()
     _CUSTOM_Y_LABEL_LAYERS.clear()
     _FLUSHED_PAGES.clear()
+    _PAGE_TARGET_INCHES.clear()
 
 
 @contextmanager
@@ -204,14 +209,43 @@ def _interprocess_origin_lock(timeout_s: float = 120.0) -> Iterator[None]:
         fh.close()
 
 
+def _safe_origin_exit(op: Any) -> Optional[BaseException]:
+    """
+    Safely tear down an active `originpro` COM session without spawning a new `Origin64.exe`
+    when `op.po._app` is already None, and always clear `op.po._app = None` on exit error so
+    retry attempts get a fresh COM handle and `atexit`'s `po.Detach()` never hits a dead pointer.
+    """
+    po_obj = getattr(op, "po", None)
+    if po_obj is not None and not bool(po_obj):
+        return None
+    exit_err: Optional[BaseException] = None
+    try:
+        op.exit()
+    except Exception as exc:
+        exit_err = exc
+    finally:
+        if po_obj is not None and getattr(po_obj, "_app", None) is not None:
+            try:
+                po_obj._app = None
+            except Exception:
+                pass
+    return exit_err
+
+
 @contextmanager
 def origin_session() -> Iterator[Any]:
     """Context-managed headless OriginPro COM session with inter-process mutex & retry backoff."""
-    import originpro as op
+    try:
+        import originpro as op
+    except Exception as exc:
+        oc.record_session_diagnostic(
+            oc.format_origin_failure_report(exc, stage="session_start", operation="import_originpro")
+        )
+        raise
 
     with _interprocess_origin_lock():
         _reset_session_overlay_state()
-        last_err = None
+        last_err: Optional[BaseException] = None
         for attempt in range(3):
             try:
                 op.set_show(False)
@@ -219,9 +253,18 @@ def origin_session() -> Iterator[Any]:
                 break
             except Exception as exc:
                 last_err = exc
-                time.sleep(0.8 * (attempt + 1))
+                _safe_origin_exit(op)
+                time.sleep(1.5 * (attempt + 1))
         else:
-            raise RuntimeError(f"Failed to initialize OriginPro COM session after 3 attempts: {last_err}")
+            diag = oc.format_origin_failure_report(
+                last_err or RuntimeError("OriginPro COM initialization failed"),
+                stage="session_start",
+                operation="origin_session",
+            )
+            oc.record_session_diagnostic(diag)
+            raise RuntimeError(
+                f"Failed to initialize OriginPro COM session after 3 attempts [{diag.code}]: {last_err}"
+            )
 
         try:
             try:
@@ -231,10 +274,13 @@ def origin_session() -> Iterator[Any]:
             yield op
         finally:
             _reset_session_overlay_state()
-            try:
-                op.exit()
-            except Exception:
-                pass
+            exc_exit = _safe_origin_exit(op)
+            if exc_exit is not None:
+                oc.record_session_diagnostic(
+                    oc.format_origin_failure_report(
+                        exc_exit, stage="session_cleanup", operation="op.exit"
+                    )
+                )
 
 
 def _unwrap_origin_cmd_balanced(s: str, prefix: str) -> str:
@@ -373,9 +419,6 @@ def wrap_tnr_bold(rich_txt: str) -> str:
 def activate_layer(op: Any, gp: Any, layer_num_1based: int = 1) -> None:
     """Explicitly activate `gp` and set `page.active` so LabTalk commands hit the intended layer."""
     op.lt_exec(f'win -a "{gp.name}"; page.active = {int(layer_num_1based)};')
-
-
-_PAGE_TARGET_INCHES: Dict[str, Tuple[float, float]] = {}
 
 
 def set_graph_page_inches(gp: Any, width_in: float = 8.0, height_in: float = 6.0) -> None:
@@ -684,6 +727,7 @@ def configure_custom_legend(
     horizontal: bool = False,
     pos_mode: str = "corner_upper_left",
     layer_rect_pct: Tuple[float, float, float, float] = (16.0, 10.0, 76.0, 74.0),
+    use_explicit_rect: bool = False,
     op: Optional[Any] = None,
     gp: Optional[Any] = None,
     layer_num_1based: int = 1,
@@ -726,6 +770,7 @@ def configure_custom_legend(
             "horizontal": bool(horizontal),
             "pos_mode": str(pos_mode),
             "fallback_rect_pct": tuple(float(v) for v in layer_rect_pct),
+            "use_explicit_rect": bool(use_explicit_rect or str(pos_mode) == "shared_band"),
         }
     )
 
@@ -737,6 +782,8 @@ def style_origin_native_axis_title(
     fontsize: float = 25.0,
     color_int: Optional[int] = None,
     *,
+    offset_in: Optional[float] = None,
+    align_group: Optional[str] = None,
     op: Optional[Any] = None,
     gp: Optional[Any] = None,
     layer_num_1based: Optional[int] = None,
@@ -753,16 +800,21 @@ def style_origin_native_axis_title(
     except Exception:
         pass
 
+    lay_n = int(layer_num_1based or 1)
+    if gp is not None:
+        # Deduplicate/clear any prior queued title for the same (layer_num, obj_name)
+        lst = _PENDING_AXIS_TITLES.setdefault(gp.name, [])
+        lst[:] = [it for it in lst if not (it["layer_num"] == lay_n and it["obj_name"] == obj_name)]
+
     clean_txt = (text or "").strip()
     if not clean_txt or gp is None:
         return False
 
     c_use = int(color_int) if color_int is not None else _active_ink_int()
-    lay_n = int(layer_num_1based or 1)
+    ag_clean = (str(align_group).strip() or None) if align_group is not None else None
+    off_clean = float(offset_in) if offset_in is not None else None
 
-    # Deduplicate if called multiple times for the same (layer_num, obj_name)
     lst = _PENDING_AXIS_TITLES.setdefault(gp.name, [])
-    lst[:] = [it for it in lst if not (it["layer_num"] == lay_n and it["obj_name"] == obj_name)]
     lst.append(
         {
             "layer_num": lay_n,
@@ -770,6 +822,8 @@ def style_origin_native_axis_title(
             "text": clean_txt,
             "fontsize": float(fontsize),
             "color_int": c_use,
+            "offset_in": off_clean,
+            "align_group": ag_clean,
         }
     )
     return True
@@ -825,6 +879,127 @@ def _map_data_to_frac(val: float, lo: float, hi: float, invert: bool, is_log: bo
     return (val - a) / (b - a) if abs(b - a) > 1e-9 else 0.5
 
 
+def compute_axis_title_offset_in(
+    obj_name: str,
+    *,
+    pw_in: float,
+    ph_in: float,
+    w_p: float,
+    h_p: float,
+    t_p: float = 10.0,
+    u_code: int = 1,
+    axis_title_pt: float = 28.0,
+    orig_fs: Optional[float] = None,
+    has_vis_y_lbl: bool = True,
+    w_extra: float = 0.0,
+    has_cat2: bool = False,
+    has_cat1: bool = False,
+    explicit_offset_in: Optional[float] = None,
+) -> Tuple[float, float]:
+    """
+    Compute `(offset_in, edge_pad_in)` for axis titles (`XB`, `XT`, `YL`, `YR`) scaled smoothly from
+    `s_font = max(0.22, axis_title_pt / 28.0)`. Replaces the brittle `ph_in < 4.8` / `pw_in < 5.5`
+    thresholds (which misclassified `nature_double_183mm` 4.803 in and `science_double_184mm` 4.882 in
+    as 28 pt slides), while keeping `presentation_4_3` (`axis_title_pt=28.0`, `s_font=1.0`) exact.
+    """
+    ax_pt = float(axis_title_pt)
+    s_font = max(0.22, ax_pt / 28.0)
+    is_slide_scale = (s_font >= 0.95) and (ph_in >= 4.8) and (pw_in >= 5.5)
+    eff_fs = float(orig_fs) if orig_fs is not None else ax_pt
+
+    if explicit_offset_in is not None:
+        pad = max(0.06, min(0.36, 0.34 * s_font))
+        return (max(0.04, float(explicit_offset_in)), pad)
+
+    if obj_name == "XB":
+        if is_slide_scale:
+            if u_code == 7:
+                return (0.44, 0.0)
+            if h_p < 48.0 and t_p < 12.0:
+                return (0.78 * (ph_in / 7.80), 0.36)
+            if h_p < 42.0 and eff_fs < 24.0:
+                return (0.68, 0.26)
+            if has_cat2:
+                return (1.44, 0.36)
+            if has_cat1:
+                return (0.98, 0.36)
+            return (0.98, 0.36)
+        edge_pad = 0.34 * s_font
+        if u_code == 7:
+            return (0.44 * s_font, 0.0)
+        if has_cat2:
+            return (1.44 * s_font, edge_pad)
+        if h_p < 48.0 and t_p < 12.0:
+            return (0.78 * s_font, edge_pad)
+        if h_p < 42.0:
+            return (0.98 * s_font, 0.26 * s_font)
+        return (0.98 * s_font, edge_pad)
+
+    if obj_name == "XT":
+        scale = (ph_in / 7.80) if is_slide_scale else s_font
+        return (0.88 * scale, 0.36 * scale)
+
+    if obj_name == "YL":
+        if is_slide_scale:
+            if u_code == 7 or (eff_fs <= 17.0 and w_p < 36.0):
+                return (0.74, 0.24)
+            if not has_vis_y_lbl:
+                return (0.42 if w_p < 42.0 else 0.56, 0.32)
+            if w_p < 42.0:
+                return (0.90 + 0.08 * w_extra, 0.32)
+            return (1.36 + 0.09 * w_extra, 0.38)
+        if u_code == 7:
+            return (0.74 * s_font, 0.22 * s_font)
+        if not has_vis_y_lbl:
+            return ((0.42 if w_p < 42.0 else 0.56) * s_font, 0.28 * s_font)
+        # Journal specs render true physical 6.5-7.5 pt ticks even in multi-column grids (`w_p < 42%`),
+        # so keep full `(1.36 + 0.09 * w_extra) * s_font` clearance to avoid touching 3-4 digit ticks!
+        return ((1.36 + 0.09 * w_extra) * s_font, 0.30 * s_font)
+
+    # YR
+    if is_slide_scale:
+        return (0.86 if w_p < 42.0 else 1.30, 0.38)
+    return ((1.05 if w_p < 42.0 else 1.30) * s_font, 0.28 * s_font)
+
+
+def resolve_yl_align_group_x_in(
+    group_records: Sequence[Dict[str, Any]],
+    *,
+    pw_in: float,
+    ph_in: float,
+    axis_title_pt: float,
+) -> float:
+    """
+    Compute a single unified `x_in` for all `YL` titles sharing an `align_group` (e.g., stacked panels
+    in the same column) by taking `max(w_extra)`, `any(has_vis_y_lbl)`, and `min(l_in)` across the group.
+    """
+    max_w_extra = max((float(r.get("w_extra", 0.0)) for r in group_records), default=0.0)
+    any_vis_y = any(bool(r.get("has_vis_y_lbl", True)) for r in group_records)
+    min_l_in = min((float(r["l_in"]) for r in group_records), default=0.5)
+    chosen_x = min_l_in
+    first = True
+    for r in group_records:
+        off_in, edge_pad = compute_axis_title_offset_in(
+            "YL",
+            pw_in=pw_in,
+            ph_in=ph_in,
+            w_p=float(r.get("w_p", 50.0)),
+            h_p=float(r.get("h_p", 50.0)),
+            t_p=float(r.get("t_p", 10.0)),
+            u_code=int(r.get("u_code", 1)),
+            axis_title_pt=axis_title_pt,
+            orig_fs=r.get("orig_fs"),
+            has_vis_y_lbl=any_vis_y,
+            w_extra=max_w_extra,
+            explicit_offset_in=r.get("explicit_offset_in"),
+        )
+        cand_x = max(edge_pad, min_l_in - off_in)
+        if first or cand_x < chosen_x:
+            chosen_x = cand_x
+            first = False
+    return float(chosen_x)
+
+
 def flush_page_overlays(op: Any, gp: Any) -> None:
     """
     Materialize all queued axis titles, legends, categorical wrapped labels, and callouts onto a single
@@ -869,6 +1044,10 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
 
     active_spec = get_active_spec()
     upi = _origin_units_per_inch(active_spec)
+    active_ax_pt = float(active_spec.get("axis_title_pt", 28.0))
+    active_leg_pt = float(active_spec.get("legend_pt", 22.0))
+    s_font = max(0.22, active_ax_pt / 28.0)
+    is_slide_scale = (s_font >= 0.95) and (ph_in >= 4.8) and (pw_in >= 5.5)
 
     # Query Y-axis tick width profile per layer so YL never collides with scientific/4-digit/categorical ticks
     y_wide_layers: Dict[int, float] = {}
@@ -893,6 +1072,34 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 pass
             y_wide_layers[ln] = extra_gap
 
+    # Pre-solve unified `x_in` for YL titles grouped by `align_group` (e.g., stacked column panels)
+    yl_group_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for ax in ax_items:
+        if ax["obj_name"] != "YL":
+            continue
+        ag = ax.get("align_group")
+        if not ag:
+            continue
+        ln = ax["layer_num"]
+        l_p, t_p, w_p, h_p, u_code, y_sl = _query_layer_rect_page_pct(op, gp, ln, rect_cache)
+        yl_group_buckets.setdefault(str(ag), []).append(
+            {
+                "l_in": pw_in * (l_p / 100.0),
+                "w_p": w_p,
+                "h_p": h_p,
+                "t_p": t_p,
+                "u_code": u_code,
+                "orig_fs": ax["fontsize"],
+                "has_vis_y_lbl": (y_sl != 0) or ((gname, ln) in _CUSTOM_Y_LABEL_LAYERS),
+                "w_extra": y_wide_layers.get(ln, 0.0),
+                "explicit_offset_in": ax.get("offset_in"),
+            }
+        )
+    yl_align_group_x_in: Dict[str, float] = {
+        ag: resolve_yl_align_group_x_in(recs, pw_in=pw_in, ph_in=ph_in, axis_title_pt=active_ax_pt)
+        for ag, recs in yl_group_buckets.items()
+    }
+
     # Final list of text primitives: (x_pct, y_bot_pct, rich_str, fontsize, color_int, rotate, pos_scatter)
     final_texts: List[Tuple[float, float, str, float, int, int, int]] = []
     # Final list of line swatches: (x_list, y_bot_list, color_hex, width_units, style_code)
@@ -906,6 +1113,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         onm = ax["obj_name"]
         fs = ax["fontsize"]
         col_i = ax["color_int"]
+        explicit_off = ax.get("offset_in")
         rich = prepare_plot_label_rich_text(ax["text"], format_math=True)
         if not rich:
             continue
@@ -914,35 +1122,40 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         if onm == "XB":
             xp = l_p + 0.5 * w_p
             bot_in = ph_in * ((t_p + h_p) / 100.0)
-            if ph_in < 4.8:
-                sy_j = ph_in / 7.80
-                if u_code == 7:
-                    y_in = bot_in + 0.44 * sy_j
-                elif h_p < 48.0 and t_p < 12.0:
-                    y_in = min(ph_in - 0.34 * sy_j, bot_in + 0.78 * sy_j)
-                elif ln in layers_with_cat2:
-                    y_in = min(ph_in - 0.34 * sy_j, bot_in + 1.44 * sy_j)
-                else:
-                    y_in = min(ph_in - 0.34 * sy_j, bot_in + 0.98 * sy_j)
-            elif u_code == 7:
-                y_in = bot_in + 0.44
-            elif h_p < 48.0 and t_p < 12.0:
-                y_in = min(ph_in - 0.36, bot_in + 0.78 * (ph_in / 7.80))
-            elif h_p < 42.0 and fs < 24.0:
-                y_in = min(ph_in - 0.26, bot_in + 0.68)
-            elif ln in layers_with_cat2:
-                y_in = min(ph_in - 0.36, bot_in + 1.44)
-            elif ln in layers_with_cat1:
-                y_in = min(ph_in - 0.36, bot_in + 0.98)
-            else:
-                y_in = min(ph_in - 0.36, bot_in + 0.98)
+            off_in, edge_pad = compute_axis_title_offset_in(
+                "XB",
+                pw_in=pw_in,
+                ph_in=ph_in,
+                w_p=w_p,
+                h_p=h_p,
+                t_p=t_p,
+                u_code=u_code,
+                axis_title_pt=active_ax_pt,
+                orig_fs=fs,
+                has_cat2=(ln in layers_with_cat2),
+                has_cat1=(ln in layers_with_cat1),
+                explicit_offset_in=explicit_off,
+            )
+            y_in = (bot_in + off_in) if edge_pad <= 0.0 else min(ph_in - edge_pad, bot_in + off_in)
             y_top = (y_in / ph_in) * 100.0
             final_texts.append((xp, 100.0 - y_top, rich, fs, col_i, 0, 0))
 
         elif onm == "XT":
             xp = l_p + 0.5 * w_p
             top_in = ph_in * (t_p / 100.0)
-            y_in = max(0.36 * (ph_in / 7.8), top_in - 0.88 * (ph_in / 7.8))
+            off_in, edge_pad = compute_axis_title_offset_in(
+                "XT",
+                pw_in=pw_in,
+                ph_in=ph_in,
+                w_p=w_p,
+                h_p=h_p,
+                t_p=t_p,
+                u_code=u_code,
+                axis_title_pt=active_ax_pt,
+                orig_fs=fs,
+                explicit_offset_in=explicit_off,
+            )
+            y_in = max(edge_pad, top_in - off_in)
             y_top = (y_in / ph_in) * 100.0
             final_texts.append((xp, 100.0 - y_top, rich, fs, col_i, 0, 0))
 
@@ -955,42 +1168,55 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                     break
                 vis_txt = nxt
             n_ch = max(1, len(vis_txt.strip()))
-            sy_j = (ph_in / 7.80) if ph_in < 4.8 else 1.0
-            sx_j = (pw_in / 10.40) if pw_in < 5.5 else 1.0
+            sy_j = 1.0 if is_slide_scale else s_font
             layer_h_in = max(0.65 * sy_j, ph_in * (h_p / 100.0))
             cy_in = ph_in * ((t_p + 0.5 * h_p) / 100.0)
             edge_pad_y = 0.30 * sy_j
             edge_safe_span_in = max(0.55 * sy_j, 2.0 * min(cy_in - edge_pad_y, ph_in - cy_in - edge_pad_y))
             max_span_in = min(edge_safe_span_in, layer_h_in * (0.94 if h_p < 42.0 else 1.22))
             max_pts_fit = (max_span_in * upi) / (0.55 * n_ch)
-            min_fs_floor = 5.5 if ph_in < 4.8 else 12.5
+            min_fs_floor = 12.5 if is_slide_scale else max(5.0, min(12.5, 0.55 * active_ax_pt))
             fs = min(fs, max(min_fs_floor, max_pts_fit))
             y_top = t_p + 0.5 * h_p
             l_in = pw_in * (l_p / 100.0)
             w_in = pw_in * (w_p / 100.0)
             has_vis_y_lbl = (y_sl != 0) or ((gname, ln) in _CUSTOM_Y_LABEL_LAYERS)
             if onm == "YL":
-                w_extra = y_wide_layers.get(ln, 0.0)
-                if pw_in < 5.5:
-                    if u_code == 7:
-                        x_in = max(0.22 * sx_j, l_in - 0.74 * sx_j)
-                    elif not has_vis_y_lbl:
-                        x_in = max(0.28 * sx_j, l_in - (0.42 if w_p < 42.0 else 0.56) * sx_j)
-                    elif w_p < 42.0:
-                        x_in = max(0.28 * sx_j, l_in - (0.90 + 0.08 * w_extra) * sx_j)
-                    else:
-                        x_in = max(0.34 * sx_j, l_in - (1.36 + 0.09 * w_extra) * sx_j)
-                elif u_code == 7 or (orig_fs <= 17.0 and w_p < 36.0):
-                    x_in = max(0.24, l_in - 0.74)
-                elif not has_vis_y_lbl:
-                    x_in = max(0.32, l_in - (0.42 if w_p < 42.0 else 0.56))
-                elif w_p < 42.0:
-                    x_in = max(0.32, l_in - (0.90 + 0.08 * w_extra))
+                ag = ax.get("align_group")
+                if ag and str(ag) in yl_align_group_x_in:
+                    x_in = yl_align_group_x_in[str(ag)]
                 else:
-                    x_in = max(0.38, l_in - (1.36 + 0.09 * w_extra))
+                    w_extra = y_wide_layers.get(ln, 0.0)
+                    off_in, edge_pad = compute_axis_title_offset_in(
+                        "YL",
+                        pw_in=pw_in,
+                        ph_in=ph_in,
+                        w_p=w_p,
+                        h_p=h_p,
+                        t_p=t_p,
+                        u_code=u_code,
+                        axis_title_pt=active_ax_pt,
+                        orig_fs=orig_fs,
+                        has_vis_y_lbl=has_vis_y_lbl,
+                        w_extra=w_extra,
+                        explicit_offset_in=explicit_off,
+                    )
+                    x_in = max(edge_pad, l_in - off_in)
                 xp = (x_in / pw_in) * 100.0
             else:
-                x_in = min(pw_in - 0.38 * sx_j, l_in + w_in + (0.86 if w_p < 42.0 else 1.30) * sx_j)
+                off_in, edge_pad = compute_axis_title_offset_in(
+                    "YR",
+                    pw_in=pw_in,
+                    ph_in=ph_in,
+                    w_p=w_p,
+                    h_p=h_p,
+                    t_p=t_p,
+                    u_code=u_code,
+                    axis_title_pt=active_ax_pt,
+                    orig_fs=orig_fs,
+                    explicit_offset_in=explicit_off,
+                )
+                x_in = min(pw_in - edge_pad, l_in + w_in + off_in)
                 xp = (x_in / pw_in) * 100.0
             final_texts.append((xp, 100.0 - y_top, rich, fs, col_i, 90, 0))
 
@@ -1061,19 +1287,20 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
     for c_it in resolved_callouts:
         final_texts.append((c_it[0], 100.0 - c_it[1], c_it[2], c_it[3], c_it[4], c_it[5], c_it[6]))
 
-    # 4. Resolve Custom Vector-Swatch Legends (100% Inside Box on Single Panels; Grid Header Only on `above_frame_grid`)
+    # 4. Resolve Custom Vector-Swatch Legends (100% Inside Box on Single Panels; Grid Header / Shared Band on Multi-Panel)
     ink_int = _active_ink_int()
     last_interior_y_by_layer: Dict[int, float] = {}
     for lg in leg_items:
         ln = lg["layer_num"]
         fb = lg["fallback_rect_pct"]
         pmode = lg["pos_mode"]
-        if pmode == "page_upper_right" or lg.get("use_explicit_rect"):
+        is_shared_band = pmode == "shared_band"
+        if pmode == "page_upper_right" or is_shared_band or lg.get("use_explicit_rect"):
             l_p, t_p, w_p, h_p = fb
         else:
             l_p, t_p, w_p, h_p, _u, _ysl = _query_layer_rect_page_pct(op, gp, ln, rect_cache, fallback=fb)
         fs = lg["fontsize"]
-        horiz = lg["horizontal"]
+        horiz = True if is_shared_band else lg["horizontal"]
         ents: List[Tuple[str, str, str]] = lg["entries"]
         n_e = len(ents)
         if n_e == 0:
@@ -1087,23 +1314,30 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         txt_gap = 0.55 if w_p < 40.0 else 0.75
         unit_to_pct_w = 100.0 / (pw_in * upi)
         cap_to_pct_h = 100.0 / (ph_in * 78.0)
-        row_step = max(3.5 if h_p < 45.0 else 5.1, fs * 1.92 * cap_to_pct_h)
+        base_step_floor = (3.5 if h_p < 45.0 else 5.1) if is_slide_scale else (2.4 if h_p < 45.0 else 3.4)
+        row_step = max(base_step_floor, fs * 1.92 * cap_to_pct_h)
 
         if horiz:
             is_grid_hdr = pmode == "above_frame_grid"
-            if is_grid_hdr:
+            if is_grid_hdr or is_shared_band:
                 l_p, t_p, w_p, h_p = fb
 
-            if not is_grid_hdr and w_p >= 40.0 and n_e >= 6 and fs > 19.0:
+            if not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 6 and fs > 19.0:
                 fs = 19.0
                 row_step = max(4.8, fs * 1.88 * cap_to_pct_h)
-            elif not is_grid_hdr and w_p >= 40.0 and n_e >= 4 and fs > 20.0:
+            elif not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 4 and fs > 20.0:
                 fs = 20.0
                 row_step = max(5.0, fs * 1.90 * cap_to_pct_h)
 
             item_widths: List[float] = []
             rich_labels: List[str] = []
-            inter_gap = (1.6 if w_p < 40.0 else (1.9 if n_e >= 5 else 2.2)) if not is_grid_hdr else 3.0
+            if is_grid_hdr:
+                inter_gap = 3.0
+            elif is_shared_band:
+                inter_gap = 2.2
+            else:
+                inter_gap = 1.6 if w_p < 40.0 else (1.9 if n_e >= 5 else 2.2)
+            txt_w_floor = 3.0 if is_slide_scale else 2.0
             for raw_l, _chx, _sk in ents:
                 rl = prepare_plot_label_rich_text(raw_l, format_math=True)
                 rich_labels.append(rl)
@@ -1118,10 +1352,15 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                     )
                     for ch in plain_vis
                 )
-                txt_w_pct = max(3.0, (em_sum + 0.15) * fs * unit_to_pct_w)
+                txt_w_pct = max(txt_w_floor, (em_sum + 0.15) * fs * unit_to_pct_w)
                 item_widths.append(sw_w + txt_gap + txt_w_pct + inter_gap)
 
-            max_row_span = min(90.0, max(w_p + 8.0, 74.0)) if is_grid_hdr else max(16.0, w_p - (2.4 if w_p < 40.0 else 3.6))
+            if is_grid_hdr:
+                max_row_span = min(90.0, max(w_p + 8.0, 74.0))
+            elif is_shared_band:
+                max_row_span = max(16.0, w_p - 1.5)
+            else:
+                max_row_span = max(16.0, w_p - (2.4 if w_p < 40.0 else 3.6))
             rows_packed: List[List[Tuple[str, str, str, str, float]]] = []
             cur_row: List[Tuple[str, str, str, str, float]] = []
             cur_w = 0.0
@@ -1145,6 +1384,15 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 y_bot_row = max(3.0 + (n_rows_p - 1) * eff_step, t_p - 6.8)
                 y_row0 = max(2.6, y_bot_row - (n_rows_p - 1) * eff_step)
                 x_min_clamp, x_max_clamp = 3.5, 96.5
+            elif is_shared_band:
+                eff_step = (
+                    min(row_step, max(2.0, (h_p * 0.85) / max(1, n_rows_p - 1)))
+                    if n_rows_p > 1
+                    else row_step
+                )
+                tot_h_band = (n_rows_p - 1) * eff_step
+                y_row0 = max(1.8, min(98.2 - tot_h_band, t_p + 0.5 * max(0.0, h_p - tot_h_band)))
+                x_min_clamp, x_max_clamp = max(1.5, l_p), min(98.5, l_p + w_p)
             else:
                 if pmode == "interior_top_row2":
                     prev_y = last_interior_y_by_layer.get(1, last_interior_y_by_layer.get(ln, t_p + 4.4))
@@ -1166,7 +1414,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                     _append_swatch_primitives(cur_x, yb, sw_w, c_hex, sw_kind, fs, final_lines, final_markers)
                     final_texts.append((cur_x + sw_w + txt_gap, yb, rl, fs, ink_int, 0, 2))
                     cur_x += iw
-            if not is_grid_hdr:
+            if not is_grid_hdr and not is_shared_band:
                 last_interior_y_by_layer[1] = last_y_used
                 last_interior_y_by_layer[ln] = last_y_used
         else:
@@ -1189,14 +1437,14 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             r_pad = 1.4 if w_p < 40.0 else 2.2
             pad_blk = 1.2 if w_p < 40.0 else 1.8
             block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
-            min_leg_fs = 5.5 if ph_in < 4.8 else 14.5
+            min_leg_fs = 14.5 if is_slide_scale else max(5.0, min(14.5, 0.65 * active_leg_pt))
 
             if pmode == "page_upper_right":
                 max_allow_w = max(14.0, w_p - 1.2)
                 if block_w > max_allow_w:
                     avail_txt = max(8.0, max_allow_w - sw_w - txt_gap - pad_blk)
                     fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
-                    row_step = max(3.4 if ph_in < 4.8 else 4.2, fs * 1.88 * cap_to_pct_h)
+                    row_step = max(4.2 if is_slide_scale else 3.0, fs * 1.88 * cap_to_pct_h)
                     block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
                 x0 = max(l_p, min(97.2 - block_w, l_p + w_p - block_w - 0.8))
                 y0_top = max(3.2, t_p)
@@ -1205,7 +1453,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 if block_w > max_inbox_w and w_p >= 35.0:
                     avail_txt = max(8.0, max_inbox_w - sw_w - txt_gap - pad_blk)
                     fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
-                    row_step = max(3.5 if h_p < 45.0 else 4.4, fs * 1.88 * cap_to_pct_h)
+                    row_step = max((3.5 if h_p < 45.0 else 4.4) if is_slide_scale else 2.6, fs * 1.88 * cap_to_pct_h)
                     block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
 
                 if pmode == "corner_upper_right":
@@ -1364,13 +1612,14 @@ def _append_swatch_primitives(
     cw_u = int(spec["curve_w_units"])
     bdr_u = int(round(float(spec["bar_border_lw_pt"]) * 450.0))
     sk = sw_kind.lower()
-    sym_sz = max(5.0, min(7.2, fontsize * 0.34))
+    is_compact_fs = fontsize < 12.0
+    sym_sz = max(2.5 if is_compact_fs else 5.0, min(7.2, fontsize * 0.34))
     if sk == "bar":
         pb = ot.compute_pastel_fill_and_border(c_hex)
         fill_hex, bdr_hex = pb["fill_hex"], pb["border_hex"]
         rx0, rx1 = x0 + 0.10 * sw_w, x0 + 0.90 * sw_w
-        ry_h = max(0.86, min(1.32, fontsize * 0.056))
-        bar_w_u = int(round(max(1900, min(3200, fontsize * 145.0))))
+        ry_h = max(0.50 if is_compact_fs else 0.86, min(1.32, fontsize * 0.056))
+        bar_w_u = int(round(max(700 if is_compact_fs else 1900, min(3200, fontsize * 145.0))))
         final_lines.append(([rx0 + 0.08 * sw_w, rx1 - 0.08 * sw_w], [yb, yb], fill_hex, bar_w_u, 0))
         final_lines.append(([rx0, rx1, rx1, rx0, rx0], [yb - ry_h, yb - ry_h, yb + ry_h, yb + ry_h, yb - ry_h], bdr_hex, bdr_u, 0))
     elif sk == "scatter":
@@ -1510,7 +1759,20 @@ def _safe_save_opju(op: Any, out_p: Path) -> str:
         except PermissionError:
             stamp = time.strftime("%H%M%S")
             out_p = out_p.with_name(f"{out_p.stem}_unlocked_{stamp}{out_p.suffix}")
-    op.save(str(out_p))
+    try:
+        op.save(str(out_p))
+    except Exception as exc:
+        oc.record_session_diagnostic(
+            oc.format_origin_failure_report(exc, stage="save", operation="op.save", caps=caps)
+        )
+        raise
+    if out_p.exists() and out_p.stat().st_size >= 512:
+        cap_k = "save_opju" if out_p.suffix.lower() == ".opju" else "save_opj"
+        oc.mark_capability_live(
+            cap_k,
+            state="available",
+            detail=f"Saved verified {out_p.suffix.lower()} project '{out_p.name}' ({out_p.stat().st_size} B).",
+        )
     return str(out_p)
 
 
@@ -1633,34 +1895,44 @@ def export_origin_publication_figures(
     export_tif: bool = True,
     tif_compression: str = "lzw",
     export_png: bool = False,
+    prepare_page: str = "generated",
 ) -> Dict[str, str]:
     """
-    Flush zero-overline typography overlays, strip unused hidden axis titles, then export
-    publication-grade 300 DPI lossless LZW RGB `.tif` via native `expGraph`
-    (`tr.Margin:=3` Tight-in-Page by default, matching GUI `Tight` without off-canvas blow-up),
-    optional `.png`, plus `<=960 px` JPEG `quality=80` QA preview.
+    Export publication-grade 300/600 DPI lossless LZW RGB `.tif` via native `expGraph`
+    (`tr.Margin:=3` Tight-in-Page by default), optional `.png`, plus `<=960 px` JPEG QA preview.
+
+    - `prepare_page="generated"` (default): 100% v8.4 behavior (inch guard, `flush_page_overlays`,
+      `_strip_hidden_offcanvas_axis_titles`, and `_PAGE_TARGET_INCHES` re-assertion).
+    - `prepare_page="preserve"`: non-destructive native export for user `.otpu`/`.oth`/`.opju`
+      pages — never overwrites cm/mm page units, never flushes overlays, and never strips hidden
+      user axis titles (`XT`/`YR`).
     """
+    prep_mode = str(prepare_page or "generated").strip().lower()
+    if prep_mode not in ("generated", "preserve"):
+        raise ValueError(f"Unsupported prepare_page={prepare_page!r}; expected 'generated' or 'preserve'.")
+
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
 
-    if getattr(gp.obj, "Units", 0) != 0:
-        w_cur = float(getattr(gp.obj, "Width", 8.0))
-        h_cur = float(getattr(gp.obj, "Height", 6.0))
-        gp.obj.Units = 0
-        if w_cur > 30.0 or w_cur < 1.5:
-            gp.obj.Width = 8.0
-            gp.obj.Height = 6.0
-        else:
-            gp.obj.Width = w_cur
-            gp.obj.Height = h_cur
+    if prep_mode == "generated":
+        if getattr(gp.obj, "Units", 0) != 0:
+            w_cur = float(getattr(gp.obj, "Width", 8.0))
+            h_cur = float(getattr(gp.obj, "Height", 6.0))
+            gp.obj.Units = 0
+            if w_cur > 30.0 or w_cur < 1.5:
+                gp.obj.Width = 8.0
+                gp.obj.Height = 6.0
+            else:
+                gp.obj.Width = w_cur
+                gp.obj.Height = h_cur
 
-    flush_page_overlays(op, gp)
-    _strip_hidden_offcanvas_axis_titles(gp)
+        flush_page_overlays(op, gp)
+        _strip_hidden_offcanvas_axis_titles(gp)
 
-    # Re-assert exact target physical canvas dimensions AFTER `flush_page_overlays` (`add_layer(0)`)
-    tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
-    if tgt_wh is not None:
-        oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
+        # Re-assert exact target physical canvas dimensions AFTER `flush_page_overlays` (`add_layer(0)`)
+        tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
+        if tgt_wh is not None:
+            oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
 
     op.lt_exec(f'win -a "{gp.name}";')
     res = oc.safe_expgraph_tif_and_png(
@@ -1690,6 +1962,19 @@ def export_origin_publication_figures(
             im_rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
             im_rgb.save(qa_path, format="JPEG", quality=80, optimize=True)
         res["qa_preview_jpg"] = str(qa_path.resolve())
+        oc.record_export_receipt(
+            {
+                "graph_name": str(getattr(gp, "name", "") or ""),
+                "format": "qa_preview_jpg",
+                "path": str(qa_path.resolve()),
+                "requested": True,
+                "backend": "preview",
+                "requested_margin": int(margin_mode),
+                "effective_margin": None,
+                "requested_width_in": None,
+                "requested_dpi": None,
+            }
+        )
 
     return res
 
@@ -4492,3 +4777,2387 @@ def build_composite_opju(
 
         op.lt_exec(f'win -a "{gp_comp.name}";')
         return _safe_save_opju(op, out_p)
+
+
+# ---------------------------------------------------------------------------
+# v8.5 Native Template Workbook, Graph Binding Snapshot & Copy-First Project Engine
+# ---------------------------------------------------------------------------
+
+_DESIGNATION_TO_LETTER: Dict[str, str] = {
+    "X": "X",
+    "Y": "Y",
+    "Z": "Z",
+    "XERR": "M",
+    "X_ERR": "M",
+    "M": "M",
+    "YERR": "E",
+    "Y_ERR": "E",
+    "E": "E",
+    "L": "L",
+    "LABEL": "L",
+    "NONE": "N",
+    "N": "N",
+}
+
+_ORIGIN_COL_TYPE_TO_DESIGNATION: Dict[int, str] = {
+    0: "Y",
+    1: "None",
+    2: "YErr",
+    3: "X",
+    4: "L",
+    5: "Z",
+    6: "XErr",
+}
+
+_ORIGIN_SCALE_CODE_TO_NAME: Dict[int, str] = {
+    1: "linear",
+    2: "log10",
+    3: "probability",
+    4: "probit",
+    5: "reciprocal",
+    6: "offset_reciprocal",
+    7: "logit",
+    8: "ln",
+    9: "log2",
+}
+
+
+def _normalize_designation_letter(raw: Optional[str]) -> str:
+    tok = str(raw if raw is not None else "Y").strip().upper()
+    if tok not in _DESIGNATION_TO_LETTER:
+        raise ValueError(
+            f"Unsupported Origin column designation {raw!r}; expected one of X, Y, Z, XErr, YErr, L, None."
+        )
+    return _DESIGNATION_TO_LETTER[tok]
+
+
+def _extract_strict_column_values(table_obj: Any, source_ref: Any) -> List[Any]:
+    """
+    Extract exact row-preserving column values from `core-author`'s strict table dict
+    (`{"columns", "data", "by_index", "nrows", "ncols"}`), a `pd.DataFrame`, or a plain column dict.
+    """
+    if isinstance(source_ref, bool):
+        raise ValueError("ERR_COLUMN_NOT_FOUND: Boolean value is not a valid column index or name.")
+
+    if isinstance(table_obj, dict) and "data" in table_obj and "by_index" in table_obj:
+        if isinstance(source_ref, int):
+            by_idx = table_obj["by_index"]
+            if source_ref < 0 or source_ref >= len(by_idx):
+                raise KeyError(
+                    f"ERR_COLUMN_NOT_FOUND: Column index {source_ref} out of range (ncols={len(by_idx)})."
+                )
+            return list(by_idx[source_ref])
+        key = str(source_ref)
+        data_map = table_obj["data"]
+        if key not in data_map:
+            raise KeyError(
+                f"ERR_COLUMN_NOT_FOUND: Column header {key!r} not found in loaded table (available={list(table_obj.get('columns', []))})."
+            )
+        return list(data_map[key])
+
+    if isinstance(table_obj, pd.DataFrame):
+        if isinstance(source_ref, int):
+            if source_ref < 0 or source_ref >= len(table_obj.columns):
+                raise KeyError(f"ERR_COLUMN_NOT_FOUND: Column index {source_ref} out of range.")
+            return table_obj.iloc[:, source_ref].tolist()
+        key = str(source_ref)
+        if key not in table_obj.columns:
+            raise KeyError(f"ERR_COLUMN_NOT_FOUND: Column {key!r} not found in DataFrame.")
+        return table_obj[key].tolist()
+
+    if isinstance(table_obj, dict):
+        if isinstance(source_ref, int):
+            keys = list(table_obj.keys())
+            if source_ref < 0 or source_ref >= len(keys):
+                raise KeyError(f"ERR_COLUMN_NOT_FOUND: Column index {source_ref} out of range.")
+            return list(table_obj[keys[source_ref]])
+        key = str(source_ref)
+        if key not in table_obj:
+            raise KeyError(f"ERR_COLUMN_NOT_FOUND: Column {key!r} not found in table dict.")
+        return list(table_obj[key])
+
+    raise TypeError(f"Unsupported loaded table object type: {type(table_obj).__name__}")
+
+
+def _is_missing_cell(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, float) and math.isnan(val):
+        return True
+    if isinstance(val, (np.floating,)) and np.isnan(val):
+        return True
+    if isinstance(val, str) and val.strip() == "":
+        return True
+    return False
+
+
+def _prepare_origin_column_values(
+    raw_values: Sequence[Any],
+    *,
+    missing: str = "error",
+) -> Tuple[List[Any], bool, int]:
+    """
+    Validate and convert row-preserving values for Origin worksheet injection.
+    Returns `(prepared_values, is_numeric, valid_non_missing_count)`.
+    Rejects `Inf`/`-Inf` unconditionally; rejects `None`/`NaN`/empty when `missing == 'error'`.
+    """
+    miss_mode = str(missing or "error").strip().lower()
+    if miss_mode not in ("error", "keep"):
+        raise ValueError(f"Unsupported missing policy {missing!r}; expected 'error' or 'keep'.")
+
+    has_string = False
+    has_numeric = False
+    for idx, v in enumerate(raw_values):
+        if _is_missing_cell(v):
+            if miss_mode == "error":
+                raise ValueError(
+                    f"ERR_MISSING_VALUE: Missing/empty/NaN cell at row {idx} under missing='error' policy."
+                )
+            continue
+        if isinstance(v, bool):
+            has_string = True
+        elif isinstance(v, (int, float, np.integer, np.floating)):
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(
+                    f"ERR_MISSING_VALUE: Non-finite value {v!r} at row {idx} is not allowed."
+                )
+            has_numeric = True
+        else:
+            s = str(v).strip()
+            try:
+                fv = float(s)
+                if not math.isfinite(fv):
+                    raise ValueError(
+                        f"ERR_MISSING_VALUE: Non-finite numeric token {v!r} at row {idx} is not allowed."
+                    )
+                has_numeric = True
+            except ValueError as exc:
+                if "ERR_MISSING_VALUE" in str(exc):
+                    raise
+                has_string = True
+
+    is_numeric = has_numeric and not has_string
+    out: List[Any] = []
+    valid_cnt = 0
+    for v in raw_values:
+        if _is_missing_cell(v):
+            out.append(float("nan") if is_numeric else "")
+        elif is_numeric:
+            out.append(float(v))
+            valid_cnt += 1
+        else:
+            out.append(str(v))
+            valid_cnt += 1
+    return out, is_numeric, valid_cnt
+
+
+def populate_template_workbook(
+    op: Any,
+    sheets_spec: Sequence[Dict[str, Any]],
+    loaded_tables: Dict[str, Any],
+    *,
+    book_lname: str,
+    missing: str = "error",
+) -> Tuple[Any, Dict[str, Any]]:
+    """
+    Create one Origin workbook containing all `sheets_spec` worksheets in exact array order,
+    populating columns with short name (`id`), Long Name, Units, Comments, and Designation,
+    and returning `(wb, readback_report)`.
+    """
+    if not sheets_spec:
+        raise ValueError("ERR_MISSING_VALUE: data.sheets must contain at least one worksheet spec.")
+
+    wb = op.new_book("w", lname=str(book_lname or "SciOrigin_TemplateData"))
+    sheets_report: Dict[str, Dict[str, Any]] = {}
+    used_sheet_ids: set[str] = set()
+
+    for s_idx, sh_spec in enumerate(sheets_spec):
+        sh_id = str(sh_spec["id"]).strip()
+        if not sh_id:
+            raise ValueError(f"data.sheets[{s_idx}].id must be a non-empty Origin short sheet name.")
+        if sh_id in used_sheet_ids:
+            raise ValueError(f"Duplicate worksheet id {sh_id!r} in data.sheets.")
+        used_sheet_ids.add(sh_id)
+
+        if sh_id not in loaded_tables:
+            raise KeyError(f"ERR_WORKSHEET_NOT_FOUND: Loaded table missing for sheet id {sh_id!r}.")
+        tbl = loaded_tables[sh_id]
+        cols_spec = list(sh_spec.get("columns") or [])
+        if not cols_spec:
+            raise ValueError(f"data.sheets[{s_idx}] ('{sh_id}') must declare at least one column.")
+
+        if s_idx == 0:
+            wks = wb[0]
+            wks.name = sh_id
+        else:
+            wks = wb.add_sheet(sh_id)
+
+        wks.cols = len(cols_spec)
+        col_readback: List[Dict[str, Any]] = []
+        col_map: Dict[str, int] = {}
+
+        for c_idx, c_spec in enumerate(cols_spec):
+            col_id = str(c_spec["id"]).strip()
+            if not col_id:
+                raise ValueError(f"Sheet '{sh_id}' column[{c_idx}].id must be non-empty.")
+            if col_id in col_map:
+                raise ValueError(f"Duplicate column id {col_id!r} in sheet '{sh_id}'.")
+
+            raw_vals = _extract_strict_column_values(tbl, c_spec["source"])
+            prep_vals, is_num, valid_cnt = _prepare_origin_column_values(raw_vals, missing=missing)
+            desig_letter = _normalize_designation_letter(c_spec.get("designation", "Y"))
+            lname = str(c_spec.get("long_name") if c_spec.get("long_name") is not None else "")
+            units = str(c_spec.get("units") if c_spec.get("units") is not None else "")
+            comments = str(c_spec.get("comments") if c_spec.get("comments") is not None else "")
+
+            colobj = wks.obj[c_idx]
+            try:
+                if colobj.GetName() != col_id:
+                    colobj.SetName(col_id)
+            except Exception:
+                pass
+
+            wks.from_list(
+                c_idx,
+                prep_vals,
+                lname=lname,
+                units=units,
+                comments=comments,
+                axis=desig_letter,
+                start=0,
+            )
+
+            # Strict readback of written column metadata and bounds
+            actual_sn = str(colobj.GetName() or "")
+            actual_ln = str(colobj.GetLongName() or "")
+            actual_un = str(colobj.GetUnits() or "")
+            actual_cm = str(colobj.GetComments() or "")
+            actual_type = int(colobj.GetType())
+            actual_desig = _ORIGIN_COL_TYPE_TO_DESIGNATION.get(actual_type, "Unknown")
+            try:
+                r1, r2 = wks.obj.GetBounds(c_idx, c_idx)
+                actual_rows = (int(r2) + 1) if int(r2) >= 0 else 0
+            except Exception:
+                actual_rows = len(wks.to_list(c_idx))
+
+            col_map[col_id] = c_idx
+            col_readback.append(
+                {
+                    "index": c_idx,
+                    "requested_id": col_id,
+                    "short_name": actual_sn,
+                    "long_name": actual_ln,
+                    "units": actual_un,
+                    "comments": actual_cm,
+                    "designation": actual_desig,
+                    "is_numeric": is_num,
+                    "input_rows": len(prep_vals),
+                    "row_count": actual_rows,
+                    "valid_count": valid_cnt,
+                }
+            )
+
+        sheets_report[sh_id] = {
+            "sheet_index": s_idx,
+            "sheet_name": wks.name,
+            "wks_range": wks.lt_range(True),
+            "col_map": col_map,
+            "columns": col_readback,
+        }
+
+    return wb, {
+        "book_name": wb.name,
+        "book_long_name": wb.lname,
+        "sheets": sheets_report,
+    }
+
+
+def _page_dimensions_inches(gp: Any) -> Tuple[float, float, int, float, float]:
+    """Return `(pw_in, ph_in, raw_units, raw_w, raw_h)` WITHOUT modifying `gp.obj.Units`."""
+    raw_units = int(getattr(gp.obj, "Units", 0))
+    raw_w = float(getattr(gp.obj, "Width", 8.0))
+    raw_h = float(getattr(gp.obj, "Height", 6.0))
+    if raw_units == 1:  # cm
+        pw_in, ph_in = raw_w / 2.54, raw_h / 2.54
+    elif raw_units == 2:  # mm
+        pw_in, ph_in = raw_w / 25.4, raw_h / 25.4
+    elif raw_units == 3:  # pixels @ 96 dpi
+        pw_in, ph_in = raw_w / 96.0, raw_h / 96.0
+    elif raw_units == 4:  # points
+        pw_in, ph_in = raw_w / 72.0, raw_h / 72.0
+    else:  # 0 = inches
+        pw_in, ph_in = raw_w, raw_h
+    return max(0.01, pw_in), max(0.01, ph_in), raw_units, raw_w, raw_h
+
+
+def _layer_rect_inches_verified(
+    op: Any,
+    gp: Any,
+    layer_num_1based: int,
+    pw_in: float,
+    ph_in: float,
+    layer1_rect_in: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[int, Tuple[float, float, float, float], bool]:
+    """Read `layer.unit/left/top/width/height` WITHOUT mutating layer units, returning `(unit, rect_in, verified)`."""
+    try:
+        activate_layer(op, gp, layer_num_1based)
+        u_raw = float(op.po.LT_evaluate("layer.unit"))
+        ll = float(op.po.LT_evaluate("layer.left"))
+        lt = float(op.po.LT_evaluate("layer.top"))
+        lw = float(op.po.LT_evaluate("layer.width"))
+        lh = float(op.po.LT_evaluate("layer.height"))
+        if not all(math.isfinite(v) for v in (u_raw, ll, lt, lw, lh)) or lw <= 0.0 or lh <= 0.0:
+            return 1, (0.0, 0.0, pw_in, ph_in), False
+        u = int(round(u_raw))
+    except Exception:
+        return 1, (0.0, 0.0, pw_in, ph_in), False
+
+    verified = True
+    # Origin `layer.unit` enum: 1=% of page, 2=inch, 3=cm, 4=mm, 5=pixel, 6=point, 7=% of linked layer
+    if u == 2:  # inch
+        rect = (ll, lt, lw, lh)
+    elif u == 3:  # cm
+        rect = (ll / 2.54, lt / 2.54, lw / 2.54, lh / 2.54)
+    elif u == 4:  # mm
+        rect = (ll / 25.4, lt / 25.4, lw / 25.4, lh / 25.4)
+    elif u == 5:  # pixel
+        rect = (ll / 96.0, lt / 96.0, lw / 96.0, lh / 96.0)
+    elif u == 6:  # point
+        rect = (ll / 72.0, lt / 72.0, lw / 72.0, lh / 72.0)
+    elif u == 7:  # % of linked layer 1
+        if layer1_rect_in is not None:
+            p_l, p_t, p_w, p_h = layer1_rect_in
+            rect = (p_l + (ll / 100.0) * p_w, p_t + (lt / 100.0) * p_h, (lw / 100.0) * p_w, (lh / 100.0) * p_h)
+        else:
+            rect = (pw_in * (ll / 100.0), ph_in * (lt / 100.0), pw_in * (lw / 100.0), ph_in * (lh / 100.0))
+            verified = False
+    else:  # 1 = % of page
+        rect = (pw_in * (ll / 100.0), ph_in * (lt / 100.0), pw_in * (lw / 100.0), ph_in * (lh / 100.0))
+
+    return u, tuple(round(float(v), 6) for v in rect), verified  # type: ignore[return-value]
+
+
+def _layer_rect_inches(
+    op: Any,
+    gp: Any,
+    layer_num_1based: int,
+    pw_in: float,
+    ph_in: float,
+    layer1_rect_in: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[int, Tuple[float, float, float, float]]:
+    """Read `layer.unit/left/top/width/height` WITHOUT mutating layer units, converted to inches."""
+    u, rect, _verified = _layer_rect_inches_verified(
+        op, gp, layer_num_1based, pw_in, ph_in, layer1_rect_in=layer1_rect_in
+    )
+    return u, rect
+
+
+def _clean_range_col_token(tok: str) -> Tuple[Optional[str], Optional[Tuple[int, int]]]:
+    """
+    Parse a single Origin column token like:
+      `A`, `A"Cap"`, `B"Voltage"[1:3]`, `Col("Volt")[1:5]`, `2[1:10]`, `A"Cap"[1*:3*]`
+    into `(col_ref, fixed_window)`.
+    """
+    s = str(tok or "").strip()
+    if not s:
+        return None, None
+    fixed_win: Optional[Tuple[int, int]] = None
+    m_row = re.search(r"\[(\d+)(\*?)\s*:\s*(\d+)(\*?)\]\s*$", s)
+    if m_row:
+        r1, star1, r2, star2 = int(m_row.group(1)), m_row.group(2), int(m_row.group(3)), m_row.group(4)
+        is_fixed = (not star1 and r1 > 1) or (not star2 and r2 > 0)
+        if is_fixed:
+            fixed_win = (r1, r2)
+        s = s[: m_row.start()].strip()
+    m_col = re.match(r'^Col\(\s*"?([^")]+)"?\s*\)$', s, flags=re.IGNORECASE)
+    if m_col:
+        s = m_col.group(1).strip()
+    # Origin formats columns with Long Name as `ShortName"Long Name"` (e.g. `A"Cap"`, `B"Volt"`)
+    m_sn_ln = re.match(r'^([A-Za-z0-9_]+)"[^"]*"$', s)
+    if m_sn_ln:
+        s = m_sn_ln.group(1).strip()
+    else:
+        s = s.strip('"').strip("'")
+    return (s or None), fixed_win
+
+
+def _parse_origin_plot_range(
+    range_str: str,
+    non_auto_str: str = "",
+    dataset_name: str = "",
+) -> Dict[str, Any]:
+    """Parse Origin plot range strings into book, sheet, X/Y/error column tokens, and fixed row window."""
+    book: Optional[str] = None
+    sheet: Optional[str] = None
+    x_col: Optional[str] = None
+    y_col: Optional[str] = None
+    err_cols: List[str] = []
+    fixed_win: Optional[List[int]] = None
+
+    src = str(range_str or "").strip()
+    m_bs = re.match(r'^\[([^\]]+)\]"?([^"!]+)"?!(.*)$', src)
+    if m_bs:
+        book = m_bs.group(1).strip().strip('"')
+        sheet = m_bs.group(2).strip().strip('"')
+        rest = m_bs.group(3).strip()
+        # Strip trailing row-range suffix on parenthesized tuple, e.g. `(A"Cap",B"Volt")[1*:3*]`
+        rest_no_tail = re.sub(r"\[[^\]]*\]\s*$", "", rest).strip() if rest.startswith("(") else rest
+        if rest_no_tail.startswith("(") and rest_no_tail.endswith(")"):
+            inner = rest_no_tail[1:-1]
+            parts = [p.strip() for p in re.split(r",(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)", inner)]
+            if len(parts) >= 2:
+                x_col, _ = _clean_range_col_token(parts[0])
+                y_col, _ = _clean_range_col_token(parts[1])
+                for ep in parts[2:]:
+                    ec, _ = _clean_range_col_token(ep)
+                    if ec:
+                        err_cols.append(ec)
+            elif len(parts) == 1:
+                y_col, _ = _clean_range_col_token(parts[0])
+        else:
+            y_col, _ = _clean_range_col_token(rest)
+    elif dataset_name:
+        # Fallback from DatasetName e.g. Book1_B or Book1_B@2
+        ds_clean = str(dataset_name).split("@")[0]
+        if "_" in ds_clean:
+            b_part, c_part = ds_clean.split("_", 1)
+            book = b_part.strip() or None
+            y_col = c_part.strip() or None
+
+    # Fixed row window is strictly determined from `non_auto_str` when available
+    na_src = str(non_auto_str or "").strip()
+    if na_src:
+        for m_w in re.finditer(r"\[(\d+)(\*?)\s*:\s*(\d+)(\*?)\]", na_src):
+            r1, star1, r2, star2 = int(m_w.group(1)), m_w.group(2), int(m_w.group(3)), m_w.group(4)
+            is_fixed = (not star1 and r1 > 1) or (not star2 and r2 > 0)
+            if is_fixed:
+                fixed_win = [r1, r2]
+                break
+
+    return {
+        "book": book,
+        "sheet": sheet,
+        "x_col": x_col,
+        "y_col": y_col,
+        "err_cols": err_cols,
+        "fixed_row_window": fixed_win,
+    }
+
+
+def _find_exact_sheet(op: Any, book_name: str, sheet_ref: str) -> Optional[Any]:
+    """Find worksheet by exact book short name and sheet short name (or 1-based sheet index)."""
+    if not book_name:
+        return None
+    try:
+        wb = op.find_book("w", str(book_name))
+    except Exception:
+        wb = None
+    if wb is None:
+        return None
+    if not sheet_ref:
+        try:
+            return wb[0]
+        except Exception:
+            return None
+    s_ref = str(sheet_ref).strip()
+    for wks in wb:
+        if wks.name == s_ref:
+            return wks
+    if s_ref.isdigit():
+        idx0 = int(s_ref) - 1
+        try:
+            if 0 <= idx0 < len(wb):
+                return wb[idx0]
+        except Exception:
+            pass
+    return None
+
+
+def _safe_wks_cols(wks: Any) -> int:
+    """Read worksheet column count safely, self-healing transient OriginExt `SystemError` states."""
+    if wks is None:
+        return 0
+    for attempt in range(2):
+        try:
+            return max(0, int(wks.cols))
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.05)
+    try:
+        return max(0, int(wks.obj.GetCols()))
+    except Exception:
+        return 0
+
+
+def _resolve_col_short_name_and_idx(wks: Any, col_ref: Optional[str]) -> Tuple[Optional[str], int]:
+    """Resolve a column reference (short name, 1-based index, or long name) to `(short_name, col_idx_0based)`."""
+    if wks is None or not col_ref:
+        return col_ref, -1
+    s = str(col_ref).strip()
+    if s == "#":
+        return "#", -1
+
+    n_cols = _safe_wks_cols(wks)
+    if n_cols <= 0:
+        return s, -1
+
+    # Single pass over `range(n_cols)` to resolve exact short name and record first long-name fallback
+    long_match: Optional[Tuple[str, int]] = None
+    for ci in range(n_cols):
+        try:
+            col_obj = wks.obj[ci]
+            sn = str(col_obj.GetName() or "")
+            if sn == s:
+                return sn, ci
+            if long_match is None:
+                ln = str(col_obj.GetLongName() or "")
+                if ln == s:
+                    long_match = (sn or s, ci)
+        except Exception:
+            continue
+
+    # 2. 1-based LabTalk column index
+    if s.isdigit():
+        ci = int(s) - 1
+        if 0 <= ci < n_cols:
+            try:
+                return str(wks.obj[ci].GetName() or s), ci
+            except Exception:
+                return s, ci
+
+    # 3. Long name fallback (e.g. Col("Volt"))
+    if long_match is not None:
+        return long_match
+    return s, -1
+
+
+def _find_left_x_col(wks: Any, y_idx: int) -> Tuple[Optional[str], int]:
+    """Find the associated X column immediately to the left of `y_idx` (Origin default X rule)."""
+    if wks is None or y_idx < 0:
+        return None, -1
+    n_cols = _safe_wks_cols(wks)
+    start_ci = min(int(y_idx) - 1, n_cols - 1) if n_cols > 0 else (int(y_idx) - 1)
+    for ci in range(start_ci, -1, -1):
+        try:
+            if int(wks.obj[ci].GetType()) == 3:  # X designation
+                return str(wks.obj[ci].GetName() or ""), ci
+        except Exception:
+            continue
+    return None, -1
+
+
+def _extract_raw_slice(
+    wks: Any,
+    col_idx: int,
+    fixed_row_window: Optional[Sequence[int]] = None,
+) -> List[Any]:
+    if wks is None or col_idx < 0:
+        return []
+    try:
+        vals = wks.to_list(col_idx)
+    except Exception:
+        return []
+    if fixed_row_window and len(fixed_row_window) == 2:
+        r1 = max(1, int(fixed_row_window[0])) - 1
+        r2 = int(fixed_row_window[1])
+        vals = vals[r1:r2] if r2 > 0 else vals[r1:]
+    return list(vals)
+
+
+def _extract_numeric_slice(
+    wks: Any,
+    col_idx: int,
+    fixed_row_window: Optional[Sequence[int]] = None,
+) -> List[Optional[float]]:
+    vals = _extract_raw_slice(wks, col_idx, fixed_row_window)
+    out: List[Optional[float]] = []
+    for v in vals:
+        try:
+            fv = float(v)
+            out.append(fv if math.isfinite(fv) else None)
+        except (TypeError, ValueError):
+            out.append(None)
+    return out
+
+
+_MATRIX_PLOT_TYPE_CODES = frozenset({103, 105, 220, 226})
+
+
+def _read_single_axis_snapshot(gl: Any, axis_name: str) -> Dict[str, Any]:
+    """
+    Read one axis (`x`, `x2`, `y`, `y2`) from an Origin GraphLayer WITHOUT fabricating defaults.
+    Any readback error or non-finite value yields `None` fields.
+    """
+    try:
+        ax = gl.axis(axis_name)
+        sfrom = float(ax.sfrom)
+        sto = float(ax.sto)
+        if not (math.isfinite(sfrom) and math.isfinite(sto)) or abs(sfrom) > 1e290 or abs(sto) > 1e290:
+            return {"from": None, "to": None, "scale": None, "invert": None}
+        scale_name: Optional[str] = None
+        try:
+            raw_sc = int(ax.scale)
+            if raw_sc in _ORIGIN_SCALE_CODE_TO_NAME:
+                scale_name = _ORIGIN_SCALE_CODE_TO_NAME[raw_sc]
+        except Exception:
+            scale_name = None
+        inv_flag = bool(sfrom > sto)
+        raw_inv = getattr(ax, "invert", None)
+        if isinstance(raw_inv, (bool, int)):
+            inv_flag = inv_flag or bool(raw_inv)
+        return {
+            "from": sfrom,
+            "to": sto,
+            "scale": scale_name,
+            "invert": inv_flag,
+        }
+    except Exception:
+        return {"from": None, "to": None, "scale": None, "invert": None}
+
+
+def _find_matrix_book_and_sheet(
+    op: Any,
+    book_ref: Optional[str],
+    sheet_ref: Optional[str],
+    ds_name: str,
+    range_str: str,
+    p_type_code: int,
+) -> Dict[str, Any]:
+    """
+    Inspect whether a DataPlot binds to a MatrixBook/MatrixSheet (`add_mplot` contour/heatmap/image)
+    and count finite matrix values so 2D matrix plots are never falsely flagged as broken worksheet plots.
+    """
+    is_mat_type = int(p_type_code) in _MATRIX_PLOT_TYPE_CODES
+    cand_pairs: List[Tuple[str, str]] = []
+    if book_ref:
+        cand_pairs.append((str(book_ref).strip(), str(sheet_ref or "").strip()))
+
+    src_rng = str(range_str or "").strip()
+    m_rng = re.match(r'^\[([^\]]+)\]"?([^"!]+)"?!', src_rng)
+    if m_rng:
+        pair_r = (m_rng.group(1).strip().strip('"'), m_rng.group(2).strip().strip('"'))
+        if pair_r not in cand_pairs:
+            cand_pairs.append(pair_r)
+
+    ds_clean = str(ds_name or "").strip()
+    m_ds_br = re.match(r'^\[([^\]]+)\]"?([^"!]+)"?!', ds_clean)
+    if m_ds_br:
+        pair_d = (m_ds_br.group(1).strip().strip('"'), m_ds_br.group(2).strip().strip('"'))
+        if pair_d not in cand_pairs:
+            cand_pairs.append(pair_d)
+    elif ds_clean:
+        ds_head = ds_clean.split("@")[0].split("!")[0]
+        if "_" in ds_head:
+            b_part, rest_part = ds_head.split("_", 1)
+            pair_u = (b_part.strip(), rest_part.split("_")[0].strip())
+            if pair_u[0] and pair_u not in cand_pairs:
+                cand_pairs.append(pair_u)
+        else:
+            if (ds_head, "") not in cand_pairs:
+                cand_pairs.append((ds_head, ""))
+
+    matched_mb = None
+    matched_ms = None
+    matched_book_name = ""
+
+    for b_cand, s_cand in cand_pairs:
+        if not b_cand:
+            continue
+        try:
+            mb = op.find_book("m", b_cand)
+        except Exception:
+            mb = None
+        if mb is None:
+            continue
+        matched_mb = mb
+        matched_book_name = str(getattr(mb, "name", b_cand) or b_cand)
+        if s_cand:
+            for ms_it in mb:
+                if str(getattr(ms_it, "name", "") or "").lower() == s_cand.lower():
+                    matched_ms = ms_it
+                    break
+            if matched_ms is None and s_cand.isdigit():
+                idx0 = int(s_cand) - 1
+                try:
+                    if 0 <= idx0 < len(mb):
+                        matched_ms = mb[idx0]
+                except Exception:
+                    pass
+        if matched_ms is None:
+            try:
+                matched_ms = mb[0]
+            except Exception:
+                matched_ms = None
+        if matched_ms is not None:
+            break
+
+    # Fallback: scan open MatrixBooks by dataset prefix or direct find_sheet("m", ...)
+    if matched_ms is None and (is_mat_type or ds_clean.lower().startswith("mbook")):
+        try:
+            mbooks = list(op.pages("m"))
+        except Exception:
+            mbooks = []
+        ds_low = ds_clean.lower()
+        for mb in mbooks:
+            mb_nm = str(getattr(mb, "name", "") or "")
+            if mb_nm and (ds_low.startswith(mb_nm.lower()) or f"[{mb_nm.lower()}]" in src_rng.lower()):
+                matched_mb = mb
+                matched_book_name = mb_nm
+                try:
+                    matched_ms = mb[0]
+                except Exception:
+                    matched_ms = None
+                break
+        if matched_ms is None and is_mat_type and len(mbooks) == 1 and not book_ref:
+            matched_mb = mbooks[0]
+            matched_book_name = str(getattr(matched_mb, "name", "") or "")
+            try:
+                matched_ms = matched_mb[0]
+            except Exception:
+                matched_ms = None
+
+    if matched_ms is None and is_mat_type and src_rng and hasattr(op, "find_sheet"):
+        try:
+            ms_direct = op.find_sheet("m", src_rng)
+            if ms_direct is not None:
+                matched_ms = ms_direct
+                try:
+                    mb_p = ms_direct.get_book()
+                    matched_book_name = str(getattr(mb_p, "name", "") or book_ref or "")
+                except Exception:
+                    matched_book_name = str(book_ref or "")
+        except Exception:
+            pass
+
+    if matched_ms is None:
+        return {
+            "is_matrix": is_mat_type,
+            "found": False,
+            "book": str(book_ref or "") or None,
+            "sheet": str(sheet_ref or "") or None,
+            "valid_count": 0,
+            "x_bounds": None,
+            "y_bounds": None,
+        }
+
+    mat_valid = 0
+    try:
+        arr2d = np.asarray(matched_ms.to_np2d(), dtype=float)
+        mat_valid = int(np.count_nonzero(np.isfinite(arr2d)))
+    except Exception:
+        try:
+            sh = getattr(matched_ms, "shape", None)
+            if sh and len(sh) >= 2:
+                mat_valid = max(0, int(sh[0]) * int(sh[1]))
+            else:
+                mat_valid = max(0, int(getattr(matched_ms, "rows", 0)) * int(getattr(matched_ms, "cols", 0)))
+        except Exception:
+            mat_valid = 0
+
+    x_b: Optional[List[float]] = None
+    y_b: Optional[List[float]] = None
+    try:
+        xym = matched_ms.xymap
+        if xym and len(xym) >= 4:
+            x1, x2, y1, y2 = (float(xym[0]), float(xym[1]), float(xym[2]), float(xym[3]))
+            if all(math.isfinite(v) for v in (x1, x2, y1, y2)):
+                x_b = [min(x1, x2), max(x1, x2)]
+                y_b = [min(y1, y2), max(y1, y2)]
+    except Exception:
+        pass
+
+    return {
+        "is_matrix": True,
+        "found": True,
+        "book": matched_book_name or str(book_ref or "") or None,
+        "sheet": str(getattr(matched_ms, "name", "") or sheet_ref or "") or None,
+        "valid_count": mat_valid,
+        "x_bounds": x_b,
+        "y_bounds": y_b,
+    }
+
+
+def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
+    """
+    Capture rich graph page state: PE folder, native page units & dimensions, per-layer physical
+    inch rect (`rect_verified`), nullable `axes` (`x`/`x2`/`y`/`y2`), legacy axis limits/scales/invert,
+    GraphObjects count, and per-plot DataRange strings, `data_kind`, `binding_status`,
+    fixed row windows, valid point counts, data bounds, and axis clipping counts.
+    """
+    pw_in, ph_in, raw_units, raw_w, raw_h = _page_dimensions_inches(gp)
+    try:
+        folder = str(op.pe.search(gp.name, 0) or "/")
+    except Exception:
+        folder = "/"
+
+    layers_out: List[Dict[str, Any]] = []
+    layer1_rect: Optional[Tuple[float, float, float, float]] = None
+
+    for idx in range(len(gp)):
+        gl = gp[idx]
+        lay_num = idx + 1
+        u_code, rect_in, rect_verified = _layer_rect_inches_verified(
+            op, gp, lay_num, pw_in, ph_in, layer1_rect_in=layer1_rect
+        )
+        if idx == 0:
+            layer1_rect = rect_in
+
+        try:
+            obj_count = int(gl.obj.GraphObjects.Count)
+        except Exception:
+            obj_count = -1
+
+        axes_map = {
+            "x": _read_single_axis_snapshot(gl, "x"),
+            "x2": _read_single_axis_snapshot(gl, "x2"),
+            "y": _read_single_axis_snapshot(gl, "y"),
+            "y2": _read_single_axis_snapshot(gl, "y2"),
+        }
+
+        ax_x = axes_map["x"]
+        if ax_x["from"] is not None and ax_x["to"] is not None:
+            xlim = [float(ax_x["from"]), float(ax_x["to"])]
+            x_scale = str(ax_x["scale"] or "linear")
+        else:
+            xlim = []
+            x_scale = "linear"
+
+        ax_y = axes_map["y"]
+        if ax_y["from"] is not None and ax_y["to"] is not None:
+            ylim = [float(ax_y["from"]), float(ax_y["to"])]
+            y_scale = str(ax_y["scale"] or "linear")
+        else:
+            ylim = []
+            y_scale = "linear"
+
+        x_invert = bool(len(xlim) == 2 and xlim[0] > xlim[1])
+        y_invert = bool(len(ylim) == 2 and ylim[0] > ylim[1])
+        x_lo, x_hi = (min(xlim), max(xlim)) if len(xlim) == 2 else (None, None)
+        y_lo, y_hi = (min(ylim), max(ylim)) if len(ylim) == 2 else (None, None)
+
+        plots_out: List[Dict[str, Any]] = []
+        plist = gl.plot_list()
+        for p_idx, dp in enumerate(plist):
+            try:
+                p_name = str(dp.obj.GetName() or "")
+            except Exception:
+                p_name = ""
+            try:
+                ds_name = str(dp.obj.GetDatasetName() or p_name)
+            except Exception:
+                ds_name = p_name
+            try:
+                p_type_code = int(gl.get_int(f"plot{p_idx + 1}.type"))
+            except Exception:
+                p_type_code = 0
+
+            rng_info = oc.query_dataplot_range_strings(op, gp.name, idx, p_idx)
+            parsed = _parse_origin_plot_range(
+                rng_info.get("plain", ""),
+                non_auto_str=rng_info.get("non_auto_rows", ""),
+                dataset_name=ds_name,
+            )
+
+            mat_info = _find_matrix_book_and_sheet(
+                op,
+                parsed["book"],
+                parsed["sheet"],
+                ds_name,
+                rng_info.get("plain", ""),
+                p_type_code,
+            )
+
+            if mat_info["is_matrix"]:
+                data_kind = "matrix"
+                is_err_plot = False
+                actual_book = mat_info["book"]
+                actual_sheet = mat_info["sheet"]
+                x_sn, y_sn, err_sns = None, None, []
+                valid_pts = int(mat_info["valid_count"])
+                x_bounds = mat_info["x_bounds"]
+                y_bounds = mat_info["y_bounds"]
+                clipped_x, clipped_y = 0, 0
+                if mat_info["found"]:
+                    broken = bool(valid_pts == 0)
+                    binding_status = "broken" if broken else "ok"
+                elif parsed["book"]:
+                    broken = True
+                    binding_status = "broken"
+                else:
+                    broken = False
+                    binding_status = "unknown"
+            else:
+                actual_book = parsed["book"]
+                wks = _find_exact_sheet(op, parsed["book"] or "", parsed["sheet"] or "")
+                actual_sheet = wks.name if wks is not None else parsed["sheet"]
+                y_sn, y_ci = _resolve_col_short_name_and_idx(wks, parsed["y_col"])
+                x_sn, x_ci = _resolve_col_short_name_and_idx(wks, parsed["x_col"])
+                if x_ci < 0 and wks is not None and y_ci >= 0 and x_sn != "#":
+                    x_sn_auto, x_ci_auto = _find_left_x_col(wks, y_ci)
+                    if x_ci_auto >= 0:
+                        x_sn, x_ci = x_sn_auto, x_ci_auto
+
+                err_sns = []
+                for ec in parsed["err_cols"]:
+                    esn, _ = _resolve_col_short_name_and_idx(wks, ec)
+                    if esn:
+                        err_sns.append(esn)
+
+                is_err_plot = False
+                if wks is not None and y_ci >= 0:
+                    try:
+                        y_desig_code = int(wks.obj[y_ci].GetType())
+                        if y_desig_code in (2, 6):  # YErr or XErr companion plot
+                            is_err_plot = True
+                    except Exception:
+                        pass
+
+                # Evaluate actual finite plotted points (including categorical text-X / text-Y columns),
+                # data bounds, and clipping against layer xlim/ylim
+                y_vals = _extract_numeric_slice(wks, y_ci, parsed["fixed_row_window"])
+                if x_ci >= 0:
+                    x_vals = _extract_numeric_slice(wks, x_ci, parsed["fixed_row_window"])
+                elif y_vals:
+                    r_off = (int(parsed["fixed_row_window"][0]) if parsed["fixed_row_window"] else 1)
+                    x_vals = [float(r_off + k) for k in range(len(y_vals))]
+                else:
+                    x_vals = []
+
+                n_pair = min(len(x_vals), len(y_vals)) if (x_vals and y_vals) else 0
+                fin_x: List[float] = []
+                fin_y: List[float] = []
+                for k in range(n_pair):
+                    xv, yv = x_vals[k], y_vals[k]
+                    if xv is not None and yv is not None:
+                        fin_x.append(xv)
+                        fin_y.append(yv)
+
+                valid_pts = len(fin_y)
+                # Categorical text-X paired with numeric Y (e.g. bar_grouped_gradient, bar_stacked, violin/box)
+                if valid_pts == 0 and x_ci >= 0 and y_vals and not any(v is not None for v in x_vals) and any(v is not None for v in y_vals):
+                    raw_x = _extract_raw_slice(wks, x_ci, parsed["fixed_row_window"])
+                    n_cat_x = min(len(raw_x), len(y_vals))
+                    for k in range(n_cat_x):
+                        rx, yv = raw_x[k], y_vals[k]
+                        if yv is not None and not _is_missing_cell(rx) and str(rx).strip() != "":
+                            fin_y.append(yv)
+                    valid_pts = len(fin_y)
+                # Symmetric categorical text-Y paired with numeric X (e.g. horizontal bar / forest_ci)
+                elif valid_pts == 0 and y_ci >= 0 and x_vals and not any(v is not None for v in y_vals) and any(v is not None for v in x_vals):
+                    raw_y = _extract_raw_slice(wks, y_ci, parsed["fixed_row_window"])
+                    n_cat_y = min(len(x_vals), len(raw_y))
+                    for k in range(n_cat_y):
+                        xv, ry = x_vals[k], raw_y[k]
+                        if xv is not None and not _is_missing_cell(ry) and str(ry).strip() != "":
+                            fin_x.append(xv)
+                    valid_pts = len(fin_x)
+
+                x_bounds = [min(fin_x), max(fin_x)] if fin_x else None
+                y_bounds = [min(fin_y), max(fin_y)] if fin_y else None
+
+                clipped_x = 0
+                clipped_y = 0
+                if fin_x and x_lo is not None and x_hi is not None and not is_err_plot:
+                    x_tol = max(1e-9, 1e-7 * max(abs(x_hi - x_lo), abs(x_lo), abs(x_hi), 1.0))
+                    clipped_x = sum(1 for v in fin_x if v < (x_lo - x_tol) or v > (x_hi + x_tol))
+                if fin_y and y_lo is not None and y_hi is not None and not is_err_plot:
+                    y_tol = max(1e-9, 1e-7 * max(abs(y_hi - y_lo), abs(y_lo), abs(y_hi), 1.0))
+                    clipped_y = sum(1 for v in fin_y if v < (y_lo - y_tol) or v > (y_hi + y_tol))
+
+                if wks is not None:
+                    data_kind = "worksheet"
+                    broken = bool((y_ci < 0 or valid_pts == 0) and not is_err_plot)
+                    binding_status = "broken" if broken else "ok"
+                elif parsed["book"]:
+                    data_kind = "worksheet"
+                    broken = not is_err_plot
+                    binding_status = "broken" if broken else "ok"
+                else:
+                    data_kind = "unknown"
+                    broken = False
+                    binding_status = "unknown"
+
+            plots_out.append(
+                {
+                    "plot_index": p_idx,
+                    "plot_num": p_idx + 1,
+                    "name": p_name,
+                    "dataset_name": ds_name,
+                    "plot_type_code": p_type_code,
+                    "is_error_bar": is_err_plot,
+                    "data_kind": data_kind,
+                    "binding_status": binding_status,
+                    "range_string": rng_info.get("plain", ""),
+                    "range_with_rows": rng_info.get("with_rows", ""),
+                    "fixed_row_window": parsed["fixed_row_window"],
+                    "book": actual_book,
+                    "sheet": actual_sheet,
+                    "x_col": x_sn,
+                    "y_col": y_sn,
+                    "err_cols": err_sns,
+                    "valid_point_count": valid_pts,
+                    "x_data_bounds": x_bounds,
+                    "y_data_bounds": y_bounds,
+                    "clipped_x_count": clipped_x,
+                    "clipped_y_count": clipped_y,
+                    "broken": broken,
+                }
+            )
+
+        is_typo_overlay = bool(
+            plots_out
+            and abs(rect_in[0]) <= 0.02
+            and abs(rect_in[1]) <= 0.02
+            and abs(rect_in[2] - pw_in) <= 0.05
+            and abs(rect_in[3] - ph_in) <= 0.05
+            and all(str(pt.get("sheet") or "").lower() == "anchors" for pt in plots_out)
+        )
+        if is_typo_overlay:
+            for pt in plots_out:
+                pt["data_kind"] = "generated"
+                pt["binding_status"] = "ok"
+                pt["broken"] = False
+
+        layers_out.append(
+            {
+                "layer_index": idx,
+                "layer_num": lay_num,
+                "unit_code": u_code,
+                "rect_in": list(rect_in),
+                "rect_verified": rect_verified,
+                "is_typography_overlay": is_typo_overlay,
+                "plot_count": len(plots_out),
+                "primary_plot_count": sum(1 for pt in plots_out if not pt["is_error_bar"]),
+                "object_count": obj_count,
+                "axes": axes_map,
+                "xlim": xlim,
+                "ylim": ylim,
+                "x_scale": x_scale,
+                "y_scale": y_scale,
+                "x_invert": x_invert,
+                "y_invert": y_invert,
+                "plots": plots_out,
+            }
+        )
+
+    return {
+        "graph_name": gp.name,
+        "long_name": str(getattr(gp, "lname", "") or ""),
+        "folder": folder,
+        "page_units": raw_units,
+        "page_width": round(raw_w, 6),
+        "page_height": round(raw_h, 6),
+        "page_width_in": round(pw_in, 6),
+        "page_height_in": round(ph_in, 6),
+        "layer_count": len(layers_out),
+        "layers": layers_out,
+    }
+
+
+def open_working_project(
+    op: Any,
+    working_path: Path,
+    *,
+    readonly: bool = False,
+) -> None:
+    """Open an Origin `.opju`/`.opj` project file strictly and verify load succeeded."""
+    wp = Path(working_path).resolve()
+    if not wp.exists() or not wp.is_file():
+        raise FileNotFoundError(f"ERR_SOURCE_NOT_FOUND: Origin project file not found: {wp}")
+    ok = op.open(str(wp), readonly=bool(readonly), asksave=False)
+    if not ok:
+        raise RuntimeError(
+            f"ERR_REOPEN_VERIFY_FAILED: Origin failed to open project '{wp}' (readonly={readonly})."
+            if readonly
+            else f"ERR_SOURCE_BUSY: Origin failed to open working project '{wp}'."
+        )
+
+
+def _path_aliases_any(candidate: Path, forbidden_paths: Sequence[str | Path]) -> Optional[Path]:
+    """Return the first forbidden path aliased by `candidate` (case-folded path equality or `os.path.samefile`)."""
+    cand_res = Path(candidate).resolve()
+    cand_norm = os.path.normcase(str(cand_res))
+    for fp in forbidden_paths:
+        if not fp:
+            continue
+        forb_res = Path(fp).resolve()
+        if cand_norm == os.path.normcase(str(forb_res)):
+            return forb_res
+        if cand_res.exists() and forb_res.exists():
+            try:
+                if os.path.samefile(cand_res, forb_res):
+                    return forb_res
+            except OSError:
+                pass
+    return None
+
+
+def save_working_project(
+    op: Any,
+    working_path: Path,
+    *,
+    forbidden_paths: Sequence[str | Path] = (),
+) -> str:
+    """
+    Save the currently open working project directly without triggering `_safe_save_opju`'s
+    self-lock rename, while respecting Origin version `.opj`/`.opju` format capabilities
+    and strictly guarding against overwriting any protected source path after suffix redirect.
+    """
+    out_p = Path(working_path).resolve()
+    caps = oc.get_session_capabilities()
+    if not caps.supports_opju and out_p.suffix.lower() == ".opju":
+        out_p = out_p.with_suffix(".opj")
+        oc.record_compat_warning(
+            f"{caps.release_name} (< 9.5) does not support .opju; saved legacy .opj at {out_p.name}."
+        )
+    elif not caps.supports_save_opj and out_p.suffix.lower() == ".opj":
+        out_p = out_p.with_suffix(".opju")
+        oc.record_compat_warning(
+            f"{caps.release_name} (>= 2023) does not support saving legacy .opj; redirected to {out_p.name}."
+        )
+    if forbidden_paths:
+        aliased = _path_aliases_any(out_p, forbidden_paths)
+        if aliased is not None:
+            raise ValueError(
+                f"ERR_SOURCE_ALIAS: Refused saving working project '{out_p}' because it aliases "
+                f"protected source project '{aliased}'."
+            )
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        ok = op.save(str(out_p))
+    except Exception as exc:
+        oc.record_session_diagnostic(
+            oc.format_origin_failure_report(exc, stage="save", operation="op.save", caps=caps)
+        )
+        raise
+    if not ok or not out_p.exists() or out_p.stat().st_size < 512:
+        err_sv = RuntimeError(f"ERR_REOPEN_VERIFY_FAILED: Failed to save working project '{out_p}'.")
+        oc.record_session_diagnostic(
+            oc.format_origin_failure_report(err_sv, stage="save", operation="op.save", caps=caps)
+        )
+        raise err_sv
+    cap_k = "save_opju" if out_p.suffix.lower() == ".opju" else "save_opj"
+    oc.mark_capability_live(
+        cap_k,
+        state="available",
+        detail=f"Saved verified {out_p.suffix.lower()} working project '{out_p.name}' ({out_p.stat().st_size} B).",
+    )
+    return str(out_p)
+
+
+def _index_operation_locked_columns(
+    operations: Sequence[Dict[str, Any]],
+) -> Dict[Tuple[str, str, str], List[int]]:
+    """Parse operation `outputs` strings into `(book_lower, sheet_lower, col_lower) -> [uid, ...]`."""
+    locked: Dict[Tuple[str, str, str], List[int]] = {}
+    for op_item in operations:
+        uid = int(op_item.get("uid") or 0)
+        outputs = str(op_item.get("outputs") or "")
+        for seg in re.split(r"[;\r\n]+", outputs):
+            seg = seg.strip()
+            if not seg:
+                continue
+            m = re.match(r'^\[([^\]]+)\]"?([^"!]+)"?!(.*)$', seg)
+            if not m:
+                continue
+            bk = m.group(1).strip().strip('"').lower()
+            sh = m.group(2).strip().strip('"').lower()
+            rest = re.sub(r"\[[^\]]*\]\s*$", "", m.group(3).strip()).strip().strip("()")
+            for part in re.split(r",(?=(?:[^\"]*\"[^\"]*\")*[^\"]*$)", rest):
+                c_tok, _ = _clean_range_col_token(part)
+                if c_tok:
+                    key = (bk, sh, c_tok.lower())
+                    locked.setdefault(key, [])
+                    if uid not in locked[key]:
+                        locked[key].append(uid)
+    return locked
+
+
+def snapshot_origin_project(
+    op: Any,
+    target_sheets: Optional[Sequence[Tuple[str, str]]] = None,
+) -> Dict[str, Any]:
+    """
+    Capture a JSON-serializable snapshot of the open Origin project:
+      - `workbooks`: sheets & columns (short name, L/U/C, designation, formula, cell formulas,
+        row bounds, finite/NaN counts, min/max, operation output locks, Data Connector flag)
+      - `operations`: all Project.Operations (UID, recalc mode, dirty/invalid state, inputs/outputs)
+      - `graphs`: all GraphPages across PE folders (layer inch rects, object counts, axes, plot bindings & clipping)
+    """
+    prev_pe = ""
+    try:
+        prev_pe = str(op.pe.cd() or "")
+    except Exception:
+        pass
+
+    target_set = {(str(b), str(s)) for b, s in (target_sheets or ())}
+    operations = oc.query_project_operations(op)
+    locked_map = _index_operation_locked_columns(operations)
+
+    workbooks_out: Dict[str, Dict[str, Any]] = {}
+    try:
+        for wb in op.pages("w"):
+            bname = wb.name
+            try:
+                bfolder = str(op.pe.search(bname, 0) or "/")
+            except Exception:
+                bfolder = "/"
+            sheets_dict: Dict[str, Dict[str, Any]] = {}
+            for s_idx, wks in enumerate(wb):
+                sname = wks.name
+                try:
+                    has_dc = str(wks.has_DC() or "")
+                except Exception:
+                    has_dc = ""
+                try:
+                    sh_rows = int(wks.rows)
+                except Exception:
+                    sh_rows = 0
+                n_sh_cols = _safe_wks_cols(wks)
+                try:
+                    sh_shape = [int(wks.shape[0]), int(wks.shape[1])]
+                except Exception:
+                    sh_shape = [sh_rows, n_sh_cols]
+
+                is_target_sheet = (not target_set) or ((bname, sname) in target_set)
+                cols_list: List[Dict[str, Any]] = []
+                for ci in range(n_sh_cols):
+                    colobj = wks.obj[ci]
+                    sn = str(colobj.GetName() or "")
+                    ln = str(colobj.GetLongName() or "")
+                    un = str(colobj.GetUnits() or "")
+                    cm = str(colobj.GetComments() or "")
+                    desig = _ORIGIN_COL_TYPE_TO_DESIGNATION.get(int(colobj.GetType()), "Unknown")
+                    try:
+                        formula = str(colobj.GetStrProp("formula") or "").strip()
+                    except Exception:
+                        formula = ""
+
+                    try:
+                        r1, r2 = wks.obj.GetBounds(ci, ci)
+                        first_r, last_r = int(r1), int(r2)
+                    except Exception:
+                        first_r, last_r = -1, -1
+                    row_cnt = (last_r + 1) if last_r >= 0 else 0
+
+                    # Detect cell-level formulas (`=...`) on target sheets or moderate columns
+                    cell_f_rows: List[int] = []
+                    if row_cnt > 0 and (is_target_sheet or row_cnt <= 500):
+                        cell_f_rows = oc.query_column_cell_formulas(
+                            op, bname, s_idx, ci, max(0, first_r), last_r, wks_obj=wks.obj
+                        )
+
+                    # Read values for finite/valid/NaN stats
+                    vals_raw = wks.to_list(ci) if row_cnt > 0 else []
+                    fin_nums: List[float] = []
+                    valid_cnt = 0
+                    nan_cnt = 0
+                    for v in vals_raw[:row_cnt]:
+                        if _is_missing_cell(v):
+                            nan_cnt += 1
+                        else:
+                            valid_cnt += 1
+                            try:
+                                fv = float(v)
+                                if math.isfinite(fv):
+                                    fin_nums.append(fv)
+                            except (TypeError, ValueError):
+                                pass
+
+                    # Operation output lock check by short name, long name, or 1-based column index
+                    op_uids: List[int] = []
+                    for cand_c in (sn.lower(), ln.lower(), str(ci + 1)):
+                        if not cand_c:
+                            continue
+                        for cand_s in (sname.lower(), str(s_idx + 1)):
+                            for u in locked_map.get((bname.lower(), cand_s, cand_c), ()):
+                                if u not in op_uids:
+                                    op_uids.append(u)
+
+                    cols_list.append(
+                        {
+                            "index": ci,
+                            "short_name": sn,
+                            "long_name": ln,
+                            "units": un,
+                            "comments": cm,
+                            "designation": desig,
+                            "formula": formula,
+                            "has_cell_formula": bool(cell_f_rows),
+                            "cell_formula_rows": cell_f_rows,
+                            "row_count": row_cnt,
+                            "first_row": first_r,
+                            "last_row": last_r,
+                            "finite_count": len(fin_nums),
+                            "valid_count": valid_cnt,
+                            "nan_count": nan_cnt,
+                            "min_val": min(fin_nums) if fin_nums else None,
+                            "max_val": max(fin_nums) if fin_nums else None,
+                            "locked_by_op": bool(op_uids),
+                            "locked_op_uids": op_uids,
+                            "connector_locked": bool(has_dc),
+                        }
+                    )
+
+                sheets_dict[sname] = {
+                    "book": bname,
+                    "sheet": sname,
+                    "index": s_idx,
+                    "rows": sh_rows,
+                    "shape": sh_shape,
+                    "has_dc": has_dc,
+                    "columns": cols_list,
+                }
+            workbooks_out[bname] = {
+                "name": bname,
+                "long_name": str(getattr(wb, "lname", "") or ""),
+                "folder": bfolder,
+                "sheets": sheets_dict,
+            }
+
+        graphs_out: Dict[str, Dict[str, Any]] = {}
+        for gp in op.pages("g"):
+            graphs_out[gp.name] = snapshot_graph_bindings(op, gp)
+    finally:
+        if prev_pe:
+            try:
+                op.pe.cd(prev_pe)
+            except Exception:
+                pass
+
+    return {
+        "workbooks": workbooks_out,
+        "operations": operations,
+        "graphs": graphs_out,
+    }
+
+
+def prepare_working_opju_copy(
+    source_opju: str | Path,
+    output_dir: str | Path,
+    *,
+    output_opju_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Copy-first safety boundary for `update_existing`:
+    Hash `source_opju`, verify target path is NOT an alias/samefile/hardlink,
+    clone `source_opju` -> `working_opju` inside `output_dir`, and verify identical SHA-256.
+    """
+    src = Path(source_opju)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"ERR_SOURCE_NOT_FOUND: Source Origin project not found: {src}")
+    ext = src.suffix.lower()
+    if ext not in (".opju", ".opj"):
+        raise ValueError(
+            f"ERR_SOURCE_NOT_FOUND: Unsupported Origin project extension {ext!r} for '{src}'; expected .opju or .opj."
+        )
+
+    src_resolved = src.resolve()
+    try:
+        st = os.stat(src_resolved)
+        source_sha256 = oc.sha256_file(src_resolved)
+    except OSError as exc:
+        raise PermissionError(
+            f"ERR_SOURCE_BUSY: Unable to read source Origin project '{src_resolved}': {exc}"
+        ) from exc
+
+    out_p = Path(output_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    if output_opju_name and str(output_opju_name).strip():
+        fname = Path(str(output_opju_name).strip()).name
+        if Path(fname).suffix.lower() not in (".opju", ".opj"):
+            fname = f"{fname}{ext}"
+        working = (out_p / fname).resolve()
+    else:
+        working = (out_p / f"{src_resolved.stem}_updated{ext}").resolve()
+
+    # Block both direct alias and `.opju`/`.opj` sibling alias (guards against Origin >=2023 / <9.5 suffix redirect!)
+    alias_candidates = (
+        working,
+        working.with_suffix(".opju").resolve(),
+        working.with_suffix(".opj").resolve(),
+    )
+    for cand_w in alias_candidates:
+        if _path_aliases_any(cand_w, (src_resolved,)) is not None:
+            raise ValueError(
+                f"ERR_SOURCE_ALIAS: Working project path '{working}' (or its .opju/.opj redirect target '{cand_w}') "
+                f"aliases source project '{src_resolved}'."
+            )
+
+    try:
+        shutil.copy2(src_resolved, working)
+    except OSError as exc:
+        raise PermissionError(
+            f"ERR_SOURCE_BUSY: Failed to copy source project '{src_resolved}' to '{working}': {exc}"
+        ) from exc
+
+    try:
+        if os.path.samefile(src_resolved, working):
+            raise ValueError(
+                f"ERR_SOURCE_ALIAS: Working copy '{working}' resolved to same file as '{src_resolved}'."
+            )
+    except OSError:
+        pass
+
+    copied_sha = oc.sha256_file(working)
+    if copied_sha != source_sha256:
+        raise RuntimeError(
+            f"ERR_SOURCE_BUSY: Working copy hash mismatch after copy ({copied_sha} != {source_sha256})."
+        )
+
+    return {
+        "source_opju": str(src_resolved),
+        "working_opju": str(working),
+        "source_sha256": source_sha256,
+        "source_stat": {
+            "st_dev": int(st.st_dev),
+            "st_ino": int(st.st_ino),
+            "st_size": int(st.st_size),
+            "st_mtime_ns": int(st.st_mtime_ns),
+        },
+    }
+
+
+def inspect_opju_origin(source_path: str | Path) -> Dict[str, Any]:
+    """
+    Copy `source_path` (`.opju`/`.opj`) to an isolated temporary directory, open it read-only
+    inside `origin_session()`, and return SHA-256 + full workbook/operation/graph inventory.
+    NEVER opens or modifies the original file.
+    """
+    src = Path(source_path)
+    if not src.exists() or not src.is_file():
+        raise FileNotFoundError(f"ERR_SOURCE_NOT_FOUND: Origin project not found: {src}")
+    if src.suffix.lower() not in (".opju", ".opj"):
+        raise ValueError(
+            f"ERR_SOURCE_NOT_FOUND: Expected .opju or .opj file, got {src.suffix!r} for '{src}'."
+        )
+
+    with tempfile.TemporaryDirectory(prefix="sciorigin_inspect_") as td:
+        td_path = Path(td)
+        copy_info = prepare_working_opju_copy(src, td_path, output_opju_name=f"inspect_copy{src.suffix.lower()}")
+        with origin_session() as op:
+            open_working_project(op, Path(copy_info["working_opju"]), readonly=True)
+            snap = snapshot_origin_project(op)
+            bfs_pages: List[Dict[str, Any]] = []
+            layouts_inv: List[Dict[str, Any]] = []
+            try:
+                bfs_pages = list_project_pages_bfs(op, td_path)
+            except Exception:
+                bfs_pages = []
+
+            # Enrich graphs with deterministic (pe_folder_ci, graph_name_ci) graph_index across all PE folders.
+            # NOTE: snapshot_origin_project() returns `snap["graphs"]` as Dict[str, Dict[str, Any]].
+            raw_g = snap.get("graphs") or {}
+            raw_g_items: List[Dict[str, Any]] = (
+                [
+                    {**v, "graph_name": str(v.get("graph_name") or k)}
+                    for k, v in raw_g.items()
+                    if isinstance(v, dict)
+                ]
+                if isinstance(raw_g, dict)
+                else [dict(v) for v in raw_g if isinstance(v, dict)]
+            )
+            existing_by_ci = {str(g.get("graph_name") or "").lower(): dict(g) for g in raw_g_items}
+            ordered_graphs: List[Dict[str, Any]] = []
+            bfs_graphs = [p for p in bfs_pages if int(p.get("oc_type") or 0) == 3]
+            if bfs_graphs:
+                for g_idx, bp in enumerate(bfs_graphs):
+                    gn = str(bp.get("name") or "")
+                    g_fld = str(bp.get("pe_folder") or "/")
+                    rec = existing_by_ci.get(gn.lower())
+                    if rec is None:
+                        try:
+                            oc._set_lt_str_safe(op, "__so_icd$", g_fld)
+                            op.lt_exec('pe_cd "%(__so_icd$)";')
+                            gp_sub = op.find_graph(gn)
+                            rec = snapshot_graph_bindings(op, gp_sub) if gp_sub is not None else {"graph_name": gn, "layers": []}
+                        except Exception:
+                            rec = {"graph_name": gn, "layers": []}
+                    rec = dict(rec)
+                    rec.setdefault("graph_name", gn)
+                    rec["pe_folder"] = g_fld
+                    rec["graph_index"] = g_idx
+                    ordered_graphs.append(rec)
+                try:
+                    op.lt_exec("pe_cd /; del -vs __so_icd$;")
+                except Exception:
+                    pass
+            else:
+                for g_idx, g_rec in enumerate(
+                    sorted(raw_g_items, key=lambda x: str(x.get("graph_name") or "").lower())
+                ):
+                    rec = dict(g_rec)
+                    rec.setdefault("pe_folder", str(rec.get("folder") or "/"))
+                    rec["graph_index"] = g_idx
+                    ordered_graphs.append(rec)
+
+            graphs_dict: Dict[str, Dict[str, Any]] = {}
+            for rec in ordered_graphs:
+                g_key = str(rec.get("graph_name") or f"Graph_{rec.get('graph_index', len(graphs_dict))}")
+                graphs_dict[g_key] = rec
+
+            for bp_l in [p for p in bfs_pages if int(p.get("oc_type") or 0) == 11]:
+                lnm = str(bp_l.get("name") or "")
+                lfld = str(bp_l.get("pe_folder") or "/")
+                try:
+                    layouts_inv.append(dump_layout_page_state(op, lnm, td_path, pe_folder=lfld))
+                except Exception:
+                    layouts_inv.append({"name": lnm, "pe_folder": lfld, "objects": []})
+
+            caps_dict = oc.get_session_capabilities().to_dict()
+
+    return {
+        "source_path": copy_info["source_opju"],
+        "source_sha256": copy_info["source_sha256"],
+        "project_format": src.suffix.lower(),
+        "workbooks": snap["workbooks"],
+        "operations": snap["operations"],
+        "graphs": graphs_dict,
+        "graphs_ordered": ordered_graphs,
+        "layouts": layouts_inv,
+        "origin_compat": caps_dict,
+    }
+
+
+def apply_worksheet_column_updates(
+    op: Any,
+    bindings_plan: Sequence[Dict[str, Any]],
+    *,
+    formula_policy: str = "protect",
+) -> Dict[str, Any]:
+    """
+    Transactionally preflight ALL target books/sheets/columns BEFORE mutating any cell, then
+    apply bounded column updates preserving column metadata (`L`/`U`/`C`/designation) and
+    clearing trailing rows ONLY in target columns (never shrinking `wks.rows`).
+    """
+    f_policy = str(formula_policy or "protect").strip().lower()
+    if f_policy not in ("protect", "skip", "overwrite"):
+        raise ValueError(f"Unsupported formula_policy {formula_policy!r}; expected 'protect', 'skip', or 'overwrite'.")
+
+    operations = oc.query_project_operations(op)
+    locked_map = _index_operation_locked_columns(operations)
+
+    # --- Phase 1: Full Transactional Preflight (ZERO mutations) ---
+    planned_ops: List[Dict[str, Any]] = []
+    warnings_out: List[Dict[str, str]] = []
+    updated_sheets_set: List[Tuple[str, str]] = []
+
+    for b_idx, binding in enumerate(bindings_plan):
+        book_name = str(binding.get("book") or "").strip()
+        sheet_name = str(binding.get("sheet") or "").strip()
+        source_key = str(binding.get("source") or "")
+        raw_strategy = str(binding.get("strategy") or "replace_truncate").strip().lower()
+        strategy = "replace_exact" if raw_strategy == "replace" else raw_strategy
+        if strategy not in ("replace_truncate", "replace_exact"):
+            raise ValueError(
+                f"Unsupported update strategy {binding.get('strategy')!r}; expected 'replace_truncate' or 'replace_exact'."
+            )
+        preserve_meta = bool(binding.get("preserve_metadata", True)) and (not bool(binding.get("update_metadata", False)))
+
+        wb = op.find_book("w", book_name) if book_name else None
+        if wb is None:
+            raise KeyError(f"ERR_WORKSHEET_NOT_FOUND: Workbook '{book_name}' not found in project.")
+        wks = None
+        sheet_idx = -1
+        for si, cand_wks in enumerate(wb):
+            if cand_wks.name == sheet_name:
+                wks = cand_wks
+                sheet_idx = si
+                break
+        if wks is None:
+            raise KeyError(
+                f"ERR_WORKSHEET_NOT_FOUND: Worksheet '[{book_name}]{sheet_name}' not found in project."
+            )
+
+        try:
+            has_dc = bool(wks.has_DC())
+        except Exception:
+            has_dc = False
+
+        if (book_name, sheet_name) not in updated_sheets_set:
+            updated_sheets_set.append((book_name, sheet_name))
+
+        for c_item in (binding.get("columns") or ()):
+            raw_target = c_item.get("target")
+            if not isinstance(raw_target, str) or not raw_target.strip():
+                raise ValueError(
+                    f"ERR_COLUMN_NOT_FOUND: Target column in '[{book_name}]{sheet_name}' must be a non-empty short-name string, got {raw_target!r}."
+                )
+            target_sn = raw_target.strip()
+            from_ref = c_item.get("from")
+            raw_vals = c_item.get("values")
+            if raw_vals is None:
+                raise ValueError(
+                    f"ERR_MISSING_VALUE: Resolved values missing for target column '[{book_name}]{sheet_name}!{target_sn}'."
+                )
+            miss_pol = str(c_item.get("missing") or binding.get("missing") or "error")
+            prep_vals, is_num, new_valid_len = _prepare_origin_column_values(raw_vals, missing=miss_pol)
+
+            # Exact short-name match ONLY (never fuzzy match Long Name)
+            col_idx = -1
+            n_upd_cols = _safe_wks_cols(wks)
+            for ci in range(n_upd_cols):
+                try:
+                    if str(wks.obj[ci].GetName() or "") == target_sn:
+                        col_idx = ci
+                        break
+                except Exception:
+                    continue
+            if col_idx < 0:
+                raise KeyError(
+                    f"ERR_COLUMN_NOT_FOUND: Target column '{target_sn}' not found in '[{book_name}]{sheet_name}'."
+                )
+
+            colobj = wks.obj[col_idx]
+            old_ln = str(colobj.GetLongName() or "")
+            old_un = str(colobj.GetUnits() or "")
+            old_cm = str(colobj.GetComments() or "")
+            old_type = int(colobj.GetType())
+            old_desig_letter = _DESIGNATION_TO_LETTER.get(
+                _ORIGIN_COL_TYPE_TO_DESIGNATION.get(old_type, "Y").upper(), "Y"
+            )
+            try:
+                formula = str(colobj.GetStrProp("formula") or "").strip()
+            except Exception:
+                formula = ""
+            try:
+                old_r1, old_r2 = wks.obj.GetBounds(col_idx, col_idx)
+                old_first_r, old_last_r = int(old_r1), int(old_r2)
+            except Exception:
+                old_first_r, old_last_r = -1, -1
+            old_row_count = (old_last_r + 1) if old_last_r >= 0 else 0
+
+            old_raw = wks.to_list(col_idx) if old_row_count > 0 else []
+            old_valid_len = sum(1 for v in old_raw[:old_row_count] if not _is_missing_cell(v))
+
+            cell_f_rows = (
+                oc.query_column_cell_formulas(op, book_name, sheet_idx, col_idx, max(0, old_first_r), old_last_r, wks_obj=wks.obj)
+                if old_row_count > 0
+                else []
+            )
+
+            op_uids: List[int] = []
+            for cand_c in (target_sn.lower(), old_ln.lower(), str(col_idx + 1)):
+                if not cand_c:
+                    continue
+                for cand_s in (sheet_name.lower(), str(sheet_idx + 1)):
+                    for u in locked_map.get((book_name.lower(), cand_s, cand_c), ()):
+                        if u not in op_uids:
+                            op_uids.append(u)
+
+            was_formula = bool(formula or cell_f_rows)
+            was_locked = bool(op_uids or has_dc)
+            is_protected = was_formula or was_locked
+            obj_id = f"[{book_name}]{sheet_name}!{target_sn}"
+
+            action = "update"
+            if is_protected:
+                if f_policy == "protect":
+                    raise RuntimeError(
+                        f"ERR_FORMULA_COLUMN_PROTECTED: Target column '{obj_id}' is protected "
+                        f"(formula={formula!r}, cell_formula_rows={cell_f_rows}, op_uids={op_uids}, has_dc={has_dc})."
+                    )
+                if f_policy == "skip":
+                    action = "skip"
+                    warnings_out.append(
+                        {
+                            "code": "WARN_FORMULA_COLUMN_SKIPPED",
+                            "object_id": obj_id,
+                            "detail": (
+                                f"Skipped protected column '{obj_id}' under formula_policy='skip' "
+                                f"(formula={formula!r}, op_uids={op_uids}, has_dc={has_dc})."
+                            ),
+                        }
+                    )
+                else:  # overwrite
+                    warnings_out.append(
+                        {
+                            "code": "WARN_FORMULA_COLUMN_OVERWRITTEN",
+                            "object_id": obj_id,
+                            "detail": (
+                                f"Overwriting protected column '{obj_id}' under explicit formula_policy='overwrite' "
+                                f"(previous formula={formula!r})."
+                            ),
+                        }
+                    )
+
+            if action == "update" and strategy == "replace_exact":
+                if len(prep_vals) != old_row_count:
+                    raise ValueError(
+                        f"ERR_ROW_COUNT_MISMATCH: Column '{obj_id}' has {old_row_count} rows, "
+                        f"but update supplied {len(prep_vals)} rows under strategy='replace_exact'."
+                    )
+
+            planned_ops.append(
+                {
+                    "action": action,
+                    "wks": wks,
+                    "book": book_name,
+                    "sheet": sheet_name,
+                    "sheet_index": sheet_idx,
+                    "target": target_sn,
+                    "col_index": col_idx,
+                    "source": source_key,
+                    "from_col": from_ref,
+                    "strategy": strategy,
+                    "preserve_metadata": preserve_meta,
+                    "prepared_values": prep_vals,
+                    "is_numeric": is_num,
+                    "new_row_count": len(prep_vals),
+                    "new_valid_len": new_valid_len,
+                    "old_row_count": old_row_count,
+                    "old_valid_len": old_valid_len,
+                    "old_meta": {
+                        "long_name": old_ln,
+                        "units": old_un,
+                        "comments": old_cm,
+                        "designation_letter": old_desig_letter,
+                    },
+                    "was_formula": was_formula,
+                    "was_locked": was_locked,
+                    "has_col_formula": bool(formula),
+                }
+            )
+
+    # --- Phase 2: Execute Mutations (all preflight checks already passed!) ---
+    updated_columns: List[Dict[str, Any]] = []
+    skipped_columns: List[Dict[str, Any]] = []
+
+    for p_op in planned_ops:
+        if p_op["action"] == "skip":
+            rec_skip = {
+                "book": p_op["book"],
+                "sheet": p_op["sheet"],
+                "target": p_op["target"],
+                "col_index": p_op["col_index"],
+                "source": p_op["source"],
+                "from_col": p_op["from_col"],
+                "strategy": p_op["strategy"],
+                "status": "skipped",
+                "skipped": True,
+                "skip_reason": "formula" if p_op["was_formula"] else "locked",
+                "old_row_count": p_op["old_row_count"],
+                "old_valid_len": p_op["old_valid_len"],
+                "new_row_count": p_op["old_row_count"],
+                "new_valid_len": p_op["old_valid_len"],
+                "truncated_rows": 0,
+                "trailing_cleared_verified": True,
+                "metadata_preserved": True,
+                "was_formula": p_op["was_formula"],
+                "was_locked": p_op["was_locked"],
+            }
+            skipped_columns.append(rec_skip)
+            continue
+
+        wks = p_op["wks"]
+        ci = int(p_op["col_index"])
+        new_vals = p_op["prepared_values"]
+        new_len = len(new_vals)
+        old_len = int(p_op["old_row_count"])
+
+        if f_policy == "overwrite" and p_op["has_col_formula"]:
+            try:
+                wks.set_formula(ci, "")
+            except Exception:
+                pass
+
+        wks.from_list(ci, new_vals, start=0)
+
+        truncated_rows = 0
+        trailing_verified = True
+        if p_op["strategy"] == "replace_truncate" and old_len > new_len:
+            truncated_rows = old_len - new_len
+            oc_trunc_ok = oc.truncate_worksheet_column(
+                op, p_op["book"], int(p_op["sheet_index"]), ci, new_len
+            )
+            if not oc_trunc_ok:
+                clear_fill = [float("nan")] * truncated_rows if p_op["is_numeric"] else [""] * truncated_rows
+                wks.from_list(ci, clear_fill, start=new_len)
+                try:
+                    wks.lt_exec(f"range _so_tr = col({ci + 1}); _so_tr.SetSize({new_len});")
+                except Exception:
+                    pass
+            try:
+                _nr1, nr2 = wks.obj.GetBounds(ci, ci)
+                rb_list = wks.to_list(ci)
+                trailing_non_missing = [v for v in rb_list[new_len:] if not _is_missing_cell(v)]
+                trailing_verified = (int(nr2) < new_len) and (len(trailing_non_missing) == 0)
+            except Exception:
+                trailing_verified = len(wks.to_list(ci)) <= new_len
+
+        meta_preserved = True
+        if p_op["preserve_metadata"]:
+            colobj = wks.obj[ci]
+            om = p_op["old_meta"]
+            try:
+                if str(colobj.GetLongName() or "") != om["long_name"]:
+                    colobj.SetLongName(om["long_name"])
+                if str(colobj.GetUnits() or "") != om["units"]:
+                    colobj.SetUnits(om["units"])
+                if str(colobj.GetComments() or "") != om["comments"]:
+                    colobj.SetComments(om["comments"])
+                wks.obj.SetColDesignations(om["designation_letter"], 0, ci, ci)
+                meta_preserved = (
+                    str(colobj.GetLongName() or "") == om["long_name"]
+                    and str(colobj.GetUnits() or "") == om["units"]
+                    and str(colobj.GetComments() or "") == om["comments"]
+                )
+            except Exception:
+                meta_preserved = False
+
+        updated_columns.append(
+            {
+                "book": p_op["book"],
+                "sheet": p_op["sheet"],
+                "target": p_op["target"],
+                "col_index": ci,
+                "source": p_op["source"],
+                "from_col": p_op["from_col"],
+                "strategy": p_op["strategy"],
+                "status": "updated",
+                "old_row_count": old_len,
+                "old_valid_len": p_op["old_valid_len"],
+                "new_row_count": new_len,
+                "new_valid_len": p_op["new_valid_len"],
+                "truncated_rows": truncated_rows,
+                "trailing_cleared_verified": trailing_verified,
+                "metadata_preserved": meta_preserved,
+                "was_formula": p_op["was_formula"],
+                "was_locked": p_op["was_locked"],
+            }
+        )
+
+    # Identify graphs whose plots bind to any updated sheet (or downstream formula sheets in same book)
+    updated_books = {b for b, _s in updated_sheets_set}
+    updated_pairs = {(b.lower(), s.lower()) for b, s in updated_sheets_set}
+    affected_graphs: List[str] = []
+    for gp in op.pages("g"):
+        g_snap = snapshot_graph_bindings(op, gp)
+        is_aff = False
+        for ly in g_snap["layers"]:
+            for pt in ly["plots"]:
+                pb = str(pt.get("book") or "").lower()
+                ps = str(pt.get("sheet") or "").lower()
+                if (pb, ps) in updated_pairs or (pb and any(pb == ub.lower() for ub in updated_books)):
+                    is_aff = True
+                    break
+            if is_aff:
+                break
+        if is_aff:
+            affected_graphs.append(gp.name)
+
+    return {
+        "formula_policy": f_policy,
+        "updated_sheets": [[b, s] for b, s in updated_sheets_set],
+        "updated_columns": updated_columns,
+        "skipped_columns": skipped_columns,
+        "affected_graphs": affected_graphs,
+        "recalc_policy": "pending",
+        "recalc_ran_uids": [],
+        "warnings": warnings_out,
+    }
+
+
+def execute_safe_opju_writeback(
+    source_opju: str | Path,
+    working_opju: str | Path,
+    *,
+    expected_sha256: Optional[str],
+    preflight_sha256: str,
+    audit: Dict[str, Any],
+    allow_clipped_writeback: bool = False,
+    allow_fixed_row_window_writeback: bool = False,
+    allow_fixed_window_writeback: bool = False,
+) -> Dict[str, Any]:
+    """
+    Opt-in gated atomic writeback of verified `working_opju` -> `source_opju`:
+      1. Mandatory 64-hex `expected_sha256` matching preflight AND live source hash.
+      2. Full audit pass (0 blocking errors, 0 unwaived fixed-row-window warnings, 0 unwaived clipping).
+      3. Identical extension (refuses `.opj` -> `.opju` overwrite with `ERR_WRITEBACK_EXT_MISMATCH`).
+      4. Mandatory verified timestamped backup `<stem>.bak_<YYYYMMDD_HHMMSS><ext>`.
+      5. Same-volume sibling staging copy + live hash re-check + atomic `os.replace`.
+    """
+    for _b_nm, _b_val in (
+        ("allow_clipped_writeback", allow_clipped_writeback),
+        ("allow_fixed_row_window_writeback", allow_fixed_row_window_writeback),
+        ("allow_fixed_window_writeback", allow_fixed_window_writeback),
+    ):
+        if not isinstance(_b_val, bool):
+            raise TypeError(
+                f"ERR_INVALID_CONFIG: Writeback safety flag '{_b_nm}' must be a boolean, got {type(_b_val).__name__} ({_b_val!r})."
+            )
+
+    src = Path(source_opju).resolve()
+    work = Path(working_opju).resolve()
+    res: Dict[str, Any] = {
+        "enabled": True,
+        "performed": False,
+        "source_path": str(src),
+        "working_path": str(work),
+        "backup_path": None,
+        "backup_sha256": None,
+        "pre_swap_sha256": None,
+        "post_swap_sha256": None,
+        "error_code": None,
+        "detail": "",
+    }
+
+    exp_hash = str(expected_sha256 or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", exp_hash):
+        res["error_code"] = "ERR_WRITEBACK_HASH_REQUIRED"
+        res["detail"] = "writeback.enabled=true requires a 64-char lowercase hex expected_sha256."
+        return res
+
+    if src.suffix.lower() != work.suffix.lower():
+        res["error_code"] = "ERR_WRITEBACK_EXT_MISMATCH"
+        res["detail"] = (
+            f"Refused writeback: working file extension {work.suffix!r} differs from source {src.suffix!r}; "
+            "verified working copy is preserved."
+        )
+        return res
+
+    if audit.get("passed") is not True or len(audit.get("blocking_errors") or ()) > 0:
+        res["error_code"] = "ERR_WRITEBACK_AUDIT_FAILED"
+        res["detail"] = "Refused writeback: project update audit did not pass cleanly."
+        return res
+
+    waive_fixed_window = bool(allow_fixed_row_window_writeback or allow_fixed_window_writeback)
+    if not waive_fixed_window:
+        for w in (audit.get("warnings") or ()):
+            w_code = str(w.get("code") or w.get("level") or "") if isinstance(w, dict) else str(w)
+            if "WARN_FIXED_PLOT_ROW_WINDOW" in w_code:
+                res["error_code"] = "ERR_WRITEBACK_AUDIT_FAILED"
+                res["detail"] = (
+                    "Refused writeback: WARN_FIXED_PLOT_ROW_WINDOW detected "
+                    "(set allow_fixed_row_window_writeback=true to waive)."
+                )
+                return res
+
+    clip_items = [
+        c
+        for c in (audit.get("clipping_report") or ())
+        if isinstance(c, dict) and (int(c.get("clipped_x_count", 0)) > 0 or int(c.get("clipped_y_count", 0)) > 0)
+    ]
+    if clip_items and not allow_clipped_writeback:
+        res["error_code"] = "ERR_AXIS_CLIPPED_AFTER_UPDATE"
+        res["detail"] = (
+            f"Refused writeback: {len(clip_items)} plot(s) clipped after update "
+            "(set allow_clipped_writeback=true to override)."
+        )
+        return res
+
+    try:
+        live_sha = oc.sha256_file(src)
+    except OSError as exc:
+        res["error_code"] = "ERR_WRITEBACK_SOURCE_LOCKED"
+        res["detail"] = f"Source file unreadable before writeback: {exc}"
+        return res
+
+    res["pre_swap_sha256"] = live_sha
+    if exp_hash != preflight_sha256 or live_sha != exp_hash:
+        res["error_code"] = "ERR_SOURCE_MODIFIED_CONCURRENTLY"
+        res["detail"] = (
+            f"Source SHA-256 mismatch (expected={exp_hash}, preflight={preflight_sha256}, live={live_sha}); "
+            "concurrent modification detected."
+        )
+        return res
+
+    # Probe write access before creating backup/swap (catches exclusive lock on Windows)
+    try:
+        with open(src, "r+b"):
+            pass
+    except OSError as exc:
+        res["error_code"] = "ERR_WRITEBACK_SOURCE_LOCKED"
+        res["detail"] = f"Source file '{src}' is locked by another process: {exc}"
+        return res
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    bak_path = src.with_name(f"{src.stem}.bak_{stamp}{src.suffix}")
+    idx_b = 1
+    while bak_path.exists():
+        bak_path = src.with_name(f"{src.stem}.bak_{stamp}_{idx_b}{src.suffix}")
+        idx_b += 1
+
+    try:
+        shutil.copy2(src, bak_path)
+        bak_sha = oc.sha256_file(bak_path)
+        if bak_sha != live_sha:
+            raise RuntimeError(f"Backup hash mismatch ({bak_sha} != {live_sha})")
+        res["backup_path"] = str(bak_path.resolve())
+        res["backup_sha256"] = bak_sha
+    except Exception as exc:
+        res["error_code"] = "ERR_WRITEBACK_SOURCE_LOCKED"
+        res["detail"] = f"Failed to create verified backup '{bak_path}': {exc}"
+        return res
+
+    working_sha = oc.sha256_file(work)
+    tmp_swap = src.with_name(f".{src.stem}.__sciorigin_swap_{os.getpid()}_{int(time.time() * 1000)}{src.suffix}")
+    try:
+        shutil.copy2(work, tmp_swap)
+        if oc.sha256_file(tmp_swap) != working_sha:
+            raise RuntimeError("Staging swap copy SHA-256 verification failed.")
+        # Final hash re-check right before atomic replace
+        if oc.sha256_file(src) != exp_hash:
+            res["error_code"] = "ERR_SOURCE_MODIFIED_CONCURRENTLY"
+            res["detail"] = "Source file changed immediately prior to atomic replace."
+            return res
+        os.replace(tmp_swap, src)
+    except PermissionError as exc:
+        res["error_code"] = "ERR_WRITEBACK_SOURCE_LOCKED"
+        res["detail"] = f"Atomic replace refused (source locked): {exc}"
+        return res
+    except OSError as exc:
+        res["error_code"] = "ERR_WRITEBACK_SOURCE_LOCKED"
+        res["detail"] = f"Atomic replace failed: {exc}"
+        return res
+    finally:
+        if tmp_swap.exists():
+            try:
+                tmp_swap.unlink()
+            except OSError:
+                pass
+
+    post_sha = oc.sha256_file(src)
+    res["post_swap_sha256"] = post_sha
+    res["performed"] = bool(post_sha == working_sha)
+    if not res["performed"]:
+        res["error_code"] = "ERR_WRITEBACK_AUDIT_FAILED"
+        res["detail"] = f"Post-swap hash mismatch ({post_sha} != {working_sha})."
+    else:
+        res["detail"] = f"Atomic writeback succeeded with verified backup '{bak_path.name}'."
+    return res
+
+
+# ---------------------------------------------------------------------------
+# v9.0 Cross-OPJU LayoutPage Composition Primitives (`compose_figure`)
+# ---------------------------------------------------------------------------
+
+
+def _physical_file_identity(path: Path) -> Tuple[Any, ...]:
+    """Return a stable physical file identity key `(st_dev, st_ino)` or normalized resolved path."""
+    rp = path.resolve()
+    try:
+        st = os.stat(rp)
+        if st.st_ino:
+            return ("stat", int(st.st_dev), int(st.st_ino))
+    except OSError:
+        pass
+    return ("path", os.path.normcase(str(rp)))
+
+
+def _origin_bgr_int_to_hex(val: Any) -> Optional[str]:
+    """Convert an Origin LabTalk RGB/BGR color integer into `#RRGGBB`."""
+    try:
+        iv = int(round(float(val)))
+    except (TypeError, ValueError):
+        return None
+    if iv == 0:
+        return "#000000"
+    rgb = iv & 0xFFFFFF
+    r = rgb & 0xFF
+    g = (rgb >> 8) & 0xFF
+    b = (rgb >> 16) & 0xFF
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def list_project_pages_bfs(op: Any, work_dir: str | Path) -> List[Dict[str, Any]]:
+    """
+    Enumerate all pages across every Project Explorer folder via Origin C BFS, sorted
+    deterministically by `(pe_folder_ci, name_ci)`.
+    """
+    return oc.run_compose_bfs_pages(op, work_dir)
+
+
+def dump_layout_page_state(
+    op: Any,
+    layout_name: str,
+    work_dir: str | Path,
+    *,
+    pe_folder: str = "/",
+    overlap_pairs: Sequence[Sequence[str]] = (),
+) -> Dict[str, Any]:
+    """
+    Read back complete LayoutPage geometry, live-linked `oc_type_id == 18` graph targets,
+    and LabTalk tag typography (`font`, `bold`, `size_pt`, `color`, `attach`) for `opju_snapshot['layouts']`.
+    """
+    if pe_folder and pe_folder != "/":
+        try:
+            oc._set_lt_str_safe(op, "__so_ld_cd$", str(pe_folder))
+            op.lt_exec('pe_cd "%(__so_ld_cd$)";')
+        except Exception:
+            pass
+    else:
+        try:
+            op.lt_exec("pe_cd /;")
+        except Exception:
+            pass
+
+    op.lt_exec(f'win -a "{layout_name}";')
+    raw = oc.compose_layout_dump_raw(op, layout_name, work_dir)
+    objs_out: List[Dict[str, Any]] = []
+    for o in raw.get("objects") or ():
+        rec = dict(o)
+        oname = str(rec.get("name") or "")
+        oc_tid = int(rec.get("oc_type_id") or -1)
+        if oc_tid == 2 and oname:
+            font_v = ""
+            bold_v: Optional[bool] = rec.get("bold") if isinstance(rec.get("bold"), bool) else None
+            size_v: Optional[float] = None
+            color_v: Optional[str] = None
+            try:
+                op.lt_exec(f'string __so_tf$ = ""; __so_tf$ = {oname}.font$;')
+                fn_s = oc._get_lt_str_safe(op, "__so_tf$").strip()
+                if fn_s and not fn_s.startswith(f"{oname}."):
+                    font_v = fn_s
+            except Exception:
+                pass
+            try:
+                fs_raw = oc._lt_float_safe(op, f"{oname}.fsize")
+                if math.isfinite(fs_raw) and 0.0 < fs_raw < 500.0:
+                    size_v = round(fs_raw, 3)
+            except Exception:
+                pass
+            if bold_v is None:
+                try:
+                    bd_raw = oc._lt_float_safe(op, f"{oname}.bold")
+                    if math.isfinite(bd_raw):
+                        bold_v = bool(int(round(bd_raw)) != 0)
+                except Exception:
+                    pass
+            try:
+                cl_raw = oc._lt_float_safe(op, f"{oname}.color")
+                if math.isfinite(cl_raw):
+                    color_v = _origin_bgr_int_to_hex(cl_raw)
+            except Exception:
+                pass
+            rec["font"] = font_v
+            rec["bold"] = bold_v
+            rec["size_pt"] = size_v
+            rec["color"] = color_v
+        elif rec.get("kind") == "tag":
+            rec.setdefault("font", "Arial")
+            rec.setdefault("bold", True)
+            rec.setdefault("size_pt", None)
+            rec.setdefault("color", "#000000")
+        else:
+            rec.setdefault("font", None)
+            rec.setdefault("bold", None)
+            rec.setdefault("size_pt", None)
+            rec.setdefault("color", None)
+        objs_out.append(rec)
+
+    norm_pairs = [
+        [str(p[0]), str(p[1])]
+        for p in (overlap_pairs or ())
+        if isinstance(p, (list, tuple)) and len(p) == 2
+    ]
+    return {
+        "name": str(raw.get("name") or layout_name),
+        "pe_folder": str(pe_folder or "/"),
+        "page_unit": raw.get("page_unit"),
+        "width_lu": int(raw.get("width_lu") or 0),
+        "height_lu": int(raw.get("height_lu") or 0),
+        "objects": objs_out,
+        "overlap_pairs": norm_pairs,
+    }
+
+
+def deduplicate_and_stage_compose_sources(
+    panels: Sequence[Dict[str, Any]],
+    stage_dir: str | Path,
+) -> Dict[str, Any]:
+    """
+    Deduplicate physical `source_opju` inputs by `(st_dev, st_ino)` / resolved path, copy each
+    unique source `.opju`/`.opj` into private `stage_dir`, and verify copy SHA-256 == source SHA-256
+    BEFORE OriginPro ever opens or appends it.
+    """
+    sd = Path(stage_dir).resolve()
+    sd.mkdir(parents=True, exist_ok=True)
+
+    by_ident: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+    ordered_sources: List[Dict[str, Any]] = []
+    panel_to_source_id: Dict[str, str] = {}
+    image_hashes: Dict[str, str] = {}
+
+    for p in panels:
+        pid = str(p.get("panel_id") or "").strip()
+        kind = str(p.get("kind") or "").strip().lower()
+        if kind == "opju_graph":
+            raw_src = p.get("source_opju")
+            if not raw_src:
+                raise ValueError(f"ERR_COMPOSE_SOURCE: Panel '{pid}' missing source_opju.")
+            src_p = Path(str(raw_src)).resolve()
+            if not src_p.exists() or not src_p.is_file():
+                raise FileNotFoundError(f"ERR_COMPOSE_SOURCE: Source project not found: {src_p}")
+            if src_p.suffix.lower() not in (".opju", ".opj"):
+                raise ValueError(
+                    f"ERR_COMPOSE_SOURCE: Panel '{pid}' source_opju must be .opju/.opj, got {src_p.suffix!r}."
+                )
+            prune_v = p.get("prune_unselected_graphs", True)
+            if not isinstance(prune_v, bool):
+                raise ValueError(
+                    f"ERR_COMPOSE_CONFIG: Panel '{pid}' prune_unselected_graphs must be strict bool, got {prune_v!r}."
+                )
+            ident = _physical_file_identity(src_p)
+            if ident in by_ident:
+                rec = by_ident[ident]
+                if bool(rec["prune_unselected_graphs"]) != bool(prune_v):
+                    raise ValueError(
+                        f"ERR_COMPOSE_CONFIG: Conflicting prune_unselected_graphs settings on shared source '{src_p}'."
+                    )
+                rec["panel_ids"].append(pid)
+                panel_to_source_id[pid] = rec["source_id"]
+            else:
+                s_idx = len(ordered_sources) + 1
+                source_id = f"S{s_idx:02d}"
+                sha_before = oc.sha256_file(src_p)
+                safe_stem = re.sub(r"[^A-Za-z0-9_]+", "_", src_p.stem).strip("_")[:18] or "Src"
+                staged_copy = sd / f"{source_id}_{safe_stem}{src_p.suffix.lower()}"
+                shutil.copy2(src_p, staged_copy)
+                copy_sha = oc.sha256_file(staged_copy)
+                if copy_sha != sha_before:
+                    raise RuntimeError(
+                        f"ERR_COMPOSE_SOURCE: Staged temp copy hash mismatch for '{src_p}'."
+                    )
+                rec = {
+                    "source_id": source_id,
+                    "kind": "opju_graph",
+                    "original_path": str(src_p),
+                    "staged_path": str(staged_copy),
+                    "sha256_before": sha_before,
+                    "pe_subfolder": f"{source_id}_{safe_stem}",
+                    "prune_unselected_graphs": bool(prune_v),
+                    "panel_ids": [pid],
+                }
+                by_ident[ident] = rec
+                ordered_sources.append(rec)
+                panel_to_source_id[pid] = source_id
+        elif kind == "image":
+            raw_img = p.get("source_image")
+            if not raw_img:
+                raise ValueError(f"ERR_COMPOSE_IMAGE: Panel '{pid}' missing source_image.")
+            img_p = Path(str(raw_img)).resolve()
+            if not img_p.exists() or not img_p.is_file():
+                raise FileNotFoundError(f"ERR_COMPOSE_IMAGE: Image file not found: {img_p}")
+            image_hashes[pid] = oc.sha256_file(img_p)
+
+    return {
+        "sources": ordered_sources,
+        "panel_to_source_id": panel_to_source_id,
+        "image_hashes": image_hashes,
+        "all_source_opju_paths": [s["original_path"] for s in ordered_sources],
+    }
+
+
+def _relative_pe_suffix(full_folder: str, anchor_folder_name: str) -> str:
+    """Extract normalized relative folder suffix under `/Panels/<anchor_folder_name>/`."""
+    parts = [seg for seg in str(full_folder or "").strip("/").split("/") if seg]
+    anchor_ci = str(anchor_folder_name or "").strip().lower()
+    for idx, seg in enumerate(parts):
+        if seg.lower() == anchor_ci:
+            return "/".join(parts[idx + 1 :]).lower()
+    return "/".join(parts[1:]).lower() if len(parts) > 1 else ""
+
+
+def import_staged_opju_into_pe_folder(
+    op: Any,
+    staged_copy_path: str | Path,
+    pe_subfolder_name: str,
+    work_dir: str | Path,
+    *,
+    pre_import_graphs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Append `staged_copy_path` into isolated Project Explorer subfolder `/Panels/<pe_subfolder_name>`
+    using `pe_mkdir` + `pe_cd` + `doc -a`, diff project-wide BFS pages before/after, and map each
+    original pre-import graph deterministically to its imported (possibly auto-renamed) GraphPage.
+    """
+    sp = Path(staged_copy_path).resolve()
+    if not sp.exists() or not sp.is_file():
+        raise FileNotFoundError(f"ERR_COMPOSE_IMPORT: Staged source project missing: {sp}")
+    safe_sub = re.sub(r"[^A-Za-z0-9_]+", "_", str(pe_subfolder_name or "Src")).strip("_")[:28] or "Src"
+
+    before_pages = list_project_pages_bfs(op, work_dir)
+    before_keys = {(int(p["oc_type"]), str(p["name"]).lower()) for p in before_pages}
+
+    op.lt_exec("pe_cd /;")
+    op.lt_exec('pe_mkdir "Panels" cd:=1;')
+    op.lt_exec(f'pe_mkdir "{safe_sub}" cd:=1;')
+    oc._set_lt_str_safe(op, "__so_comp_app$", str(sp))
+    op.lt_exec('doc -a "%(__so_comp_app$)";')
+    try:
+        op.lt_exec("del -vs __so_comp_app$;")
+    except Exception:
+        pass
+
+    after_pages = list_project_pages_bfs(op, work_dir)
+    added_pages = [
+        p for p in after_pages if (int(p["oc_type"]), str(p["name"]).lower()) not in before_keys
+    ]
+    added_graphs = [p for p in added_pages if int(p["oc_type"]) == 3]
+    added_wks = [p for p in added_pages if int(p["oc_type"]) == 2]
+    added_mat = [p for p in added_pages if int(p["oc_type"]) == 1]
+
+    # Deterministic mapping: pre_import_graphs[i] -> added_graphs[j]
+    graph_map: Dict[str, Dict[str, Any]] = {}
+    if pre_import_graphs:
+        if len(added_graphs) != len(pre_import_graphs):
+            raise RuntimeError(
+                f"ERR_COMPOSE_IMPORT: Expected {len(pre_import_graphs)} imported GraphPage(s) from '{sp.name}', "
+                f"got {len(added_graphs)} ({[g['name'] for g in added_graphs]})."
+            )
+        remaining = list(added_graphs)
+        # Pass 1: exact (relative_folder, name) match
+        unmatched_src: List[Dict[str, Any]] = []
+        for sg in pre_import_graphs:
+            s_name = str(sg["name"])
+            s_rel = _relative_pe_suffix(str(sg.get("pe_folder") or ""), "")
+            hit_idx = None
+            for r_i, ag in enumerate(remaining):
+                a_rel = _relative_pe_suffix(str(ag.get("pe_folder") or ""), safe_sub)
+                if ag["name"].lower() == s_name.lower() and (a_rel == s_rel or not s_rel):
+                    hit_idx = r_i
+                    break
+            if hit_idx is not None:
+                matched = remaining.pop(hit_idx)
+                graph_map[s_name] = matched
+            else:
+                unmatched_src.append(dict(sg))
+        # Pass 2: exact name match ignoring folder suffix
+        still_unmatched: List[Dict[str, Any]] = []
+        for sg in unmatched_src:
+            s_name = str(sg["name"])
+            hit_idx = next((r_i for r_i, ag in enumerate(remaining) if ag["name"].lower() == s_name.lower()), None)
+            if hit_idx is not None:
+                graph_map[s_name] = remaining.pop(hit_idx)
+            else:
+                still_unmatched.append(sg)
+        # Pass 3: deterministic relative-folder + sorted order match for auto-renamed graphs (e.g. Graph1 -> Graph7)
+        for sg in still_unmatched:
+            s_name = str(sg["name"])
+            s_rel = _relative_pe_suffix(str(sg.get("pe_folder") or ""), "")
+            hit_idx = next(
+                (
+                    r_i
+                    for r_i, ag in enumerate(remaining)
+                    if _relative_pe_suffix(str(ag.get("pe_folder") or ""), safe_sub) == s_rel
+                ),
+                0 if remaining else None,
+            )
+            if hit_idx is not None:
+                graph_map[s_name] = remaining.pop(hit_idx)
+    else:
+        for ag in added_graphs:
+            graph_map[str(ag["name"])] = ag
+
+    return {
+        "import_folder": f"/Panels/{safe_sub}/",
+        "added_pages_count": len(added_pages),
+        "added_graphs": added_graphs,
+        "added_workbooks": [w["name"] for w in added_wks],
+        "added_matrices": [m["name"] for m in added_mat],
+        "graph_map": {k: v["name"] for k, v in graph_map.items()},
+        "graph_details_by_orig": graph_map,
+    }
+

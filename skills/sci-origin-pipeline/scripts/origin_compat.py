@@ -7,6 +7,7 @@ plus non-intrusive Windows COM/registry discovery (`doctor` / `check-origin`) wi
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 try:
     import importlib.metadata as _importlib_metadata
@@ -17,9 +18,10 @@ import os
 import re
 import shlex
 import sys
-from dataclasses import asdict, dataclass
+import tempfile
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 
 _YEAR_TO_VERSION: Dict[str, float] = {
@@ -135,6 +137,335 @@ def version_float_to_release_name(v: float) -> str:
     return f"Origin {base_year}{'b' if is_b else ''}"
 
 
+CAPABILITY_MATRIX_KEYS: Tuple[str, ...] = (
+    "native_python",
+    "legacy_com",
+    "save_opju",
+    "save_opj",
+    "linked_layers",
+    "tiff_lzw",
+    "template_otpu",
+    "theme_oth",
+    "layout_compose",
+)
+
+
+@dataclass(frozen=True)
+class CapabilityProbe:
+    state: Literal["available", "unavailable", "unknown"]
+    evidence: Literal["static", "inferred", "live", "none"]
+    detail: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "state": self.state,
+            "evidence": self.evidence,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class RemediationHint:
+    action: str
+    detail: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "action": self.action,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class OriginDiagnostic:
+    code: str
+    severity: Literal["warning", "error"]
+    stage: str
+    operation: str
+    detail: str
+    hresult: Optional[str] = None
+    hints: Tuple[RemediationHint, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "stage": self.stage,
+            "operation": self.operation,
+            "detail": self.detail,
+            "hresult": self.hresult,
+            "hints": [h.to_dict() for h in self.hints],
+        }
+
+
+def build_capability_matrix(
+    version_float: float,
+    *,
+    originpro_installed: Optional[bool] = None,
+    originext_installed: Optional[bool] = None,
+    win32com_installed: Optional[bool] = None,
+    com_exe: str = "",
+    com_servers: Optional[Dict[str, Dict[str, str]]] = None,
+    has_pillow: Optional[bool] = None,
+    supports_layer_unit_7: Optional[bool] = None,
+    supports_layadd_userdef: Optional[bool] = None,
+    supports_tif_lzw_str: Optional[bool] = None,
+    live_session: bool = False,
+    detected_via: str = "default",
+) -> Dict[str, Dict[str, Any]]:
+    """Build the canonical 9-key Origin capability matrix with honest static/inferred/live evidence."""
+    vf = float(version_float) if (version_float and math.isfinite(float(version_float))) else 0.0
+    rel = version_float_to_release_name(vf)
+
+    op_inst = (
+        bool(originpro_installed)
+        if originpro_installed is not None
+        else (importlib.util.find_spec("originpro") is not None)
+    )
+    ox_inst = (
+        bool(originext_installed)
+        if originext_installed is not None
+        else (importlib.util.find_spec("OriginExt") is not None)
+    )
+    w32_inst = (
+        bool(win32com_installed)
+        if win32com_installed is not None
+        else (importlib.util.find_spec("win32com") is not None)
+    )
+    pil_ok = bool(has_pillow) if has_pillow is not None else (importlib.util.find_spec("PIL") is not None)
+
+    exe_str = str(com_exe or "").strip()
+    exe_exists = bool(exe_str and Path(exe_str).exists())
+
+    # 1. native_python
+    if live_session:
+        p_native = CapabilityProbe(
+            "available",
+            "live",
+            f"Live Origin COM session active ({rel}, via {detected_via}).",
+        )
+    elif sys.platform != "win32":
+        p_native = CapabilityProbe(
+            "unavailable",
+            "static",
+            f"Native Origin COM requires Windows (platform={sys.platform}).",
+        )
+    elif not op_inst or not ox_inst:
+        p_native = CapabilityProbe(
+            "unavailable",
+            "static",
+            f"Python bridge incomplete in {sys.executable} (originpro={op_inst}, OriginExt={ox_inst}).",
+        )
+    elif not exe_str:
+        p_native = CapabilityProbe(
+            "unavailable",
+            "static",
+            "No registered Origin COM LocalServer32 executable found in Windows registry.",
+        )
+    elif not exe_exists:
+        p_native = CapabilityProbe(
+            "unavailable",
+            "static",
+            f"Registered Origin COM executable does not exist on disk: {exe_str}.",
+        )
+    elif 0.0 < vf < 9.5:
+        p_native = CapabilityProbe(
+            "unavailable",
+            "inferred",
+            f"{rel} (< 9.5 / Origin 2018) predates native originpro support; use legacy_com.",
+        )
+    else:
+        p_native = CapabilityProbe(
+            "available",
+            "static",
+            f"originpro + OriginExt installed and COM server present ({exe_str}).",
+        )
+
+    # 2. legacy_com
+    app_entry = (com_servers or {}).get("Origin.Application") if isinstance(com_servers, dict) else None
+    app_exe = str((app_entry or {}).get("exe") or exe_str).strip()
+    app_exe_ok = bool(app_exe and Path(app_exe).exists())
+    if sys.platform != "win32":
+        p_legacy = CapabilityProbe(
+            "unavailable",
+            "static",
+            f"Legacy win32com automation requires Windows (platform={sys.platform}).",
+        )
+    elif not w32_inst:
+        p_legacy = CapabilityProbe(
+            "unavailable",
+            "static",
+            "win32com (pywin32) is not installed in active Python environment.",
+        )
+    elif app_exe_ok:
+        p_legacy = CapabilityProbe(
+            "available",
+            "static",
+            f"win32com installed and Origin.Application COM server present ({app_exe}).",
+        )
+    else:
+        p_legacy = CapabilityProbe(
+            "unavailable",
+            "static",
+            "Origin.Application ProgID is unregistered or its executable is missing.",
+        )
+
+    # 3. save_opju
+    if vf >= 9.5:
+        p_opju = CapabilityProbe(
+            "available",
+            "inferred",
+            f"{rel} (>= 9.5 / Origin 2018) supports Unicode .opju projects.",
+        )
+    elif 0.0 < vf < 9.5:
+        p_opju = CapabilityProbe(
+            "unavailable",
+            "inferred",
+            f"{rel} (< 9.5) cannot save Unicode .opju; automatically redirects to .opj.",
+        )
+    else:
+        p_opju = CapabilityProbe(
+            "unknown",
+            "none",
+            "Origin version unknown; .opju save support not yet verified.",
+        )
+
+    # 4. save_opj
+    if 0.0 < vf < 10.0:
+        p_opj = CapabilityProbe(
+            "available",
+            "inferred",
+            f"{rel} (< 10.0 / Origin 2023) supports saving legacy .opj projects.",
+        )
+    elif vf >= 10.0:
+        p_opj = CapabilityProbe(
+            "unavailable",
+            "inferred",
+            f"{rel} (>= 10.0 / Origin 2023) removed saving legacy .opj; use .opju.",
+        )
+    else:
+        p_opj = CapabilityProbe(
+            "unknown",
+            "none",
+            "Origin version unknown; legacy .opj save support not yet verified.",
+        )
+
+    # 5. linked_layers
+    u7 = bool(supports_layer_unit_7) if supports_layer_unit_7 is not None else (vf >= 9.6 or vf <= 0.0)
+    lu = bool(supports_layadd_userdef) if supports_layadd_userdef is not None else (vf >= 9.7 or vf <= 0.0)
+    if vf <= 0.0:
+        p_linked = CapabilityProbe(
+            "unknown",
+            "none",
+            "Origin version unknown; layer.unit=7 / layadd -u linked-layer support unverified.",
+        )
+    elif u7 and lu:
+        p_linked = CapabilityProbe(
+            "available",
+            "inferred",
+            f"{rel} supports layer.unit=7 and layadd -u linked layers.",
+        )
+    else:
+        p_linked = CapabilityProbe(
+            "unavailable",
+            "inferred",
+            f"{rel} lacks full linked-layer support (layer_unit_7={u7}, layadd_userdef={lu}).",
+        )
+
+    # 6. tiff_lzw
+    lzw_str = bool(supports_tif_lzw_str) if supports_tif_lzw_str is not None else (vf >= 9.6 or vf <= 0.0)
+    if vf > 0.0 and lzw_str:
+        p_tiff = CapabilityProbe(
+            "available",
+            "inferred",
+            f"{rel} supports native expGraph LZW TIFF (Pillow fallback={'available' if pil_ok else 'unavailable'}).",
+        )
+    elif pil_ok:
+        p_tiff = CapabilityProbe(
+            "available",
+            "inferred" if vf > 0.0 else "static",
+            f"LZW TIFF supported via gp.save_fig + Pillow fallback (native expGraph LZW string={lzw_str}).",
+        )
+    else:
+        p_tiff = CapabilityProbe(
+            "unavailable",
+            "static",
+            "Neither native expGraph LZW string nor Pillow fallback is available.",
+        )
+
+    # 7. template_otpu
+    if vf >= 9.5:
+        p_tpl = CapabilityProbe(
+            "available",
+            "inferred",
+            f"{rel} (>= 9.5) natively loads Unicode .otpu and legacy .otp templates.",
+        )
+    elif 0.0 < vf < 9.5:
+        p_tpl = CapabilityProbe(
+            "unavailable",
+            "inferred",
+            f"{rel} (< 9.5) cannot load .otpu; supply legacy .otp via template.legacy_path.",
+        )
+    else:
+        p_tpl = CapabilityProbe(
+            "unknown",
+            "none",
+            "Origin version unknown; .otpu template support not yet verified.",
+        )
+
+    # 8. theme_oth
+    if vf >= 9.5:
+        p_thm = CapabilityProbe(
+            "available",
+            "inferred",
+            f"{rel} supports .oth Graph Themes via GraphPage.ApplyFormat / themeApply2g.",
+        )
+    elif 0.0 < vf < 9.5:
+        p_thm = CapabilityProbe(
+            "unknown",
+            "inferred",
+            f"{rel} (< 9.5) .oth theme application requires live GraphPage.ApplyFormat verification.",
+        )
+    else:
+        p_thm = CapabilityProbe(
+            "unknown",
+            "none",
+            "Origin version unknown; .oth theme support not yet verified.",
+        )
+
+    # 9. layout_compose
+    if vf >= 9.5:
+        p_layout = CapabilityProbe(
+            "available",
+            "inferred",
+            f"{rel} (>= 9.5) supports native LayoutPage composition (Layout::InsertGraph + insertImg2g + doc -a).",
+        )
+    elif 0.0 < vf < 9.5:
+        p_layout = CapabilityProbe(
+            "unavailable",
+            "inferred",
+            f"{rel} (< 9.5) predates verified OriginPro 2018+ LayoutPage insertImg2g/.opju composition.",
+        )
+    else:
+        p_layout = CapabilityProbe(
+            "unknown",
+            "none",
+            "Origin version unknown; native LayoutPage composition support not yet verified.",
+        )
+
+    return {
+        "native_python": p_native.to_dict(),
+        "legacy_com": p_legacy.to_dict(),
+        "save_opju": p_opju.to_dict(),
+        "save_opj": p_opj.to_dict(),
+        "linked_layers": p_linked.to_dict(),
+        "tiff_lzw": p_tiff.to_dict(),
+        "template_otpu": p_tpl.to_dict(),
+        "theme_oth": p_thm.to_dict(),
+        "layout_compose": p_layout.to_dict(),
+    }
+
+
 @dataclass
 class OriginCapabilities:
     version_float: float
@@ -155,12 +486,14 @@ class OriginCapabilities:
     supports_layer_unit_7: bool
     supports_layadd_userdef: bool
     supports_make_datarange: bool
+    supports_layout_compose: bool = True
     originpro_version: str = ""
     originext_version: str = ""
     com_exe: str = ""
     ui_language: str = ""
     detected_via: str = "default"
     verification_status: str = "unknown"
+    matrix: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -179,6 +512,11 @@ def build_capabilities(
     ui_language: str = "",
     detected_via: str = "default",
     verification_status: Optional[str] = None,
+    originpro_installed: Optional[bool] = None,
+    originext_installed: Optional[bool] = None,
+    win32com_installed: Optional[bool] = None,
+    com_servers: Optional[Dict[str, Dict[str, str]]] = None,
+    live_session: bool = False,
 ) -> OriginCapabilities:
     """Build version-gated Origin capability matrix across 9.0–2026+."""
     vf = float(version_float) if (version_float and math.isfinite(float(version_float))) else 0.0
@@ -205,6 +543,22 @@ def build_capabilities(
         v_status = "unverified_legacy"
 
     is_modern = vf <= 0.0 or vf >= 9.8
+    sup_tif_lzw = vf >= 9.6 or vf <= 0.0
+    sup_u7 = vf >= 9.6 or vf <= 0.0
+    sup_layadd = vf >= 9.7 or vf <= 0.0
+    mat = build_capability_matrix(
+        vf,
+        originpro_installed=originpro_installed,
+        originext_installed=originext_installed,
+        win32com_installed=win32com_installed,
+        com_exe=str(com_exe or ""),
+        com_servers=com_servers,
+        supports_layer_unit_7=sup_u7,
+        supports_layadd_userdef=sup_layadd,
+        supports_tif_lzw_str=sup_tif_lzw,
+        live_session=bool(live_session),
+        detected_via=str(detected_via or "default"),
+    )
     return OriginCapabilities(
         version_float=round(vf, 4) if vf > 0.0 else 0.0,
         release_name=rel,
@@ -216,20 +570,22 @@ def build_capabilities(
         supports_tight_in_page_margin=is_modern,
         default_expgraph_margin=3 if is_modern else 1,
         expgraph_margin_cascade=(3, 1, 0, 2) if is_modern else (1, 0, 2),
-        supports_tif_lzw_str=(vf >= 9.6 or vf <= 0.0),
+        supports_tif_lzw_str=sup_tif_lzw,
         supports_pdf_expgraph=(vf >= 9.6 or vf <= 0.0),
         supports_violin_template=(vf >= 9.7 or vf <= 0.0),
         supports_heatmap_labels_template=(vf >= 9.65 or vf <= 0.0),
         supports_theme_treenode_gradient=bool(is_modern and has_theme_api),
-        supports_layer_unit_7=(vf >= 9.6 or vf <= 0.0),
-        supports_layadd_userdef=(vf >= 9.7 or vf <= 0.0),
+        supports_layer_unit_7=sup_u7,
+        supports_layadd_userdef=sup_layadd,
         supports_make_datarange=bool(has_make_datarange),
+        supports_layout_compose=(vf >= 9.5 or vf <= 0.0),
         originpro_version=str(originpro_version or ""),
         originext_version=str(originext_version or ""),
         com_exe=str(com_exe or ""),
         ui_language=str(ui_language or ""),
         detected_via=str(detected_via or "default"),
         verification_status=v_status,
+        matrix=mat,
     )
 
 
@@ -295,6 +651,190 @@ def _clean_com_server_exe(raw_cmd: str) -> str:
     return exe
 
 
+def _extract_hresult_hex(exc: BaseException) -> Optional[str]:
+    """Extract a Windows COM HRESULT formatted as `0x8XXXXXXX` from exception attributes or message."""
+    for attr in ("hresult", "winerror"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val < 0:
+            return f"0x{val & 0xFFFFFFFF:08X}"
+
+    candidates: List[str] = [str(exc or "")]
+    for arg in getattr(exc, "args", ()):
+        if isinstance(arg, int) and not isinstance(arg, bool) and (-2147483648 <= arg < 0):
+            return f"0x{arg & 0xFFFFFFFF:08X}"
+        candidates.append(str(arg))
+
+    blob = " ".join(candidates)
+    m_hex = re.search(r"0x([0-9a-fA-F]{8})", blob)
+    if m_hex:
+        return f"0x{m_hex.group(1).upper()}"
+    m_neg = re.search(r"(?<!\d)(-214\d{7})(?!\d)", blob)
+    if m_neg:
+        try:
+            return f"0x{int(m_neg.group(1)) & 0xFFFFFFFF:08X}"
+        except ValueError:
+            pass
+    return None
+
+
+def format_origin_failure_report(
+    exc: BaseException,
+    *,
+    stage: str,
+    operation: str,
+    caps: Optional[OriginCapabilities] = None,
+) -> OriginDiagnostic:
+    """Classify an Origin/COM exception into a stable `OriginDiagnostic` with HRESULT and remediation hints."""
+    msg = str(exc or "").strip() or exc.__class__.__name__
+    msg_low = msg.lower()
+    st_low = str(stage or "runtime").strip().lower()
+    op_low = str(operation or "").strip().lower()
+    hr = _extract_hresult_hex(exc)
+    rel = (caps.release_name if caps is not None else get_session_capabilities().release_name)
+
+    if isinstance(exc, (ModuleNotFoundError, ImportError)) and (
+        "originpro" in msg_low or "originext" in msg_low
+    ):
+        return OriginDiagnostic(
+            code="ERR_ORIGIN_PYTHON_MISSING",
+            severity="error",
+            stage=str(stage),
+            operation=str(operation),
+            detail=f"Python Origin bridge import failed during {operation}: {msg}",
+            hresult=hr,
+            hints=(
+                RemediationHint(
+                    "select_python",
+                    "Run with the Python interpreter that has originpro and OriginExt installed (e.g. conda env py311).",
+                ),
+                RemediationHint(
+                    "install_python_bridge",
+                    "Install matching OriginLab Python packages (`pip install originpro`) for your installed Origin release.",
+                ),
+            ),
+        )
+
+    if hr in ("0x800401F3", "0x80040154") or "invalid class string" in msg_low or "class not registered" in msg_low:
+        return OriginDiagnostic(
+            code="ERR_ORIGIN_COM_UNREGISTERED",
+            severity="error",
+            stage=str(stage),
+            operation=str(operation),
+            detail=f"Origin COM ProgID/CLSID is not registered ({operation}): {msg}",
+            hresult=hr,
+            hints=(
+                RemediationHint(
+                    "repair_com_registration",
+                    'Run as Administrator: "<OriginInstallFolder>\\Origin64.exe" /regserver',
+                ),
+            ),
+        )
+
+    if hr == "0x80070002" or "cannot find the file" in msg_low or "com server missing" in msg_low:
+        return OriginDiagnostic(
+            code="ERR_ORIGIN_COM_SERVER_MISSING",
+            severity="error",
+            stage=str(stage),
+            operation=str(operation),
+            detail=f"Registered Origin COM server executable could not be found ({operation}): {msg}",
+            hresult=hr,
+            hints=(
+                RemediationHint(
+                    "repair_com_registration",
+                    'Re-register a valid Origin64.exe installation as Administrator using /regserver.',
+                ),
+            ),
+        )
+
+    if (
+        hr in ("0x80010108", "0x800706BA", "0x800401FD", "0x800706BE")
+        or "rpc server" in msg_low
+        or "disconnected" in msg_low
+        or "remote procedure call failed" in msg_low
+    ):
+        return OriginDiagnostic(
+            code="ERR_ORIGIN_COM_DISCONNECTED",
+            severity="error",
+            stage=str(stage),
+            operation=str(operation),
+            detail=f"Origin COM server disconnected during {operation} on {rel}: {msg}",
+            hresult=hr,
+            hints=(
+                RemediationHint(
+                    "check_origin_startup",
+                    "Headless Origin64.exe exited or dropped COM RPC; verify license state, antivirus exclusions, and retry.",
+                ),
+            ),
+        )
+
+    if st_low in ("cleanup", "session_cleanup") or "exit" in op_low:
+        return OriginDiagnostic(
+            code="ERR_ORIGIN_SESSION_CLEANUP",
+            severity="warning",
+            stage=str(stage),
+            operation=str(operation),
+            detail=f"Origin COM session cleanup encountered an error during {operation}: {msg}",
+            hresult=hr,
+            hints=(
+                RemediationHint(
+                    "check_origin_startup",
+                    "Verify no modal dialog blocked headless Origin teardown.",
+                ),
+            ),
+        )
+
+    if st_low == "export" or "expgraph" in op_low or "export" in op_low:
+        return OriginDiagnostic(
+            code="ERR_ORIGIN_EXPORT",
+            severity="error",
+            stage=str(stage),
+            operation=str(operation),
+            detail=f"Origin figure export failed during {operation} on {rel}: {msg}",
+            hresult=hr,
+            hints=(
+                RemediationHint(
+                    "check_output_permissions",
+                    "Check output directory write permissions, path length, and off-canvas GraphObjects.",
+                ),
+            ),
+        )
+
+    if st_low == "save" or "save" in op_low:
+        return OriginDiagnostic(
+            code="ERR_ORIGIN_SAVE",
+            severity="error",
+            stage=str(stage),
+            operation=str(operation),
+            detail=f"Origin project save failed during {operation} on {rel}: {msg}",
+            hresult=hr,
+            hints=(
+                RemediationHint(
+                    "check_output_permissions",
+                    "Ensure target project path is writable and not exclusively locked by another Origin window.",
+                ),
+            ),
+        )
+
+    return OriginDiagnostic(
+        code="ERR_ORIGIN_COM_START",
+        severity="error",
+        stage=str(stage),
+        operation=str(operation),
+        detail=f"Origin COM initialization/call failed during {operation} on {rel}: {msg}",
+        hresult=hr,
+        hints=(
+            RemediationHint(
+                "check_origin_startup",
+                "Verify OriginPro launches cleanly without license/activation dialogs and matches Python UAC elevation.",
+            ),
+            RemediationHint(
+                "repair_com_registration",
+                'If Origin was upgraded or moved, run "<OriginInstallFolder>\\Origin64.exe" /regserver as Administrator.',
+            ),
+        ),
+    )
+
+
 def detect_installed_origins() -> Dict[str, Any]:
     """
     Inspect Windows registry, OriginLab install folders, and Python package metadata
@@ -303,30 +843,79 @@ def detect_installed_origins() -> Dict[str, Any]:
     op_spec = importlib.util.find_spec("originpro")
     ox_spec = importlib.util.find_spec("OriginExt")
     w32_spec = importlib.util.find_spec("win32com")
+    op_inst = bool(op_spec is not None)
+    ox_inst = bool(ox_spec is not None)
+    w32_inst = bool(w32_spec is not None)
     op_ver = _pkg_version_safe("originpro")
     ox_ver = _pkg_version_safe("OriginExt")
 
     env_ver = parse_origin_version(os.environ.get("SCIORIGIN_ORIGIN_VERSION"))
+    diagnostics: List[OriginDiagnostic] = []
+
+    if not op_inst or not ox_inst:
+        missing_pkgs = [p for p, ok in (("originpro", op_inst), ("OriginExt", ox_inst)) if not ok]
+        diagnostics.append(
+            OriginDiagnostic(
+                code="ERR_ORIGIN_PYTHON_MISSING",
+                severity="error",
+                stage="doctor",
+                operation="check_python_bridge",
+                detail=f"Active Python interpreter ({sys.executable}) is missing: {', '.join(missing_pkgs)}.",
+                hints=(
+                    RemediationHint(
+                        "select_python",
+                        "Switch to the Python environment where originpro/OriginExt are installed (e.g. py311).",
+                    ),
+                    RemediationHint(
+                        "install_python_bridge",
+                        "Install OriginLab Python packages (`pip install originpro`) in the target environment.",
+                    ),
+                ),
+            )
+        )
 
     if sys.platform != "win32":
+        diagnostics.append(
+            OriginDiagnostic(
+                code="ERR_ORIGIN_COM_UNREGISTERED",
+                severity="error",
+                stage="doctor",
+                operation="check_platform",
+                detail=f"OriginPro COM automation is only supported on Windows (current platform: {sys.platform}).",
+                hints=(
+                    RemediationHint(
+                        "repair_com_registration",
+                        "Run native Origin rendering on a Windows host with OriginPro installed.",
+                    ),
+                ),
+            )
+        )
         caps = build_capabilities(
             env_ver,
             originpro_version=op_ver,
             originext_version=ox_ver,
             detected_via=("env:SCIORIGIN_ORIGIN_VERSION" if env_ver > 0 else "non_windows"),
+            originpro_installed=op_inst,
+            originext_installed=ox_inst,
+            win32com_installed=w32_inst,
         )
         return {
+            "schema_version": 1,
+            "probe_mode": "static",
             "platform": sys.platform,
             "python_executable": sys.executable,
-            "originpro_installed": bool(op_spec is not None),
+            "originpro_installed": op_inst,
             "originpro_version": op_ver,
-            "originext_installed": bool(ox_spec is not None),
+            "originext_installed": ox_inst,
             "originext_version": ox_ver,
-            "win32com_installed": bool(w32_spec is not None),
+            "win32com_installed": w32_inst,
             "active_com_server": None,
             "registry_versions": [],
             "installed_folders": [],
             "capabilities": caps.to_dict(),
+            "capability_matrix": caps.matrix,
+            "diagnostics": [d.to_dict() for d in diagnostics],
+            "ready_for_native_run": False,
             "switch_version_hint": None,
         }
 
@@ -432,8 +1021,9 @@ def detect_installed_origins() -> Dict[str, Any]:
 
     detected_ver = env_ver
     detected_via = "env:SCIORIGIN_ORIGIN_VERSION" if env_ver > 0 else "none"
+    com_folder_ver = parse_origin_version(Path(active_exe).parent.name) if active_exe else 0.0
     if detected_ver <= 0.0 and active_exe:
-        detected_ver = parse_origin_version(Path(active_exe).parent.name)
+        detected_ver = com_folder_ver
         if detected_ver > 0.0:
             detected_via = "com_server_folder"
     if detected_ver <= 0.0 and reg_versions:
@@ -454,37 +1044,167 @@ def detect_installed_origins() -> Dict[str, Any]:
         com_exe=active_exe,
         ui_language=ui_lang,
         detected_via=detected_via,
+        originpro_installed=op_inst,
+        originext_installed=ox_inst,
+        win32com_installed=w32_inst,
+        com_servers=com_servers,
     )
 
     switch_hint = None
     if len(installed_folders) > 1:
         switch_hint = 'Run as Administrator to switch COM server: "<OriginInstallFolder>\\Origin64.exe" /regserver'
 
+    active_exe_exists = bool(active_exe and Path(active_exe).exists())
+    if not active_exe:
+        diagnostics.append(
+            OriginDiagnostic(
+                code="ERR_ORIGIN_COM_UNREGISTERED",
+                severity="error",
+                stage="doctor",
+                operation="check_com_registration",
+                detail="Neither Origin.ApplicationSI nor Origin.Application has a registered LocalServer32 executable.",
+                hints=(
+                    RemediationHint(
+                        "repair_com_registration",
+                        'Run as Administrator: "<OriginInstallFolder>\\Origin64.exe" /regserver',
+                    ),
+                ),
+            )
+        )
+    elif not active_exe_exists:
+        diagnostics.append(
+            OriginDiagnostic(
+                code="ERR_ORIGIN_COM_SERVER_MISSING",
+                severity="error",
+                stage="doctor",
+                operation="check_com_server_exe",
+                detail=f"Registered COM server executable does not exist on disk: {active_exe}",
+                hints=(
+                    RemediationHint(
+                        "repair_com_registration",
+                        'Re-register a valid Origin64.exe installation as Administrator using /regserver.',
+                    ),
+                ),
+            )
+        )
+
+    if len(installed_folders) > 1:
+        diagnostics.append(
+            OriginDiagnostic(
+                code="WARN_ORIGIN_MULTI_VERSION",
+                severity="warning",
+                stage="doctor",
+                operation="check_multi_install",
+                detail=f"Detected {len(installed_folders)} Origin installations; active COM server is '{active_exe or 'none'}'.",
+                hints=(
+                    RemediationHint(
+                        "switch_origin_version",
+                        switch_hint or 'Run "<OriginInstallFolder>\\Origin64.exe" /regserver as Administrator.',
+                    ),
+                ),
+            )
+        )
+
+    si_exe = str((com_servers.get("Origin.ApplicationSI") or {}).get("exe") or "").strip()
+    app_exe = str((com_servers.get("Origin.Application") or {}).get("exe") or "").strip()
+    if (env_ver > 0.0 and com_folder_ver > 0.0 and abs(env_ver - com_folder_ver) >= 0.04) or (
+        si_exe and app_exe and Path(si_exe).parent != Path(app_exe).parent
+    ):
+        diagnostics.append(
+            OriginDiagnostic(
+                code="WARN_ORIGIN_VERSION_MISMATCH",
+                severity="warning",
+                stage="doctor",
+                operation="check_version_consistency",
+                detail=(
+                    f"Version mismatch detected (SCIORIGIN_ORIGIN_VERSION={env_ver or 'unset'}, "
+                    f"COM folder={com_folder_ver or 'unknown'}, SI={si_exe or 'none'}, App={app_exe or 'none'})."
+                ),
+                hints=(
+                    RemediationHint(
+                        "switch_origin_version",
+                        'Align SCIORIGIN_ORIGIN_VERSION or re-register the intended Origin64.exe with /regserver.',
+                    ),
+                ),
+            )
+        )
+
+    if detected_ver >= 10.0:
+        diagnostics.append(
+            OriginDiagnostic(
+                code="WARN_ORIGIN_OPJ_SAVE_REMOVED",
+                severity="warning",
+                stage="doctor",
+                operation="check_project_format",
+                detail=f"{caps.release_name} (>= 2023) cannot save legacy .opj files; projects save as .opju.",
+                hints=(),
+            )
+        )
+    elif 0.0 < detected_ver < 9.5:
+        diagnostics.append(
+            OriginDiagnostic(
+                code="WARN_ORIGIN_LEGACY_FORMAT_ONLY",
+                severity="warning",
+                stage="doctor",
+                operation="check_project_format",
+                detail=f"{caps.release_name} (< 2018) supports only legacy .opj/.otp formats (no Unicode .opju/.otpu).",
+                hints=(
+                    RemediationHint(
+                        "switch_origin_version",
+                        "Upgrade or register Origin 2018+ (2021+ recommended) for native .opju/.otpu support.",
+                    ),
+                ),
+            )
+        )
+
+    has_blocking_err = any(d.severity == "error" for d in diagnostics)
+    ready_native = bool(op_inst and active_exe_exists and not has_blocking_err)
+
     return {
+        "schema_version": 1,
+        "probe_mode": "static",
         "platform": sys.platform,
         "python_executable": sys.executable,
-        "originpro_installed": bool(op_spec is not None),
+        "originpro_installed": op_inst,
         "originpro_version": op_ver,
-        "originext_installed": bool(ox_spec is not None),
+        "originext_installed": ox_inst,
         "originext_version": ox_ver,
-        "win32com_installed": bool(w32_spec is not None),
+        "win32com_installed": w32_inst,
         "active_com_server": active_exe or None,
         "com_servers": com_servers,
         "registry_versions": reg_versions,
         "installed_folders": installed_folders,
         "capabilities": caps.to_dict(),
+        "capability_matrix": caps.matrix,
+        "diagnostics": [d.to_dict() for d in diagnostics],
+        "ready_for_native_run": ready_native,
         "switch_version_hint": switch_hint,
     }
 
 
 _SESSION_CAPS: Optional[OriginCapabilities] = None
 _SESSION_COMPAT_WARNINGS: List[str] = []
+_SESSION_DIAGNOSTICS: List[OriginDiagnostic] = []
+_SESSION_EXPORT_RECEIPTS: List[Dict[str, Any]] = []
+_SESSION_OC_BRIDGE_STATE: Dict[int, bool] = {}
+_SESSION_OC_TEMP_FILES: List[str] = []
 
 
 def reset_session_compat_state() -> None:
     global _SESSION_CAPS
     _SESSION_CAPS = None
     _SESSION_COMPAT_WARNINGS.clear()
+    _SESSION_DIAGNOSTICS.clear()
+    _SESSION_EXPORT_RECEIPTS.clear()
+    _SESSION_OC_BRIDGE_STATE.clear()
+    for fpath in list(_SESSION_OC_TEMP_FILES):
+        try:
+            p = Path(fpath)
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+    _SESSION_OC_TEMP_FILES.clear()
 
 
 def record_compat_warning(msg: str) -> None:
@@ -495,6 +1215,46 @@ def record_compat_warning(msg: str) -> None:
 
 def get_session_compat_warnings() -> List[str]:
     return list(_SESSION_COMPAT_WARNINGS)
+
+
+def record_session_diagnostic(diag: OriginDiagnostic) -> None:
+    key = (diag.code, diag.severity, diag.stage, diag.operation, diag.detail)
+    for existing in _SESSION_DIAGNOSTICS:
+        if (existing.code, existing.severity, existing.stage, existing.operation, existing.detail) == key:
+            return
+    _SESSION_DIAGNOSTICS.append(diag)
+
+
+def get_session_diagnostics() -> List[Dict[str, Any]]:
+    return [d.to_dict() for d in _SESSION_DIAGNOSTICS]
+
+
+def mark_capability_live(cap_key: str, *, state: str = "available", detail: str = "") -> None:
+    """Update a capability entry in the active session's matrix with `evidence='live'`."""
+    if _SESSION_CAPS is None or cap_key not in CAPABILITY_MATRIX_KEYS:
+        return
+    st_norm: Literal["available", "unavailable", "unknown"] = (
+        state if state in ("available", "unavailable", "unknown") else "available"  # type: ignore[assignment]
+    )
+    prev_detail = str((_SESSION_CAPS.matrix.get(cap_key) or {}).get("detail") or "")
+    eff_detail = str(detail or "").strip() or prev_detail
+    _SESSION_CAPS.matrix[cap_key] = CapabilityProbe(
+        state=st_norm,
+        evidence="live",
+        detail=eff_detail,
+    ).to_dict()
+
+
+def clear_session_export_receipts() -> None:
+    _SESSION_EXPORT_RECEIPTS.clear()
+
+
+def record_export_receipt(receipt: Dict[str, Any]) -> None:
+    _SESSION_EXPORT_RECEIPTS.append(dict(receipt))
+
+
+def get_session_export_receipts() -> List[Dict[str, Any]]:
+    return [dict(r) for r in _SESSION_EXPORT_RECEIPTS]
 
 
 def get_session_capabilities() -> OriginCapabilities:
@@ -539,6 +1299,7 @@ def detect_live_session_capabilities(op: Any) -> OriginCapabilities:
         via = f"registry:{reg_info['capabilities']['detected_via']}"
 
     has_dr = bool(hasattr(op, "make_DataRange"))
+    is_live = via.startswith("live_")
     caps = build_capabilities(
         vf,
         has_theme_api=True,
@@ -547,8 +1308,15 @@ def detect_live_session_capabilities(op: Any) -> OriginCapabilities:
         originext_version=_pkg_version_safe("OriginExt"),
         com_exe=(reg_info.get("active_com_server") or "") if reg_info else "",
         detected_via=via,
+        live_session=is_live,
     )
     _SESSION_CAPS = caps
+    if is_live:
+        mark_capability_live(
+            "native_python",
+            state="available",
+            detail=f"Live Origin COM session responded to @V={vf} ({caps.release_name}).",
+        )
     return caps
 
 
@@ -652,6 +1420,79 @@ def _export_via_save_fig_and_pillow(
         pass
 
 
+def ensure_rgb_lzw_tiff(
+    tif_path: str | Path,
+    *,
+    expected_dpi: Optional[int] = None,
+    compression: str = "lzw",
+) -> Dict[str, Any]:
+    """
+    Guarantee a publication-grade 24-bit `RGB` TIFF (converting Origin LayoutPage paletted
+    `mode='P'` or alpha `RGBA` outputs losslessly onto a white background while preserving DPI).
+    """
+    from PIL import Image
+
+    tp = Path(tif_path).resolve()
+    if not tp.exists() or tp.stat().st_size == 0:
+        raise FileNotFoundError(f"ERR_COMPOSE_EXPORT: Exported TIFF not found or empty: {tp}")
+
+    comp_norm = str(compression or "lzw").strip().lower()
+    pil_comp = "tiff_lzw" if comp_norm in ("lzw", "tiff_lzw") else ("raw" if comp_norm in ("none", "raw") else "tiff_lzw")
+
+    with Image.open(tp) as im:
+        orig_mode = str(im.mode)
+        w_px, h_px = im.size
+        raw_dpi = im.info.get("dpi")
+        if isinstance(raw_dpi, (tuple, list)) and len(raw_dpi) >= 2:
+            dpi_pair = (float(raw_dpi[0]), float(raw_dpi[1]))
+        elif isinstance(raw_dpi, (int, float)) and float(raw_dpi) > 0:
+            dpi_pair = (float(raw_dpi), float(raw_dpi))
+        elif expected_dpi and int(expected_dpi) > 0:
+            dpi_pair = (float(expected_dpi), float(expected_dpi))
+        else:
+            dpi_pair = (300.0, 300.0)
+        orig_comp = str(im.info.get("compression") or "").lower()
+        needs_resave = (orig_mode != "RGB") or (
+            pil_comp == "tiff_lzw" and orig_comp not in ("tiff_lzw", "lzw")
+        )
+        if needs_resave:
+            if orig_mode in ("RGBA", "LA") or (orig_mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb_im = bg
+            else:
+                rgb_im = im.convert("RGB")
+            tmp_out = tp.with_name(f".{tp.stem}.rgb_tmp{tp.suffix}")
+            try:
+                rgb_im.save(tmp_out, format="TIFF", compression=pil_comp, dpi=dpi_pair)
+                os.replace(tmp_out, tp)
+            finally:
+                if tmp_out.exists():
+                    try:
+                        tmp_out.unlink()
+                    except OSError:
+                        pass
+
+    with Image.open(tp) as im_v:
+        fin_mode = str(im_v.mode)
+        fin_comp = str(im_v.info.get("compression") or "")
+        fin_dpi = im_v.info.get("dpi")
+        dpi_out = (
+            [round(float(fin_dpi[0]), 2), round(float(fin_dpi[1]), 2)]
+            if isinstance(fin_dpi, (tuple, list)) and len(fin_dpi) >= 2
+            else [round(dpi_pair[0], 2), round(dpi_pair[1], 2)]
+        )
+    return {
+        "converted": bool(needs_resave),
+        "original_mode": orig_mode,
+        "final_mode": fin_mode,
+        "size_px": [int(w_px), int(h_px)],
+        "dpi": dpi_out,
+        "compression": fin_comp or pil_comp,
+    }
+
+
 def safe_expgraph_tif_and_png(
     op: Any,
     gp: Any,
@@ -665,6 +1506,8 @@ def safe_expgraph_tif_and_png(
     tif_compression: str = "lzw",
     export_png: bool = False,
     caps: Optional[OriginCapabilities] = None,
+    record_receipt: bool = True,
+    enforce_rgb_tif: bool = False,
 ) -> Dict[str, str]:
     """
     Export DPI-controlled RGB `.tif` (and/or `.png`) across Origin 9.0–2026+
@@ -676,6 +1519,9 @@ def safe_expgraph_tif_and_png(
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
     c = caps if caps is not None else get_session_capabilities()
+    gp_name = str(getattr(gp, "name", "") or "")
+    req_margin: Optional[int] = int(margin_mode) if margin_mode is not None else int(c.default_expgraph_margin)
+    req_width_in: Optional[float] = float(width_in) if (width_in and float(width_in) > 0.0) else None
 
     margins: List[int] = []
     if margin_mode is not None:
@@ -697,6 +1543,8 @@ def safe_expgraph_tif_and_png(
     png_path = out_p / f"{stem}.png"
 
     res: Dict[str, str] = {}
+    png_pre_exported_backend: Optional[str] = None
+    png_pre_exported_margin: Optional[int] = None
 
     if export_tif:
         comp_key = str(tif_compression or "lzw").strip().lower()
@@ -708,6 +1556,8 @@ def safe_expgraph_tif_and_png(
             comp_clauses = ("tr2.TIF.compression:=LZW ", "") if c.supports_tif_lzw_str else ("",)
 
         exported_tif: Optional[Path] = None
+        tif_backend: str = "expgraph"
+        eff_tif_margin: Optional[int] = None
         for m_val in margins:
             for ow_val in ("replace", "1"):
                 for lzw_cl in comp_clauses:
@@ -728,6 +1578,8 @@ def safe_expgraph_tif_and_png(
                                 tw, th = it.size
                             if max(tw, th) <= 12000:
                                 exported_tif = cand.resolve()
+                                tif_backend = "expgraph"
+                                eff_tif_margin = int(m_val)
                                 if m_val != (margin_mode if margin_mode is not None else c.default_expgraph_margin):
                                     record_compat_warning(
                                         f"expGraph TIFF fell back to tr.Margin:={m_val} (overwrite:={ow_val}) on {c.release_name}."
@@ -741,22 +1593,77 @@ def safe_expgraph_tif_and_png(
                 break
 
         if exported_tif is None:
-            _export_via_save_fig_and_pillow(
-                gp, tif_path, png_path if export_png else None, dpi_val, tif_compression=comp_key
-            )
+            try:
+                _export_via_save_fig_and_pillow(
+                    gp, tif_path, png_path if export_png else None, dpi_val, tif_compression=comp_key
+                )
+            except Exception as exc:
+                record_session_diagnostic(
+                    format_origin_failure_report(exc, stage="export", operation="expGraph:tif", caps=c)
+                )
+                raise
             exported_tif = tif_path.resolve()
+            tif_backend = "save_fig_pillow"
+            eff_tif_margin = None
+            if export_png and png_path.exists() and png_path.stat().st_size > 0:
+                png_pre_exported_backend = "save_fig_pillow"
+                png_pre_exported_margin = None
             record_compat_warning(
                 f"expGraph TIFF unavailable on {c.release_name}; used gp.save_fig + Pillow {comp_key} fallback."
             )
 
+        if enforce_rgb_tif:
+            rgb_meta = ensure_rgb_lzw_tiff(
+                exported_tif,
+                expected_dpi=dpi_val,
+                compression=comp_key,
+            )
+            if rgb_meta.get("converted"):
+                record_compat_warning(
+                    f"Converted LayoutPage TIFF from {rgb_meta.get('original_mode')!r} to 24-bit RGB ({rgb_meta.get('compression')})."
+                )
+
         with Image.open(exported_tif) as it_final:
             fw, fh = it_final.size
-            assert max(fw, fh) <= 12000, f"Exported TIFF dimensions exploded unexpectedly ({fw}x{fh}); check off-canvas objects!"
+            if max(fw, fh) > 12000:
+                err_dim = RuntimeError(
+                    f"Exported TIFF dimensions exploded unexpectedly ({fw}x{fh}); check off-canvas objects!"
+                )
+                record_session_diagnostic(
+                    format_origin_failure_report(err_dim, stage="export", operation="expGraph:tif", caps=c)
+                )
+                raise err_dim
 
         res["tif"] = str(exported_tif)
+        if comp_key == "lzw":
+            mark_capability_live(
+                "tiff_lzw",
+                state="available",
+                detail=f"Exported LZW TIFF via {tif_backend} ({fw}x{fh} @ {dpi_val} DPI).",
+            )
+        if record_receipt:
+            record_export_receipt(
+                {
+                    "graph_name": gp_name,
+                    "format": "tif",
+                    "path": str(exported_tif),
+                    "requested": True,
+                    "backend": tif_backend,
+                    "requested_margin": req_margin,
+                    "effective_margin": eff_tif_margin,
+                    "requested_width_in": req_width_in,
+                    "requested_dpi": dpi_val,
+                }
+            )
 
     if export_png:
-        exported_png: Optional[Path] = png_path.resolve() if (png_path.exists() and png_path.stat().st_size > 0) else None
+        exported_png: Optional[Path] = (
+            png_path.resolve()
+            if (png_pre_exported_backend is not None and png_path.exists() and png_path.stat().st_size > 0)
+            else None
+        )
+        png_backend: str = png_pre_exported_backend or "expgraph"
+        eff_png_margin: Optional[int] = png_pre_exported_margin
         if exported_png is None:
             for m_val in margins:
                 for ow_val in ("replace", "1"):
@@ -773,6 +1680,8 @@ def safe_expgraph_tif_and_png(
                             cand_p = png_path
                         if cand_p.exists() and cand_p.stat().st_size > 0:
                             exported_png = cand_p.resolve()
+                            png_backend = "expgraph"
+                            eff_png_margin = int(m_val)
                             break
                     except Exception:
                         continue
@@ -782,9 +1691,31 @@ def safe_expgraph_tif_and_png(
             res_p = gp.save_fig(str(png_path), width=max(1800, int(round(dpi_val * 8.0))))
             cand_p = Path(res_p) if (res_p and Path(res_p).exists()) else png_path
             if not cand_p.exists() or cand_p.stat().st_size == 0:
-                raise RuntimeError(f"Origin expGraph failed to export {dpi_val} DPI PNG for '{gp.name}' -> {png_path}")
+                err_png = RuntimeError(
+                    f"Origin expGraph failed to export {dpi_val} DPI PNG for '{gp.name}' -> {png_path}"
+                )
+                record_session_diagnostic(
+                    format_origin_failure_report(err_png, stage="export", operation="expGraph:png", caps=c)
+                )
+                raise err_png
             exported_png = cand_p.resolve()
+            png_backend = "save_fig_pillow"
+            eff_png_margin = None
         res["png"] = str(exported_png)
+        if record_receipt:
+            record_export_receipt(
+                {
+                    "graph_name": gp_name,
+                    "format": "png",
+                    "path": str(exported_png),
+                    "requested": True,
+                    "backend": png_backend,
+                    "requested_margin": req_margin,
+                    "effective_margin": eff_png_margin,
+                    "requested_width_in": req_width_in,
+                    "requested_dpi": dpi_val,
+                }
+            )
 
     return res
 
@@ -798,11 +1729,15 @@ def safe_expgraph_pdf(
     width_in: float = 0.0,
     margin_mode: Optional[int] = None,
     caps: Optional[OriginCapabilities] = None,
+    record_receipt: bool = True,
 ) -> str:
     """Export vector PDF via `expGraph` with margin and overwrite syntax cascade."""
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
     c = caps if caps is not None else get_session_capabilities()
+    gp_name = str(getattr(gp, "name", "") or "")
+    req_margin: Optional[int] = int(margin_mode) if margin_mode is not None else int(c.default_expgraph_margin)
+    req_width_in: Optional[float] = float(width_in) if (width_in and float(width_in) > 0.0) else None
 
     margins: List[int] = []
     if margin_mode is not None:
@@ -832,10 +1767,1325 @@ def safe_expgraph_pdf(
                 if not cand.exists() or cand.stat().st_size == 0:
                     cand = pdf_p
                 if cand.exists() and cand.stat().st_size > 0:
-                    return str(cand.resolve())
+                    resolved_pdf = str(cand.resolve())
+                    if record_receipt:
+                        record_export_receipt(
+                            {
+                                "graph_name": gp_name,
+                                "format": "pdf",
+                                "path": resolved_pdf,
+                                "requested": True,
+                                "backend": "expgraph",
+                                "requested_margin": req_margin,
+                                "effective_margin": int(m_val),
+                                "requested_width_in": req_width_in,
+                                "requested_dpi": None,
+                            }
+                        )
+                    return resolved_pdf
             except Exception:
                 continue
 
-    raise RuntimeError(
+    err_pdf = RuntimeError(
         f"Origin expGraph failed to export vector PDF on {c.release_name} for '{gp.name}' -> {pdf_p}"
     )
+    record_session_diagnostic(
+        format_origin_failure_report(err_pdf, stage="export", operation="expGraph:pdf", caps=c)
+    )
+    raise err_pdf
+
+
+# ---------------------------------------------------------------------------
+# v8.5 Native Template (`.otpu`/`.otp`), Theme (`.oth`), & Origin C Bridge
+# ---------------------------------------------------------------------------
+
+def sha256_file(path: str | Path) -> str:
+    """Compute lowercase 64-hex SHA-256 digest of a file in streaming 64 KB chunks."""
+    p = Path(path)
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@dataclass(frozen=True)
+class ThemeReceipt:
+    theme_path: str
+    theme_sha256: str
+    method: str
+    applied: bool
+    warnings: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "theme_path": self.theme_path,
+            "theme_sha256": self.theme_sha256,
+            "method": self.method,
+            "applied": bool(self.applied),
+            "warnings": list(self.warnings),
+        }
+
+
+_ORIGIN_C_BRIDGE_SOURCE = r"""#include <Origin.h>
+#include <OperationBase.h>
+
+int sciorigin_apply_graph_theme(string strGraph, string strPath)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    Tree tr;
+    if (tr.Load(strPath))
+    {
+        if (gp.ApplyFormat(tr, TRUE, FALSE, FALSE))
+            return 1;
+    }
+    if (gp.ApplyFormat(strPath, TRUE, FALSE, FALSE))
+        return 2;
+    return 0;
+}
+
+int sciorigin_dp_range(string strGraph, int nLayer, int nPlot)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer);
+    if (!gl.IsValid()) return -2;
+    DataPlot dp = gl.DataPlots(nPlot);
+    if (!dp.IsValid()) return -3;
+    string sPlain = "";
+    string sRows = "";
+    string sNonAuto = "";
+    dp.GetRangeString(sPlain, NTYPE_BOOKSHEET_XY_RANGE);
+    dp.GetRangeString(sRows, NTYPE_BOOKSHEET_XY_RANGE | NTYPE_ADD_ROW_RANGE);
+    dp.GetRangeString(sNonAuto, NTYPE_BOOKSHEET_XY_RANGE | NTYPE_ADD_NON_AUTO_ROW_RANGE);
+    LT_set_str("__so_dr_plain$", sPlain);
+    LT_set_str("__so_dr_rows$", sRows);
+    LT_set_str("__so_dr_nonauto$", sNonAuto);
+    return 1;
+}
+
+int sciorigin_enum_operations()
+{
+    OperationManager& om = Project.Operations;
+    int n = om.GetCount();
+    string sOut = "";
+    for (int i = 0; i < n; i++)
+    {
+        OPERATIONINFO info;
+        memset(&info, 0, sizeof(info));
+        DWORD uid = om.GetOperationInfo(i, &info);
+        string sName = "";
+        string sClass = "";
+        string sIn = "";
+        string sOutRng = "";
+        OperationBase& opb = om.GetOperation(i);
+        if (opb.IsValid())
+        {
+            if (uid == 0) uid = opb.GetUID(TRUE);
+            opb.GetInfo(&info);
+            sName = opb.GetName();
+            sClass = opb.GetClassName();
+            opb.GetInputsInfo(sIn, ";");
+            opb.GetOutputsInfo(sOutRng, ";");
+        }
+        string sDesc = info.szDescription;
+        if (sName.GetLength() == 0) sName = sDesc;
+        if (sOutRng.GetLength() == 0 && sDesc.Find("!") >= 0) sOutRng = sDesc;
+        sName.Replace("|", "/"); sName.Replace("\r", " "); sName.Replace("\n", " ");
+        sClass.Replace("|", "/"); sClass.Replace("\r", " "); sClass.Replace("\n", " ");
+        sDesc.Replace("|", "/"); sDesc.Replace("\r", " "); sDesc.Replace("\n", " ");
+        sIn.Replace("|", "/"); sIn.Replace("\r", " "); sIn.Replace("\n", ";");
+        sOutRng.Replace("|", "/"); sOutRng.Replace("\r", " "); sOutRng.Replace("\n", ";");
+        string sLine;
+        sLine.Format("%u|%d|%d|%s|%s|%s|%s|%s\n", uid, info.nRecalcMode, info.nState, sName, sClass, sDesc, sIn, sOutRng);
+        sOut += sLine;
+    }
+    LT_set_str("__so_ops_list$", sOut);
+    return n;
+}
+
+int sciorigin_truncate_col(string strBook, int nSheetIdx, int nCol, int nNewLen)
+{
+    WorksheetPage wp(strBook);
+    if (!wp.IsValid()) return -1;
+    Worksheet wks = wp.Layers(nSheetIdx);
+    if (!wks.IsValid()) return -2;
+    if (nCol < 0 || nCol >= wks.GetNumCols()) return -3;
+    Column col(wks, nCol);
+    if (!col.IsValid()) return -4;
+    wks.ClearData(0, nCol, nCol, nNewLen);
+    col.SetUpperBound(nNewLen - 1);
+    return 1;
+}
+
+int sciorigin_col_cell_formulas(string strBook, int nSheetIdx, int nCol, int nRowStart, int nRowEnd)
+{
+    WorksheetPage wp(strBook);
+    if (!wp.IsValid()) return -1;
+    Worksheet wks = wp.Layers(nSheetIdx);
+    if (!wks.IsValid()) return -2;
+    if (nCol < 0 || nCol >= wks.GetNumCols()) return -3;
+    string sRows = "";
+    int nFound = 0;
+    for (int r = nRowStart; r <= nRowEnd; r++)
+    {
+        string sCell = wks.TCell(r, nCol, TCELL_EDIT);
+        if (sCell.GetLength() == 0) sCell = wks.TCell(r, nCol, TCELL_RAW);
+        sCell.TrimLeft();
+        if (sCell.GetLength() > 0 && sCell[0] == '=')
+        {
+            if (nFound < 64)
+            {
+                if (sRows.GetLength() > 0) sRows += ",";
+                string sIdx;
+                sIdx.Format("%d", r);
+                sRows += sIdx;
+            }
+            nFound++;
+        }
+    }
+    LT_set_str("__so_cf_rows$", sRows);
+    return nFound;
+}
+
+int sciorigin_hide_axis_end_ticks(string strGraph, int nLayer0, int nAxisSide, int bHideBegin, int bHideEnd)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+
+    vector<int> vnTypes;
+    if (bHideBegin) vnTypes.Add(0x10); // SAT_POS_BEGIN | SAT_HIDE
+    if (bHideEnd)   vnTypes.Add(0x11); // SAT_POS_END | SAT_HIDE
+    int nNeed = vnTypes.GetSize();
+
+    Tree tr1;
+    tr1 = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode tnSpec1;
+    if (nAxisSide == 0) tnSpec1 = tr1.Root.Axes.X.Specials.BottomSpecials;
+    else if (nAxisSide == 2) tnSpec1 = tr1.Root.Axes.Y.Specials.RightSpecials;
+    else tnSpec1 = tr1.Root.Axes.Y.Specials.LeftSpecials;
+    if (!tnSpec1) return -3;
+    tnSpec1.SpecialCount.nVal = nNeed;
+    if (!gl.ApplyFormat(tr1, FALSE, TRUE)) return -4;
+    if (nNeed == 0) {
+        gp.Refresh(TRUE);
+        return 1;
+    }
+
+    Tree tr2;
+    tr2 = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode tnSpec2;
+    if (nAxisSide == 0) tnSpec2 = tr2.Root.Axes.X.Specials.BottomSpecials;
+    else if (nAxisSide == 2) tnSpec2 = tr2.Root.Axes.Y.Specials.RightSpecials;
+    else tnSpec2 = tr2.Root.Axes.Y.Specials.LeftSpecials;
+    if (!tnSpec2 || !tnSpec2.Specials) return -5;
+    int idx = 0;
+    foreach (TreeNode tnOne in tnSpec2.Specials.Children)
+    {
+        if (idx >= nNeed) break;
+        if (tnOne.Type) tnOne.Type.nVal = vnTypes[idx];
+        if (tnOne.Value) tnOne.Value.dVal = 0.0;
+        idx++;
+    }
+    if (idx < nNeed) return -6;
+    BOOL ok = gl.ApplyFormat(tr2, TRUE, TRUE);
+    gp.Refresh(TRUE);
+    return ok ? 1 : 0;
+}
+"""
+
+
+def _set_lt_str_safe(op: Any, var_name: str, value: str) -> None:
+    if hasattr(op, "set_lt_str"):
+        op.set_lt_str(var_name, value)
+    elif hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
+        op.po.LT_set_str(var_name, value)
+    else:
+        raise RuntimeError("Origin session object lacks set_lt_str / po.LT_set_str")
+
+
+def _get_lt_str_safe(op: Any, var_name: str) -> str:
+    if hasattr(op, "get_lt_str"):
+        return str(op.get_lt_str(var_name) or "")
+    if hasattr(op, "po") and hasattr(op.po, "LT_get_str"):
+        return str(op.po.LT_get_str(var_name) or "")
+    return ""
+
+
+def _lt_float_safe(op: Any, expr: str) -> float:
+    if hasattr(op, "lt_float"):
+        return float(op.lt_float(expr))
+    if hasattr(op, "po") and hasattr(op.po, "LT_evaluate"):
+        return float(op.po.LT_evaluate(expr))
+    return float("nan")
+
+
+def ensure_origin_c_bridge(op: Any) -> bool:
+    """Compile and load the narrow session-scoped Origin C helper bridge once per Origin session."""
+    key = id(op)
+    if key in _SESSION_OC_BRIDGE_STATE:
+        return _SESSION_OC_BRIDGE_STATE[key]
+
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix="sciorigin_oc_bridge_", suffix=".c")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_ORIGIN_C_BRIDGE_SOURCE)
+        _SESSION_OC_TEMP_FILES.append(tmp_name)
+        _set_lt_str_safe(op, "__sciorigin_oc_src$", tmp_name)
+        rc = _lt_float_safe(op, 'run.LoadOC("%(__sciorigin_oc_src$)", 16)')
+        try:
+            op.lt_exec("del -vs __sciorigin_oc_src$;")
+        except Exception:
+            pass
+        # Unlink temp .c immediately after compilation when safe (reset_session_compat_state cleans any remainder)
+        try:
+            p_tmp = Path(tmp_name)
+            if p_tmp.exists():
+                p_tmp.unlink()
+            if tmp_name in _SESSION_OC_TEMP_FILES:
+                _SESSION_OC_TEMP_FILES.remove(tmp_name)
+        except OSError:
+            pass
+        ok = math.isfinite(rc) and int(round(rc)) == 0
+        _SESSION_OC_BRIDGE_STATE[key] = ok
+        return ok
+    except Exception:
+        _SESSION_OC_BRIDGE_STATE[key] = False
+        return False
+
+
+def query_dataplot_range_strings(
+    op: Any,
+    gp_name: str,
+    layer_idx_0based: int,
+    plot_idx_0based: int,
+) -> Dict[str, str]:
+    """
+    Query exact Origin DataRange strings for `(gp_name, layer_idx_0based, plot_idx_0based)`:
+      - `plain`: book/sheet/columns (`[Book]Sheet!(A,B)`)
+      - `with_rows`: includes `[r1:r2]` row bounds
+      - `non_auto_rows`: includes `[r1:r2]` ONLY when plot has a fixed non-auto row window
+    """
+    if ensure_origin_c_bridge(op):
+        try:
+            _set_lt_str_safe(op, "__so_dr_plain$", "")
+            _set_lt_str_safe(op, "__so_dr_rows$", "")
+            _set_lt_str_safe(op, "__so_dr_nonauto$", "")
+            safe_gn = str(gp_name).replace('"', "")
+            rc = _lt_float_safe(
+                op,
+                f'sciorigin_dp_range("{safe_gn}", {int(layer_idx_0based)}, {int(plot_idx_0based)})',
+            )
+            if math.isfinite(rc) and int(round(rc)) == 1:
+                plain = _get_lt_str_safe(op, "__so_dr_plain$").strip()
+                with_rows = _get_lt_str_safe(op, "__so_dr_rows$").strip()
+                non_auto = _get_lt_str_safe(op, "__so_dr_nonauto$").strip()
+                if plain or with_rows:
+                    return {
+                        "plain": plain or with_rows,
+                        "with_rows": with_rows or plain,
+                        "non_auto_rows": non_auto,
+                        "method": "origin_c",
+                    }
+        except Exception:
+            pass
+
+    # Pure LabTalk fallback
+    try:
+        p1 = int(plot_idx_0based) + 1
+        l1 = int(layer_idx_0based) + 1
+        op.lt_exec(
+            f'win -a "{gp_name}"; page.active={l1}; '
+            f'string __so_lt_r$ = %({p1}, @R);'
+        )
+        raw_r = _get_lt_str_safe(op, "__so_lt_r$").strip()
+        if raw_r and not raw_r.startswith("%"):
+            return {
+                "plain": raw_r,
+                "with_rows": raw_r,
+                "non_auto_rows": "",
+                "method": "labtalk",
+            }
+    except Exception:
+        pass
+    return {"plain": "", "with_rows": "", "non_auto_rows": "", "method": "unavailable"}
+
+
+def query_project_operations(op: Any) -> List[Dict[str, Any]]:
+    """Enumerate Origin Project.Operations (UID, recalc_mode, state, inputs, outputs)."""
+    recalc_names = {0: "none", 1: "auto", 2: "manual"}
+    state_names = {0: "clean", 1: "dirty", 2: "invalid"}
+    if not ensure_origin_c_bridge(op):
+        return []
+    try:
+        _set_lt_str_safe(op, "__so_ops_list$", "")
+        rc = _lt_float_safe(op, "sciorigin_enum_operations()")
+        if not math.isfinite(rc) or rc < 0:
+            return []
+        raw = _get_lt_str_safe(op, "__so_ops_list$")
+        ops_out: List[Dict[str, Any]] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split("|", 7)
+            if len(parts) < 8:
+                continue
+            uid = int(parts[0]) if parts[0].isdigit() else 0
+            rec_code = int(parts[1]) if parts[1].lstrip("-").isdigit() else -1
+            st_code = int(parts[2]) if parts[2].lstrip("-").isdigit() else -1
+            ops_out.append(
+                {
+                    "uid": uid,
+                    "recalc_mode": recalc_names.get(rec_code, "unknown"),
+                    "recalc_mode_code": rec_code,
+                    "state": state_names.get(st_code, "unknown"),
+                    "state_code": st_code,
+                    "name": parts[3].strip(),
+                    "class_name": parts[4].strip(),
+                    "description": parts[5].strip(),
+                    "inputs": parts[6].strip(),
+                    "outputs": parts[7].strip(),
+                }
+            )
+        return ops_out
+    except Exception:
+        return []
+
+
+def query_column_cell_formulas(
+    op: Any,
+    book_name: str,
+    sheet_idx_0based: int,
+    col_idx_0based: int,
+    row_start: int,
+    row_end: int,
+    wks_obj: Optional[Any] = None,
+) -> List[int]:
+    """Return 0-based row indices in `[row_start..row_end]` whose cell text starts with `'='`."""
+    if row_end < row_start or row_end < 0:
+        return []
+    if ensure_origin_c_bridge(op):
+        try:
+            _set_lt_str_safe(op, "__so_cf_rows$", "")
+            safe_bn = str(book_name).replace('"', "")
+            rc = _lt_float_safe(
+                op,
+                f'sciorigin_col_cell_formulas("{safe_bn}", {int(sheet_idx_0based)}, '
+                f"{int(col_idx_0based)}, {int(row_start)}, {int(row_end)})",
+            )
+            if math.isfinite(rc) and int(round(rc)) >= 0:
+                if int(round(rc)) == 0:
+                    return []
+                raw = _get_lt_str_safe(op, "__so_cf_rows$").strip()
+                return [int(tok) for tok in raw.split(",") if tok.strip().isdigit()]
+        except Exception:
+            pass
+
+    # Pure COM fallback (bounded to avoid slow loops on huge sheets without OC bridge)
+    if wks_obj is not None and hasattr(wks_obj, "GetCell"):
+        found: List[int] = []
+        cap_end = min(int(row_end), int(row_start) + 2000)
+        for r in range(max(0, int(row_start)), cap_end + 1):
+            try:
+                val = wks_obj.GetCell(r, int(col_idx_0based))
+                if isinstance(val, str) and val.lstrip().startswith("="):
+                    found.append(r)
+                    if len(found) >= 64:
+                        break
+            except Exception:
+                continue
+        return found
+    return []
+
+
+def truncate_worksheet_column(
+    op: Any,
+    book_name: str,
+    sheet_idx_0based: int,
+    col_idx_0based: int,
+    new_len: int,
+) -> bool:
+    """Clear rows `>= new_len` and set upper bound to `new_len - 1` ONLY on `col_idx_0based` (leaving sibling columns untouched)."""
+    if not ensure_origin_c_bridge(op):
+        return False
+    try:
+        safe_bn = str(book_name).replace('"', "")
+        rc = _lt_float_safe(
+            op,
+            f'sciorigin_truncate_col("{safe_bn}", {int(sheet_idx_0based)}, {int(col_idx_0based)}, {int(new_len)})',
+        )
+        return math.isfinite(rc) and int(round(rc)) == 1
+    except Exception:
+        return False
+
+
+def hide_axis_end_tick_labels(
+    op: Any,
+    graph_name: str,
+    layer_idx_0based: int,
+    *,
+    axis: str = "y",
+    hide_begin: bool = False,
+    hide_end: bool = False,
+) -> bool:
+    """
+    Hide Begin and/or End tick label on a graph layer axis via Origin native Special Ticks
+    (`SAT_POS_BEGIN | SAT_HIDE` / `SAT_POS_END | SAT_HIDE`) to eliminate tick-label overlap at
+    touching `gap_mm == 0` panel seams without changing axis limits or tick increments.
+    `axis`: `"x"` (BottomSpecials), `"y"` (LeftSpecials), or `"y2"` (RightSpecials).
+    """
+    if not hide_begin and not hide_end:
+        return True
+    if not ensure_origin_c_bridge(op):
+        return False
+    ax_k = str(axis or "y").strip().lower()
+    side_code = 0 if ax_k == "x" else (2 if ax_k == "y2" else 1)
+    try:
+        safe_gn = str(graph_name).replace('"', "")
+        rc = _lt_float_safe(
+            op,
+            f'sciorigin_hide_axis_end_ticks("{safe_gn}", {int(layer_idx_0based)}, {side_code}, {1 if hide_begin else 0}, {1 if hide_end else 0})',
+        )
+        return math.isfinite(rc) and int(round(rc)) == 1
+    except Exception:
+        return False
+
+
+def _resolve_template_path_strict(
+    template_path: str | Path,
+    *,
+    legacy_path: Optional[str | Path] = None,
+    caps: Optional[OriginCapabilities] = None,
+) -> Path:
+    """Validate template extension, Origin <9.5 `.otpu` legacy rule, existence, and non-empty size."""
+    tpl_p = Path(template_path)
+    ext = tpl_p.suffix.lower()
+    if ext not in (".otpu", ".otp"):
+        raise ValueError(
+            f"ERR_TEMPLATE_LOAD_FAILED: Unsupported graph template extension {ext!r} for '{tpl_p}'; expected .otpu or .otp."
+        )
+
+    leg_p: Optional[Path] = None
+    if legacy_path is not None and str(legacy_path).strip():
+        leg_p = Path(legacy_path)
+        if leg_p.suffix.lower() != ".otp":
+            raise ValueError(
+                f"ERR_TEMPLATE_LOAD_FAILED: legacy_path must have .otp extension, got {leg_p.suffix!r} for '{leg_p}'."
+            )
+
+    c = caps if caps is not None else get_session_capabilities()
+    is_legacy_origin = (0.0 < float(c.version_float) < 9.5) or (not c.supports_opju)
+    if is_legacy_origin and ext == ".otpu":
+        if leg_p is None:
+            raise RuntimeError(
+                f"ERR_LEGACY_OTPU_UNSUPPORTED: {c.release_name} (< 9.5) cannot open Unicode .otpu template '{tpl_p}'; "
+                "supply a .otp file via template.legacy_path."
+            )
+        if not leg_p.exists() or not leg_p.is_file():
+            raise FileNotFoundError(
+                f"ERR_ASSET_NOT_FOUND: Legacy .otp template file not found: {leg_p}"
+            )
+        resolved = leg_p.resolve()
+    else:
+        if not tpl_p.exists() or not tpl_p.is_file():
+            raise FileNotFoundError(
+                f"ERR_ASSET_NOT_FOUND: Graph template file not found: {tpl_p}"
+            )
+        resolved = tpl_p.resolve()
+
+    if resolved.stat().st_size == 0:
+        raise RuntimeError(f"ERR_TEMPLATE_LOAD_FAILED: Graph template file is 0 bytes: {resolved}")
+    return resolved
+
+
+def open_graph_template_exact(
+    op: Any,
+    template_path: Path,
+    *,
+    lname: str = "",
+    legacy_path: Optional[Path] = None,
+    caps: Optional[OriginCapabilities] = None,
+) -> Any:
+    """
+    Strictly open a user `.otpu`/`.otp` Graph Template WITHOUT blank `ORIGIN` fallback.
+    Raises `FileNotFoundError(ERR_ASSET_NOT_FOUND)` or `RuntimeError(ERR_LEGACY_OTPU_UNSUPPORTED | ERR_TEMPLATE_LOAD_FAILED)`.
+    """
+    resolved = _resolve_template_path_strict(template_path, legacy_path=legacy_path, caps=caps)
+    try:
+        gp = op.new_graph(lname=str(lname), template=str(resolved)) if lname else op.new_graph(template=str(resolved))
+    except Exception as exc:
+        raise RuntimeError(
+            f"ERR_TEMPLATE_LOAD_FAILED: Origin failed to create graph from template '{resolved}': {exc}"
+        ) from exc
+
+    if gp is None:
+        raise RuntimeError(
+            f"ERR_TEMPLATE_LOAD_FAILED: Origin returned None for graph template '{resolved}'."
+        )
+    try:
+        n_layers = len(gp)
+    except Exception as exc:
+        raise RuntimeError(
+            f"ERR_TEMPLATE_LOAD_FAILED: Loaded graph page from '{resolved}' is invalid: {exc}"
+        ) from exc
+    if n_layers == 0:
+        raise RuntimeError(
+            f"ERR_TEMPLATE_LOAD_FAILED: Graph template '{resolved}' produced a GraphPage with 0 layers."
+        )
+
+    if lname:
+        try:
+            gp.lname = str(lname)
+        except Exception:
+            pass
+    mark_capability_live(
+        "template_otpu",
+        state="available",
+        detail=f"Opened graph template '{resolved.name}' ({resolved.suffix.lower()}) cleanly.",
+    )
+    return gp
+
+
+def plot_cloneable_exact(
+    op: Any,
+    wks: Any,
+    template_path: Path,
+    *,
+    lname: str = "",
+    legacy_path: Optional[Path] = None,
+    caps: Optional[OriginCapabilities] = None,
+) -> Any:
+    """
+    Plot an active worksheet into a cloneable `.otpu`/`.otp` template via Unicode-safe LabTalk string variable
+    `%(sciorigin_tpl$)`, asserting that EXACTLY 1 new GraphPage is created.
+    """
+    resolved = _resolve_template_path_strict(template_path, legacy_path=legacy_path, caps=caps)
+    before = {g.name for g in op.pages("g")}
+    _set_lt_str_safe(op, "sciorigin_tpl$", str(resolved))
+    try:
+        try:
+            wb = wks.get_book()
+            if wb is not None and hasattr(wb, "activate"):
+                wb.activate()
+        except Exception:
+            pass
+        if hasattr(wks, "activate"):
+            wks.activate()
+        wks.lt_exec('worksheet -pa ? "%(sciorigin_tpl$)"; win -rp %H;')
+    except Exception as exc:
+        raise RuntimeError(
+            f"ERR_TEMPLATE_LOAD_FAILED: Cloneable template execution failed for '{resolved}': {exc}"
+        ) from exc
+    finally:
+        try:
+            op.lt_exec("del -vs sciorigin_tpl$;")
+        except Exception:
+            pass
+
+    after_map = {g.name: g for g in op.pages("g")}
+    created = sorted(set(after_map.keys()) - before)
+    if len(created) == 0:
+        raise RuntimeError(
+            f"ERR_CLONEABLE_NO_GRAPH: Cloneable template '{resolved}' did not create any graph page "
+            f"from worksheet '{wks}'."
+        )
+    if len(created) > 1:
+        raise RuntimeError(
+            f"ERR_CLONEABLE_AMBIGUOUS: Cloneable template '{resolved}' created {len(created)} graph pages "
+            f"({created}); expected exactly 1."
+        )
+
+    gp = after_map[created[0]]
+    if gp is None or len(gp) == 0:
+        raise RuntimeError(
+            f"ERR_TEMPLATE_LOAD_FAILED: Cloneable template '{resolved}' created invalid/empty graph '{created[0]}'."
+        )
+    if lname:
+        try:
+            gp.lname = str(lname)
+        except Exception:
+            pass
+    mark_capability_live(
+        "template_otpu",
+        state="available",
+        detail=f"Opened graph template '{resolved.name}' ({resolved.suffix.lower()}) cleanly.",
+    )
+    return gp
+
+
+def apply_graph_theme_file(
+    op: Any,
+    gp: Any,
+    theme_path: Path,
+    *,
+    caps: Optional[OriginCapabilities] = None,
+) -> ThemeReceipt:
+    """
+    Apply a `.oth` Origin Graph Theme file to `gp` using native `GraphPage.ApplyFormat` (COM or
+    session-scoped Origin C bridge) with structured `ThemeReceipt` readback.
+    """
+    tp = Path(theme_path)
+    if tp.suffix.lower() != ".oth":
+        raise ValueError(
+            f"ERR_THEME_APPLY_FAILED: Theme file must have .oth extension, got {tp.suffix!r} for '{tp}'."
+        )
+    if not tp.exists() or not tp.is_file():
+        raise FileNotFoundError(f"ERR_ASSET_NOT_FOUND: Graph theme file not found: {tp}")
+    resolved = tp.resolve()
+    if resolved.stat().st_size == 0:
+        raise RuntimeError(f"ERR_THEME_APPLY_FAILED: Graph theme file is 0 bytes: {resolved}")
+
+    head_bytes = resolved.read_bytes()[:512]
+    if b"<OriginStorage" not in head_bytes and b"<?xml" not in head_bytes:
+        raise RuntimeError(
+            f"ERR_THEME_APPLY_FAILED: File '{resolved}' is not a valid Origin XML Graph Theme (.oth)."
+        )
+
+    theme_hash = sha256_file(resolved)
+    c = caps if caps is not None else get_session_capabilities()
+    warns: List[str] = []
+    method = ""
+    applied = False
+
+    _set_lt_str_safe(op, "sciorigin_oth$", str(resolved))
+    try:
+        # 1. Direct COM ApplyFormat if exposed by this OriginExt build
+        gp_raw = getattr(gp, "obj", None)
+        if gp_raw is not None and hasattr(gp_raw, "ApplyFormat"):
+            try:
+                ok_com = gp_raw.ApplyFormat(str(resolved), True, False, False)
+                if bool(ok_com):
+                    applied = True
+                    method = "com:GraphPage.ApplyFormat"
+            except Exception as exc:
+                warns.append(f"Direct COM GraphPage.ApplyFormat failed ({exc}); trying Origin C bridge.")
+
+        # 2. Primary native path: Origin C bridge `GraphPage::ApplyFormat`
+        if not applied and ensure_origin_c_bridge(op):
+            safe_gn = str(gp.name).replace('"', "")
+            rc = _lt_float_safe(op, f'sciorigin_apply_graph_theme("{safe_gn}", "%(sciorigin_oth$)")')
+            if math.isfinite(rc) and int(round(rc)) in (1, 2):
+                applied = True
+                method = (
+                    "origin_c:GraphPage.ApplyFormat(Tree)"
+                    if int(round(rc)) == 1
+                    else "origin_c:GraphPage.ApplyFormat(path)"
+                )
+            else:
+                raise RuntimeError(
+                    f"ERR_THEME_APPLY_FAILED: Native GraphPage.ApplyFormat returned rc={rc} "
+                    f"for theme '{resolved}' on graph '{gp.name}'."
+                )
+
+        # 3. Secondary verified fallback ONLY when Origin C bridge could not load on target Origin
+        if not applied:
+            if c.version_float <= 0.0 or c.version_float >= 9.5:
+                before_layers = len(gp)
+                op.lt_exec(f'win -a "{gp.name}"; themeApply2g theme:="%(sciorigin_oth$)";')
+                if len(gp) != before_layers:
+                    raise RuntimeError(
+                        f"ERR_THEME_APPLY_FAILED: themeApply2g altered layer count ({before_layers} -> {len(gp)}) on '{gp.name}'."
+                    )
+                applied = True
+                method = "labtalk:themeApply2g"
+                w_msg = (
+                    f"Origin C ApplyFormat bridge unavailable on {c.release_name}; "
+                    f"applied theme '{resolved.name}' via LabTalk themeApply2g."
+                )
+                warns.append(w_msg)
+                record_compat_warning(w_msg)
+            else:
+                raise RuntimeError(
+                    f"ERR_THEME_APPLY_FAILED: Unable to apply .oth theme '{resolved}' on {c.release_name}."
+                )
+    finally:
+        try:
+            op.lt_exec("del -vs sciorigin_oth$;")
+        except Exception:
+            pass
+
+    if not applied:
+        raise RuntimeError(
+            f"ERR_THEME_APPLY_FAILED: Failed to apply graph theme '{resolved}' to '{gp.name}'."
+        )
+
+    mark_capability_live(
+        "theme_oth",
+        state="available",
+        detail=f"Applied .oth graph theme '{resolved.name}' via {method}.",
+    )
+    return ThemeReceipt(
+        theme_path=str(resolved),
+        theme_sha256=theme_hash,
+        method=method,
+        applied=True,
+        warnings=tuple(warns),
+    )
+
+
+# ---------------------------------------------------------------------------
+# v9.0 Native LayoutPage Composition Bridge (Origin C `#include <Origin.h>` only)
+# ---------------------------------------------------------------------------
+
+_COMPOSE_LAYOUT_OC_SOURCE = r"""#include <Origin.h>
+
+int sciorigin_bfs_pages(string strOutFile)
+{
+    stdioFile ff;
+    if (!ff.Open(strOutFile, file::modeCreate | file::modeWrite | file::typeText))
+        return -1;
+    Folder fRoot = Project.RootFolder;
+    vector<string> vsPaths;
+    vsPaths.Add(fRoot.GetPath());
+    for (int i = 0; i < vsPaths.GetSize(); i++)
+    {
+        Folder fCur(vsPaths[i]);
+        if (!fCur.IsValid()) continue;
+        string sFPath = fCur.GetPath();
+        foreach (Folder fSub in fCur.Subfolders)
+        {
+            vsPaths.Add(fSub.GetPath());
+        }
+        foreach (PageBase pb in fCur.Pages)
+        {
+            int nType = pb.GetType();
+            string sPName = pb.GetName();
+            double dPW = 0.0, dPH = 0.0;
+            if (nType == 3 || nType == 11)
+            {
+                Page pg(sPName);
+                if (pg.IsValid())
+                {
+                    pg.LT_get_var("page.width", &dPW);
+                    pg.LT_get_var("page.height", &dPH);
+                }
+            }
+            string sLine;
+            sLine.Format("%d|%s|%s|%.6f|%.6f\n", nType, sPName, sFPath, dPW, dPH);
+            ff.WriteString(sLine);
+        }
+    }
+    ff.Close();
+    return 1;
+}
+
+int sciorigin_layout_insert_graph(string strLayout, string strGraph, string strObjName, double dLeft, double dTop, double dWidth, double dHeight)
+{
+    LayoutPage lp(strLayout);
+    if (!lp.IsValid()) return -1;
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -2;
+    Layout ly(strLayout);
+    if (!ly.IsValid())
+        ly = (Layout)lp.Layers(0);
+    if (!ly.IsValid()) return -3;
+
+    GraphObject go = ly.InsertGraph(gp, strObjName);
+    if (!go.IsValid()) return -4;
+    go.Left = (int)(dLeft + 0.5);
+    go.Top = (int)(dTop + 0.5);
+    go.Width = (int)(dWidth + 0.5);
+    go.Height = (int)(dHeight + 0.5);
+    return 1;
+}
+
+int sciorigin_layout_set_obj_rect(string strLayout, string strObjName, double dLeft, double dTop, double dWidth, double dHeight)
+{
+    LayoutPage lp(strLayout);
+    if (!lp.IsValid()) return -1;
+    Layout ly(strLayout);
+    if (!ly.IsValid())
+        ly = (Layout)lp.Layers(0);
+    if (!ly.IsValid()) return -2;
+    GraphObject go = ly.GraphObjects(strObjName);
+    if (!go.IsValid()) return -3;
+    go.Left = (int)(dLeft + 0.5);
+    go.Top = (int)(dTop + 0.5);
+    go.Width = (int)(dWidth + 0.5);
+    go.Height = (int)(dHeight + 0.5);
+    return 1;
+}
+
+int sciorigin_layout_get_obj_rect(string strLayout, string strObjName, string strOutFile)
+{
+    LayoutPage lp(strLayout);
+    if (!lp.IsValid()) return -1;
+    Layout ly(strLayout);
+    if (!ly.IsValid())
+        ly = (Layout)lp.Layers(0);
+    if (!ly.IsValid()) return -2;
+    GraphObject go = ly.GraphObjects(strObjName);
+    if (!go.IsValid()) return -3;
+    stdioFile ff;
+    if (!ff.Open(strOutFile, file::modeCreate | file::modeWrite | file::typeText))
+        return -4;
+    string sLine;
+    sLine.Format("%d|%d|%d|%d\n", (int)go.Left, (int)go.Top, (int)go.Width, (int)go.Height);
+    ff.WriteString(sLine);
+    ff.Close();
+    return 1;
+}
+
+int sciorigin_layout_bring_to_front(string strLayout, string strObjName)
+{
+    LayoutPage lp(strLayout);
+    if (!lp.IsValid()) return -1;
+    Layout ly(strLayout);
+    if (!ly.IsValid())
+        ly = (Layout)lp.Layers(0);
+    if (!ly.IsValid()) return -2;
+    GraphObject go = ly.GraphObjects(strObjName);
+    if (!go.IsValid()) return -3;
+    go.MoveObject(MO_TOP);
+    return 1;
+}
+
+int sciorigin_layout_finalize_svg_tag(string strLayout, string strOrigObj, string strNewName, string strMeta, double dLeft, double dTop, double dWidth, double dHeight)
+{
+    LayoutPage lp(strLayout);
+    if (!lp.IsValid()) return -1;
+    Layout ly(strLayout);
+    if (!ly.IsValid())
+        ly = (Layout)lp.Layers(0);
+    if (!ly.IsValid()) return -2;
+    GraphObject go = ly.GraphObjects(strOrigObj);
+    if (!go.IsValid()) return -3;
+    go.SetName(strNewName);
+    go.Attach = 1; // ATTACH_TO_PAGE
+    go.Left = (int)(dLeft + 0.5);
+    go.Top = (int)(dTop + 0.5);
+    go.Width = (int)(dWidth + 0.5);
+    go.Height = (int)(dHeight + 0.5);
+    go.MoveObject(MO_TOP);
+    Tree tr;
+    tr = go.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    tr.Root.Script.strVal = "// " + strMeta;
+    go.ApplyFormat(tr, true, true);
+    return 1;
+}
+
+int sciorigin_layout_dump(string strLayout, string strOutFile)
+{
+    stdioFile ff;
+    if (!ff.Open(strOutFile, file::modeCreate | file::modeWrite | file::typeText))
+        return -1;
+    LayoutPage lp(strLayout);
+    if (!lp.IsValid()) { ff.Close(); return -2; }
+    Layout ly(strLayout);
+    if (!ly.IsValid())
+        ly = (Layout)lp.Layers(0);
+    if (!ly.IsValid()) { ff.Close(); return -3; }
+
+    double dU = -99.0, dW = -1.0, dH = -1.0;
+    lp.LT_get_var("page.unit", &dU);
+    lp.LT_get_var("page.width", &dW);
+    lp.LT_get_var("page.height", &dH);
+
+    string sHdr;
+    sHdr.Format("PAGE|%s|%d|%.4f|%.4f|%d\n", strLayout, (int)dU, dW, dH, ly.GraphObjects.Count());
+    ff.WriteString(sHdr);
+
+    foreach (GraphObject go in ly.GraphObjects)
+    {
+        int nType = -1;
+        string sDet = go.GetObjectType(&nType, TRUE);
+        string sObjName = go.GetName();
+        int nL = go.Left;
+        int nT = go.Top;
+        int nW = go.Width;
+        int nH = go.Height;
+        int nAttach = go.Attach;
+
+        string sLinked = "";
+        int bLive = 0;
+        if (nType == 18) // GROBJ_TN_LINK
+        {
+            int iOpen = sDet.ReverseFind('[');
+            int iClose = sDet.ReverseFind(']');
+            if (iOpen >= 0 && iClose > iOpen + 1)
+            {
+                sLinked = sDet.Mid(iOpen + 1, iClose - iOpen - 1);
+                GraphPage gpChk(sLinked);
+                if (gpChk.IsValid() && lp.Contains(gpChk))
+                    bLive = 1;
+            }
+        }
+
+        string sTxt = "";
+        int bBold = 0;
+        if (nType == 2) // GROBJ_TN_TEXT (NEVER access .Text on GROBJ_TN_LINK / GROBJ_TN_OIMG!)
+        {
+            string sRaw = go.Text;
+            if (sRaw.Find("\\b(") >= 0)
+                bBold = 1;
+            sTxt = go.DisplayText;
+            if (sTxt.IsEmpty())
+                sTxt = sRaw;
+            sTxt.Replace("|", "/");
+            sTxt.Replace("\r", " ");
+            sTxt.Replace("\n", "\\n");
+        }
+        else if (nType == 34 || sObjName.Left(4).CompareNoCase("Tag_") == 0)
+        {
+            Tree tr;
+            tr = go.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+            string sSc = tr.Root.Script.strVal;
+            sSc.TrimLeft();
+            if (sSc.Left(2) == "//")
+            {
+                sSc = sSc.Mid(2);
+                sSc.TrimLeft();
+            }
+            if (sSc.Left(7) == "SCITAG;")
+            {
+                sTxt = sSc;
+                sTxt.Replace("|", "/");
+                sTxt.Replace("\r", " ");
+                sTxt.Replace("\n", "");
+            }
+        }
+
+        string sLine;
+        sLine.Format("OBJ|%s|%d|%d|%d|%d|%d|%d|%s|%d|%d|%s\n",
+            sObjName, nType, nL, nT, nW, nH, nAttach, sLinked, bLive, bBold, sTxt);
+        ff.WriteString(sLine);
+    }
+    ff.Close();
+    return 1;
+}
+"""
+
+
+def ensure_compose_oc_loaded(op: Any, work_dir: str | Path) -> Path:
+    """
+    Write & compile the minimal `#include <Origin.h>` Origin C LayoutPage bridge into the
+    active Origin session via `run.LoadOC(..., 16)` and mark `layout_compose` live capability.
+    """
+    wd = Path(work_dir).resolve()
+    wd.mkdir(parents=True, exist_ok=True)
+    c_path = wd / "sciorigin_compose_oc_v90.c"
+    if not c_path.exists() or c_path.read_text(encoding="utf-8") != _COMPOSE_LAYOUT_OC_SOURCE:
+        c_path.write_text(_COMPOSE_LAYOUT_OC_SOURCE, encoding="utf-8")
+
+    _set_lt_str_safe(op, "__so_comp_oc$", str(c_path))
+    rc = _lt_float_safe(op, 'run.LoadOC("%(__so_comp_oc$)", 16)')
+    try:
+        op.lt_exec("del -vs __so_comp_oc$;")
+    except Exception:
+        pass
+    if not math.isfinite(rc) or int(round(rc)) != 0:
+        mark_capability_live(
+            "layout_compose",
+            state="unavailable",
+            detail=f"Origin C LayoutPage bridge failed to compile (LoadOC rc={rc}).",
+        )
+        raise RuntimeError(
+            f"ERR_COMPOSE_CAPABILITY: Failed to compile Origin C LayoutPage bridge (LoadOC rc={rc})."
+        )
+    mark_capability_live(
+        "layout_compose",
+        state="available",
+        detail="Origin C LayoutPage bridge (#include <Origin.h>) compiled and verified live.",
+    )
+    return c_path
+
+
+def run_compose_bfs_pages(op: Any, work_dir: str | Path) -> List[Dict[str, Any]]:
+    """Return project-wide PE page inventory via Origin C BFS across all folders."""
+    wd = Path(work_dir).resolve()
+    ensure_compose_oc_loaded(op, wd)
+    out_file = wd / "sciorigin_bfs_pages.txt"
+    if out_file.exists():
+        out_file.unlink()
+    _set_lt_str_safe(op, "__so_bfs_out$", str(out_file))
+    op.lt_exec("__so_bfs_rc = sciorigin_bfs_pages(__so_bfs_out$);")
+    rc = _lt_float_safe(op, "__so_bfs_rc")
+    try:
+        op.lt_exec("del -vs __so_bfs_out$; del -v __so_bfs_rc;")
+    except Exception:
+        pass
+    if not out_file.exists() or (math.isfinite(rc) and int(round(rc)) != 1):
+        raise RuntimeError(
+            f"ERR_COMPOSE_IMPORT: Project-wide PE BFS enumeration failed (rc={rc})."
+        )
+    kind_map = {1: "matrix", 2: "worksheet", 3: "graph", 5: "notes", 11: "layout"}
+    rows: List[Dict[str, Any]] = []
+    for raw_ln in out_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = raw_ln.split("|")
+        if len(parts) < 5:
+            continue
+        try:
+            oc_t = int(parts[0])
+            pw = float(parts[3])
+            ph = float(parts[4])
+        except ValueError:
+            continue
+        rows.append(
+            {
+                "oc_type": oc_t,
+                "kind": kind_map.get(oc_t, f"type_{oc_t}"),
+                "name": parts[1].strip(),
+                "pe_folder": parts[2].strip() or "/",
+                "page_width": pw,
+                "page_height": ph,
+            }
+        )
+    rows.sort(key=lambda r: (r["pe_folder"].lower(), r["name"].lower()))
+    return rows
+
+
+def compose_layout_insert_graph(
+    op: Any,
+    layout_name: str,
+    graph_name: str,
+    obj_name: str,
+    rect_lu: Sequence[int | float],
+    work_dir: str | Path,
+) -> None:
+    """Insert a live-linked GraphPage (`oc_type_id == 18`) onto `layout_name` at exact logical bounds."""
+    if len(rect_lu) != 4:
+        raise ValueError(f"ERR_COMPOSE_LAYOUT: rect_lu must have 4 elements, got {rect_lu!r}")
+    l_v, t_v, w_v, h_v = [float(x) for x in rect_lu]
+    ensure_compose_oc_loaded(op, work_dir)
+    _set_lt_str_safe(op, "__so_cl_ln$", str(layout_name))
+    _set_lt_str_safe(op, "__so_cl_gn$", str(graph_name))
+    _set_lt_str_safe(op, "__so_cl_on$", str(obj_name))
+    op.lt_exec(
+        f"__so_cl_rc = sciorigin_layout_insert_graph(__so_cl_ln$, __so_cl_gn$, __so_cl_on$, "
+        f"{l_v:.4f}, {t_v:.4f}, {w_v:.4f}, {h_v:.4f});"
+    )
+    rc = _lt_float_safe(op, "__so_cl_rc")
+    try:
+        op.lt_exec("del -vs __so_cl_ln$; del -vs __so_cl_gn$; del -vs __so_cl_on$; del -v __so_cl_rc;")
+    except Exception:
+        pass
+    if not math.isfinite(rc) or int(round(rc)) != 1:
+        raise RuntimeError(
+            f"ERR_COMPOSE_LAYOUT: Layout::InsertGraph failed for graph '{graph_name}' -> '{layout_name}.{obj_name}' (rc={rc})."
+        )
+
+
+def compose_layout_set_obj_rect(
+    op: Any,
+    layout_name: str,
+    obj_name: str,
+    rect_lu: Sequence[int | float],
+    work_dir: str | Path,
+) -> None:
+    """Position and size an existing LayoutPage GraphObject (`CVIMG`, `SVG`, etc.) in exact logical units."""
+    if len(rect_lu) != 4:
+        raise ValueError(f"ERR_COMPOSE_LAYOUT: rect_lu must have 4 elements, got {rect_lu!r}")
+    l_v, t_v, w_v, h_v = [float(x) for x in rect_lu]
+    ensure_compose_oc_loaded(op, work_dir)
+    _set_lt_str_safe(op, "__so_cl_ln$", str(layout_name))
+    _set_lt_str_safe(op, "__so_cl_on$", str(obj_name))
+    op.lt_exec(
+        f"__so_cl_rc = sciorigin_layout_set_obj_rect(__so_cl_ln$, __so_cl_on$, "
+        f"{l_v:.4f}, {t_v:.4f}, {w_v:.4f}, {h_v:.4f});"
+    )
+    rc = _lt_float_safe(op, "__so_cl_rc")
+    try:
+        op.lt_exec("del -vs __so_cl_ln$; del -vs __so_cl_on$; del -v __so_cl_rc;")
+    except Exception:
+        pass
+    if not math.isfinite(rc) or int(round(rc)) != 1:
+        raise RuntimeError(
+            f"ERR_COMPOSE_LAYOUT: Failed to position LayoutPage object '{layout_name}.{obj_name}' (rc={rc})."
+        )
+
+
+def compose_layout_get_obj_rect(
+    op: Any,
+    layout_name: str,
+    obj_name: str,
+    work_dir: str | Path,
+) -> Tuple[int, int, int, int]:
+    """Read natural `(left, top, width, height)` in logical units of a LayoutPage object."""
+    wd = Path(work_dir).resolve()
+    ensure_compose_oc_loaded(op, wd)
+    out_file = wd / f"sciorigin_rect_{re.sub(r'[^A-Za-z0-9_]+', '_', obj_name)}.txt"
+    if out_file.exists():
+        out_file.unlink()
+    _set_lt_str_safe(op, "__so_cl_ln$", str(layout_name))
+    _set_lt_str_safe(op, "__so_cl_on$", str(obj_name))
+    _set_lt_str_safe(op, "__so_cl_rf$", str(out_file))
+    op.lt_exec("__so_cl_rc = sciorigin_layout_get_obj_rect(__so_cl_ln$, __so_cl_on$, __so_cl_rf$);")
+    rc = _lt_float_safe(op, "__so_cl_rc")
+    try:
+        op.lt_exec("del -vs __so_cl_ln$; del -vs __so_cl_on$; del -vs __so_cl_rf$; del -v __so_cl_rc;")
+    except Exception:
+        pass
+    if not out_file.exists() or not math.isfinite(rc) or int(round(rc)) != 1:
+        raise RuntimeError(
+            f"ERR_COMPOSE_IMAGE: Failed to read bounding box for '{layout_name}.{obj_name}' (rc={rc})."
+        )
+    parts = out_file.read_text(encoding="utf-8", errors="replace").strip().split("|")
+    if len(parts) < 4:
+        raise RuntimeError(f"ERR_COMPOSE_IMAGE: Malformed rect dump for '{layout_name}.{obj_name}': {parts!r}")
+    return (int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]))
+
+
+def compose_layout_dump_raw(
+    op: Any,
+    layout_name: str,
+    work_dir: str | Path,
+) -> Dict[str, Any]:
+    """Dump raw LayoutPage dimensions and object geometry/links via Origin C."""
+    wd = Path(work_dir).resolve()
+    ensure_compose_oc_loaded(op, wd)
+    out_file = wd / f"sciorigin_ldump_{re.sub(r'[^A-Za-z0-9_]+', '_', layout_name)}.txt"
+    if out_file.exists():
+        out_file.unlink()
+    _set_lt_str_safe(op, "__so_cl_ln$", str(layout_name))
+    _set_lt_str_safe(op, "__so_cl_df$", str(out_file))
+    op.lt_exec("__so_cl_rc = sciorigin_layout_dump(__so_cl_ln$, __so_cl_df$);")
+    rc = _lt_float_safe(op, "__so_cl_rc")
+    try:
+        op.lt_exec("del -vs __so_cl_ln$; del -vs __so_cl_df$; del -v __so_cl_rc;")
+    except Exception:
+        pass
+    if not out_file.exists() or not math.isfinite(rc) or int(round(rc)) != 1:
+        raise RuntimeError(
+            f"ERR_COMPOSE_REOPEN: Failed to inspect LayoutPage '{layout_name}' (rc={rc})."
+        )
+
+    page_info: Dict[str, Any] = {
+        "name": str(layout_name),
+        "page_unit": None,
+        "width_lu": 0,
+        "height_lu": 0,
+        "objects": [],
+    }
+    for raw_ln in out_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = raw_ln.split("|")
+        if not parts:
+            continue
+        if parts[0] == "PAGE" and len(parts) >= 6:
+            page_info["name"] = parts[1].strip() or str(layout_name)
+            page_info["page_unit"] = int(parts[2])
+            page_info["width_lu"] = int(round(float(parts[3])))
+            page_info["height_lu"] = int(round(float(parts[4])))
+        elif parts[0] == "OBJ" and len(parts) >= 12:
+            oc_tid = int(parts[2])
+            obj_name_s = parts[1].strip()
+            txt_raw = "|".join(parts[11:])
+            txt_clean = txt_raw.replace("\\n", "\n")
+            is_bold_oc: Optional[bool] = bool(int(parts[10])) if oc_tid == 2 else None
+            font_oc: Optional[str] = None
+            size_oc: Optional[float] = None
+            color_oc: Optional[str] = None
+            tag_backend: Optional[str] = None
+
+            if txt_clean.startswith("SCITAG;"):
+                # Persisted zero-overline vector SVG tag metadata: SCITAG;<text>;<font>;<bold>;<size_pt>;<color>
+                t_parts = txt_clean.split(";")
+                kind_str = "tag"
+                tag_backend = "svg_vector"
+                txt_clean = t_parts[1] if len(t_parts) > 1 else ""
+                font_oc = t_parts[2] if len(t_parts) > 2 else "Arial"
+                is_bold_oc = (t_parts[3] == "1") if len(t_parts) > 3 else True
+                try:
+                    size_oc = round(float(t_parts[4]), 3) if len(t_parts) > 4 else None
+                except ValueError:
+                    size_oc = None
+                color_oc = t_parts[5] if len(t_parts) > 5 else "#000000"
+            elif oc_tid == 18:
+                kind_str = "graph"
+            elif oc_tid == 2:
+                kind_str = "tag"
+                tag_backend = "grobj_text"
+                m_b = re.fullmatch(r"\\b\((.*)\)", txt_clean.strip())
+                if m_b:
+                    is_bold_oc = True
+                    txt_clean = m_b.group(1)
+            else:
+                kind_str = "image"
+
+            obj_entry: Dict[str, Any] = {
+                "name": obj_name_s,
+                "kind": kind_str,
+                "oc_type_id": oc_tid,
+                "rect_lu": [int(parts[3]), int(parts[4]), int(parts[5]), int(parts[6])],
+                "attach": int(parts[7]),
+                "linked_graph": parts[8].strip(),
+                "live_link": bool(int(parts[9])),
+                "bold": is_bold_oc,
+                "text": txt_clean,
+            }
+            if font_oc is not None:
+                obj_entry["font"] = font_oc
+            if size_oc is not None:
+                obj_entry["size_pt"] = size_oc
+            if color_oc is not None:
+                obj_entry["color"] = color_oc
+            if tag_backend is not None:
+                obj_entry["tag_backend"] = tag_backend
+            page_info["objects"].append(obj_entry)
+    return page_info
+
+
+def compose_layout_bring_to_front(
+    op: Any,
+    layout_name: str,
+    obj_name: str,
+    work_dir: str | Path,
+) -> None:
+    """Raise a LayoutPage GraphObject strictly to top z-order via Origin C `MoveObject(MO_TOP)`."""
+    ensure_compose_oc_loaded(op, work_dir)
+    _set_lt_str_safe(op, "__so_cl_ln$", str(layout_name))
+    _set_lt_str_safe(op, "__so_cl_on$", str(obj_name))
+    op.lt_exec("__so_cl_rc = sciorigin_layout_bring_to_front(__so_cl_ln$, __so_cl_on$);")
+    rc = _lt_float_safe(op, "__so_cl_rc")
+    try:
+        op.lt_exec("del -vs __so_cl_ln$; del -vs __so_cl_on$; del -v __so_cl_rc;")
+    except Exception:
+        pass
+    if not math.isfinite(rc) or int(round(rc)) != 1:
+        raise RuntimeError(
+            f"ERR_COMPOSE_LAYOUT: Failed to bring '{layout_name}.{obj_name}' to front (rc={rc})."
+        )
+
+
+def compose_layout_finalize_svg_tag(
+    op: Any,
+    layout_name: str,
+    orig_obj_name: str,
+    new_tag_name: str,
+    meta_str: str,
+    rect_lu: Sequence[int | float],
+    work_dir: str | Path,
+) -> None:
+    """
+    Rename an inserted zero-overline vector SVG tag object (`oc_type_id == 34`), set `attach = 1`
+    (`ATTACH_TO_PAGE`), exact logical rect, `MoveObject(MO_TOP)` front z-order, and persist
+    harmless comment metadata (`// SCITAG;...`) for lossless readonly reopen verification.
+    """
+    if len(rect_lu) != 4:
+        raise ValueError(f"ERR_COMPOSE_LAYOUT: rect_lu must have 4 elements, got {rect_lu!r}")
+    l_v, t_v, w_v, h_v = [float(x) for x in rect_lu]
+    ensure_compose_oc_loaded(op, work_dir)
+    _set_lt_str_safe(op, "__so_cl_ln$", str(layout_name))
+    _set_lt_str_safe(op, "__so_cl_oo$", str(orig_obj_name))
+    _set_lt_str_safe(op, "__so_cl_nn$", str(new_tag_name))
+    _set_lt_str_safe(op, "__so_cl_mt$", str(meta_str))
+    op.lt_exec(
+        f"__so_cl_rc = sciorigin_layout_finalize_svg_tag(__so_cl_ln$, __so_cl_oo$, __so_cl_nn$, __so_cl_mt$, "
+        f"{l_v:.4f}, {t_v:.4f}, {w_v:.4f}, {h_v:.4f});"
+    )
+    rc = _lt_float_safe(op, "__so_cl_rc")
+    try:
+        op.lt_exec("del -vs __so_cl_ln$; del -vs __so_cl_oo$; del -vs __so_cl_nn$; del -vs __so_cl_mt$; del -v __so_cl_rc;")
+    except Exception:
+        pass
+    if not math.isfinite(rc) or int(round(rc)) != 1:
+        raise RuntimeError(
+            f"ERR_COMPOSE_LAYOUT: Failed to finalize vector SVG tag '{layout_name}.{new_tag_name}' (rc={rc})."
+        )
+
