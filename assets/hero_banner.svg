@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 220" width="1160" height="220" role="img" aria-label="SciOrigin v9.0 — OriginPro Native Scientific Plotting and Cross-OPJU Composition Engine">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="60%" stop-color="#111C33"/>
+      <stop offset="100%" stop-color="#162340"/>
+    </linearGradient>
+    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="55%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+    <clipPath id="cardClip">
+      <rect x="2" y="2" width="1156" height="216" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer architectural card with crisp rim on both GitHub Light (#FFFFFF) and Dark (#0D1117) -->
+  <rect x="2" y="2" width="1156" height="216" rx="16" fill="url(#bgGrad)" stroke="#475569" stroke-opacity="0.85" stroke-width="1.5"/>
+
+  <g clip-path="url(#cardClip)">
+    <!-- Subtle top hairline accent rule -->
+    <rect x="2" y="2" width="1156" height="3" fill="url(#accentBar)" opacity="0.92"/>
+
+    <!-- Delicate background engineering grid -->
+    <g stroke="#1E293B" stroke-width="1" opacity="0.65">
+      <line x1="0" y1="56" x2="1160" y2="56"/>
+      <line x1="0" y1="112" x2="1160" y2="112"/>
+      <line x1="0" y1="168" x2="1160" y2="168"/>
+      <line x1="176" y1="0" x2="176" y2="220"/>
+      <line x1="352" y1="0" x2="352" y2="220"/>
+      <line x1="528" y1="0" x2="528" y2="220"/>
+      <line x1="704" y1="0" x2="704" y2="220"/>
+      <line x1="880" y1="0" x2="880" y2="220"/>
+      <line x1="1056" y1="0" x2="1056" y2="220"/>
+    </g>
+
+    <!-- Left Brand Emblem (scaled geometric echo of assets/logo.svg) -->
+    <g transform="translate(42, 52)">
+      <rect x="0" y="0" width="116" height="116" rx="26" fill="#0B1324" stroke="#3B4D6B" stroke-width="1.5"/>
+      <g stroke="#1E293B" stroke-width="1">
+        <line x1="22" y1="44" x2="94" y2="44"/>
+        <line x1="22" y1="67" x2="94" y2="67"/>
+        <line x1="47" y1="22" x2="47" y2="90"/>
+        <line x1="72" y1="22" x2="72" y2="90"/>
+      </g>
+      <path d="M 24 89 C 35 88 42 33 52 33 C 62 33 69 86 93 89 L 93 90 L 24 90 Z" fill="#3B82F6" fill-opacity="0.22"/>
+      <path d="M 24 89 C 35 88 42 33 52 33 C 62 33 69 86 93 89" fill="none" stroke="#3B82F6" stroke-width="3.4" stroke-linecap="round"/>
+      <path d="M 27 82 C 43 81 58 70 67 60 C 73 54 76 49 80 49 C 85 49 90 61 94 74" fill="none" stroke="#E11D48" stroke-width="2.9" stroke-linecap="round"/>
+      <circle cx="52" cy="33" r="4.2" fill="#0B1324" stroke="#60A5FA" stroke-width="2"/>
+      <circle cx="52" cy="33" r="1.2" fill="#FFFFFF"/>
+      <circle cx="67" cy="60" r="3.6" fill="#0B1324" stroke="#FB7185" stroke-width="1.8"/>
+      <circle cx="67" cy="60" r="1.1" fill="#FFFFFF"/>
+      <circle cx="80" cy="49" r="3.8" fill="#0B1324" stroke="#FB7185" stroke-width="1.8"/>
+      <circle cx="80" cy="49" r="1.1" fill="#FFFFFF"/>
+      <path d="M 22 22 L 22 90 L 95 90" fill="none" stroke="#CBD5E1" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <g stroke="#94A3B8" stroke-width="1.6" stroke-linecap="round">
+        <line x1="22" y1="38" x2="27" y2="38"/>
+        <line x1="22" y1="55" x2="27" y2="55"/>
+        <line x1="22" y1="72" x2="27" y2="72"/>
+        <line x1="43" y1="90" x2="43" y2="85"/>
+        <line x1="65" y1="90" x2="65" y2="85"/>
+        <line x1="87" y1="90" x2="87" y2="85"/>
+      </g>
+    </g>
+
+    <!-- Primary Brand Typography -->
+    <g>
+      <text x="184" y="96" fill="#F8FAFC" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="44" font-weight="700" letter-spacing="-0.8">SciOrigin</text>
+      <!-- Version badge pill cleanly positioned right of wordmark -->
+      <rect x="384" y="66" width="66" height="28" rx="14" fill="#1E3A8A" stroke="#3B82F6" stroke-width="1"/>
+      <text x="417" y="85" text-anchor="middle" fill="#DBEAFE" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="600">v9.0</text>
+
+      <!-- Clean CJK primary subtitle -->
+      <text x="184" y="132" fill="#E2E8F0" font-family="'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="18.5" font-weight="600">OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎</text>
+
+      <!-- High-legibility technical capability line -->
+      <text x="184" y="164" fill="#B8C5D6" font-family="'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13.5" font-weight="400">44 种模式  ·  双击可编辑 .opju  ·  24-bit RGB LZW TIFF / PDF  ·  自动视觉审计</text>
+    </g>
+
+    <!-- Vertical hairline separator -->
+    <line x1="724" y1="34" x2="724" y2="186" stroke="#334155" stroke-opacity="0.75" stroke-width="1"/>
+
+    <!-- Right Editorial Graphic: Miniature 2x2 Origin LayoutPage Preview -->
+    <g transform="translate(752, 26)">
+      <!-- LayoutPage Sheet Frame -->
+      <rect x="0" y="0" width="366" height="168" rx="10" fill="#0B1324" stroke="#3B4D6B" stroke-width="1.3"/>
+      <!-- Sheet header micro-label -->
+      <text x="14" y="16" fill="#94A3B8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="9.5" font-weight="600" letter-spacing="0.6">ORIGINPRO NATIVE LAYOUTPAGE · 183 MM</text>
+      <circle cx="334" cy="12" r="3" fill="#3B82F6"/>
+      <circle cx="344" cy="12" r="3" fill="#14B8A6"/>
+      <circle cx="354" cy="12" r="3" fill="#E11D48"/>
+
+      <!-- Panel (a): Deconvolution Peaks -->
+      <g transform="translate(12, 24)">
+        <rect x="0" y="0" width="166" height="64" rx="5" fill="#111C33" stroke="#26354F" stroke-width="1"/>
+        <text x="8" y="14" fill="#CBD5E1" font-family="'Times New Roman', Georgia, serif" font-size="11" font-weight="700">(a)</text>
+        <path d="M 26 54 C 45 53 58 18 75 18 C 92 18 106 52 148 54 L 148 54 L 26 54 Z" fill="#3B82F6" fill-opacity="0.22"/>
+        <path d="M 26 54 C 45 53 58 18 75 18 C 92 18 106 52 148 54" fill="none" stroke="#60A5FA" stroke-width="1.8" stroke-linecap="round"/>
+        <path d="M 64 54 C 82 53 96 29 109 29 C 122 29 133 52 152 54" fill="none" stroke="#FB7185" stroke-width="1.6" stroke-linecap="round"/>
+        <path d="M 24 14 L 24 54 L 156 54" fill="none" stroke="#64748B" stroke-width="1.2"/>
+      </g>
+
+      <!-- Panel (b): Gradient Bars + Error Whiskers -->
+      <g transform="translate(188, 24)">
+        <rect x="0" y="0" width="166" height="64" rx="5" fill="#111C33" stroke="#26354F" stroke-width="1"/>
+        <text x="8" y="14" fill="#CBD5E1" font-family="'Times New Roman', Georgia, serif" font-size="11" font-weight="700">(b)</text>
+        <rect x="32" y="34" width="17" height="20" rx="1.5" fill="#3B82F6" fill-opacity="0.85"/>
+        <rect x="57" y="26" width="17" height="28" rx="1.5" fill="#60A5FA" fill-opacity="0.85"/>
+        <rect x="82" y="20" width="17" height="34" rx="1.5" fill="#14B8A6" fill-opacity="0.85"/>
+        <rect x="107" y="28" width="17" height="26" rx="1.5" fill="#FB7185" fill-opacity="0.85"/>
+        <rect x="132" y="16" width="17" height="38" rx="1.5" fill="#E11D48" fill-opacity="0.85"/>
+        <g stroke="#CBD5E1" stroke-width="1">
+          <line x1="40.5" y1="29" x2="40.5" y2="34"/><line x1="37.5" y1="29" x2="43.5" y2="29"/>
+          <line x1="65.5" y1="21" x2="65.5" y2="26"/><line x1="62.5" y1="21" x2="68.5" y2="21"/>
+          <line x1="90.5" y1="15" x2="90.5" y2="20"/><line x1="87.5" y1="15" x2="93.5" y2="15"/>
+          <line x1="115.5" y1="23" x2="115.5" y2="28"/><line x1="112.5" y1="23" x2="118.5" y2="23"/>
+          <line x1="140.5" y1="11" x2="140.5" y2="16"/><line x1="137.5" y1="11" x2="143.5" y2="11"/>
+        </g>
+        <path d="M 24 14 L 24 54 L 156 54" fill="none" stroke="#64748B" stroke-width="1.2"/>
+      </g>
+
+      <!-- Panel (c): Dual-Y Kinetics & Trend Band -->
+      <g transform="translate(12, 96)">
+        <rect x="0" y="0" width="166" height="62" rx="5" fill="#111C33" stroke="#26354F" stroke-width="1"/>
+        <text x="8" y="14" fill="#CBD5E1" font-family="'Times New Roman', Georgia, serif" font-size="11" font-weight="700">(c)</text>
+        <path d="M 28 45 C 54 42 80 28 112 20 C 130 15 142 14 150 14 L 150 22 C 140 23 126 25 112 29 C 80 37 54 49 28 51 Z" fill="#14B8A6" fill-opacity="0.22"/>
+        <path d="M 28 48 C 54 45 80 32 112 24 C 130 19 142 18 150 18" fill="none" stroke="#14B8A6" stroke-width="1.8" stroke-linecap="round"/>
+        <path d="M 32 28 C 64 31 98 38 150 47" fill="none" stroke="#FB7185" stroke-width="1.5" stroke-dasharray="3.5 2.5"/>
+        <circle cx="56" cy="40" r="2.2" fill="#2DD4BF"/>
+        <circle cx="94" cy="29" r="2.2" fill="#2DD4BF"/>
+        <circle cx="130" cy="20" r="2.2" fill="#2DD4BF"/>
+        <path d="M 24 14 L 24 52 L 154 52" fill="none" stroke="#64748B" stroke-width="1.2"/>
+        <line x1="154" y1="14" x2="154" y2="52" stroke="#FB7185" stroke-width="1.1" opacity="0.8"/>
+      </g>
+
+      <!-- Panel (d): 2D Heatmap Matrix + Colorbar -->
+      <g transform="translate(188, 96)">
+        <rect x="0" y="0" width="166" height="62" rx="5" fill="#111C33" stroke="#26354F" stroke-width="1"/>
+        <text x="8" y="14" fill="#CBD5E1" font-family="'Times New Roman', Georgia, serif" font-size="11" font-weight="700">(d)</text>
+        <g transform="translate(30, 11)">
+          <rect x="0" y="0" width="21" height="12" fill="#1D4ED8"/><rect x="23" y="0" width="21" height="12" fill="#3B82F6"/><rect x="46" y="0" width="21" height="12" fill="#64748B"/><rect x="69" y="0" width="21" height="12" fill="#FB7185"/><rect x="92" y="0" width="21" height="12" fill="#E11D48"/>
+          <rect x="0" y="14" width="21" height="12" fill="#3B82F6"/><rect x="23" y="14" width="21" height="12" fill="#60A5FA"/><rect x="46" y="14" width="21" height="12" fill="#CBD5E1"/><rect x="69" y="14" width="21" height="12" fill="#F43F5E"/><rect x="92" y="14" width="21" height="12" fill="#BE123C"/>
+          <rect x="0" y="28" width="21" height="12" fill="#1E3A8A"/><rect x="23" y="28" width="21" height="12" fill="#2563EB"/><rect x="46" y="28" width="21" height="12" fill="#93C5FD"/><rect x="69" y="28" width="21" height="12" fill="#FDA4AF"/><rect x="92" y="28" width="21" height="12" fill="#E11D48"/>
+          <rect x="119" y="0" width="6" height="13" fill="#E11D48"/>
+          <rect x="119" y="13" width="6" height="14" fill="#94A3B8"/>
+          <rect x="119" y="27" width="6" height="13" fill="#1D4ED8"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>

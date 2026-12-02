@@ -1,14 +1,25 @@
-<p>
-  <img src="assets/logo.svg" alt="SciOrigin" width="56" height="56" align="left" style="margin-right: 14px;" />
-  <strong>SciOrigin v9.0</strong><br/>
-  OriginPro 原生科研绘图、模板复用与跨 OPJU 组图命令行工具与 Agent 套件。输入 CSV/Excel 或已有 <code>.opju</code>，直接生成双击可编辑的 <code>.opju/.opj</code>、300/600 DPI 24-bit RGB LZW <code>.tif</code>、<code>.pdf</code>/<code>.png</code>、<code>Source_Data.xlsx</code> 与 <code>quality_audit.json</code>。
+<p align="center">
+  <img src="assets/hero_banner.svg" alt="SciOrigin v9.0 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 
-<br clear="left"/>
+<p align="center">
+  <img src="https://img.shields.io/badge/version-9.0.0-1D4ED8?style=flat-square" alt="Version 9.0.0" />
+  <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
+  <img src="https://img.shields.io/badge/modes-44%20native%20%2B%20grammar-334155?style=flat-square" alt="44 Modes" />
+  <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License" />
+</p>
 
-![Version](https://img.shields.io/badge/version-9.0.0-1D4ED8?style=flat-square)
-![OriginPro](https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-475569?style=flat-square)
+<p align="center">
+  <a href="#quickstart"><strong>快速开始</strong></a> &nbsp;·&nbsp;
+  <a href="#capabilities"><strong>核心能力</strong></a> &nbsp;·&nbsp;
+  <a href="#gallery"><strong>实机拼版（6 组 / 42 图）</strong></a> &nbsp;·&nbsp;
+  <a href="#compatibility"><strong>版本支持</strong></a> &nbsp;·&nbsp;
+  <a href="#structure"><strong>目录结构</strong></a>
+</p>
+
+<p align="center">
+  输入 CSV / Excel、已有 <code>.opju</code> 或 <code>.otpu</code> 模板，在无头 OriginPro 中直出原生可编辑工程、300/600 DPI 印刷图、<code>Source_Data.xlsx</code> 与 <code>quality_audit.json</code>。
+</p>
 
 ---
 
@@ -25,6 +36,8 @@
 <p align="center">
   <img src="assets/workflow_banner.svg" alt="SciOrigin v9.0 architecture pipeline" width="100%" />
 </p>
+
+<a id="quickstart"></a>
 
 ## 快速开始
 
@@ -123,6 +136,8 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ---
 
+<a id="capabilities"></a>
+
 ## 核心能力（v9.0）
 
 <p align="center">
@@ -177,7 +192,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
   <img src="assets/gallery/composite_tnr_stats_bars.jpg" alt="Times New Roman statistical grammar, bar charts, regression and heatmap composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>第 1 行</strong>：(a) 渐变单柱柱状图 + SD 与数值标注 · (b) 绝对值堆积柱 · (c) 100% 归一化堆积柱<br/><strong>第 2 行</strong>：(d) 双 Y 轴堆积柱与趋势线 · (e) 箱线图与对称抖动散点 · (f) 线性回归与 95% 置信带<br/><strong>第 3 行</strong>：(g) Pearson 相关性矩阵热力图 · (h) ANOVA / Tukey 柱点显著性 · (i) 药理 4PL IC<sub>50</sub> 剂量响应</sub>
+  <sub><strong>第 1 行</strong>：(a) 单系列渐变柱状图 + SD 与数值标注 · (b) 绝对值堆积柱 · (c) 100% 归一化堆积柱<br/><strong>第 2 行</strong>：(d) 双 Y 轴堆积柱与趋势线 · (e) 箱线图与对称抖动散点 · (f) 线性回归与 95% 置信带<br/><strong>第 3 行</strong>：(g) Pearson 相关性矩阵热力图 · (h) ANOVA / Tukey 柱点显著性 · (i) 药理 4PL IC<sub>50</sub> 剂量响应</sub>
 </p>
 
 <a id="plate-4"></a>
@@ -256,6 +271,8 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ---
 
+<a id="compatibility"></a>
+
 ## OriginPro 版本支持与边界
 
 详细能力探测与回退链见 [`origin_opju_architecture.md`](./skills/sci-origin-pipeline/references/origin_opju_architecture.md)。
@@ -271,6 +288,8 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ---
 
+<a id="structure"></a>
+
 ## 目录结构
 
 ```text
@@ -278,6 +297,7 @@ sci-origin-pipeline/
 ├── plugin.json                                     # 插件清单 (v9.0.0)
 ├── README.md
 ├── assets/
+│   ├── hero_banner.svg                             # README 顶部宽幅门头图
 │   ├── logo.svg                                    # 套件矢量徽标
 │   ├── workflow_banner.svg                         # v9.0 输入、引擎与 QA 闭环架构图
 │   ├── compose_and_style.svg                       # 五层样式解析与跨 OPJU 组图架构图
