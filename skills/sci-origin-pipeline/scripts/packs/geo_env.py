@@ -11,10 +11,9 @@ Provides:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
-import numpy as np
-import pandas as pd
+from tabular_core import load_dataframe_sheet, peek_table_columns
 
 
 PACK_ID = "geo_env"
@@ -34,7 +33,7 @@ RECOMMENDED_MODES = (
     "ternary_diagram",
     "multi_track_profile",
     "vector_quiver_field",
-    "contour_2d",
+    "contour_pseudocolor_2d",
 )
 
 _DEPTH_AGE_COLS = {
@@ -62,6 +61,8 @@ def normalize_ternary_closure(
     Validate 3-component simplex coordinates (`a >= 0`, `b >= 0`, `c >= 0`, `a + b + c > 0`)
     and normalize each composition row to close strictly to ``scale`` (default `100.0`).
     """
+    import numpy as np
+
     if float(scale) <= 0.0:
         raise ValueError(f"Ternary closure scale must be > 0, got {scale!r}.")
 
@@ -113,12 +114,10 @@ def sniff_geo_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
     if ext not in (".csv", ".tsv", ".xlsx") or not p.exists() or not p.is_file():
         return None
 
-    try:
-        df0 = pd.read_excel(p, nrows=4) if ext == ".xlsx" else pd.read_csv(p, sep=("\t" if ext == ".tsv" else ","), nrows=4)
-    except Exception:
+    cols = peek_table_columns(p)
+    if not cols:
         return None
 
-    cols = [str(c).strip() for c in df0.columns]
     low_map = {c.lower(): c for c in cols}
     low_set = set(low_map.keys())
 
@@ -169,7 +168,10 @@ def parse_geo_file(filepath: str | Path) -> Dict[str, Any]:
 
     ext = p.suffix.lower()
     sniff = sniff_geo_file(p)
-    df = pd.read_excel(p) if ext == ".xlsx" else pd.read_csv(p, sep=("\t" if ext == ".tsv" else ","))
+    if ext in (".csv", ".tsv", ".txt", ".xlsx"):
+        df = load_dataframe_sheet(p)
+    else:
+        raise ValueError(f"Unsupported geo_env file extension: {ext!r} ({p.name})")
 
     return {
         "pack_id": PACK_ID,
@@ -183,63 +185,6 @@ def parse_geo_file(filepath: str | Path) -> Dict[str, Any]:
     }
 
 
-def validate_geo_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate ternary closure non-negativity, depth monotonicity, and vector field dimensions."""
-    findings: List[Dict[str, str]] = []
-
-    series_list = payload.get("series") if isinstance(payload.get("series"), list) else []
-    if all(k in payload for k in ("a", "b", "c")):
-        series_list = [payload]
-
-    for idx, s in enumerate(series_list):
-        if isinstance(s, dict) and all(k in s for k in ("a", "b", "c")):
-            s_name = str(s.get("name") or f"Ternary_{idx + 1}")
-            try:
-                res = normalize_ternary_closure(s["a"], s["b"], s["c"])
-                if np.max(np.abs(res["raw_totals"] - 100.0)) > 2.0 and np.max(np.abs(res["raw_totals"] - 1.0)) > 0.02:
-                    findings.append(
-                        {
-                            "level": "INFO_TERNARY_RENORMALIZED",
-                            "region": s_name,
-                            "detail": (
-                                f"Ternary series '{s_name}' raw component sums ranged in "
-                                f"[{float(np.min(res['raw_totals'])):.2f}, {float(np.max(res['raw_totals'])):.2f}] "
-                                "and were normalized to 100%."
-                            ),
-                        }
-                    )
-            except ValueError as exc:
-                findings.append(
-                    {
-                        "level": "ERROR_TERNARY_INVALID",
-                        "region": s_name,
-                        "detail": str(exc),
-                    }
-                )
-
-    tracks = payload.get("tracks")
-    if isinstance(tracks, list):
-        for idx, tr in enumerate(tracks):
-            if isinstance(tr, dict) and tr.get("depth") is not None:
-                d_arr = np.asarray(tr["depth"], dtype=float).ravel()
-                if d_arr.size >= 2 and np.any(np.diff(d_arr) < 0.0):
-                    findings.append(
-                        {
-                            "level": "WARN_UNSORTED_DEPTH_PROFILE",
-                            "region": str(tr.get("name") or f"Track_{idx + 1}"),
-                            "detail": "Depth/age values are not monotonically non-decreasing; check core log sorting.",
-                        }
-                    )
-
-    has_err = any(str(f.get("level", "")).startswith("ERROR") for f in findings)
-    status = "ERROR" if has_err else ("WARN" if findings else "PASS")
-    return {
-        "pack_id": PACK_ID,
-        "status": status,
-        "findings": findings,
-    }
-
-
 __all__ = [
     "PACK_ID",
     "DISPLAY_NAME_ZH",
@@ -250,5 +195,4 @@ __all__ = [
     "normalize_ternary_closure",
     "sniff_geo_file",
     "parse_geo_file",
-    "validate_geo_payload",
 ]

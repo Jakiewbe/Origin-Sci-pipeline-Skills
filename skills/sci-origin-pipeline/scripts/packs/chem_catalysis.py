@@ -17,8 +17,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
-import pandas as pd
+from tabular_core import load_dataframe_sheet, peek_table_columns, read_text_auto
 
 
 PACK_ID = "chem_catalysis"
@@ -41,8 +40,9 @@ EXTENSIONS = (
 RECOMMENDED_MODES = (
     "nmr_spectrum",
     "free_energy_diagram",
-    "linear_regression_ci",
-    "ftir",
+    "xy_fit_and_band",
+    "deconvolve",
+    "dual_x_optical_spectrum",
     "waterfall",
 )
 
@@ -67,20 +67,13 @@ def parse_jcamp_dx(filepath: str | Path) -> Dict[str, Any]:
     Parse standard IUPAC JCAMP-DX `.jdx` / `.dx` spectrum files supporting both
     `(X++(Y..Y))` compressed/tabular abscissa rows and `(XY..XY)` point/peak tables.
     """
+    import numpy as np
+
     p = Path(filepath)
     if not p.exists():
         raise FileNotFoundError(f"JCAMP-DX file not found: {p}")
 
-    raw_bytes = p.read_bytes()
-    text: Optional[str] = None
-    for enc in ("utf-8-sig", "utf-8", "latin1"):
-        try:
-            text = raw_bytes.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    if text is None:
-        text = raw_bytes.decode("latin1", errors="ignore")
+    text = read_text_auto(p)
 
     headers: Dict[str, str] = {}
     data_mode: Optional[str] = None
@@ -189,7 +182,7 @@ def parse_jcamp_dx(filepath: str | Path) -> Dict[str, Any]:
         rec_mode = "waterfall"
     elif "RAMAN" in dt_up:
         modality = "raman"
-        rec_mode = "deconv"
+        rec_mode = "deconvolve"
     elif "UV" in dt_up or "NM" in xu_up:
         modality = "uv_vis"
         rec_mode = "dual_x_optical_spectrum"
@@ -216,22 +209,6 @@ def parse_jcamp_dx(filepath: str | Path) -> Dict[str, Any]:
     }
 
 
-def _read_cols_fast(p: Path) -> Optional[List[str]]:
-    ext = p.suffix.lower()
-    try:
-        if ext == ".csv":
-            df0 = pd.read_csv(p, nrows=3)
-        elif ext in (".tsv", ".txt"):
-            df0 = pd.read_csv(p, sep="\t", nrows=3)
-        elif ext == ".xlsx":
-            df0 = pd.read_excel(p, nrows=3)
-        else:
-            return None
-    except Exception:
-        return None
-    return [str(c).strip() for c in df0.columns]
-
-
 def sniff_chem_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
     """Sniff JCAMP-DX files (`.jdx`/`.dx`) or NMR / free-energy pathway tables."""
     p = Path(filepath)
@@ -246,7 +223,7 @@ def sniff_chem_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         }
 
     if ext in (".csv", ".tsv", ".xlsx") and p.exists() and p.is_file():
-        cols = _read_cols_fast(p)
+        cols = peek_table_columns(p)
         if not cols:
             return None
         low_map = {c.lower().strip(): c for c in cols}
@@ -282,12 +259,8 @@ def parse_chem_file(filepath: str | Path) -> Dict[str, Any]:
     if not p.exists():
         raise FileNotFoundError(f"Chemistry file not found: {p}")
     sniff = sniff_chem_file(p)
-    if ext == ".csv":
-        df = pd.read_csv(p)
-    elif ext in (".tsv", ".txt"):
-        df = pd.read_csv(p, sep="\t")
-    elif ext == ".xlsx":
-        df = pd.read_excel(p)
+    if ext in (".csv", ".tsv", ".txt", ".xlsx"):
+        df = load_dataframe_sheet(p)
     else:
         raise ValueError(f"Unsupported chem_catalysis file extension: {ext!r} ({p.name})")
 
@@ -307,6 +280,8 @@ def validate_free_energy_pathway(payload: Dict[str, Any]) -> List[Dict[str, str]
     Validate free-energy diagram reaction coordinate monotonicity, pathway step-length
     consistency across catalysts, and transition-state (`ts`) saddle barrier heights.
     """
+    import numpy as np
+
     findings: List[Dict[str, str]] = []
     pathways = payload.get("pathways") or payload.get("series") or []
     if isinstance(payload, dict) and ("energies" in payload or "delta_g" in payload) and not pathways:
@@ -423,18 +398,6 @@ def validate_free_energy_pathway(payload: Dict[str, Any]) -> List[Dict[str, str]
     return findings
 
 
-def validate_chem_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate chemical spectroscopy or free-energy pathway payloads."""
-    findings = validate_free_energy_pathway(payload)
-    has_err = any(str(f.get("level", "")).startswith("ERROR") for f in findings)
-    status = "ERROR" if has_err else ("WARN" if findings else "PASS")
-    return {
-        "pack_id": PACK_ID,
-        "status": status,
-        "findings": findings,
-    }
-
-
 __all__ = [
     "PACK_ID",
     "DISPLAY_NAME_ZH",
@@ -446,5 +409,4 @@ __all__ = [
     "validate_free_energy_pathway",
     "sniff_chem_file",
     "parse_chem_file",
-    "validate_chem_payload",
 ]

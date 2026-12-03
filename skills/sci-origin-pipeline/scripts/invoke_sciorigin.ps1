@@ -8,6 +8,7 @@ $PipelineArgs = @($args | ForEach-Object { [string]$_ })
 $ErrorActionPreference = "Stop"
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
+$env:PYTHONDONTWRITEBYTECODE = "1"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RunnerPy  = Join-Path $ScriptDir "run_pipeline.py"
@@ -68,7 +69,7 @@ function Test-SciOriginPython {
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        $probe = & $PyAbsPath -c "import sys, importlib.util; ok = sys.version_info >= (3, 10); op = bool(importlib.util.find_spec('originpro')) if ok else False; print(('originpro' if op else 'py310') if ok else 'invalid')" 2>$null
+        $probe = & $PyAbsPath -B -c "import sys, importlib.util; ok = sys.version_info >= (3, 10); op = bool(importlib.util.find_spec('originpro')) if ok else False; print(('originpro' if op else 'py310') if ok else 'invalid')" 2>$null
         $ec = $LASTEXITCODE
         $txt = if ($probe) { ($probe | Select-Object -Last 1).ToString().Trim() } else { "" }
         if ($ec -eq 0 -and ($txt -eq "originpro" -or $txt -eq "py310")) {
@@ -190,7 +191,7 @@ if ($env:SCIORIGIN_PYTHON -and $env:SCIORIGIN_PYTHON.Trim().Length -gt 0) {
         $prevEap = $ErrorActionPreference
         try {
             $ErrorActionPreference = "Continue"
-            $Py3Path = & py -3 -c "import sys; print(sys.executable)" 2>$null
+            $Py3Path = & py -3 -B -c "import sys; print(sys.executable)" 2>$null
             if ($LASTEXITCODE -eq 0 -and $Py3Path) {
                 $Py3Str = ($Py3Path | Select-Object -Last 1).ToString().Trim()
                 Add-CandidatePy $Py3Str
@@ -232,7 +233,7 @@ if ($env:SCIORIGIN_PYTHON -and $env:SCIORIGIN_PYTHON.Trim().Length -gt 0) {
 $PrevOutEnc = [Console]::OutputEncoding
 try {
     [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-    & $SelectedPy $RunnerPy @PipelineArgs
+    & $SelectedPy -B $RunnerPy @PipelineArgs
     $ExitCode = $LASTEXITCODE
 } finally {
     [Console]::OutputEncoding = $PrevOutEnc

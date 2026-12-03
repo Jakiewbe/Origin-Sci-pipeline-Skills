@@ -2,15 +2,15 @@
 Materials Characterization & Electrochemistry Domain Pack (`materials_electrochem`).
 
 Wraps the suite's spectroscopy, diffraction, porosity, impedance, and battery cycler
-parsers (`parsers.py`) and physical sanity auditors (`validator.py`) into the unified
-pluggable `DomainPack` interface.
+parsers (`parsers.py`) into the unified pluggable `DomainPack` interface.
 """
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
+
+from tabular_core import load_dataframe_sheet
 
 
 PACK_ID = "materials_electrochem"
@@ -50,25 +50,19 @@ EXTENSIONS = (
     ".txt",
 )
 RECOMMENDED_MODES = (
-    "deconv",
+    "deconvolve",
     "waterfall",
-    "eis",
-    "bet",
-    "epr",
-    "neware",
-    "dva_ica",
-    "contour_2d",
-    "heatmap_matrix",
+    "nyquist",
+    "bode_dual_panel",
+    "bet_porosity",
+    "epr_spectrum",
+    "neware_galvanostatic",
+    "electrochem_kinetics",
+    "particle_size",
+    "conductivity",
+    "contour_pseudocolor_2d",
+    "matrix_heatmap",
 )
-
-
-def _import_sibling(mod_name: str) -> Any:
-    scripts_dir = str(Path(__file__).resolve().parent.parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import importlib
-
-    return importlib.import_module(mod_name)
 
 
 def sniff_materials_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
@@ -82,7 +76,7 @@ def sniff_materials_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         return {
             "pack_id": PACK_ID,
             "modality": "xps",
-            "recommended_mode": "deconv",
+            "recommended_mode": "deconvolve",
             "extension": ext,
             "confidence": "high",
         }
@@ -106,7 +100,7 @@ def sniff_materials_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         return {
             "pack_id": PACK_ID,
             "modality": "eis",
-            "recommended_mode": "eis",
+            "recommended_mode": "nyquist",
             "extension": ext,
             "confidence": "high",
         }
@@ -114,7 +108,7 @@ def sniff_materials_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         return {
             "pack_id": PACK_ID,
             "modality": "neware",
-            "recommended_mode": "neware",
+            "recommended_mode": "neware_galvanostatic",
             "extension": ext,
             "confidence": "high",
         }
@@ -122,7 +116,7 @@ def sniff_materials_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         return {
             "pack_id": PACK_ID,
             "modality": "epr",
-            "recommended_mode": "epr",
+            "recommended_mode": "epr_spectrum",
             "extension": ext,
             "confidence": "high",
         }
@@ -132,7 +126,7 @@ def sniff_materials_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         return {
             "pack_id": PACK_ID,
             "modality": "bet",
-            "recommended_mode": "bet",
+            "recommended_mode": "bet_porosity",
             "extension": ext,
             "confidence": "high",
         }
@@ -156,7 +150,7 @@ def sniff_materials_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         return {
             "pack_id": PACK_ID,
             "modality": "raman",
-            "recommended_mode": "deconv",
+            "recommended_mode": "deconvolve",
             "extension": ext,
             "confidence": "medium",
         }
@@ -169,13 +163,14 @@ def parse_materials_file(filepath: str | Path) -> Dict[str, Any]:
     if not p.exists():
         raise FileNotFoundError(f"Materials data file not found: {p}")
 
-    parsers_mod = _import_sibling("parsers")
+    import parsers as parsers_mod
+
     sniff = sniff_materials_file(p)
     mod = sniff["modality"] if sniff else None
     ext = p.suffix.lower()
 
-    if mod == "xps" and ext == ".vms":
-        out = parsers_mod.parse_xps_vamas(p)
+    if mod == "xps":
+        out = parsers_mod.parse_xps_vamas(p) if ext == ".vms" else parsers_mod.parse_xps_avantage(p)
     elif mod == "xrd":
         out = parsers_mod.parse_xrd(p)
     elif mod == "ftir":
@@ -195,51 +190,22 @@ def parse_materials_file(filepath: str | Path) -> Dict[str, Any]:
     elif mod == "raman":
         out = parsers_mod.parse_xy_text(p, despike=True)
         out["modality"] = "raman"
+    elif ext in (".xls", ".xlsx", ".xlsm", ".csv", ".tsv"):
+        df = load_dataframe_sheet(p)
+        out = {
+            "modality": "materials_table",
+            "recommended_mode": "xy_trend",
+            "n_rows": int(len(df)),
+            "columns": [str(c) for c in df.columns],
+            "head_preview": df.head(5).to_dict(orient="records"),
+        }
     else:
-        out = parsers_mod.inspect_data_file(p)
+        out = parsers_mod.parse_xy_text(p, despike=False)
 
     res = dict(out)
     res.setdefault("pack_id", PACK_ID)
     res.setdefault("file", str(p))
     return res
-
-
-def validate_materials_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Run XPS, deconvolution, Neware active-mass, and statistical rigor audits."""
-    validator_mod = _import_sibling("validator")
-    findings: List[Dict[str, str]] = []
-
-    if isinstance(payload.get("regions_results"), dict):
-        reg_cfgs = payload.get("regions_config") if isinstance(payload.get("regions_config"), dict) else {}
-        for r_name, fit_res in payload["regions_results"].items():
-            if isinstance(fit_res, dict) and "y_raw" in fit_res and "y_fit" in fit_res:
-                findings.extend(validator_mod.audit_deconv_region(r_name, fit_res, reg_cfgs.get(r_name, {})))
-        findings.extend(
-            validator_mod.audit_xps_inter_region_charging(
-                payload["regions_results"],
-                cross_check_cfg=payload.get("cross_check_anchor"),
-                primary_anchor_cfg=payload.get("primary_anchor"),
-            )
-        )
-
-    if isinstance(payload.get("rate_items"), list):
-        findings.extend(
-            validator_mod.audit_neware_mass(
-                payload["rate_items"],
-                str(payload.get("capacity_basis", "raw_mAh")),
-            )
-        )
-
-    if "panels" in payload or "comparisons" in payload:
-        findings.extend(validator_mod.audit_statistical_rigor(payload))
-
-    has_err = any(str(f.get("level", "")).startswith("ERROR") for f in findings)
-    status = "ERROR" if has_err else ("WARN" if findings else "PASS")
-    return {
-        "pack_id": PACK_ID,
-        "status": status,
-        "findings": findings,
-    }
 
 
 __all__ = [
@@ -251,5 +217,4 @@ __all__ = [
     "RECOMMENDED_MODES",
     "sniff_materials_file",
     "parse_materials_file",
-    "validate_materials_payload",
 ]

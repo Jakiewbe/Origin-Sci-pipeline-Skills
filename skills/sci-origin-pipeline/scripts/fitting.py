@@ -6,7 +6,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.signal import find_peaks
 
-_TRAPZ = getattr(np, "trapezoid", getattr(np, "trapz", None))
+from tabular_core import trapz_1d
 
 
 def linear_baseline(x: np.ndarray, y: np.ndarray, edge_pts: int = 6) -> np.ndarray:
@@ -136,7 +136,7 @@ def deconvolve_spectrum(
 
     net_y = y - bg
     net_span = max(float(np.max(net_y) - np.min(net_y)), 1e-6)
-    total_pos_area = max(float(_TRAPZ(np.maximum(net_y, 0.0), x)), 1e-6)
+    total_pos_area = max(trapz_1d(np.maximum(net_y, 0.0), x), 1e-6)
 
     comps_cfg = region_preset["components"]
     n_comp = len(comps_cfg)
@@ -200,7 +200,7 @@ def deconvolve_spectrum(
     for i, c in enumerate(comps_cfg):
         area_param, cen_i, fwhm_i = popt[3 * i : 3 * i + 3]
         curve_net = pseudo_voigt_area(x, float(area_param), float(cen_i), float(fwhm_i), etas[i])
-        win_area = float(_TRAPZ(curve_net, x))
+        win_area = trapz_1d(curve_net, x)
         peak_h = float(np.max(curve_net))
         comp_curves_net.append(curve_net)
         comp_curves_with_bg.append(bg + curve_net)

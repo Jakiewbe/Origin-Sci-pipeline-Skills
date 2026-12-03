@@ -13,11 +13,10 @@ Provides:
 from __future__ import annotations
 
 import re
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import pandas as pd
+from tabular_core import load_dataframe_sheet, peek_table_columns
 
 
 PACK_ID = "biomed_omics"
@@ -74,20 +73,11 @@ _DOSE_Y_COLS = {
 }
 
 
-def _load_validator_fn():
-    scripts_dir = str(Path(__file__).resolve().parent.parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import importlib
-
-    val_mod = importlib.import_module("validator")
-    return val_mod.audit_survival_and_roc
-
-
 def audit_survival_and_roc(payload: Any) -> List[Dict[str, str]]:
-    """Validate KM survival event counts/censoring and ROC class balance."""
-    fn = _load_validator_fn()
-    return fn(payload)
+    """Validate KM survival event counts/censoring and ROC class balance via `validator`."""
+    import validator as _validator
+
+    return _validator.audit_survival_and_roc(payload)
 
 
 def _split_fcs_text_segment(text: str) -> Dict[str, str]:
@@ -273,22 +263,6 @@ def parse_h5ad_metadata(filepath: str | Path) -> Dict[str, Any]:
     return info
 
 
-def _read_table_columns_fast(p: Path) -> Optional[List[str]]:
-    ext = p.suffix.lower()
-    try:
-        if ext == ".csv":
-            df0 = pd.read_csv(p, nrows=3)
-        elif ext in (".tsv", ".txt"):
-            df0 = pd.read_csv(p, sep="\t", nrows=3)
-        elif ext == ".xlsx":
-            df0 = pd.read_excel(p, nrows=3)
-        else:
-            return None
-    except Exception:
-        return None
-    return [str(c).strip() for c in df0.columns]
-
-
 def sniff_biomed_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
     """Sniff biomedical/omics files by extension (`.fcs`, `.mzML`, `.h5ad`) or canonical column headers."""
     p = Path(filepath)
@@ -320,7 +294,7 @@ def sniff_biomed_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         }
 
     if ext in (".csv", ".tsv", ".xlsx") and p.exists() and p.is_file():
-        cols = _read_table_columns_fast(p)
+        cols = peek_table_columns(p)
         if not cols:
             return None
         low_map = {c.lower().strip(): c for c in cols}
@@ -389,12 +363,8 @@ def parse_biomed_file(filepath: str | Path) -> Dict[str, Any]:
         return parse_h5ad_metadata(p)
 
     sniff = sniff_biomed_file(p)
-    if ext == ".csv":
-        df = pd.read_csv(p)
-    elif ext in (".tsv", ".txt"):
-        df = pd.read_csv(p, sep="\t")
-    elif ext == ".xlsx":
-        df = pd.read_excel(p)
+    if ext in (".csv", ".tsv", ".txt", ".xlsx"):
+        df = load_dataframe_sheet(p)
     else:
         raise ValueError(f"Unsupported biomed_omics file extension: {ext!r} ({p.name})")
 
@@ -407,28 +377,6 @@ def parse_biomed_file(filepath: str | Path) -> Dict[str, Any]:
         "columns": [str(c) for c in df.columns],
         "matched_columns": sniff.get("matched_columns", {}) if sniff else {},
         "head_preview": df.head(5).to_dict(orient="records"),
-    }
-
-
-def validate_biomed_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Audit survival, ROC, and replicate statistical rigor for biomedical payloads."""
-    findings = list(audit_survival_and_roc(payload))
-
-    scripts_dir = str(Path(__file__).resolve().parent.parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import importlib
-
-    val_mod = importlib.import_module("validator")
-    if "panels" in payload or "comparisons" in payload:
-        findings.extend(val_mod.audit_statistical_rigor(payload))
-
-    has_err = any(str(f.get("level", "")).startswith("ERROR") for f in findings)
-    status = "ERROR" if has_err else ("WARN" if findings else "PASS")
-    return {
-        "pack_id": PACK_ID,
-        "status": status,
-        "findings": findings,
     }
 
 
@@ -445,5 +393,4 @@ __all__ = [
     "audit_survival_and_roc",
     "sniff_biomed_file",
     "parse_biomed_file",
-    "validate_biomed_payload",
 ]

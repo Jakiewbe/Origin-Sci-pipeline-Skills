@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import io
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -9,51 +8,17 @@ import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks, savgol_filter
 
-from parsers import (
-    _load_xls_sheets_via_xlrd_or_bridge,
-    _read_text_auto,
-    parse_ftir,
-    parse_xps_avantage,
-    parse_xrd,
-    parse_xy_text,
+from tabular_core import (
+    dedup_stripped_columns as _dedup_stripped_columns,
+    drop_empty_unnamed_columns as _drop_empty_unnamed_columns,
+    load_dataframe_sheet,
+    resolve_column as _resolve_col_name,
+    trapz_1d,
 )
 
 
 _SAMPLE_COLON_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,8}\s*[:：]\s*")
 _SAMPLE_BATCH_PREFIX_RE = re.compile(r"^batch\d+[_-]\s*", re.IGNORECASE)
-
-
-def _dedup_stripped_columns(raw_cols: Sequence[Any]) -> List[str]:
-    """Strip leading/trailing whitespace from column names while keeping names unique."""
-    cleaned: List[str] = []
-    seen: Dict[str, int] = {}
-    for idx, c in enumerate(raw_cols):
-        if c is None or (isinstance(c, float) and np.isnan(c)):
-            base = f"Unnamed: {idx}"
-        else:
-            s = str(c).strip()
-            base = s if s else f"Unnamed: {idx}"
-        if base in seen:
-            seen[base] += 1
-            cleaned.append(f"{base}_{seen[base]}")
-        else:
-            seen[base] = 0
-            cleaned.append(base)
-    return cleaned
-
-
-def _drop_empty_unnamed_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Drop columns that are both auto-named `Unnamed:*` and 100% NaN/empty."""
-    keep_cols: List[Any] = []
-    for col in df.columns:
-        col_str = str(col)
-        if col_str.startswith("Unnamed:"):
-            s = df[col]
-            is_all_empty = bool(s.isna().all() or s.astype(str).str.strip().replace("nan", "").eq("").all())
-            if is_all_empty:
-                continue
-        keep_cols.append(col)
-    return df.loc[:, keep_cols]
 
 
 def load_tabular_sheet(
@@ -65,114 +30,7 @@ def load_tabular_sheet(
     Robustly load `.xlsx` / `.xlsm` / `.xls` / `.csv` / `.tsv` / `.txt` into a clean DataFrame
     with leading/trailing whitespace stripped from column names.
     """
-    p = Path(file_path)
-    if not p.exists():
-        raise FileNotFoundError(f"Tabular file not found: {p}")
-
-    ext = p.suffix.lower()
-
-    if ext in (".xlsx", ".xlsm"):
-        import openpyxl
-
-        wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
-        try:
-            sheet_names = list(wb.sheetnames)
-        finally:
-            wb.close()
-
-        if isinstance(sheet, int):
-            if sheet < 0 or sheet >= len(sheet_names):
-                raise IndexError(f"Sheet index {sheet} out of range for {p.name} (sheets: {sheet_names})")
-            target_sheet: int | str = sheet_names[sheet]
-        else:
-            s_req = str(sheet).strip()
-            if sheet in sheet_names:
-                target_sheet = sheet
-            elif s_req in sheet_names:
-                target_sheet = s_req
-            else:
-                matched = next((sn for sn in sheet_names if sn.strip().lower() == s_req.lower()), None)
-                if matched is None:
-                    raise KeyError(f"Sheet '{sheet}' not found in {p.name}; available sheets: {sheet_names}")
-                target_sheet = matched
-
-        df = pd.read_excel(p, sheet_name=target_sheet, header=header_row, engine="openpyxl")
-
-    elif ext == ".xls":
-        try:
-            df = pd.read_excel(p, sheet_name=sheet, header=header_row)
-        except ImportError:
-            sheets_map = _load_xls_sheets_via_xlrd_or_bridge(p)
-            sheet_names = list(sheets_map.keys())
-            if isinstance(sheet, int):
-                if sheet < 0 or sheet >= len(sheet_names):
-                    raise IndexError(f"Sheet index {sheet} out of range for {p.name} (sheets: {sheet_names})")
-                rows = sheets_map[sheet_names[sheet]]
-            else:
-                s_req = str(sheet).strip()
-                matched = next(
-                    (sn for sn in sheet_names if sn == sheet or sn.strip().lower() == s_req.lower()),
-                    None,
-                )
-                if matched is None:
-                    raise KeyError(f"Sheet '{sheet}' not found in {p.name}; available sheets: {sheet_names}")
-                rows = sheets_map[matched]
-
-            if not rows:
-                return pd.DataFrame()
-            if header_row is None:
-                df = pd.DataFrame(rows)
-            else:
-                if header_row < 0 or header_row >= len(rows):
-                    raise IndexError(f"header_row={header_row} out of range for {p.name} (nrows={len(rows)})")
-                hdr = _dedup_stripped_columns(rows[header_row])
-                body = rows[header_row + 1 :]
-                df = pd.DataFrame(body, columns=hdr)
-                df.replace("", np.nan, inplace=True)
-
-    elif ext == ".csv":
-        txt = _read_text_auto(p)
-        df = pd.read_csv(io.StringIO(txt), header=header_row, low_memory=False)
-
-    elif ext == ".tsv":
-        txt = _read_text_auto(p)
-        df = pd.read_csv(io.StringIO(txt), sep="\t", header=header_row, low_memory=False)
-
-    elif ext in (".txt", ".dat"):
-        txt = _read_text_auto(p)
-        first_nonempty = next((ln for ln in txt.splitlines() if ln.strip()), "")
-        sep = "\t" if "\t" in first_nonempty else r"\s+|,|;"
-        eng = "c" if sep == "\t" else "python"
-        df = pd.read_csv(io.StringIO(txt), sep=sep, header=header_row, engine=eng)
-
-    else:
-        raise ValueError(f"Unsupported tabular file extension '{ext}' for {p}")
-
-    df = df.dropna(how="all").reset_index(drop=True)
-    if header_row is not None and len(df.columns) > 0:
-        df.columns = _dedup_stripped_columns(list(df.columns))
-        df = _drop_empty_unnamed_columns(df)
-
-    return df
-
-
-def _resolve_col_name(df: pd.DataFrame, col_ref: int | str) -> Any:
-    """Resolve column reference by integer positional index or exact/stripped string name."""
-    if isinstance(col_ref, (int, np.integer)) and not isinstance(col_ref, bool):
-        idx = int(col_ref)
-        if idx < 0 or idx >= len(df.columns):
-            raise IndexError(f"Column index {idx} out of bounds for DataFrame with {len(df.columns)} columns.")
-        return df.columns[idx]
-
-    target = str(col_ref).strip()
-    if col_ref in df.columns:
-        return col_ref
-    if target in df.columns:
-        return target
-    for c in df.columns:
-        if str(c).strip().lower() == target.lower():
-            return c
-    raise KeyError(f"Column '{col_ref}' not found in DataFrame columns: {list(df.columns)}")
+    return load_dataframe_sheet(file_path, sheet=sheet, header_row=header_row)
 
 
 def _clean_category_label(raw_label: Any, clean_sample_prefix: bool = True) -> str:
@@ -846,13 +704,16 @@ def _load_single_1d_curve(item: Dict[str, Any], default_modality: str = "XY") ->
             raise KeyError(f"1D curve spec must provide either ('x', 'y') arrays or 'file'/'path': {item}")
         modality = str(item.get("modality", default_modality)).strip().upper()
         if modality == "XRD":
-            parsed = parse_xrd(fpath)
+            import parsers as _parsers
+            parsed = _parsers.parse_xrd(fpath)
             x_arr, y_arr = parsed["x"], parsed["y"]
         elif modality == "FTIR":
-            parsed = parse_ftir(fpath)
+            import parsers as _parsers
+            parsed = _parsers.parse_ftir(fpath)
             x_arr, y_arr = parsed["x"], parsed["y"]
         elif modality == "XPS":
-            parsed = parse_xps_avantage(fpath, region_hint=str(item.get("region", "C1s")))
+            import parsers as _parsers
+            parsed = _parsers.parse_xps_avantage(fpath, region_hint=str(item.get("region", "C1s")))
             x_arr, y_arr = parsed["x"], parsed["y"]
         elif str(fpath).lower().endswith((".xlsx", ".xlsm", ".xls", ".csv", ".tsv")) and (
             "x_col" in item or "y_col" in item
@@ -863,7 +724,8 @@ def _load_single_1d_curve(item: Dict[str, Any], default_modality: str = "XY") ->
             x_arr = pd.to_numeric(df_c[xc], errors="coerce").to_numpy(dtype=float)
             y_arr = pd.to_numeric(df_c[yc], errors="coerce").to_numpy(dtype=float)
         else:
-            parsed = parse_xy_text(
+            import parsers as _parsers
+            parsed = _parsers.parse_xy_text(
                 fpath,
                 despike=bool(item.get("despike", False)),
                 x_col=int(item.get("x_col", 0)),
@@ -922,7 +784,7 @@ def load_2d_field_matrix(config_dict: Dict[str, Any]) -> Dict[str, Any]:
                 mx = float(np.max(np.abs(yv)))
                 yv = yv / (mx if mx > 1e-12 else 1.0)
             elif norm_mode == "area":
-                area = float(np.trapezoid(np.abs(yv), xv)) if hasattr(np, "trapezoid") else float(np.trapz(np.abs(yv), xv))
+                area = trapz_1d(np.abs(yv), xv)
                 yv = yv / (area if area > 1e-12 else 1.0)
             loaded_curves.append((nm, xv, yv, y_pos))
 
@@ -1144,186 +1006,4 @@ def load_2d_field_matrix(config_dict: Dict[str, Any]) -> Dict[str, Any]:
         "z_min": float(np.min(z_matrix)),
         "z_max": float(np.max(z_matrix)),
         "nan_imputed_count": nan_count,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Regression fit with 95% confidence band — zero extra third-party deps
-# ---------------------------------------------------------------------------
-
-def _t_critical_95(df: int) -> float:
-    """
-    Two-tailed t critical value at the 95% confidence level.
-    Uses a lookup table for small df and linear interpolation for intermediate;
-    falls back to 1.96 (normal approximation) for large df.
-    No scipy.stats dependency.
-    """
-    if df <= 0:
-        return 12.706  # df == 1 worst case
-    _TABLE = {
-        1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
-        6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
-        15: 2.131, 20: 2.086, 30: 2.042, 60: 2.000, 120: 1.980,
-    }
-    if df in _TABLE:
-        return _TABLE[df]
-    if df >= 500:
-        return 1.96
-    keys = sorted(_TABLE)
-    for i in range(len(keys) - 1):
-        lo, hi = keys[i], keys[i + 1]
-        if lo <= df <= hi:
-            t = (df - lo) / (hi - lo)
-            return _TABLE[lo] + t * (_TABLE[hi] - _TABLE[lo])
-    return 1.96
-
-
-def fit_xy_with_ci95(
-    x,
-    y,
-    model: str = "linear",
-    n_grid: int = 200,
-    ci_level: float = 0.95,
-) -> dict:
-    """
-    Fit x/y data and return a 95% confidence band using analytic t-distribution SE.
-
-    Parameters
-    ----------
-    x, y : array-like  — input data (finite values only are used)
-    model : {"linear", "power", "poly2"}
-    n_grid : int — number of evenly-spaced evaluation points for fit curve
-
-    Returns
-    -------
-    dict with keys:
-        x_fit, y_fit, y_low, y_high  — fit curve and 95% CI band (lists)
-        r2 : float — coefficient of determination on the transformed space
-        slope : float — first-order coefficient (slope for linear/poly2, exponent for power)
-        intercept : float — constant term (y-intercept or amplitude for power)
-        equation_str : str — human-readable equation
-
-    Notes
-    -----
-    Uses only numpy (already imported) and stdlib math — zero additional
-    third-party package dependencies.
-    """
-    x_arr = np.asarray(x, dtype=float).ravel()
-    y_arr = np.asarray(y, dtype=float).ravel()
-    valid = np.isfinite(x_arr) & np.isfinite(y_arr)
-    x_v, y_v = x_arr[valid], y_arr[valid]
-    n = int(np.sum(valid))
-    if n < 3:
-        raise ValueError(
-            f"fit_xy_with_ci95 requires >= 3 finite data points, got {n}"
-        )
-
-    # ---- power model: log-log linear regression ----
-    if model == "power":
-        if np.any(x_v <= 0) or np.any(y_v <= 0):
-            raise ValueError(
-                "fit_xy_with_ci95: power model requires all x > 0 and y > 0"
-            )
-        lx = np.log(x_v)
-        ly = np.log(y_v)
-        X = np.column_stack([lx, np.ones(n)])
-        coeffs, *_ = np.linalg.lstsq(X, ly, rcond=None)
-        exp_coeff = float(coeffs[0])
-        amplitude = float(np.exp(float(coeffs[1])))
-        y_pred_log = X @ coeffs
-        ss_res = float(np.sum((ly - y_pred_log) ** 2))
-        ss_tot = float(np.sum((ly - float(np.mean(ly))) ** 2))
-        r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else 0.0
-
-        x_grid = np.linspace(float(np.min(x_v)), float(np.max(x_v)), n_grid)
-        lx_grid = np.log(x_grid)
-        X_grid = np.column_stack([lx_grid, np.ones(n_grid)])
-        yfit_log = X_grid @ coeffs
-
-        df = n - 2
-        se2 = ss_res / max(df, 1)
-        XtX_inv = np.linalg.pinv(X.T @ X)
-        h = np.einsum("ij,jk,ik->i", X_grid, XtX_inv, X_grid)
-        t_crit = _t_critical_95(df)
-        hw = t_crit * np.sqrt(se2 * h)
-
-        eq = f"y = {amplitude:.4g} * x^{exp_coeff:.4g}"
-        return {
-            "x_fit": x_grid.tolist(),
-            "y_fit": np.exp(yfit_log).tolist(),
-            "y_low": np.exp(yfit_log - hw).tolist(),
-            "y_high": np.exp(yfit_log + hw).tolist(),
-            "r2": r2,
-            "slope": exp_coeff,
-            "intercept": amplitude,
-            "equation_str": eq,
-        }
-
-    # ---- poly2 model: quadratic regression ----
-    if model == "poly2":
-        X = np.column_stack([x_v ** 2, x_v, np.ones(n)])
-        coeffs, *_ = np.linalg.lstsq(X, y_v, rcond=None)
-        a, b, c = float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
-        y_pred = X @ coeffs
-        ss_res = float(np.sum((y_v - y_pred) ** 2))
-        ss_tot = float(np.sum((y_v - float(np.mean(y_v))) ** 2))
-        r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else 0.0
-
-        x_grid = np.linspace(float(np.min(x_v)), float(np.max(x_v)), n_grid)
-        X_grid = np.column_stack([x_grid ** 2, x_grid, np.ones(n_grid)])
-        yfit = X_grid @ coeffs
-
-        df = n - 3
-        se2 = ss_res / max(df, 1)
-        XtX_inv = np.linalg.pinv(X.T @ X)
-        h = np.einsum("ij,jk,ik->i", X_grid, XtX_inv, X_grid)
-        t_crit = _t_critical_95(df)
-        hw = t_crit * np.sqrt(se2 * h)
-
-        sign_b = "+" if b >= 0 else "-"
-        sign_c = "+" if c >= 0 else "-"
-        eq = f"y = {a:.4g}x² {sign_b} {abs(b):.4g}x {sign_c} {abs(c):.4g}"
-        return {
-            "x_fit": x_grid.tolist(),
-            "y_fit": yfit.tolist(),
-            "y_low": (yfit - hw).tolist(),
-            "y_high": (yfit + hw).tolist(),
-            "r2": r2,
-            "slope": b,
-            "intercept": c,
-            "equation_str": eq,
-        }
-
-    # ---- default: linear model ----
-    X = np.column_stack([x_v, np.ones(n)])
-    coeffs, *_ = np.linalg.lstsq(X, y_v, rcond=None)
-    slope = float(coeffs[0])
-    intercept = float(coeffs[1])
-    y_pred = X @ coeffs
-    ss_res = float(np.sum((y_v - y_pred) ** 2))
-    ss_tot = float(np.sum((y_v - float(np.mean(y_v))) ** 2))
-    r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 0 else 0.0
-
-    x_grid = np.linspace(float(np.min(x_v)), float(np.max(x_v)), n_grid)
-    X_grid = np.column_stack([x_grid, np.ones(n_grid)])
-    yfit = X_grid @ coeffs
-
-    df = n - 2
-    se2 = ss_res / max(df, 1)
-    XtX_inv = np.linalg.pinv(X.T @ X)
-    h = np.einsum("ij,jk,ik->i", X_grid, XtX_inv, X_grid)
-    t_crit = _t_critical_95(df)
-    hw = t_crit * np.sqrt(se2 * h)
-
-    sign_str = "+" if intercept >= 0 else "-"
-    eq = f"y = {slope:.4g}x {sign_str} {abs(intercept):.4g}"
-    return {
-        "x_fit": x_grid.tolist(),
-        "y_fit": yfit.tolist(),
-        "y_low": (yfit - hw).tolist(),
-        "y_high": (yfit + hw).tolist(),
-        "r2": r2,
-        "slope": slope,
-        "intercept": intercept,
-        "equation_str": eq,
     }

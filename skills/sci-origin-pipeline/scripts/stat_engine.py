@@ -15,6 +15,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 from scipy import stats
 
+from tabular_core import is_missing_scalar as _is_missing_scalar, trapz_1d as _trapz_1d
+
 
 def p_to_stars(p: float) -> str:
     """Map a p-value to standard publication significance stars."""
@@ -101,22 +103,6 @@ def adjust_pvalues(pvals: Sequence[float], method: str = "fdr_bh") -> List[float
 
     out[finite_mask] = adj_fin
     return [float(x) for x in out]
-
-
-def _is_missing_scalar(val: Any) -> bool:
-    if val is None:
-        return True
-    if isinstance(val, float) and math.isnan(val):
-        return True
-    try:
-        # Handles numpy/pandas NA scalars without requiring pandas import
-        if isinstance(val, (np.floating, np.number)) and np.isnan(val):
-            return True
-    except TypeError:
-        pass
-    if type(val).__name__ in ("NAType", "NaTType"):
-        return True
-    return False
 
 
 def _iter_table_records(
@@ -884,11 +870,6 @@ def compute_sig_bracket_tiers(
         rec.pop("_hi", None)
 
     return placed
-
-
-def _trapz_1d(y: np.ndarray, x: np.ndarray) -> float:
-    trapz_fn = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-    return float(trapz_fn(y, x))
 
 
 def _auto_risk_times(max_time: float) -> List[float]:

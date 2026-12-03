@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import struct
-import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -12,55 +12,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-
-FALLBACK_XLRD_CANDIDATES = [
-    r"C:\ProgramData\Miniconda3\python.exe",
-    r"C:\ProgramData\Anaconda3\python.exe",
-    os.path.expanduser(r"~\miniconda3\python.exe"),
-    os.path.expanduser(r"~\anaconda3\python.exe"),
-]
-
-
-def _find_xlrd_python() -> Optional[str]:
-    for cand in FALLBACK_XLRD_CANDIDATES:
-        if os.path.exists(cand):
-            return cand
-    return None
-
-
-def _read_text_auto(path: Path) -> str:
-    raw = path.read_bytes()
-    for enc in ("utf-8-sig", "utf-8", "gb18030", "latin1"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("latin1", errors="ignore")
-
-
-def _load_xls_sheets_via_xlrd_or_bridge(path: Path) -> Dict[str, List[List[Any]]]:
-    """Read legacy .xls workbook sheets either via local xlrd or base Miniconda bridge."""
-    try:
-        import xlrd  # type: ignore
-        wb = xlrd.open_workbook(str(path))
-        return {s: [wb.sheet_by_name(s).row_values(r) for r in range(wb.sheet_by_name(s).nrows)] for s in wb.sheet_names()}
-    except ImportError:
-        fb_py = _find_xlrd_python()
-        if not fb_py:
-            raise RuntimeError("xlrd not installed in current env and no fallback Miniconda/Anaconda python.exe found.")
-        helper_code = (
-            "import sys, json, xlrd\n"
-            "wb = xlrd.open_workbook(sys.argv[1])\n"
-            "print(json.dumps({s: [wb.sheet_by_name(s).row_values(r) for r in range(wb.sheet_by_name(s).nrows)] "
-            "for s in wb.sheet_names()}))\n"
-        )
-        proc = subprocess.run(
-            [fb_py, "-c", helper_code, str(path)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return json.loads(proc.stdout)
+from tabular_core import (
+    FALLBACK_XLRD_CANDIDATES,
+    load_xls_sheets_via_xlrd_or_bridge as _load_xls_sheets_via_xlrd_or_bridge,
+    match_sheet_name,
+    read_text_auto as _read_text_auto,
+    trapz_1d,
+)
 
 
 def parse_xps_avantage(path: str | Path, region_hint: str = "C1s") -> Dict[str, Any]:
@@ -71,7 +29,7 @@ def parse_xps_avantage(path: str | Path, region_hint: str = "C1s") -> Dict[str, 
     if ext == ".xlsx":
         import openpyxl
         wb = openpyxl.load_workbook(p, data_only=True, read_only=True)
-        target_sheet = _match_sheet_name(wb.sheetnames, region_hint)
+        target_sheet = match_sheet_name(wb.sheetnames, region_hint, allow_substring=True)
         ws = wb[target_sheet]
         rows = [list(r) for r in ws.iter_rows(values_only=True)]
         wb.close()
@@ -79,7 +37,7 @@ def parse_xps_avantage(path: str | Path, region_hint: str = "C1s") -> Dict[str, 
 
     if ext == ".xls":
         sheets_map = _load_xls_sheets_via_xlrd_or_bridge(p)
-        target_sheet = _match_sheet_name(list(sheets_map.keys()), region_hint)
+        target_sheet = match_sheet_name(list(sheets_map.keys()), region_hint, allow_substring=True)
         return _extract_avantage_rows(sheets_map[target_sheet], target_sheet, str(p))
 
     if ext == ".vms":
@@ -105,14 +63,6 @@ def parse_xps_avantage(path: str | Path, region_hint: str = "C1s") -> Dict[str, 
         )
 
     raise ValueError(f"Unsupported XPS file format: {p}")
-
-
-def _match_sheet_name(sheets: List[str], hint: str) -> str:
-    h = hint.lower().replace(" ", "")
-    for s in sheets:
-        if h in s.lower().replace(" ", ""):
-            return s
-    raise KeyError(f"Region '{hint}' not found among sheets: {sheets}")
 
 
 def _extract_avantage_rows(rows: List[List[Any]], sheet_name: str, source: str) -> Dict[str, Any]:
@@ -961,14 +911,7 @@ def parse_neware_auto(path: str | Path, mass_mg_override: Optional[float] = None
     if ext == ".nda":
         return parse_neware_nda(p, mass_mg_override=mass_mg_override)
     if ext == ".csv":
-        for enc in ("utf-8-sig", "utf-8", "gb18030"):
-            try:
-                df = pd.read_csv(p, encoding=enc, low_memory=False)
-                break
-            except UnicodeDecodeError:
-                continue
-        else:
-            raise ValueError(f"Cannot decode CSV encoding: {p}")
+        df = pd.read_csv(io.StringIO(_read_text_auto(p)), low_memory=False)
         mass_mg = mass_mg_override
         if mass_mg is None:
             for mcol in ("活性物质质量(mg)", "质量(mg)", "Mass(mg)"):
@@ -1420,7 +1363,6 @@ def parse_fitted_deconv_excel(
     x_arr, y_raw, y_fit, bg, resid = x_arr[order], y_raw[order], y_fit[order], bg[order], resid[order]
 
     pal = palette or ["#2E5B88", "#4A8DB7", "#65A882", "#E5B245", "#E07A5F", "#8C5679", "#5C6BC0", "#26A69A"]
-    trapz = getattr(np, "trapezoid", getattr(np, "trapz", None))
     comp_curves_with_bg: List[np.ndarray] = []
     comp_curves_net: List[np.ndarray] = []
     comp_metrics: List[Dict[str, Any]] = []
@@ -1430,7 +1372,7 @@ def parse_fitted_deconv_excel(
         # Detect if curve already includes baseline or is pure net peak
         c_net = np.maximum(vals - bg, 0.0)
         c_bg = vals
-        area = float(trapz(c_net, x_arr))
+        area = trapz_1d(c_net, x_arr)
         cen = float(x_arr[int(np.argmax(c_net))]) if np.max(c_net) > 0 else float(np.mean(x_arr))
         comp_curves_with_bg.append(c_bg)
         comp_curves_net.append(c_net)

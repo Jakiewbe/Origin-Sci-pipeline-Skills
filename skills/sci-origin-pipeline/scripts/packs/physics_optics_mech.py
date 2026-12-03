@@ -16,8 +16,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-import numpy as np
-import pandas as pd
+from tabular_core import load_dataframe_sheet, peek_table_columns, trapz_1d
 
 
 PACK_ID = "physics_optics_mech"
@@ -41,7 +40,7 @@ RECOMMENDED_MODES = (
     "dual_x_optical_spectrum",
     "polar_radar_plot",
     "broken_axis_plot",
-    "linear_regression_ci",
+    "xy_fit_and_band",
     "waterfall",
 )
 
@@ -56,12 +55,9 @@ _FREQ_MULTIPLIERS = {
 }
 
 
-def _trapz_1d(y: np.ndarray, x: np.ndarray) -> float:
-    trapz_fn = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-    return float(trapz_fn(y, x))
+def _pair_to_db_and_deg(a: Any, b: Any, fmt: str) -> tuple[Any, Any]:
+    import numpy as np
 
-
-def _pair_to_db_and_deg(a: np.ndarray, b: np.ndarray, fmt: str) -> tuple[np.ndarray, np.ndarray]:
     if fmt == "DB":
         return a.astype(float), b.astype(float)
     if fmt == "MA":
@@ -79,6 +75,8 @@ def parse_touchstone_snp(filepath: str | Path) -> Dict[str, Any]:
     Parse RF/microwave Touchstone ASCII `.s1p` or `.s2p` files (`# <freq_unit> <param> <fmt> R <z0>`),
     converting `DB`, `MA`, or `RI` network parameters into `freq_hz`, `s11_db`, and `s21_db`.
     """
+    import numpy as np
+
     p = Path(filepath)
     if not p.exists():
         raise FileNotFoundError(f"Touchstone file not found: {p}")
@@ -187,6 +185,8 @@ def wavelength_nm_to_ev(
     and compute the Jacobian `|dE/dλ|` and `|dλ/dE|` with an explicit spectral
     irradiance / photoluminescence density warning.
     """
+    import numpy as np
+
     is_scalar = isinstance(nm, (int, float, np.number))
     nm_arr = np.asarray(nm, dtype=float)
     if np.any(~np.isfinite(nm_arr)) or np.any(nm_arr <= 0.0):
@@ -196,7 +196,7 @@ def wavelength_nm_to_ev(
     jac_de_dlam = HC_EV_NM / (nm_arr ** 2)
     jac_dlam_de = (nm_arr ** 2) / HC_EV_NM
 
-    y_trans: Optional[np.ndarray] = None
+    y_trans: Optional[Any] = None
     if spectral_density_y is not None:
         y_arr = np.asarray(spectral_density_y, dtype=float)
         if y_arr.shape != nm_arr.shape:
@@ -235,6 +235,8 @@ def extract_stress_strain_metrics(
     - `uts`: Ultimate Tensile Strength (`max(stress)`)
     - `fracture_toughness_ut`: Modulus of toughness integral `U_T = ∫ σ dε`
     """
+    import numpy as np
+
     eps_raw = np.asarray(strain, dtype=float).ravel()
     sig_raw = np.asarray(stress, dtype=float).ravel()
     if eps_raw.size != sig_raw.size:
@@ -253,7 +255,7 @@ def extract_stress_strain_metrics(
     idx_uts = int(np.argmax(sig))
     uts = float(sig[idx_uts])
     uniform_strain = float(eps[idx_uts])
-    toughness_ut = float(_trapz_1d(sig, eps))
+    toughness_ut = trapz_1d(sig, eps)
 
     pre_peak = np.arange(eps.size) <= max(idx_uts, 2)
     elastic_mask = pre_peak & (sig <= 0.45 * uts) & (eps >= float(eps[0]))
@@ -315,11 +317,10 @@ def sniff_physics_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         }
 
     if ext in (".csv", ".tsv", ".xlsx") and p.exists() and p.is_file():
-        try:
-            df0 = pd.read_excel(p, nrows=3) if ext == ".xlsx" else pd.read_csv(p, sep=("\t" if ext == ".tsv" else ","), nrows=3)
-        except Exception:
+        cols = peek_table_columns(p)
+        if not cols:
             return None
-        low_set = {str(c).strip().lower() for c in df0.columns}
+        low_set = {str(c).strip().lower() for c in cols}
 
         if (low_set & {"wavelength_nm", "wavelength", "lambda_nm"}) and (
             low_set & {"absorbance", "transmittance", "pl_intensity", "reflectance", "intensity"}
@@ -363,7 +364,10 @@ def parse_physics_file(filepath: str | Path) -> Dict[str, Any]:
     if not p.exists():
         raise FileNotFoundError(f"Physics/optics/mechanics file not found: {p}")
     sniff = sniff_physics_file(p)
-    df = pd.read_excel(p) if ext == ".xlsx" else pd.read_csv(p, sep=("\t" if ext == ".tsv" else ","))
+    if ext in (".csv", ".tsv", ".txt", ".xlsx"):
+        df = load_dataframe_sheet(p)
+    else:
+        raise ValueError(f"Unsupported physics_optics_mech file extension: {ext!r} ({p.name})")
     return {
         "pack_id": PACK_ID,
         "modality": sniff["modality"] if sniff else "physics_table",
@@ -372,55 +376,6 @@ def parse_physics_file(filepath: str | Path) -> Dict[str, Any]:
         "n_rows": int(len(df)),
         "columns": [str(c) for c in df.columns],
         "head_preview": df.head(5).to_dict(orient="records"),
-    }
-
-
-def validate_physics_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate optical dual-axis wavelength domain (> 0 nm) and mechanical strain/stress sanity."""
-    findings: List[Dict[str, str]] = []
-    if payload.get("wavelength_nm") is not None:
-        wl = np.asarray(payload["wavelength_nm"], dtype=float).ravel()
-        if np.any(wl <= 0.0):
-            findings.append(
-                {
-                    "level": "ERROR_NONPOSITIVE_WAVELENGTH",
-                    "region": "Optical_Spectrum",
-                    "detail": "Wavelength values must be strictly > 0 nm to avoid singularity in E = 1239.84193 / λ.",
-                }
-            )
-        if payload.get("replot_linear_energy") and not payload.get("jacobian_applied"):
-            findings.append(
-                {
-                    "level": "WARN_MISSING_JACOBIAN_SCALING",
-                    "region": "Optical_Spectrum",
-                    "detail": (
-                        "Replotting spectral irradiance/PL density onto a linear eV axis without Jacobian "
-                        "I(E) = I(λ)·λ²/1239.84193 distorts peak positions; use linked top axis or apply Jacobian."
-                    ),
-                }
-            )
-
-    if payload.get("strain") is not None and payload.get("stress") is not None:
-        metrics = extract_stress_strain_metrics(
-            payload["strain"],
-            payload["stress"],
-            strain_in_percent=bool(payload.get("strain_in_percent", False)),
-        )
-        if metrics["youngs_modulus"] <= 0.0:
-            findings.append(
-                {
-                    "level": "ERROR_NEGATIVE_YOUNGS_MODULUS",
-                    "region": "Stress_Strain",
-                    "detail": f"Estimated Young's modulus E = {metrics['youngs_modulus']:.4g} <= 0; check initial unloading/slack.",
-                }
-            )
-
-    has_err = any(str(f.get("level", "")).startswith("ERROR") for f in findings)
-    status = "ERROR" if has_err else ("WARN" if findings else "PASS")
-    return {
-        "pack_id": PACK_ID,
-        "status": status,
-        "findings": findings,
     }
 
 
@@ -437,5 +392,4 @@ __all__ = [
     "extract_stress_strain_metrics",
     "sniff_physics_file",
     "parse_physics_file",
-    "validate_physics_payload",
 ]

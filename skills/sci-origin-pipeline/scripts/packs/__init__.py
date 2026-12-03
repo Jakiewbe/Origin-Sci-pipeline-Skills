@@ -1,8 +1,7 @@
 """
 Pluggable 6-Domain Scientific Pack Architecture (`packs/`).
 
-Unifies file-format sniffing, domain-specific parsing, and physical/statistical
-payload validation across:
+Unifies lazy file-format sniffing and domain-specific parsing across:
   1. `materials_electrochem` — Materials Characterization & Electrochemistry
   2. `biomed_omics`          — Biomedicine, Clinical Survival & Multi-Omics
   3. `chem_catalysis`        — Chemical Spectroscopy & Catalysis
@@ -14,17 +13,15 @@ payload validation across:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
 from pathlib import Path
+import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import (
-    biomed_omics,
-    chem_catalysis,
-    geo_env,
-    materials_electrochem,
-    ml_ai4s,
-    physics_optics_mech,
-)
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
 
 @dataclass(frozen=True)
@@ -37,7 +34,18 @@ class DomainPack:
     recommended_modes: Tuple[str, ...]
     sniff_fn: Callable[[str | Path], Optional[Dict[str, Any]]]
     parse_fn: Callable[[str | Path], Dict[str, Any]]
-    validate_fn: Callable[[Dict[str, Any]], Dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class _PackDescriptor:
+    pack_id: str
+    display_name_zh: str
+    display_name_en: str
+    modalities: Tuple[str, ...]
+    extensions: Tuple[str, ...]
+    recommended_modes: Tuple[str, ...]
+    sniff_attr: str
+    parse_attr: str
 
 
 PACK_ORDER: Tuple[str, ...] = (
@@ -49,110 +57,271 @@ PACK_ORDER: Tuple[str, ...] = (
     "ml_ai4s",
 )
 
-_PACK_REGISTRY: Dict[str, DomainPack] = {
-    materials_electrochem.PACK_ID: DomainPack(
-        pack_id=materials_electrochem.PACK_ID,
-        display_name_zh=materials_electrochem.DISPLAY_NAME_ZH,
-        display_name_en=materials_electrochem.DISPLAY_NAME_EN,
-        modalities=tuple(materials_electrochem.MODALITIES),
-        extensions=tuple(materials_electrochem.EXTENSIONS),
-        recommended_modes=tuple(materials_electrochem.RECOMMENDED_MODES),
-        sniff_fn=materials_electrochem.sniff_materials_file,
-        parse_fn=materials_electrochem.parse_materials_file,
-        validate_fn=materials_electrochem.validate_materials_payload,
+_PACK_SPECS: Dict[str, _PackDescriptor] = {
+    "materials_electrochem": _PackDescriptor(
+        pack_id="materials_electrochem",
+        display_name_zh="材料表征与电化学储能",
+        display_name_en="Materials Characterization & Electrochemistry",
+        modalities=(
+            "xps",
+            "raman",
+            "xrd",
+            "ftir",
+            "epr",
+            "bet",
+            "eis",
+            "neware",
+            "particle_size",
+            "conductivity",
+        ),
+        extensions=(
+            ".vgd",
+            ".vgp",
+            ".vms",
+            ".rasx",
+            ".asc",
+            ".raw",
+            ".spa",
+            ".z60",
+            ".cor",
+            ".ndax",
+            ".nda",
+            ".cex",
+            ".dsc",
+            ".dta",
+            ".qps",
+            ".xls",
+            ".xlsx",
+            ".csv",
+            ".txt",
+        ),
+        recommended_modes=(
+            "deconvolve",
+            "waterfall",
+            "nyquist",
+            "bode_dual_panel",
+            "bet_porosity",
+            "epr_spectrum",
+            "neware_galvanostatic",
+            "electrochem_kinetics",
+            "particle_size",
+            "conductivity",
+            "contour_pseudocolor_2d",
+            "matrix_heatmap",
+        ),
+        sniff_attr="sniff_materials_file",
+        parse_attr="parse_materials_file",
     ),
-    biomed_omics.PACK_ID: DomainPack(
-        pack_id=biomed_omics.PACK_ID,
-        display_name_zh=biomed_omics.DISPLAY_NAME_ZH,
-        display_name_en=biomed_omics.DISPLAY_NAME_EN,
-        modalities=tuple(biomed_omics.MODALITIES),
-        extensions=tuple(biomed_omics.EXTENSIONS),
-        recommended_modes=tuple(biomed_omics.RECOMMENDED_MODES),
-        sniff_fn=biomed_omics.sniff_biomed_file,
-        parse_fn=biomed_omics.parse_biomed_file,
-        validate_fn=biomed_omics.validate_biomed_payload,
+    "biomed_omics": _PackDescriptor(
+        pack_id="biomed_omics",
+        display_name_zh="生物医学、临床统计与多组学",
+        display_name_en="Biomedicine, Clinical Survival & Multi-Omics",
+        modalities=(
+            "survival_km",
+            "volcano_deg",
+            "dose_response",
+            "roc_diagnostic",
+            "flow_cytometry_fcs",
+            "mass_spec_mzml",
+            "single_cell_h5ad",
+        ),
+        extensions=(
+            ".fcs",
+            ".mzml",
+            ".h5ad",
+            ".csv",
+            ".tsv",
+            ".xlsx",
+        ),
+        recommended_modes=(
+            "kaplan_meier_plot",
+            "volcano_plot",
+            "dose_response_4pl",
+            "roc_pr_curve",
+            "stat_bar_dot_sig",
+            "stat_violin_raincloud",
+        ),
+        sniff_attr="sniff_biomed_file",
+        parse_attr="parse_biomed_file",
     ),
-    chem_catalysis.PACK_ID: DomainPack(
-        pack_id=chem_catalysis.PACK_ID,
-        display_name_zh=chem_catalysis.DISPLAY_NAME_ZH,
-        display_name_en=chem_catalysis.DISPLAY_NAME_EN,
-        modalities=tuple(chem_catalysis.MODALITIES),
-        extensions=tuple(chem_catalysis.EXTENSIONS),
-        recommended_modes=tuple(chem_catalysis.RECOMMENDED_MODES),
-        sniff_fn=chem_catalysis.sniff_chem_file,
-        parse_fn=chem_catalysis.parse_chem_file,
-        validate_fn=chem_catalysis.validate_chem_payload,
+    "chem_catalysis": _PackDescriptor(
+        pack_id="chem_catalysis",
+        display_name_zh="化学谱学与催化反应机理",
+        display_name_en="Chemical Spectroscopy & Catalysis",
+        modalities=(
+            "jcamp_dx",
+            "nmr_spectrum",
+            "free_energy_pathway",
+            "arrhenius_kinetics",
+        ),
+        extensions=(
+            ".jdx",
+            ".dx",
+            ".jcamp",
+            ".csv",
+            ".tsv",
+            ".xlsx",
+        ),
+        recommended_modes=(
+            "nmr_spectrum",
+            "free_energy_diagram",
+            "xy_fit_and_band",
+            "deconvolve",
+            "dual_x_optical_spectrum",
+            "waterfall",
+        ),
+        sniff_attr="sniff_chem_file",
+        parse_attr="parse_chem_file",
     ),
-    physics_optics_mech.PACK_ID: DomainPack(
-        pack_id=physics_optics_mech.PACK_ID,
-        display_name_zh=physics_optics_mech.DISPLAY_NAME_ZH,
-        display_name_en=physics_optics_mech.DISPLAY_NAME_EN,
-        modalities=tuple(physics_optics_mech.MODALITIES),
-        extensions=tuple(physics_optics_mech.EXTENSIONS),
-        recommended_modes=tuple(physics_optics_mech.RECOMMENDED_MODES),
-        sniff_fn=physics_optics_mech.sniff_physics_file,
-        parse_fn=physics_optics_mech.parse_physics_file,
-        validate_fn=physics_optics_mech.validate_physics_payload,
+    "physics_optics_mech": _PackDescriptor(
+        pack_id="physics_optics_mech",
+        display_name_zh="物理、光学光子学与固体力学",
+        display_name_en="Physics, Optics/Photonics & Mechanics",
+        modalities=(
+            "touchstone_rf",
+            "optical_uv_vis_pl",
+            "stress_strain_mechanics",
+            "polar_radiation",
+        ),
+        extensions=(
+            ".s1p",
+            ".s2p",
+            ".csv",
+            ".tsv",
+            ".txt",
+            ".xlsx",
+        ),
+        recommended_modes=(
+            "dual_x_optical_spectrum",
+            "polar_radar_plot",
+            "broken_axis_plot",
+            "xy_fit_and_band",
+            "waterfall",
+        ),
+        sniff_attr="sniff_physics_file",
+        parse_attr="parse_physics_file",
     ),
-    geo_env.PACK_ID: DomainPack(
-        pack_id=geo_env.PACK_ID,
-        display_name_zh=geo_env.DISPLAY_NAME_ZH,
-        display_name_en=geo_env.DISPLAY_NAME_EN,
-        modalities=tuple(geo_env.MODALITIES),
-        extensions=tuple(geo_env.EXTENSIONS),
-        recommended_modes=tuple(geo_env.RECOMMENDED_MODES),
-        sniff_fn=geo_env.sniff_geo_file,
-        parse_fn=geo_env.parse_geo_file,
-        validate_fn=geo_env.validate_geo_payload,
+    "geo_env": _PackDescriptor(
+        pack_id="geo_env",
+        display_name_zh="地球科学、海洋大气与环境工程",
+        display_name_en="Earth, Ocean, Atmospheric & Environmental Science",
+        modalities=(
+            "ternary_composition",
+            "depth_age_profile",
+            "vector_field_2d",
+        ),
+        extensions=(
+            ".csv",
+            ".tsv",
+            ".xlsx",
+        ),
+        recommended_modes=(
+            "ternary_diagram",
+            "multi_track_profile",
+            "vector_quiver_field",
+            "contour_pseudocolor_2d",
+        ),
+        sniff_attr="sniff_geo_file",
+        parse_attr="parse_geo_file",
     ),
-    ml_ai4s.PACK_ID: DomainPack(
-        pack_id=ml_ai4s.PACK_ID,
-        display_name_zh=ml_ai4s.DISPLAY_NAME_ZH,
-        display_name_en=ml_ai4s.DISPLAY_NAME_EN,
-        modalities=tuple(ml_ai4s.MODALITIES),
-        extensions=tuple(ml_ai4s.EXTENSIONS),
-        recommended_modes=tuple(ml_ai4s.RECOMMENDED_MODES),
-        sniff_fn=ml_ai4s.sniff_ml_file,
-        parse_fn=ml_ai4s.parse_ml_file,
-        validate_fn=ml_ai4s.validate_ml_payload,
+    "ml_ai4s": _PackDescriptor(
+        pack_id="ml_ai4s",
+        display_name_zh="机器学习、AI4Science 与模型评测",
+        display_name_en="Machine Learning, AI4Science & Benchmarks",
+        modalities=(
+            "training_jsonl",
+            "ablation_ci",
+            "roc_scores",
+            "radar_benchmark",
+        ),
+        extensions=(
+            ".jsonl",
+            ".csv",
+            ".tsv",
+            ".xlsx",
+        ),
+        recommended_modes=(
+            "roc_pr_curve",
+            "forest_ablation_plot",
+            "polar_radar_plot",
+            "xy_fit_and_band",
+        ),
+        sniff_attr="sniff_ml_file",
+        parse_attr="parse_ml_file",
     ),
 }
 
+_LOADED_PACKS: Dict[str, DomainPack] = {}
+
+
+def _is_candidate_for_path(pid: str, spec: _PackDescriptor, p: Path, ext: str) -> bool:
+    if ext in spec.extensions:
+        return True
+    if pid == "materials_electrochem":
+        low_path = str(p).lower()
+        if ext == ".xy" and "xrd" in low_path:
+            return True
+        if ext == "" and "epr" in low_path:
+            return True
+    return False
+
 
 def list_domain_packs() -> List[Dict[str, Any]]:
-    """Return JSON-serializable metadata for all 6 registered domain packs in canonical order."""
+    """Return JSON-serializable metadata for all 6 registered domain packs without importing subpacks."""
     out: List[Dict[str, Any]] = []
     for pid in PACK_ORDER:
-        pk = _PACK_REGISTRY[pid]
+        spec = _PACK_SPECS[pid]
         out.append(
             {
-                "pack_id": pk.pack_id,
-                "display_name_zh": pk.display_name_zh,
-                "display_name_en": pk.display_name_en,
-                "modalities": list(pk.modalities),
-                "extensions": list(pk.extensions),
-                "recommended_modes": list(pk.recommended_modes),
+                "pack_id": spec.pack_id,
+                "display_name_zh": spec.display_name_zh,
+                "display_name_en": spec.display_name_en,
+                "modalities": list(spec.modalities),
+                "extensions": list(spec.extensions),
+                "recommended_modes": list(spec.recommended_modes),
             }
         )
     return out
 
 
 def get_domain_pack(pack_id: str) -> DomainPack:
-    """Retrieve a registered `DomainPack` by `pack_id`."""
+    """Lazily import and return a registered `DomainPack` by `pack_id`."""
     key = str(pack_id or "").strip().lower()
-    if key not in _PACK_REGISTRY:
+    if key not in _PACK_SPECS:
         raise KeyError(f"Unknown domain pack {pack_id!r}; expected one of {PACK_ORDER}.")
-    return _PACK_REGISTRY[key]
+    cached = _LOADED_PACKS.get(key)
+    if cached is not None:
+        return cached
+
+    spec = _PACK_SPECS[key]
+    pkg_name = __package__ or "packs"
+    mod = importlib.import_module(f".{key}", pkg_name)
+    pk = DomainPack(
+        pack_id=str(getattr(mod, "PACK_ID", spec.pack_id)),
+        display_name_zh=str(getattr(mod, "DISPLAY_NAME_ZH", spec.display_name_zh)),
+        display_name_en=str(getattr(mod, "DISPLAY_NAME_EN", spec.display_name_en)),
+        modalities=tuple(getattr(mod, "MODALITIES", spec.modalities)),
+        extensions=tuple(getattr(mod, "EXTENSIONS", spec.extensions)),
+        recommended_modes=tuple(getattr(mod, "RECOMMENDED_MODES", spec.recommended_modes)),
+        sniff_fn=getattr(mod, spec.sniff_attr),
+        parse_fn=getattr(mod, spec.parse_attr),
+    )
+    _LOADED_PACKS[key] = pk
+    return pk
 
 
 def sniff_domain_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
     """
-    Sniff a file across all registered domain packs in `PACK_ORDER`, returning
-    the first matching pack/modality/recommended_mode descriptor or `None`.
+    Sniff a file across candidate domain packs in `PACK_ORDER`, lazily importing
+    only pack(s) matching `filepath`'s extension.
     """
     p = Path(filepath)
+    ext = p.suffix.lower()
     for pid in PACK_ORDER:
-        pk = _PACK_REGISTRY[pid]
+        spec = _PACK_SPECS[pid]
+        if not _is_candidate_for_path(pid, spec, p, ext):
+            continue
+        pk = get_domain_pack(pid)
         hit = pk.sniff_fn(p)
         if hit is not None:
             res = dict(hit)
@@ -180,12 +349,6 @@ def parse_domain_file(filepath: str | Path) -> Dict[str, Any]:
     return parsed
 
 
-def audit_domain_payload(pack_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Run domain-specific validation rules for `pack_id` on `payload`."""
-    pk = get_domain_pack(pack_id)
-    return pk.validate_fn(payload)
-
-
 __all__ = [
     "DomainPack",
     "PACK_ORDER",
@@ -193,5 +356,4 @@ __all__ = [
     "get_domain_pack",
     "sniff_domain_file",
     "parse_domain_file",
-    "audit_domain_payload",
 ]

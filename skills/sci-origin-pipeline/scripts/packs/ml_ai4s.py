@@ -12,12 +12,10 @@ from __future__ import annotations
 
 import json
 import math
-import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import numpy as np
-import pandas as pd
+from tabular_core import load_dataframe_sheet, peek_table_columns
 
 
 PACK_ID = "ml_ai4s"
@@ -39,7 +37,7 @@ RECOMMENDED_MODES = (
     "roc_pr_curve",
     "forest_ablation_plot",
     "polar_radar_plot",
-    "line_with_band",
+    "xy_fit_and_band",
 )
 
 _STEP_KEYS = ("step", "global_step", "iter", "iteration", "epoch")
@@ -57,12 +55,17 @@ _ROC_SCORE_COLS = {"y_score", "score", "prob", "y_prob", "pred_prob", "logit"}
 def _is_numeric_scalar(val: Any) -> bool:
     if isinstance(val, bool) or val is None:
         return False
-    if isinstance(val, (int, float, np.number)):
+    if isinstance(val, (int, float)):
         return math.isfinite(float(val))
-    return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
 
 
-def _aggregate_step_buckets(buckets: Dict[float, List[float]]) -> Dict[str, np.ndarray]:
+def _aggregate_step_buckets(buckets: Dict[float, List[float]]) -> Dict[str, Any]:
+    import numpy as np
+
     xs = sorted(buckets.keys())
     means: List[float] = []
     sds: List[float] = []
@@ -169,7 +172,7 @@ def parse_jsonl_metrics(filepath: str | Path) -> Dict[str, Any]:
     return {
         "pack_id": PACK_ID,
         "modality": "training_jsonl",
-        "recommended_mode": "line_with_band",
+        "recommended_mode": "xy_fit_and_band",
         "file": str(p),
         "x_key": x_key,
         "seed_key": seed_key,
@@ -191,17 +194,16 @@ def sniff_ml_file(filepath: str | Path) -> Optional[Dict[str, Any]]:
         return {
             "pack_id": PACK_ID,
             "modality": "training_jsonl",
-            "recommended_mode": "line_with_band",
+            "recommended_mode": "xy_fit_and_band",
             "extension": ext,
             "confidence": "high",
         }
 
     if ext in (".csv", ".tsv", ".xlsx") and p.exists() and p.is_file():
-        try:
-            df0 = pd.read_excel(p, nrows=3) if ext == ".xlsx" else pd.read_csv(p, sep=("\t" if ext == ".tsv" else ","), nrows=3)
-        except Exception:
+        cols = peek_table_columns(p)
+        if not cols:
             return None
-        low_set = {str(c).strip().lower() for c in df0.columns}
+        low_set = {str(c).strip().lower() for c in cols}
 
         if (low_set & _ROC_TRUE_COLS) and (low_set & _ROC_SCORE_COLS):
             return {
@@ -235,7 +237,10 @@ def parse_ml_file(filepath: str | Path) -> Dict[str, Any]:
     if not p.exists():
         raise FileNotFoundError(f"ML benchmark file not found: {p}")
     sniff = sniff_ml_file(p)
-    df = pd.read_excel(p) if ext == ".xlsx" else pd.read_csv(p, sep=("\t" if ext == ".tsv" else ","))
+    if ext in (".csv", ".tsv", ".txt", ".xlsx"):
+        df = load_dataframe_sheet(p)
+    else:
+        raise ValueError(f"Unsupported ml_ai4s file extension: {ext!r} ({p.name})")
     return {
         "pack_id": PACK_ID,
         "modality": sniff["modality"] if sniff else "ml_table",
@@ -244,46 +249,6 @@ def parse_ml_file(filepath: str | Path) -> Dict[str, Any]:
         "n_rows": int(len(df)),
         "columns": [str(c) for c in df.columns],
         "head_preview": df.head(5).to_dict(orient="records"),
-    }
-
-
-def validate_ml_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Audit ML ROC single-class degeneracy, single-seed training curves, and CI bounds."""
-    scripts_dir = str(Path(__file__).resolve().parent.parent)
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import importlib
-
-    val_mod = importlib.import_module("validator")
-    findings: List[Dict[str, str]] = list(val_mod.audit_survival_and_roc(payload))
-
-    if payload.get("modality") == "training_jsonl" and int(payload.get("n_seeds", 1)) < 2:
-        findings.append(
-            {
-                "level": "INFO_SINGLE_SEED_CURVE",
-                "region": "ML_Training_Log",
-                "detail": "Training log contains only 1 random seed; SD band is 0 (log >= 3 seeds for variance bands).",
-            }
-        )
-
-    for idx, row in enumerate(payload.get("items") or payload.get("rows") or []):
-        if isinstance(row, dict) and row.get("ci_low") is not None and row.get("ci_high") is not None:
-            lo, hi = float(row["ci_low"]), float(row["ci_high"])
-            if lo > hi:
-                findings.append(
-                    {
-                        "level": "ERROR_INVERTED_CI_BOUNDS",
-                        "region": str(row.get("name") or f"Row_{idx + 1}"),
-                        "detail": f"ci_low ({lo}) exceeds ci_high ({hi}).",
-                    }
-                )
-
-    has_err = any(str(f.get("level", "")).startswith("ERROR") for f in findings)
-    status = "ERROR" if has_err else ("WARN" if findings else "PASS")
-    return {
-        "pack_id": PACK_ID,
-        "status": status,
-        "findings": findings,
     }
 
 
@@ -297,5 +262,4 @@ __all__ = [
     "parse_jsonl_metrics",
     "sniff_ml_file",
     "parse_ml_file",
-    "validate_ml_payload",
 ]

@@ -45,6 +45,78 @@ def _style_worksheet(ws: openpyxl.worksheet.worksheet.Worksheet) -> None:
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 4, 13), 36)
 
 
+def _write_dict_rows_sheet(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    rows: List[Dict[str, Any]],
+    *,
+    union_keys: bool = False,
+    clean_scalars: bool = False,
+    style: bool = True,
+) -> bool:
+    """Append `list[dict]` rows with header row to `ws`, optionally unioning keys across rows."""
+    valid_rows = [r for r in rows if isinstance(r, dict)]
+    wrote = False
+    if valid_rows:
+        if union_keys:
+            headers: List[str] = []
+            for r in valid_rows:
+                for k in r.keys():
+                    if k not in headers:
+                        headers.append(k)
+        else:
+            headers = list(valid_rows[0].keys())
+        if headers:
+            ws.append(headers)
+            for r in valid_rows:
+                if clean_scalars:
+                    ws.append([_excel_scalar(r.get(k)) for k in headers])
+                else:
+                    ws.append([r.get(k) for k in headers])
+            wrote = True
+    if style:
+        _style_worksheet(ws)
+    return wrote
+
+
+def _write_ragged_column_groups_sheet(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    headers: List[str],
+    column_groups: List[Tuple[Any, ...]],
+    *,
+    ndigits: Optional[int] = None,
+    style: bool = True,
+) -> None:
+    """Write multi-series ragged XY/XYZ column groups side-by-side with `None` tail padding."""
+    ws.append(headers)
+    max_len = max((len(grp[0]) for grp in column_groups), default=0)
+    for row_i in range(max_len):
+        row_vals: List[Any] = []
+        for grp in column_groups:
+            if row_i < len(grp[0]):
+                if ndigits is not None:
+                    row_vals.extend(round(float(col[row_i]), ndigits) for col in grp)
+                else:
+                    row_vals.extend(float(col[row_i]) for col in grp)
+            else:
+                row_vals.extend([None] * len(grp))
+        ws.append(row_vals)
+    if style:
+        _style_worksheet(ws)
+
+
+def _write_at_risk_sheet(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    ar_tbl: Dict[str, Any],
+    arm_header: str,
+) -> None:
+    """Write Kaplan-Meier At-Risk cohort counts table to `ws`."""
+    ws.append([arm_header] + [f"t={_excel_scalar(tv)}" for tv in ar_tbl["times"]])
+    for ar_r in ar_tbl["rows"]:
+        if isinstance(ar_r, dict):
+            ws.append([str(ar_r.get("name", "Arm"))] + [_excel_scalar(c) for c in (ar_r.get("counts") or [])])
+    _style_worksheet(ws)
+
+
 def export_deconv_workbook(
     regions_results: Dict[str, Dict[str, Any]],
     out_xlsx: str | Path,
@@ -217,11 +289,7 @@ def export_batch_deconv_master_workbook(
 
     if all_individual_rows:
         ws_ind = wb.create_sheet(title="全部单测点分峰明细")
-        keys = list(all_individual_rows[0].keys())
-        ws_ind.append(keys)
-        for r in all_individual_rows:
-            ws_ind.append([r.get(k) for k in keys])
-        _style_worksheet(ws_ind)
+        _write_dict_rows_sheet(ws_ind, all_individual_rows)
 
     return _safe_save_wb(wb, out_p)
 
@@ -241,29 +309,18 @@ def export_waterfall_workbook(
     ws.title = "XYXY_瀑布图偏移与原始数据"
 
     headers: List[str] = []
-    max_len = max(len(c["x"]) for c in processed_curves)
     for c in processed_curves:
         nm = c["name"]
         headers.extend([f"{nm}_{x_header}", f"{nm}_Offset_Y", f"{nm}_Raw_Y"])
-    ws.append(headers)
-
-    for row_i in range(max_len):
-        row_vals: List[Any] = []
-        for c in processed_curves:
-            if row_i < len(c["x"]):
-                row_vals.extend([float(c["x"][row_i]), float(c["y_offset"][row_i]), float(c["y_raw"][row_i])])
-            else:
-                row_vals.extend([None, None, None])
-        ws.append(row_vals)
-    _style_worksheet(ws)
+    _write_ragged_column_groups_sheet(
+        ws,
+        headers,
+        [(c["x"], c["y_offset"], c["y_raw"]) for c in processed_curves],
+    )
 
     if feature_rows:
         ws_f = wb.create_sheet(title="特征峰与结构指标汇总")
-        keys = list(feature_rows[0].keys())
-        ws_f.append(keys)
-        for fr in feature_rows:
-            ws_f.append([fr.get(k) for k in keys])
-        _style_worksheet(ws_f)
+        _write_dict_rows_sheet(ws_f, feature_rows)
 
     return _safe_save_wb(wb, out_p)
 
@@ -413,22 +470,15 @@ def export_neware_rate_workbook(
     headers: List[str] = []
     q_key = "specific_capacity_mAh_g" if use_spec else "capacity_mAh"
     x_unit_lbl = "SpecCap (mAh/g)" if use_spec else "Cap (mAh)"
-    max_len = max(len(it[q_key]) for it in rate_items)
     for it in rate_items:
         nm = it["name"]
         headers.extend([f"{nm}_{x_unit_lbl}", f"{nm}_Voltage (V)"])
-    ws_c.append(headers)
-
-    for r_i in range(max_len):
-        row: List[Any] = []
-        for it in rate_items:
-            q_arr, v_arr = it[q_key], it["voltage_V"]
-            if r_i < len(q_arr):
-                row.extend([round(float(q_arr[r_i]), 5), round(float(v_arr[r_i]), 5)])
-            else:
-                row.extend([None, None])
-        ws_c.append(row)
-    _style_worksheet(ws_c)
+    _write_ragged_column_groups_sheet(
+        ws_c,
+        headers,
+        [(it[q_key], it["voltage_V"]) for it in rate_items],
+        ndigits=5,
+    )
 
     ws_m = wb.create_sheet(title="电化学性能指标汇总")
     ws_m.append(
@@ -515,20 +565,10 @@ def export_model_sensitivity_workbook(
     wb = openpyxl.Workbook()
     ws1 = wb.active
     ws1.title = "候选模型参数与触界明细"
-    if model_rows:
-        keys1 = list(model_rows[0].keys())
-        ws1.append(keys1)
-        for r in model_rows:
-            ws1.append([r.get(k) for k in keys1])
-    _style_worksheet(ws1)
+    _write_dict_rows_sheet(ws1, model_rows)
 
     ws2 = wb.create_sheet(title="组分面积比例敏感性区间")
-    if comp_ranges:
-        keys2 = list(comp_ranges[0].keys())
-        ws2.append(keys2)
-        for r in comp_ranges:
-            ws2.append([r.get(k) for k in keys2])
-    _style_worksheet(ws2)
+    _write_dict_rows_sheet(ws2, comp_ranges)
     return _safe_save_wb(wb, out_p)
 
 
@@ -585,49 +625,31 @@ def export_composite_source_data_workbook(panels_rendered: List[Dict[str, Any]],
                 )
         elif ptype == "waterfall":
             proc = p["processed_curves"]
-            hdrs = []
-            for c in proc:
-                hdrs.extend([f"{c['name']}_X", f"{c['name']}_Offset_Y", f"{c['name']}_Raw_Y"])
-            ws.append(hdrs)
-            m_len = max(len(c["x"]) for c in proc)
-            for r_i in range(m_len):
-                r_vals: List[Any] = []
-                for c in proc:
-                    if r_i < len(c["x"]):
-                        r_vals.extend([float(c["x"][r_i]), float(c["y_offset"][r_i]), float(c["y_raw"][r_i])])
-                    else:
-                        r_vals.extend([None, None, None])
-                ws.append(r_vals)
+            hdrs = [col for c in proc for col in (f"{c['name']}_X", f"{c['name']}_Offset_Y", f"{c['name']}_Raw_Y")]
+            _write_ragged_column_groups_sheet(
+                ws,
+                hdrs,
+                [(c["x"], c["y_offset"], c["y_raw"]) for c in proc],
+                style=False,
+            )
         elif ptype == "nyquist":
             eis_s = p["eis_series"]
-            hdrs = []
-            for s in eis_s:
-                hdrs.extend([f"{s['name']}_Freq_Hz", f"{s['name']}_Z_real_Ohm", f"{s['name']}_Neg_Z_imag_Ohm"])
-            ws.append(hdrs)
-            m_len = max(len(s["freq_Hz"]) for s in eis_s)
-            for r_i in range(m_len):
-                r_vals = []
-                for s in eis_s:
-                    if r_i < len(s["freq_Hz"]):
-                        r_vals.extend([float(s["freq_Hz"][r_i]), float(s["z_real"][r_i]), float(s["neg_z_imag"][r_i])])
-                    else:
-                        r_vals.extend([None, None, None])
-                ws.append(r_vals)
+            hdrs = [col for s in eis_s for col in (f"{s['name']}_Freq_Hz", f"{s['name']}_Z_real_Ohm", f"{s['name']}_Neg_Z_imag_Ohm")]
+            _write_ragged_column_groups_sheet(
+                ws,
+                hdrs,
+                [(s["freq_Hz"], s["z_real"], s["neg_z_imag"]) for s in eis_s],
+                style=False,
+            )
         elif ptype == "xy_series":
             s_list = p["series_list"]
-            hdrs = []
-            for s in s_list:
-                hdrs.extend([f"{s['name']}_X", f"{s['name']}_Y"])
-            ws.append(hdrs)
-            m_len = max(len(s["x"]) for s in s_list)
-            for r_i in range(m_len):
-                r_vals = []
-                for s in s_list:
-                    if r_i < len(s["x"]):
-                        r_vals.extend([float(s["x"][r_i]), float(s["y"][r_i])])
-                    else:
-                        r_vals.extend([None, None])
-                ws.append(r_vals)
+            hdrs = [col for s in s_list for col in (f"{s['name']}_X", f"{s['name']}_Y")]
+            _write_ragged_column_groups_sheet(
+                ws,
+                hdrs,
+                [(s["x"], s["y"]) for s in s_list],
+                style=False,
+            )
 
         _style_worksheet(ws)
 
@@ -663,21 +685,12 @@ def export_xy_series_workbook(series_list: List[Dict[str, Any]], out_xlsx: str |
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "XYXY_曲线数据汇总"
-    headers: List[str] = []
-    max_len = max(len(s["x"]) for s in series_list)
-    for s in series_list:
-        nm = s["name"]
-        headers.extend([f"{nm}_{x_header}", f"{nm}_{y_header}"])
-    ws.append(headers)
-    for r_i in range(max_len):
-        row: List[Any] = []
-        for s in series_list:
-            if r_i < len(s["x"]):
-                row.extend([float(s["x"][r_i]), float(s["y"][r_i])])
-            else:
-                row.extend([None, None])
-        ws.append(row)
-    _style_worksheet(ws)
+    headers = [col for s in series_list for col in (f"{s['name']}_{x_header}", f"{s['name']}_{y_header}")]
+    _write_ragged_column_groups_sheet(
+        ws,
+        headers,
+        [(s["x"], s["y"]) for s in series_list],
+    )
     return _safe_save_wb(wb, out_p)
 
 
@@ -1665,31 +1678,16 @@ def _export_english_source_data_workbook(
     ws_sum = wb.create_sheet(title=_unique_sheet_title(wb, "Summary_Statistics"))
     rows_for_sum = stat_summary_rows if stat_summary_rows else fallback_summary_rows
     if rows_for_sum:
-        sum_headers: List[str] = []
-        for r in rows_for_sum:
-            for k in r.keys():
-                if k not in sum_headers:
-                    sum_headers.append(k)
-        ws_sum.append(sum_headers)
-        for r in rows_for_sum:
-            ws_sum.append([r.get(k) for k in sum_headers])
+        _write_dict_rows_sheet(ws_sum, rows_for_sum, union_keys=True)
     else:
         ws_sum.append(["Title", "Mode", "Note"])
         ws_sum.append([str(spec.get("title", "")), str(spec.get("mode", "")), "Summary statistics not applicable"])
-    _style_worksheet(ws_sum)
+        _style_worksheet(ws_sum)
 
     # 3. Statistical_Tests (emitted whenever stat_report / test rows exist)
     if stat_test_rows:
         ws_tests = wb.create_sheet(title=_unique_sheet_title(wb, "Statistical_Tests"))
-        test_headers: List[str] = []
-        for tr in stat_test_rows:
-            for k in tr.keys():
-                if k not in test_headers:
-                    test_headers.append(k)
-        ws_tests.append(test_headers)
-        for tr in stat_test_rows:
-            ws_tests.append([tr.get(k) for k in test_headers])
-        _style_worksheet(ws_tests)
+        _write_dict_rows_sheet(ws_tests, stat_test_rows, union_keys=True)
 
     # 3b. At_Risk_Table (for Kaplan-Meier survival cohorts)
     for _ar_lbl, ar_tbl in at_risk_tables:
@@ -1697,24 +1695,12 @@ def _export_english_source_data_workbook(
         ar_rows = ar_tbl.get("rows")
         if isinstance(ar_times, list) and isinstance(ar_rows, list) and ar_times and ar_rows:
             ws_ar = wb.create_sheet(title=_unique_sheet_title(wb, "At_Risk_Table"))
-            ws_ar.append(["Arm"] + [f"t={_excel_scalar(tv)}" for tv in ar_times])
-            for ar_r in ar_rows:
-                if isinstance(ar_r, dict):
-                    ws_ar.append([str(ar_r.get("name", "Arm"))] + [_excel_scalar(c) for c in (ar_r.get("counts") or [])])
-            _style_worksheet(ws_ar)
+            _write_at_risk_sheet(ws_ar, ar_tbl, "Arm")
 
     # 4. Curve_Fit_Summary (emitted whenever curve_fits records exist)
     if curve_fit_rows:
         ws_cf = wb.create_sheet(title=_unique_sheet_title(wb, "Curve_Fit_Summary"))
-        cf_headers: List[str] = []
-        for cr in curve_fit_rows:
-            for k in cr.keys():
-                if k not in cf_headers:
-                    cf_headers.append(k)
-        ws_cf.append(cf_headers)
-        for cr in curve_fit_rows:
-            ws_cf.append([cr.get(k) for k in cf_headers])
-        _style_worksheet(ws_cf)
+        _write_dict_rows_sheet(ws_cf, curve_fit_rows, union_keys=True)
 
     # 5. Optional caller-provided summary DataFrames
     if summary_tables:
@@ -1922,46 +1908,24 @@ def export_multi_chart_workbook(
     # 5. Export harvested Pulse / dQ-dV kinetics feature metrics
     if kinetics_rows:
         ws_kin = wb.create_sheet(title=_unique_sheet_title(wb, "脉冲与微分容量特征指标"))
-        kin_headers = list(kinetics_rows[0].keys())
-        ws_kin.append(kin_headers)
-        for kr in kinetics_rows:
-            ws_kin.append([kr.get(k) for k in kin_headers])
-        _style_worksheet(ws_kin)
+        _write_dict_rows_sheet(ws_kin, kinetics_rows)
 
     # 6. Export reference guides & span annotations
     if guide_rows:
         ws_g = wb.create_sheet(title=_unique_sheet_title(wb, "参考线与跨度标注汇总"))
-        g_headers = list(guide_rows[0].keys())
-        ws_g.append(g_headers)
-        for gr in guide_rows:
-            ws_g.append([gr.get(k) for k in g_headers])
-        _style_worksheet(ws_g)
+        _write_dict_rows_sheet(ws_g, guide_rows)
 
     # 6b. Export survival At-Risk table & statistical tests in Chinese workbook when present
     spec_meta_zh = spec.get("meta") if isinstance(spec.get("meta"), dict) else {}
     ar_zh = spec_meta_zh.get("at_risk_table")
     if isinstance(ar_zh, dict) and isinstance(ar_zh.get("times"), list) and isinstance(ar_zh.get("rows"), list):
         ws_ar_zh = wb.create_sheet(title=_unique_sheet_title(wb, "风险集人数表_AtRisk"))
-        ws_ar_zh.append(["组别 (Arm)"] + [f"t={_excel_scalar(tv)}" for tv in ar_zh["times"]])
-        for ar_r in ar_zh["rows"]:
-            if isinstance(ar_r, dict):
-                ws_ar_zh.append([str(ar_r.get("name", "Arm"))] + [_excel_scalar(c) for c in (ar_r.get("counts") or [])])
-        _style_worksheet(ws_ar_zh)
+        _write_at_risk_sheet(ws_ar_zh, ar_zh, "组别 (Arm)")
 
     st_zh = spec_meta_zh.get("statistical_tests")
     if isinstance(st_zh, list) and st_zh:
         ws_st_zh = wb.create_sheet(title=_unique_sheet_title(wb, "统计检验与ROC生存汇总"))
-        st_hdrs: List[str] = []
-        for sr_i in st_zh:
-            if isinstance(sr_i, dict):
-                for k in sr_i.keys():
-                    if k not in st_hdrs:
-                        st_hdrs.append(k)
-        if st_hdrs:
-            ws_st_zh.append(st_hdrs)
-            for sr_i in st_zh:
-                if isinstance(sr_i, dict):
-                    ws_st_zh.append([_excel_scalar(sr_i.get(k)) for k in st_hdrs])
+        if _write_dict_rows_sheet(ws_st_zh, st_zh, union_keys=True, clean_scalars=True, style=False):
             _style_worksheet(ws_st_zh)
 
     # 7. Export caller-provided summary DataFrames
