@@ -9,7 +9,7 @@
 2. **预检、导出与版本边界（`validate` / `resolve_export_spec` / `origin_compat.py`）**
    - 必须用 `init-template <mode> -o task_config.json`（UTF-8 无 BOM）且先跑 `validate task_config.json`；相对路径统一相对配置文件目录解析。
    - `export` 控制 `formats`、`dpi`（300/600）、`compression`（`lzw`）、`crop`（`tight_in_page`/`tight`/`page`/`border`）、`target_width_mm` 与 `build_opju`。
-   - `doctor` 为静态诊断（`live_session_executed: false`）；原生运行看 `ready_for_native_run`。无 Origin 环境显式传 `--skip-origin`，输出 `execution_mode: "offline_preview"` 与预览 PNG（grammar 另附 `*_repro_config.json`）。
+   - `doctor` 静态诊断（`live_session_executed: false`），看 `ready_for_native_run`。`--skip-origin`：grammar 出 `offline_preview`/PNG/`*_repro_config.json`；领域按 `export` 出图；模板/更新 `preflight_only`；`compose_figure` 需 Origin。
 
 3. **双轨 QA 闭环（`audit_rendered_deliverables` & `aesthetics_hints`）**
    - 核实 `execution_mode` 与 `native_origin_executed`，须 `status == "success"` 且 `opju` 非空，严禁把 `offline_preview`/`preflight_only` 汇报为 `.opju` 成功。

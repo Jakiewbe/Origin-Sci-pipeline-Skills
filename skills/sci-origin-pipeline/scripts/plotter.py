@@ -1583,13 +1583,17 @@ def _draw_simple_layers_for_subax(
                 sub_ax.plot(xv, yv, color=ch, linestyle=ls, linewidth=lw, marker=use_mk, markersize=ms, markerfacecolor=("white" if is_open else ch))
 
 
-def _fmt_axis_label(ax_spec: Any) -> str:
+def _fmt_axis_label(ax_spec: Any, *, use_shared_unit_composer: bool = False) -> str:
     if ax_spec is None:
         return ""
     raw_lbl = getattr(ax_spec, "label", "") or getattr(ax_spec, "origin_rich_label", "") or ""
     lbl = ot.strip_origin_rich_text(str(raw_lbl)).strip()
     unit = ot.strip_origin_rich_text(str(getattr(ax_spec, "unit", "") or "")).strip()
-    return _unicode_sub_sup_to_mathtext(compose_axis_title_unit(lbl, unit))
+    if use_shared_unit_composer:
+        combined = compose_axis_title_unit(lbl, unit)
+    else:
+        combined = f"{lbl} ({unit})" if (lbl and unit and (f"({unit})" not in lbl) and (f"[{unit}]" not in lbl)) else lbl
+    return _unicode_sub_sup_to_mathtext(combined)
 
 
 def render_figure_spec_offline_preview(
@@ -2284,8 +2288,9 @@ def render_figure_spec_offline_preview(
                 if x_cat_labels is not None:
                     ax.set_xticks(np.arange(len(x_cat_labels)))
                     ax.set_xticklabels([_clean_mpl_text(c) for c in x_cat_labels])
+                is_general_cart = (y2_spec is None) and (getattr(x_spec, "linked_top", None) is None)
                 if x_spec is not None:
-                    ax.set_xlabel(_fmt_axis_label(x_spec))
+                    ax.set_xlabel(_fmt_axis_label(x_spec, use_shared_unit_composer=is_general_cart))
                     if str(getattr(x_spec, "scale", "linear")).startswith("log"):
                         ax.set_xscale("log")
                     if getattr(x_spec, "limits", None) is not None and brk_axis not in ("x", "xy"):
@@ -2293,7 +2298,7 @@ def render_figure_spec_offline_preview(
                     if x_inv and brk_axis not in ("x", "xy"):
                         ax.invert_xaxis()
                 if y1_spec is not None:
-                    ax.set_ylabel(_fmt_axis_label(y1_spec))
+                    ax.set_ylabel(_fmt_axis_label(y1_spec, use_shared_unit_composer=is_general_cart))
                     if str(getattr(y1_spec, "scale", "linear")).startswith("log"):
                         ax.set_yscale("log")
                     if getattr(y1_spec, "limits", None) is not None and brk_axis not in ("y", "xy"):

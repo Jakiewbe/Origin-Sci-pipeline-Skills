@@ -90,14 +90,20 @@ def is_numeric_or_missing_token(tok: str) -> bool:
 DOMAIN_CSV_HEADER_MARKERS = frozenset({"电压(V)"})
 
 
+def _is_missing_header_cell(tok: str) -> bool:
+    return str(tok).strip().lower() in STRICT_MISSING_STR_TOKENS
+
+
 def sniff_generic_header_table(file_path: str | Path, *, max_data_rows: int = 50) -> Optional[List[str]]:
     """
     Stdlib-only sniff for generic multi-column/categorical `.csv`/`.tsv` tables (zero discipline imports).
 
-    Returns the header columns when the first non-empty line is a confirmed header (>= 2 cells, every cell
-    non-empty and non-numeric, followed by data rows), the file is not a domain export
-    (`DOMAIN_CSV_HEADER_MARKERS`), and it has >= 3 columns or a non-numeric data cell. Otherwise `None`,
-    so headerless numeric files and 2-column numeric XY files keep the spectrum inspection path.
+    Returns the header columns when the file contains no `#` comment lines, the first non-empty line is a
+    confirmed header (>= 2 non-empty, non-missing cells with at least one non-numeric header label such as
+    `'sample'` in `'sample,2024,2025'`, and rectangular rows whenever numeric header labels appear), the
+    file is not a domain export (`DOMAIN_CSV_HEADER_MARKERS`), and it has >= 3 columns or a non-numeric
+    data cell. Otherwise `None`, so `#`-commented spectra, headerless numeric files, and 2-column numeric
+    XY files keep the spectrum inspection path.
     """
     p = Path(file_path)
     ext = p.suffix.lower()
@@ -109,17 +115,25 @@ def sniff_generic_header_table(file_path: str | Path, *, max_data_rows: int = 50
     if truncated and b"\n" in head:
         head = head[: head.rindex(b"\n")]
     lines = [ln for ln in _decode_text_bytes(head).splitlines() if ln.strip()]
-    if len(lines) < 2:
+    if len(lines) < 2 or any(ln.lstrip().startswith("#") for ln in lines):
         return None
     rows = list(csv.reader(lines[: max_data_rows + 1], delimiter=("\t" if ext == ".tsv" else ",")))
     header = [c.strip() for c in rows[0]]
-    if len(header) < 2 or any((not c) or is_numeric_or_missing_token(c) for c in header):
+    if len(header) < 2 or any(_is_missing_header_cell(c) for c in header):
+        return None
+    non_num_hdr = [not is_numeric_or_missing_token(c) for c in header]
+    if not any(non_num_hdr):
+        return None
+    data_rows = [r for r in rows[1:] if any(str(c).strip() for c in r)]
+    if not data_rows:
+        return None
+    if not all(non_num_hdr) and any(len(r) != len(header) for r in data_rows):
         return None
     if DOMAIN_CSV_HEADER_MARKERS & set(header):
         return None
     if len(header) >= 3:
         return header
-    has_categorical = any(not is_numeric_or_missing_token(c) for r in rows[1:] for c in r)
+    has_categorical = any(not is_numeric_or_missing_token(c) for r in data_rows for c in r)
     return header if has_categorical else None
 
 

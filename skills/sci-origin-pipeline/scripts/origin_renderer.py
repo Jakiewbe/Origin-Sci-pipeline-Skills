@@ -3019,6 +3019,7 @@ def _apply_single_axis_layer_style(
     xb_offset_in: Optional[float] = None,
     yl_offset_in: Optional[float] = None,
     use_fixed_layer_scale: bool = False,
+    compose_unit_in_title: bool = False,
 ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
     spec = ob.get_active_spec()
     ob.activate_layer(op, gp, layer_num_1based)
@@ -3409,13 +3410,15 @@ def _apply_single_axis_layer_style(
                                 format_math=False,
                             )
 
+    raw_xb_lbl = x_ax.label or x_ax.origin_rich_label
+    raw_yl_lbl = y_ax.label or y_ax.origin_rich_label
     xb_title_txt = (
-        cg.compose_axis_title_unit(x_ax.label or x_ax.origin_rich_label, x_ax.unit)
+        (cg.compose_axis_title_unit(raw_xb_lbl, x_ax.unit) if compose_unit_in_title else raw_xb_lbl)
         if (eff_show_x_title and x_mode == "show")
         else ""
     )
     yl_title_txt = (
-        cg.compose_axis_title_unit(y_ax.label or y_ax.origin_rich_label, y_ax.unit)
+        (cg.compose_axis_title_unit(raw_yl_lbl, y_ax.unit) if compose_unit_in_title else raw_yl_lbl)
         if (eff_show_y_title and y_mode == "show" and not hide_y_override)
         else ""
     )
@@ -5828,6 +5831,7 @@ def _render_single_panel_page(
         axis_title_pt=float(spec["axis_title_pt"]),
         tick_label_pt=float(spec["tick_label_pt"]),
         reserve_top_legend_space=(use_interior_top_leg and not panel.equal_aspect),
+        compose_unit_in_title=(panel.y2_axis is None and panel.x_axis.linked_top is None),
     )
 
     if has_stacked_100:
@@ -6243,6 +6247,7 @@ def _render_multi_panel_composite_page(
             show_y_title=(not bool(shared_y_title)),
             yl_align_group=(pl.yl_align_group if pl is not None else None),
             use_fixed_layer_scale=(layout_plan is not None),
+            compose_unit_in_title=(panel.y2_axis is None and panel.x_axis.linked_top is None),
         )
 
         # Dual-Y twin layer inside a LayoutPlan cell at identical physical `rect_in` (`layer.unit=2`)
@@ -6716,6 +6721,7 @@ def _render_xy_fit_and_band_page(
         axis_title_pt=float(spec["axis_title_pt"]),
         tick_label_pt=float(spec["tick_label_pt"]),
         reserve_top_legend_space=(not is_4pl),
+        compose_unit_in_title=(panel.y2_axis is None and panel.x_axis.linked_top is None),
     )
     if is_4pl and panel.y1_axis.limits is None:
         # Clean 0..115% (or min..max*1.12) bounds for 4PL sigmoid curves so upper 100% plateau has neat room without jumping to 140%

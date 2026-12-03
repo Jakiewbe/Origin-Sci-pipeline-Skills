@@ -20,7 +20,7 @@ description: OriginPro-native scientific plotting, template reuse, and cross-OPJ
 
 先定位 `<SKILL_DIR>` = 本 `SKILL.md` 所在目录（WorkBuddy/CodeBuddy 用 `${CODEBUDDY_SKILL_DIR}`，禁硬编码本机路径）：
 - **Windows 原生**：`powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>/scripts/invoke_sciorigin.ps1" <subcmd>`（自动启用 `PYTHONUTF8=1`、校验 Python `>=3.10`、锁定 `SCIORIGIN_PYTHON`、**绝不静默降级 `--skip-origin`**，缺 `originpro` 返回 JSON `ERR_ORIGINPRO_MISSING` 并退出 `2`）。
-- **macOS / Linux / 云端（豆包/Coze）**：`python3 "<SKILL_DIR>/scripts/run_pipeline.py" <subcmd>`，无 Origin 显式传 `--skip-origin`，输出 `execution_mode: "offline_preview"`、`150–300 DPI` PNG、`_qa_previews/*_preview.jpg` 与已重写相对路径的 `*_repro_config.json`。
+- **macOS / Linux / 云端**：`python3 "<SKILL_DIR>/scripts/run_pipeline.py" <subcmd>`，无 Origin 传 `--skip-origin`（grammar 出 `offline_preview`/PNG/`*_preview.jpg`/`*_repro_config.json`；领域按 `export` 出图；模板/更新 `preflight_only`；`compose_figure` 需 Origin）。
 
 ```powershell
 # 1. 静态诊断（不启动 Origin；看 ready_for_native_run 与 recommended_execution_mode）

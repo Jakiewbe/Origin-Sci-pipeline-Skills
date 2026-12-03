@@ -3272,15 +3272,15 @@ def _build_aesthetics_hints(
     if layout_target not in _AESTHETIC_LAYOUT_TARGETS:
         raise ValueError(f"layout_target must be one of {_AESTHETIC_LAYOUT_TARGETS}, got {layout_target!r}.")
     ws_patch: Optional[Dict[str, Any]] = None
-    clip_patch: Dict[str, Any] = {"export": {"crop": "page"}}
+    clip_patch: Optional[Dict[str, Any]] = None
     drift_patch: Optional[Dict[str, Any]] = None
     if layout_target == "grammar_layout":
         ws_patch = {"layout": {"margins_mm": {"left": 4.0, "right": 4.0, "top": 4.0, "bottom": 4.0}}}
-        clip_patch["layout"] = {"margins_mm": {"left": 8.0, "right": 6.0, "top": 6.0, "bottom": 8.0}}
+        clip_patch = {"export": {"crop": "page"}, "layout": {"margins_mm": {"left": 8.0, "right": 6.0, "top": 6.0, "bottom": 8.0}}}
         drift_patch = {"layout": {"gap_mm": 3.0}}
     elif layout_target == "compose":
         ws_patch = {"canvas": {"margin_mm": 2.0}}
-        clip_patch["canvas"] = {"margin_mm": {"left": 6.0, "right": 4.0, "top": 4.0, "bottom": 6.0}}
+        clip_patch = {"export": {"crop": "page"}, "canvas": {"margin_mm": {"left": 6.0, "right": 4.0, "top": 4.0, "bottom": 6.0}}}
         drift_patch = {"canvas": {"gap_mm": 3.0}}
 
     hint_map: Dict[str, tuple[str, Optional[Dict[str, Any]]]] = {

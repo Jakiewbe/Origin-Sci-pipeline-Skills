@@ -794,11 +794,27 @@ def run_render_template_mode(
     rendered_audit = res.get("rendered_audit")
     audit_deliv_fn = getattr(validator, "audit_rendered_deliverables", None)
     if rendered_audit is None and mapped_status == "success" and callable(audit_deliv_fn):
-        rendered_audit = audit_deliv_fn(
-            expected_files,
-            export_spec=(res.get("export_spec") or exp_spec),
-            opju_snapshot=res.get("opju_snapshot"),
-        )
+        try:
+            rendered_audit = audit_deliv_fn(
+                expected_files,
+                export_spec=(res.get("export_spec") or exp_spec),
+                opju_snapshot=res.get("opju_snapshot"),
+            )
+        except Exception as aud_exc:
+            aud_err = {
+                "level": "ERROR_RENDER_AUDIT",
+                "code": "ERR_RENDER_AUDIT_EXCEPTION",
+                "region": "Rendered_Audit",
+                "detail": str(aud_exc),
+            }
+            findings.append(aud_err)
+            rendered_audit = {
+                "status": "error",
+                "passed": False,
+                "passed_file_integrity": False,
+                "blocking_errors": [aud_err],
+                "findings": [aud_err],
+            }
 
     payload = {
         "status": mapped_status,
@@ -1218,11 +1234,27 @@ def run_update_existing_mode(
     rendered_audit = res.get("rendered_audit")
     audit_deliv_fn = getattr(validator, "audit_rendered_deliverables", None)
     if rendered_audit is None and mapped_status == "success" and callable(audit_deliv_fn):
-        rendered_audit = audit_deliv_fn(
-            expected_files,
-            export_spec=(res.get("export_spec") or exp_spec),
-            opju_snapshot=res.get("opju_snapshot"),
-        )
+        try:
+            rendered_audit = audit_deliv_fn(
+                expected_files,
+                export_spec=(res.get("export_spec") or exp_spec),
+                opju_snapshot=res.get("opju_snapshot"),
+            )
+        except Exception as aud_exc:
+            aud_err = {
+                "level": "ERROR_RENDER_AUDIT",
+                "code": "ERR_RENDER_AUDIT_EXCEPTION",
+                "region": "Rendered_Audit",
+                "detail": str(aud_exc),
+            }
+            findings.append(aud_err)
+            rendered_audit = {
+                "status": "error",
+                "passed": False,
+                "passed_file_integrity": False,
+                "blocking_errors": [aud_err],
+                "findings": [aud_err],
+            }
     ext_receipt = res.get("origin_extension")
 
     payload = {
@@ -1839,14 +1871,30 @@ def run_compose_figure_mode(
     rendered_audit = res.get("rendered_audit")
     audit_deliv_fn = getattr(validator, "audit_rendered_deliverables", None)
     if rendered_audit is None and mapped_status == "success" and callable(audit_deliv_fn):
-        rendered_audit = audit_deliv_fn(
-            expected_files,
-            export_spec=(res.get("export_spec") or exp_spec),
-            opju_snapshot=res.get("opju_snapshot"),
-            layout_plan=final_layout_plan,
-            compose_plan=final_layout_plan,
-            compose_receipt=res.get("compose_receipt"),
-        )
+        try:
+            rendered_audit = audit_deliv_fn(
+                expected_files,
+                export_spec=(res.get("export_spec") or exp_spec),
+                opju_snapshot=res.get("opju_snapshot"),
+                layout_plan=final_layout_plan,
+                compose_plan=final_layout_plan,
+                compose_receipt=res.get("compose_receipt"),
+            )
+        except Exception as aud_exc:
+            aud_err = {
+                "level": "ERROR_RENDER_AUDIT",
+                "code": "ERR_RENDER_AUDIT_EXCEPTION",
+                "region": "Rendered_Audit",
+                "detail": str(aud_exc),
+            }
+            findings.append(aud_err)
+            rendered_audit = {
+                "status": "error",
+                "passed": False,
+                "passed_file_integrity": False,
+                "blocking_errors": [aud_err],
+                "findings": [aud_err],
+            }
 
     payload = {
         "status": mapped_status,

@@ -307,6 +307,10 @@ def _rewrite_paths_for_repro_in_place(
         sp_target, sp_builtin = origin_theme.resolve_theme_file_source(node["style_preset"], orig_base_dir)
         if not sp_builtin:
             node["style_preset"] = _relativize_for_repro(str(sp_target), orig_base_dir, repro_dir)
+        elif sp_target.stem in origin_theme.BUILTIN_STYLE_ALIASES:
+            # Canonical bare alias prevents a same-named custom `style_*.json` in `repro_dir` from shadowing
+            # a built-in preset when re-running `*_repro_config.json`.
+            node["style_preset"] = sp_target.stem
     if prefix == "" and isinstance(node.get("paper_style"), dict):
         # Inline paper_style resolves its effective theme key (`base_theme` or else `style_preset`, as in
         # `load_paper_style`) against the config dir with the same locator as `load_theme`.
@@ -317,6 +321,8 @@ def _rewrite_paths_for_repro_in_place(
             bt_target, bt_builtin = origin_theme.resolve_theme_file_source(bt_val, orig_base_dir)
             if not bt_builtin:
                 ps_d[bt_key] = _relativize_for_repro(str(bt_target), orig_base_dir, repro_dir)
+            elif bt_target.stem in origin_theme.BUILTIN_STYLE_ALIASES:
+                ps_d[bt_key] = bt_target.stem
     if prefix.endswith(".data") or prefix == "data":
         src_val = node.get("source")
         if isinstance(src_val, str) and src_val.strip() and not _is_placeholder_path(src_val):
@@ -700,6 +706,13 @@ def _preload_grammar_config_data(
     if cfg_base_dir is not None:
         _resolve_config_relative_paths_in_place(work_cfg, cfg_base_dir, findings)
     data_blk = work_cfg.get("data")
+    if isinstance(data_blk, dict) and not data_blk.get("source") and not work_cfg.get("series") and not work_cfg.get("panels"):
+        for bad_src_k in ("file", "input_file", "path", "csv"):
+            if bad_src_k in data_blk:
+                raise ValueError(
+                    f"ERR_CONFIG_VALIDATION: `data.{bad_src_k}` is not supported by the declarative `data` contract; "
+                    "use `data.source` instead."
+                )
     if isinstance(data_blk, dict) and data_blk.get("source") and not work_cfg.get("series"):
         src_p = _resolve_config_data_path(
             data_blk["source"],
@@ -1896,9 +1909,12 @@ def _format_cli_exception(
             field_path = field_path or "data"
             hint = "Run 'inspect <data_file>' first to verify exact column headers and units."
 
+    session_entered = bool(getattr(exc, "_origin_session_entered", False))
+    eff_exec_mode = "origin_native" if (session_entered and execution_mode == "error") else execution_mode
     out: Dict[str, Any] = {
         "status": "error",
-        "execution_mode": execution_mode,
+        "execution_mode": eff_exec_mode,
+        "native_origin_executed": session_entered,
         "error_code": err_code,
         "exception_type": exc.__class__.__name__,
         "message": msg,
