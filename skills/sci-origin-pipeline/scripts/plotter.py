@@ -18,6 +18,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 import origin_theme as ot
+import tabular_core as tc
 from layout_solver import _format_compose_panel_tag
 
 
@@ -28,13 +29,80 @@ def load_style(style_path: Optional[str | Path] = None) -> Dict[str, Any]:
     return ot.load_theme(style_path)
 
 
+_UNICODE_SUB_TO_ASCII: Dict[str, str] = {
+    "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4",
+    "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9",
+    "₊": "+", "₋": "-", "₌": "=",
+    "ₐ": "a", "ₑ": "e", "ₒ": "o", "ₓ": "x", "ₕ": "h",
+    "ₖ": "k", "ₗ": "l", "ₘ": "m", "ₙ": "n", "ₚ": "p",
+    "ₛ": "s", "ₜ": "t",
+}
+_UNICODE_SUP_TO_ASCII: Dict[str, str] = {
+    "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+    "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+    "⁺": "+", "⁻": "-", "⁼": "=", "ⁿ": "n", "ⁱ": "i",
+}
+
+
+def _unicode_sub_sup_to_mathtext(text: str) -> str:
+    """Convert Unicode sub/superscript runs into Matplotlib mathtext so fonts like Windows Arial emit 0 missing-glyph warnings."""
+    if not text or "$" in text:
+        return text
+    if not any((ch in _UNICODE_SUB_TO_ASCII or ch in _UNICODE_SUP_TO_ASCII) for ch in text):
+        return text
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in _UNICODE_SUB_TO_ASCII:
+            sub_buf: List[str] = []
+            while i < n and text[i] in _UNICODE_SUB_TO_ASCII:
+                sub_buf.append(_UNICODE_SUB_TO_ASCII[text[i]])
+                i += 1
+            sup_buf: List[str] = []
+            while i < n and text[i] in _UNICODE_SUP_TO_ASCII:
+                sup_buf.append(_UNICODE_SUP_TO_ASCII[text[i]])
+                i += 1
+            expr = f"_{{\\mathregular{{{''.join(sub_buf)}}}}}"
+            if sup_buf:
+                expr += f"^{{\\mathregular{{{''.join(sup_buf)}}}}}"
+            out.append(f"${expr}$")
+        elif ch in _UNICODE_SUP_TO_ASCII:
+            sup_buf = []
+            while i < n and text[i] in _UNICODE_SUP_TO_ASCII:
+                sup_buf.append(_UNICODE_SUP_TO_ASCII[text[i]])
+                i += 1
+            sub_buf = []
+            while i < n and text[i] in _UNICODE_SUB_TO_ASCII:
+                sub_buf.append(_UNICODE_SUB_TO_ASCII[text[i]])
+                i += 1
+            expr = f"^{{\\mathregular{{{''.join(sup_buf)}}}}}"
+            if sub_buf:
+                expr += f"_{{\\mathregular{{{''.join(sub_buf)}}}}}"
+            out.append(f"${expr}$")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _clean_mpl_text(text: Any) -> str:
+    """Strip Origin rich-text escapes and render Unicode sub/superscript runs via Matplotlib mathtext."""
+    return _unicode_sub_sup_to_mathtext(ot.strip_origin_rich_text(str(text or "")))
+
+
 def apply_rcparams(style: Dict[str, Any]) -> None:
     bw = float(style.get("figure_box_linewidth", 1.8))
+    font_fam = str(style.get("font_family") or "Times New Roman").strip()
+    is_sans = any(tok in font_fam.lower() for tok in ("arial", "helvetica", "calibri", "sans"))
     cfg: Dict[str, Any] = {
-        "font.family": "serif",
-        "font.serif": [style.get("font_family", "Times New Roman"), "SimSun", "Microsoft YaHei", "DejaVu Serif"],
+        "font.family": "sans-serif" if is_sans else "serif",
+        "font.sans-serif": [font_fam, "Arial", "DejaVu Sans", "Microsoft YaHei"],
+        "font.serif": [font_fam, "SimSun", "Microsoft YaHei", "DejaVu Serif"],
         "axes.unicode_minus": False,
-        "mathtext.fontset": style.get("mathtext_fontset", "stix"),
+        "mathtext.fontset": style.get("mathtext_fontset", "dejavusans" if is_sans else "stix"),
+        "mathtext.default": "regular",
         "axes.linewidth": bw,
         "xtick.direction": style.get("tick_direction", "in"),
         "ytick.direction": style.get("tick_direction", "in"),
@@ -481,30 +549,6 @@ def plot_stacked_bar(
     return save_publication_figure(fig, out_stem, st)
 
 
-def _normalize_with_exclusions(
-    x: np.ndarray,
-    y: np.ndarray,
-    normalize_each: bool,
-    norm_exclude_windows: Optional[List[List[float]]] = None,
-    clip_top_factor: Optional[float] = None,
-) -> np.ndarray:
-    if not normalize_each:
-        return y.copy()
-    ref_mask = np.ones(len(x), dtype=bool)
-    if norm_exclude_windows:
-        for w in norm_exclude_windows:
-            lo, hi = min(w[0], w[1]), max(w[0], w[1])
-            ref_mask &= ~((x >= lo) & (x <= hi))
-    y_ref = y[ref_mask] if np.sum(ref_mask) >= 5 else y
-    ymin_i = float(np.percentile(y_ref, 2.0))
-    ymax_i = float(np.max(y_ref))
-    span_i = max(ymax_i - ymin_i, 1e-9)
-    y_norm = (y - ymin_i) / span_i
-    if clip_top_factor is not None and clip_top_factor > 0:
-        y_norm = np.minimum(y_norm, float(clip_top_factor))
-    return y_norm
-
-
 def plot_waterfall(
     series_list: List[Dict[str, Any]],
     out_stem: str | Path,
@@ -538,6 +582,15 @@ def plot_waterfall(
 
     fig_h = max(5.6, min(11.0, 0.72 * len(series_list) + 1.2))
     fig, ax = plt.subplots(figsize=(6.8, fig_h))
+    prepared = tc.prepare_waterfall_curves(
+        series_list,
+        st,
+        x_window=x_window,
+        normalize_each=normalize_each,
+        offset_step=offset_step,
+        norm_exclude_windows=norm_exclude_windows,
+        clip_top_factor=clip_top_factor,
+    )
     processed_curves: List[Dict[str, Any]] = []
 
     all_xmin, all_xmax = [], []
@@ -545,22 +598,17 @@ def plot_waterfall(
     bottom_y_min = float("inf")
     step_vals_seen: List[float] = []
 
-    for idx, item in enumerate(series_list):
-        x = np.asarray(item["x"], dtype=float)
-        y = np.asarray(item["y"], dtype=float)
-        if x_window is not None:
-            lo, hi = min(x_window), max(x_window)
-            mask = (x >= lo) & (x <= hi)
-            x, y = x[mask], y[mask]
-
+    for idx, cur in enumerate(prepared):
+        x = cur["x"]
+        y = cur["y_raw"]
+        y_off = cur["y_offset"]
         span_raw = max(float(np.max(y) - np.min(y)), 1e-9)
-        y_norm = _normalize_with_exclusions(x, y, normalize_each, norm_exclude_windows, clip_top_factor)
         step_val = offset_step if normalize_each else offset_step * span_raw
         step_vals_seen.append(abs(float(step_val)))
-        y_off = y_norm + idx * step_val
 
-        col = item.get("color") or pal[idx % len(pal)]
-        ax.plot(x, y_off, color=col, lw=curve_lw, label=item["name"], zorder=4 + idx)
+        col = cur.get("color") or pal[idx % len(pal)]
+        clean_cur_name = _clean_mpl_text(cur["name"])
+        ax.plot(x, y_off, color=col, lw=curve_lw, label=clean_cur_name, zorder=4 + idx)
 
         if not use_corner_legend:
             n_pts = len(x)
@@ -579,7 +627,7 @@ def plot_waterfall(
             ax.text(
                 float(x_seg[best_pos]),
                 float(y_seg[best_pos]) + 0.14 * step_val,
-                item["name"],
+                clean_cur_name,
                 color=col,
                 fontsize=11.0,
                 fontweight="bold",
@@ -595,7 +643,7 @@ def plot_waterfall(
         bottom_y_min = min(bottom_y_min, float(np.min(y_off)))
         processed_curves.append(
             {
-                "name": item["name"],
+                "name": cur["name"],
                 "color": col,
                 "x": x,
                 "y_raw": y,
@@ -668,7 +716,7 @@ def plot_waterfall(
             ax.text(
                 x_lbl_ref,
                 0.5 * (yb + yt),
-                rc["name"],
+                _clean_mpl_text(rc["name"]),
                 color=rc["color"],
                 fontsize=max(7.5, float(st.get("tick_label_size", 10.0)) * 0.85),
                 fontweight="bold",
@@ -704,7 +752,7 @@ def plot_waterfall(
                 }
                 if not minimal_mode:
                     txt_kwargs["bbox"] = dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.82)
-                ax.text(pos + mk_dx, y_annot, mk["label"], **txt_kwargs)
+                ax.text(pos + mk_dx, y_annot, _clean_mpl_text(mk["label"]), **txt_kwargs)
 
     if use_corner_legend and series_list:
         leg = ax.legend(
@@ -719,8 +767,8 @@ def plot_waterfall(
         for txt in leg.get_texts():
             txt.set_fontweight("bold")
 
-    ax.set_xlabel(x_label)
-    ax.set_ylabel(y_label)
+    ax.set_xlabel(_clean_mpl_text(x_label))
+    ax.set_ylabel(_clean_mpl_text(y_label))
     _configure_axis_ticks(ax, st, has_y_ticks=False)
     _bold_ticks(ax)
 
@@ -1541,9 +1589,8 @@ def _fmt_axis_label(ax_spec: Any) -> str:
     raw_lbl = getattr(ax_spec, "label", "") or getattr(ax_spec, "origin_rich_label", "") or ""
     lbl = ot.strip_origin_rich_text(str(raw_lbl)).strip()
     unit = ot.strip_origin_rich_text(str(getattr(ax_spec, "unit", "") or "")).strip()
-    if lbl and unit and (f"({unit})" not in lbl) and (f"[{unit}]" not in lbl):
-        return f"{lbl} ({unit})"
-    return lbl
+    combined = f"{lbl} ({unit})" if (lbl and unit and (f"({unit})" not in lbl) and (f"[{unit}]" not in lbl)) else lbl
+    return _unicode_sub_sup_to_mathtext(combined)
 
 
 def render_figure_spec_offline_preview(
@@ -1653,6 +1700,7 @@ def render_figure_spec_offline_preview(
         "font.serif": [font_fam, "Times New Roman", "DejaVu Serif", "SimSun"],
         "axes.unicode_minus": False,
         "mathtext.fontset": "dejavusans" if is_sans else "stix",
+        "mathtext.default": "regular",
         "axes.linewidth": max(0.85, min(1.6, 1.15 * font_scale)),
         "axes.labelsize": 10.5 * font_scale,
         "axes.labelweight": "normal" if is_sans else "bold",
@@ -1769,9 +1817,9 @@ def render_figure_spec_offline_preview(
                         str(getattr(getattr(panel, "y1_axis", None), "label", "B") or "B"),
                         str(getattr(getattr(panel, "z_axis", None), "label", "C") or "C"),
                     ]
-                ax.text(0.5, h_tri + 0.04, ot.strip_origin_rich_text(str(comp_lbls[0])), ha="center", va="bottom", fontweight="bold")
-                ax.text(-0.04, -0.03, ot.strip_origin_rich_text(str(comp_lbls[1])), ha="right", va="top", fontweight="bold")
-                ax.text(1.04, -0.03, ot.strip_origin_rich_text(str(comp_lbls[2])), ha="left", va="top", fontweight="bold")
+                ax.text(0.5, h_tri + 0.04, _clean_mpl_text(comp_lbls[0]), ha="center", va="bottom", fontweight="bold")
+                ax.text(-0.04, -0.03, _clean_mpl_text(comp_lbls[1]), ha="right", va="top", fontweight="bold")
+                ax.text(1.04, -0.03, _clean_mpl_text(comp_lbls[2]), ha="left", va="top", fontweight="bold")
                 ax.set_xlim(-0.14, 1.14)
                 ax.set_ylim(-0.12, h_tri + 0.14)
                 ax.set_aspect("equal", adjustable="box")
@@ -2209,7 +2257,7 @@ def render_figure_spec_offline_preview(
                         solid_capstyle="butt",
                         zorder=6,
                     )
-                    lbl_s = ot.strip_origin_rich_text(str(getattr(gd, "label", "") or "")).strip()
+                    lbl_s = _clean_mpl_text(getattr(gd, "label", "") or "").strip()
                     if lbl_s:
                         ax.text(
                             0.5 * (x1_b + x2_b),
@@ -2224,7 +2272,7 @@ def render_figure_spec_offline_preview(
                         )
                     sig_max_y = y_bar + 0.10 * y_span if sig_max_y is None else max(sig_max_y, y_bar + 0.10 * y_span)
                 elif gk in ("text", "peak_tag") and getattr(gd, "x", None) is not None and getattr(gd, "y", None) is not None:
-                    lbl_s = ot.strip_origin_rich_text(str(getattr(gd, "label", "") or "")).strip()
+                    lbl_s = _clean_mpl_text(getattr(gd, "label", "") or "").strip()
                     if lbl_s:
                         ax.text(float(gd.x), float(gd.y), lbl_s, fontsize=8.0 * font_scale, color=gc, ha="center", va="bottom", zorder=6)
 
@@ -2236,7 +2284,7 @@ def render_figure_spec_offline_preview(
                 y_inv = bool(getattr(y1_spec, "invert", False)) if y1_spec is not None else False
                 if x_cat_labels is not None:
                     ax.set_xticks(np.arange(len(x_cat_labels)))
-                    ax.set_xticklabels([ot.strip_origin_rich_text(str(c)) for c in x_cat_labels])
+                    ax.set_xticklabels([_clean_mpl_text(c) for c in x_cat_labels])
                 if x_spec is not None:
                     ax.set_xlabel(_fmt_axis_label(x_spec))
                     if str(getattr(x_spec, "scale", "linear")).startswith("log"):
@@ -2420,7 +2468,7 @@ def render_figure_spec_offline_preview(
                             ax_top.set_xticks([])
                             ax_top.set_xticklabels([])
                         if linked_top.get("label"):
-                            ax_top.set_xlabel(ot.strip_origin_rich_text(str(linked_top["label"])))
+                            ax_top.set_xlabel(_clean_mpl_text(linked_top["label"]))
                         ax_top.tick_params(axis="x", direction="in", top=True)
                         ax_top.spines["top"].set_visible(True)
                         if frame_style != "box" and ax2 is None:
@@ -2508,7 +2556,7 @@ def render_figure_spec_offline_preview(
                 tag_ax.text(
                     -0.14,
                     1.05,
-                    ot.strip_origin_rich_text(str(p_tag)),
+                    _clean_mpl_text(p_tag),
                     transform=tag_ax.transAxes,
                     fontsize=11.0 * font_scale,
                     fontweight="normal" if is_sans else "bold",
@@ -2517,7 +2565,7 @@ def render_figure_spec_offline_preview(
                 )
 
             if len(legend_labels) >= 2 and str(getattr(panel, "legend_style", "") or "").lower() != "none":
-                clean_leg_labels = [ot.strip_origin_rich_text(str(lb)) for lb in legend_labels]
+                clean_leg_labels = [_clean_mpl_text(lb) for lb in legend_labels]
                 if has_bar_layer:
                     ax.legend(
                         legend_handles,

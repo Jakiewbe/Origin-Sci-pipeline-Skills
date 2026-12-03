@@ -7,7 +7,6 @@ Provides:
 - ISAC Flow Cytometry Standard `.fcs` (`FCS2.0` / `FCS3.0` / `FCS3.1` / `FCS3.2`) ASCII
   header & parameter channel parser (`$PAR`, `$TOT`, `$P1N..$PkN`).
 - Lightweight `.mzML` mass-spectrometry and `.h5ad` AnnData container metadata inspectors.
-- `audit_survival_and_roc` statistical degeneracy & event-count validator.
 """
 
 from __future__ import annotations
@@ -71,13 +70,6 @@ _DOSE_Y_COLS = {
     "viability", "cell_viability", "pct_viability", "response", "inhibition",
     "pct_inhibition", "activity", "relative_viability",
 }
-
-
-def audit_survival_and_roc(payload: Any) -> List[Dict[str, str]]:
-    """Validate KM survival event counts/censoring and ROC class balance via `validator`."""
-    import validator as _validator
-
-    return _validator.audit_survival_and_roc(payload)
 
 
 def _split_fcs_text_segment(text: str) -> Dict[str, str]:
@@ -390,7 +382,6 @@ __all__ = [
     "parse_fcs_header",
     "parse_mzml_metadata",
     "parse_h5ad_metadata",
-    "audit_survival_and_roc",
     "sniff_biomed_file",
     "parse_biomed_file",
 ]

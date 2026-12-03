@@ -7,6 +7,7 @@ via `origin_compat` + native `expGraph`, with zero dependency on `matplotlib` an
 """
 from __future__ import annotations
 
+import functools
 import io
 import math
 import re
@@ -27,6 +28,7 @@ import origin_builder as ob
 import origin_compat as oc
 import origin_project_io as pio
 import origin_theme as ot
+import tabular_core as tc
 
 # Re-export unified bar-gradient & publication-export APIs from `origin_builder`
 apply_origin_bar_gradient_and_label = ob.apply_origin_bar_gradient_and_label
@@ -228,16 +230,7 @@ def _extension_property_kind(prop: str) -> str:
     return "float"
 
 
-def _require_renderer_bool(raw: Any, field_name: str, default: bool) -> bool:
-    """Strictly require a JSON boolean (rejecting truthy strings like `'false'` or integers)."""
-    if raw is None:
-        return bool(default)
-    if isinstance(raw, bool):
-        return raw
-    raise TypeError(
-        f"ERR_INVALID_CONFIG: Field '{field_name}' must be a boolean (true/false), "
-        f"got {type(raw).__name__} ({raw!r})."
-    )
+_require_strict_bool = functools.partial(tc.validate_strict_bool, err_prefix="ERR_INVALID_CONFIG")
 
 
 def _build_axis_targets_from_graph_snap(g_snap: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -7534,18 +7527,6 @@ def _extract_error_code(exc: BaseException, default_code: str) -> str:
     return m_any.group(1) if m_any else default_code
 
 
-def _resolve_renderer_asset_path(raw: Optional[str | Path], base_dir: Optional[Path] = None) -> Optional[Path]:
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not s:
-        return None
-    p = Path(s)
-    if not p.is_absolute() and base_dir is not None:
-        return (base_dir / p).resolve()
-    return p.resolve()
-
-
 def _apply_axis_overrides_preserve(op: Any, gp: Any, axes_cfg: Sequence[Dict[str, Any]]) -> None:
     """Apply explicit `axes` overrides onto a template/theme graph without altering template styling."""
     seen: set[Tuple[int, str]] = set()
@@ -7775,15 +7756,15 @@ def render_template_origin(
                 "ERR_TEMPLATE_LOAD_FAILED",
                 f"Unsupported template.kind {template_kind!r}; expected 'standard' or 'cloneable'.",
             )
-        tpl_path = _resolve_renderer_asset_path(tpl_cfg.get("path"), base_dir=base_dir)
-        legacy_path = _resolve_renderer_asset_path(tpl_cfg.get("legacy_path"), base_dir=base_dir)
+        tpl_path = tc.resolve_asset_path(tpl_cfg.get("path"), base_dir=base_dir)
+        legacy_path = tc.resolve_asset_path(tpl_cfg.get("legacy_path"), base_dir=base_dir)
         if tpl_path is None:
             return _fail("ERR_ASSET_NOT_FOUND", "template.path is required when template is specified.")
         if tpl_path.exists() and tpl_path.is_file():
-            template_sha256 = oc.sha256_file(tpl_path)
+            template_sha256 = tc.sha256_file(tpl_path)
 
     if raw_thm is not None:
-        theme_path = _resolve_renderer_asset_path(raw_thm, base_dir=base_dir)
+        theme_path = tc.resolve_asset_path(raw_thm, base_dir=base_dir)
         if theme_path is None or not theme_path.exists():
             return _fail("ERR_ASSET_NOT_FOUND", f"Graph theme file not found: {raw_thm}")
 
@@ -7811,9 +7792,9 @@ def render_template_origin(
     rescale_mode = str(cfg.get("rescale") or "auto").strip().lower()
     missing_policy = str(cfg.get("missing") or "error").strip().lower()
     axes_cfg = list(cfg.get("axes") or [])
-    verify_reopen = _require_renderer_bool(cfg.get("verify_reopen"), "verify_reopen", True)
-    verify_bindings = _require_renderer_bool(cfg.get("verify_bindings"), "verify_bindings", True)
-    apply_ps_colors = _require_renderer_bool(cfg.get("apply_paper_style_colors"), "apply_paper_style_colors", False)
+    verify_reopen = _require_strict_bool(cfg.get("verify_reopen"), "verify_reopen", True)
+    verify_bindings = _require_strict_bool(cfg.get("verify_bindings"), "verify_bindings", True)
+    apply_ps_colors = _require_strict_bool(cfg.get("apply_paper_style_colors"), "apply_paper_style_colors", False)
 
     if template_kind in ("standard", "theme_only") and not bindings:
         return _fail(
@@ -8205,7 +8186,7 @@ def update_existing_origin(
     }
 
     source_raw = cfg.get("source_opju")
-    source_path = _resolve_renderer_asset_path(source_raw, base_dir=base_dir)
+    source_path = tc.resolve_asset_path(source_raw, base_dir=base_dir)
     formula_policy = str(cfg.get("formula_policy") or "protect").strip().lower()
     missing_policy = str(cfg.get("missing") or "error").strip().lower()
     recalc_cfg = cfg.get("recalc") if isinstance(cfg.get("recalc"), dict) else {"policy": "auto_only"}
@@ -8213,7 +8194,7 @@ def update_existing_origin(
     rescale_mode = str(cfg.get("rescale") or "preserve").strip().lower()
     clipping_mode = str(cfg.get("clipping") or "warn").strip().lower()
     graphs_cfg = cfg.get("graphs", "affected")
-    verify_reopen = _require_renderer_bool(cfg.get("verify_reopen"), "verify_reopen", True)
+    verify_reopen = _require_strict_bool(cfg.get("verify_reopen"), "verify_reopen", True)
     raw_wb_cfg = cfg.get("writeback")
     if raw_wb_cfg is None:
         writeback_cfg: Dict[str, Any] = {"enabled": False}
@@ -8223,16 +8204,16 @@ def update_existing_origin(
         raise TypeError(
             f"ERR_INVALID_CONFIG: Field 'writeback' must be a JSON object, got {type(raw_wb_cfg).__name__}."
         )
-    wb_enabled = _require_renderer_bool(writeback_cfg.get("enabled"), "writeback.enabled", False)
-    allow_clipped_wb = _require_renderer_bool(
+    wb_enabled = _require_strict_bool(writeback_cfg.get("enabled"), "writeback.enabled", False)
+    allow_clipped_wb = _require_strict_bool(
         writeback_cfg.get("allow_clipped_writeback"), "writeback.allow_clipped_writeback", False
     )
-    allow_fixed_row_wb = _require_renderer_bool(
+    allow_fixed_row_wb = _require_strict_bool(
         writeback_cfg.get("allow_fixed_row_window_writeback"),
         "writeback.allow_fixed_row_window_writeback",
         False,
     )
-    allow_fixed_alias_wb = _require_renderer_bool(
+    allow_fixed_alias_wb = _require_strict_bool(
         writeback_cfg.get("allow_fixed_window_writeback"),
         "writeback.allow_fixed_window_writeback",
         False,
@@ -8312,7 +8293,7 @@ def update_existing_origin(
         if source_path and source_path.exists() and source_sha256:
             try:
                 nonlocal source_unchanged
-                source_unchanged = oc.sha256_file(source_path) == source_sha256
+                source_unchanged = tc.sha256_file(source_path) == source_sha256
             except OSError:
                 pass
         return _build_payload("error", code, caps_dict=caps_dict)
@@ -8652,7 +8633,7 @@ def update_existing_origin(
 
     # 5. Post-session source immutability check & optional gated atomic writeback
     try:
-        source_unchanged = oc.sha256_file(source_path) == source_sha256
+        source_unchanged = tc.sha256_file(source_path) == source_sha256
     except OSError:
         source_unchanged = False
 
@@ -8775,11 +8756,7 @@ def _read_image_intrinsic_wh(img_path: Path) -> Optional[Tuple[float, float]]:
     return (float(w), float(h))
 
 
-def _sanitize_origin_short_name(raw: str, default: str = "ComposeFig", max_len: int = 13) -> str:
-    clean = re.sub(r"[^A-Za-z0-9_]+", "_", str(raw or "").strip()).strip("_")
-    if not clean or not clean[0].isalpha():
-        clean = f"{default}_{clean}" if clean else default
-    return clean[:max_len]
+_sanitize_origin_short_name = functools.partial(ob.sanitize_origin_short_name, allow_underscore=True)
 
 
 def _resolve_graph_selector(
@@ -8935,7 +8912,7 @@ def compose_figure_origin(
         max_len=13,
     )
 
-    verify_reopen = _require_renderer_bool(cfg.get("verify_reopen", True), "verify_reopen", True)
+    verify_reopen = _require_strict_bool(cfg.get("verify_reopen", True), "verify_reopen", True)
 
     panels_cfg = list(cfg.get("panels") or [])
     canvas_cfg = dict(cfg.get("canvas") or {})
@@ -9061,7 +9038,7 @@ def compose_figure_origin(
                 img_p = Path(str(p.get("source_image") or "")).resolve()
                 try:
                     wh = _read_image_intrinsic_wh(img_p)
-                    img_sha = oc.sha256_file(img_p)
+                    img_sha = tc.sha256_file(img_p)
                 except Exception as exc:
                     return _fail(_extract_error_code(exc, "ERR_COMPOSE_IMAGE"), str(exc))
                 img_s = str(img_p)
@@ -9202,7 +9179,7 @@ def compose_figure_origin(
                     raise RuntimeError(
                         f"ERR_COMPOSE_INLINE: Pre-render for inline panel '{pid}' did not produce .opju."
                     )
-                in_sha = oc.sha256_file(in_opju_actual)
+                in_sha = tc.sha256_file(in_opju_actual)
                 s_idx = len(staged_sources) + 1
                 source_id = f"S{s_idx:02d}"
                 safe_sub = f"{source_id}_Inline_{pid}"[:28]
@@ -9747,7 +9724,7 @@ def compose_figure_origin(
                 continue
             sp = Path(sr["path"])
             try:
-                sha_now = oc.sha256_file(sp)
+                sha_now = tc.sha256_file(sp)
             except OSError:
                 sha_now = ""
             sr["sha256_after"] = sha_now

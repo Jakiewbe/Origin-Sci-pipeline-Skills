@@ -371,14 +371,36 @@ def prepare_plot_label_rich_text(raw_text: str, format_math: bool = True) -> str
     return s.strip()
 
 
-def sanitize_origin_short_name(name: str, default: str = "Sheet1", max_len: int = 24) -> str:
-    """Return an ASCII alphanumeric Origin short name (no underscores, which Origin silently renames)."""
-    cleaned = "".join(ch for ch in (name or "") if ch.isascii() and ch.isalnum())
+def sanitize_origin_short_name(
+    name: str,
+    default: Optional[str] = None,
+    max_len: Optional[int] = None,
+    *,
+    allow_underscore: bool = False,
+) -> str:
+    """
+    Canonical Origin short/object name sanitizer:
+    - `allow_underscore=False` (default for worksheets/books/graphs): strict ASCII `[A-Za-z0-9]`,
+      default `'Sheet1'`, `max_len=24`, prefixing leading digits with `'S'` (Origin silently strips `'_'`).
+    - `allow_underscore=True` (for LayoutPage `GraphObject` names such as `Panel_<id>` / `Tag_<id>`):
+      collapses non-`[A-Za-z0-9_]` runs into `'_'`, strips edge `'_'`, default `'ComposeFig'`, `max_len=13`,
+      and prefixes `default` if empty or not starting with an ASCII letter.
+    """
+    if allow_underscore:
+        eff_def = "ComposeFig" if default is None else str(default)
+        eff_max = 13 if max_len is None else int(max_len)
+        clean = re.sub(r"[^A-Za-z0-9_]+", "_", str(name or "").strip()).strip("_")
+        if not clean or not clean[0].isalpha():
+            clean = f"{eff_def}_{clean}" if clean else eff_def
+        return clean[:eff_max]
+    eff_def = "Sheet1" if default is None else str(default)
+    eff_max = 24 if max_len is None else int(max_len)
+    cleaned = "".join(ch for ch in str(name or "") if ch.isascii() and ch.isalnum())
     if not cleaned:
-        cleaned = "".join(ch for ch in (default or "Sheet1") if ch.isascii() and ch.isalnum()) or "Sheet1"
+        cleaned = "".join(ch for ch in eff_def if ch.isascii() and ch.isalnum()) or "Sheet1"
     if cleaned[0].isdigit():
         cleaned = f"S{cleaned}"
-    return cleaned[:max_len]
+    return cleaned[:eff_max]
 
 
 def unique_origin_short_name(name: str, used: set[str], default: str = "Sheet", max_len: int = 24) -> str:

@@ -155,7 +155,7 @@ Origin 内置 `STACKCOLUMN` / `StackColP` / `COLUMN` / `CONTOUR` 模板默认绑
 - **DPI、LZW 与色彩空间参数铁律**：默认导出 **`300 DPI` RGB 无损 LZW `.tif`**（`tr2.TIF.dotsperinch:=300`；仅投稿刊物明确要求 `600 DPI` 时调高）；`tr2.TIF.compression:=LZW` **必须传字符串 `LZW`**（传整数 `1..4` 会退化为数十 MB 未压缩裸图）；**严禁传 `tr2.TIF.ColorSpace:=0`**（`ColorSpace` 为字符串节点且默认即为 `RGB`，传整数 `0` 会使 `expGraph` 静默放弃写出文件）；可选 `export_png=True` 输出 `.png`，并由 `PIL.Image` 从 `.tif`（或 `.png`）等比缩放到长边 `<=960 px`（`quality=80`）写出 `_qa_previews/{stem}_preview.jpg`。
 
 ### 4. 用户手改 `.opju` 工程保护规范
-- 当基于用户已手工精修的 `.opju` 增量加图或抽取样式时，先完整备份原 `.opju`，再用 COM 只读提取真实属性；对用户点名保留的图严格执行“只读不写”，操作前后通过 `snapshot_origin_graph_state` 断言 `DataPlots` 数、`GraphObjects` 数与 X/Y 轴范围零偏移。
+- 当基于用户已手工精修的 `.opju` 增量加图或抽取样式时，先完整备份原 `.opju`，再用 COM 只读提取真实属性；对用户点名保留的图严格执行“只读不写”，操作前后通过 `snapshot_graph_bindings` / `snapshot_origin_project` 断言 `DataPlots` 数、`GraphObjects` 数与 X/Y 轴范围零偏移。
 
 ---
 

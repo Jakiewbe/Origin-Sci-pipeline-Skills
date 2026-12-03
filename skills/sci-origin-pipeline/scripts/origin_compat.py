@@ -2022,8 +2022,8 @@ def safe_expgraph_pdf(
 # v8.5 Native Template (`.otpu`/`.otp`), Theme (`.oth`), & Origin C Bridge
 # ---------------------------------------------------------------------------
 
-def sha256_file(path: str | Path) -> str:
-    """Compute lowercase 64-hex SHA-256 digest of a file in streaming 64 KB chunks."""
+def _compat_sha256_file(path: str | Path) -> str:
+    """Compute lowercase 64-hex SHA-256 digest of a file in streaming 64 KB chunks (zero sibling imports)."""
     p = Path(path)
     h = hashlib.sha256()
     with open(p, "rb") as fh:
@@ -2033,6 +2033,9 @@ def sha256_file(path: str | Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+sha256_file = _compat_sha256_file
 
 
 @dataclass(frozen=True)
@@ -2646,7 +2649,7 @@ def apply_graph_theme_file(
             f"ERR_THEME_APPLY_FAILED: File '{resolved}' is not a valid Origin XML Graph Theme (.oth)."
         )
 
-    theme_hash = sha256_file(resolved)
+    theme_hash = _compat_sha256_file(resolved)
     c = caps if caps is not None else get_session_capabilities()
     warns: List[str] = []
     method = ""

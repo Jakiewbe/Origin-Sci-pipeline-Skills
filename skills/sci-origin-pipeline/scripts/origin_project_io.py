@@ -5,7 +5,7 @@ Owns non-destructive `.opju`/`.opj` working-copy creation, `.otpu` template work
 DataRange/Matrix binding snapshots, transactional worksheet column updates, gated atomic writeback,
 Project Explorer BFS/LayoutPage composition staging, and post-save read-only reopen verification.
 
-Layering invariant (L0/L2 leaf): imports only stdlib, `numpy`, `pandas`, and `origin_compat`
+Layering invariant (L0/L2 leaf): imports only stdlib, `numpy`, `pandas`, `tabular_core`, and `origin_compat`
 (never `origin_renderer` or `chart_grammar`).
 """
 from __future__ import annotations
@@ -28,6 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import origin_compat as oc
+import tabular_core as tc
 
 
 def activate_layer(op: Any, gp: Any, layer_num_1based: int = 1) -> None:
@@ -1434,7 +1435,7 @@ def prepare_working_opju_copy(
     src_resolved = src.resolve()
     try:
         st = os.stat(src_resolved)
-        source_sha256 = oc.sha256_file(src_resolved)
+        source_sha256 = tc.sha256_file(src_resolved)
     except OSError as exc:
         raise PermissionError(
             f"ERR_SOURCE_BUSY: Unable to read source Origin project '{src_resolved}': {exc}"
@@ -1477,7 +1478,7 @@ def prepare_working_opju_copy(
     except OSError:
         pass
 
-    copied_sha = oc.sha256_file(working)
+    copied_sha = tc.sha256_file(working)
     if copied_sha != source_sha256:
         raise RuntimeError(
             f"ERR_SOURCE_BUSY: Working copy hash mismatch after copy ({copied_sha} != {source_sha256})."
@@ -1921,7 +1922,7 @@ def execute_safe_opju_writeback(
         return res
 
     try:
-        live_sha = oc.sha256_file(src)
+        live_sha = tc.sha256_file(src)
     except OSError as exc:
         res["error_code"] = "ERR_WRITEBACK_SOURCE_LOCKED"
         res["detail"] = f"Source file unreadable before writeback: {exc}"
@@ -1953,7 +1954,7 @@ def execute_safe_opju_writeback(
 
     try:
         shutil.copy2(src, bak_path)
-        bak_sha = oc.sha256_file(bak_path)
+        bak_sha = tc.sha256_file(bak_path)
         if bak_sha != live_sha:
             raise RuntimeError(f"Backup hash mismatch ({bak_sha} != {live_sha})")
         res["backup_path"] = str(bak_path.resolve())
@@ -1963,13 +1964,13 @@ def execute_safe_opju_writeback(
         res["detail"] = f"Failed to create verified backup '{bak_path}': {exc}"
         return res
 
-    working_sha = oc.sha256_file(work)
+    working_sha = tc.sha256_file(work)
     tmp_swap = src.with_name(f".{src.stem}.__sciorigin_swap_{os.getpid()}_{int(time.time() * 1000)}{src.suffix}")
     try:
         shutil.copy2(work, tmp_swap)
-        if oc.sha256_file(tmp_swap) != working_sha:
+        if tc.sha256_file(tmp_swap) != working_sha:
             raise RuntimeError("Staging swap copy SHA-256 verification failed.")
-        if oc.sha256_file(src) != exp_hash:
+        if tc.sha256_file(src) != exp_hash:
             res["error_code"] = "ERR_SOURCE_MODIFIED_CONCURRENTLY"
             res["detail"] = "Source file changed immediately prior to atomic replace."
             return res
@@ -1989,7 +1990,7 @@ def execute_safe_opju_writeback(
             except OSError:
                 pass
 
-    post_sha = oc.sha256_file(src)
+    post_sha = tc.sha256_file(src)
     res["post_swap_sha256"] = post_sha
     res["performed"] = bool(post_sha == working_sha)
     if not res["performed"]:
@@ -2167,11 +2168,11 @@ def deduplicate_and_stage_compose_sources(
             else:
                 s_idx = len(ordered_sources) + 1
                 source_id = f"S{s_idx:02d}"
-                sha_before = oc.sha256_file(src_p)
+                sha_before = tc.sha256_file(src_p)
                 safe_stem = re.sub(r"[^A-Za-z0-9_]+", "_", src_p.stem).strip("_")[:18] or "Src"
                 staged_copy = sd / f"{source_id}_{safe_stem}{src_p.suffix.lower()}"
                 shutil.copy2(src_p, staged_copy)
-                copy_sha = oc.sha256_file(staged_copy)
+                copy_sha = tc.sha256_file(staged_copy)
                 if copy_sha != sha_before:
                     raise RuntimeError(
                         f"ERR_COMPOSE_SOURCE: Staged temp copy hash mismatch for '{src_p}'."
@@ -2196,7 +2197,7 @@ def deduplicate_and_stage_compose_sources(
             img_p = Path(str(raw_img)).resolve()
             if not img_p.exists() or not img_p.is_file():
                 raise FileNotFoundError(f"ERR_COMPOSE_IMAGE: Image file not found: {img_p}")
-            image_hashes[pid] = oc.sha256_file(img_p)
+            image_hashes[pid] = tc.sha256_file(img_p)
 
     return {
         "sources": ordered_sources,
