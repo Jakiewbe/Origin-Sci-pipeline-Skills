@@ -56,6 +56,6 @@ description: OriginPro-native scientific plotting, template reuse, and cross-OPJ
 
 ## 交付与 QA 门禁（多模态 & 纯文本双轨）
 
-1. **执行态诚实核验**：核对输出 JSON 与 `quality_audit.json` 的 `execution_mode` 和 `native_origin_executed`。仅当 `execution_mode == "origin_native"` 且 `opju` 非空时才可声明 Origin `.opju` 已交付；`offline_preview`/`preflight_only` 必须说明未跑 Origin 并附 `*_repro_config.json`。
+1. **执行态诚实核验**：核对输出 JSON 与 `quality_audit.json` 的 `execution_mode` 和 `native_origin_executed`。仅当 `status == "success"`、`execution_mode == "origin_native"` 且 `opju` 非空时才可声明 Origin `.opju` 已交付；`offline_preview`/`preflight_only` 必须说明未跑 Origin；grammar `--skip-origin` 预览附 `*_repro_config.json`。
 2. **多模态 Agent**：查看 `_qa_previews/*_preview.jpg` 确认无裁切、重叠或杂线，核对 `rendered_audit`/`offline_preview_audit` 与 `aesthetics_hints`。
 3. **纯文本 Agent**：必读 `quality_audit.json` 的 `rendered_audit`/`offline_preview_audit`、`aesthetics_hints`（含 `config_patch_hint`）与全部 `WARN_*`，修复结构问题后如实声明未执行视觉审图。

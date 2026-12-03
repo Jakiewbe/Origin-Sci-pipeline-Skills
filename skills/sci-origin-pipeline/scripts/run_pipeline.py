@@ -94,6 +94,9 @@ except (ModuleNotFoundError, ImportError) as _exc_dep:
 # Public & test-contract re-exports via module attribute bindings (zero duplicate top-level `def`s)
 OriginExtensionError = _origin_ext_mod.OriginExtensionError
 parse_and_prepare_origin_extension = _origin_ext_mod.parse_and_prepare_origin_extension
+parse_origin_extension_labtalk = _origin_ext_mod.parse_origin_extension_labtalk
+run_python_extension_hook = _origin_ext_mod.run_python_extension_hook
+validate_origin_extension_property = _origin_ext_mod.validate_origin_extension_property
 validate_render_template_config = native_workflows.validate_render_template_config
 validate_update_existing_config = native_workflows.validate_update_existing_config
 validate_compose_figure_config = native_workflows.validate_compose_figure_config
@@ -206,6 +209,9 @@ def cmd_inspect(args: argparse.Namespace) -> Dict[str, Any]:
     target_p = Path(args.target)
     if target_p.suffix.lower() in (".opju", ".opj"):
         return origin_builder.inspect_opju_origin(target_p)
+    # Confirmed-header generic multi-column/categorical CSV/TSV: zero-discipline tabular report (no parsers/packs).
+    if tc.sniff_generic_header_table(target_p) is not None:
+        return _inspect_tabular_fallback(target_p)
     try:
         return _get_parsers().inspect_data_file(args.target)
     except ValueError:
@@ -298,15 +304,19 @@ def _rewrite_paths_for_repro_in_place(
         if cand_ps.exists() or (not ps_p.is_absolute() and ps_p.exists()):
             node["paper_style"] = _relativize_for_repro(ps_s, orig_base_dir, repro_dir)
     if prefix == "" and isinstance(node.get("style_preset"), str) and node["style_preset"].strip():
-        sp_s = node["style_preset"].strip()
-        sp_p = Path(sp_s)
-        is_builtin_sp = sp_s in origin_theme.BUILTIN_STYLE_ALIASES or (
-            not sp_p.is_absolute() and ((PRESET_DIR / sp_p).exists() or (PRESET_DIR / f"{sp_s}.json").exists())
-        )
-        if not is_builtin_sp:
-            cand_sp = sp_p if sp_p.is_absolute() else ((orig_base_dir / sp_p) if orig_base_dir else sp_p)
-            if cand_sp.exists() or (not sp_p.is_absolute() and sp_p.exists()):
-                node["style_preset"] = _relativize_for_repro(sp_s, orig_base_dir, repro_dir)
+        sp_target, sp_builtin = origin_theme.resolve_theme_file_source(node["style_preset"], orig_base_dir)
+        if not sp_builtin:
+            node["style_preset"] = _relativize_for_repro(str(sp_target), orig_base_dir, repro_dir)
+    if prefix == "" and isinstance(node.get("paper_style"), dict):
+        # Inline paper_style resolves its effective theme key (`base_theme` or else `style_preset`, as in
+        # `load_paper_style`) against the config dir with the same locator as `load_theme`.
+        ps_d = node["paper_style"]
+        bt_key = "base_theme" if ps_d.get("base_theme") else "style_preset"
+        bt_val = ps_d.get(bt_key)
+        if isinstance(bt_val, str) and bt_val.strip():
+            bt_target, bt_builtin = origin_theme.resolve_theme_file_source(bt_val, orig_base_dir)
+            if not bt_builtin:
+                ps_d[bt_key] = _relativize_for_repro(str(bt_target), orig_base_dir, repro_dir)
     if prefix.endswith(".data") or prefix == "data":
         src_val = node.get("source")
         if isinstance(src_val, str) and src_val.strip() and not _is_placeholder_path(src_val):
@@ -1438,8 +1448,9 @@ def _run_grammar_semantic_audits(
     *,
     swallow_exceptions: bool = False,
 ) -> None:
-    """Run the 5 zero-discipline semantic/statistical/axis/layout auditors on a compiled `FigureSpec`."""
+    """Run the zero-discipline config-typo/semantic/statistical/axis/layout auditors on a compiled `FigureSpec`."""
     for audit_attr in (
+        "audit_grammar_config_key_typos",
         "validate_plot_data_contract",
         "audit_statistical_rigor",
         "audit_survival_and_roc",
@@ -1452,7 +1463,7 @@ def _run_grammar_semantic_audits(
         try:
             if audit_attr == "validate_plot_data_contract":
                 stat_findings = stat_audit_fn(work_cfg, fig_spec)
-            elif audit_attr == "audit_survival_and_roc":
+            elif audit_attr in ("audit_survival_and_roc", "audit_grammar_config_key_typos"):
                 stat_findings = stat_audit_fn(work_cfg)
             elif audit_attr == "audit_figure_layout":
                 if layout_plan_obj is None:
@@ -1668,16 +1679,24 @@ def _run_grammar_mode(
     )
 
 
-def cmd_run_config(
-    config_path: str | Path,
-    skip_origin: bool = False,
+_NATIVE_RENDER_PATH_MODES = ("render_template", "update_existing", "compose_figure")
+
+
+def _load_preflight_config(
+    cfg_p: Path,
+    *,
     journal_spec: Optional[str] = None,
     paper_style: Optional[str | Path | Dict[str, Any]] = None,
-    *,
-    allow_origin_extension: bool = False,
-) -> Dict[str, Any]:
-    cfg_p = Path(config_path).resolve()
+) -> Tuple[Dict[str, Any], str, Path]:
+    """Shared side-effect-free config gate for `run` and `validate`: root type, mode inference/support, output_dir.
+
+    Raises before any directory is created so an invalid config never leaves an empty `output_dir` behind.
+    """
+    if not cfg_p.exists():
+        raise FileNotFoundError(f"Config file not found: {cfg_p}")
     cfg = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"ERR_CONFIG_ROOT_TYPE: Root JSON value must be an object, got {type(cfg).__name__}.")
     cfg["_config_dir"] = str(cfg_p.parent)
     if paper_style is not None:
         if isinstance(paper_style, dict):
@@ -1691,11 +1710,19 @@ def cmd_run_config(
         cfg["journal_spec"] = str(journal_spec).strip()
     if not cfg.get("mode"):
         rp_hint = str(cfg.get("render_path") or "").strip().lower()
-        if rp_hint in ("render_template", "update_existing", "compose_figure"):
+        if rp_hint in _NATIVE_RENDER_PATH_MODES:
             cfg["mode"] = rp_hint
         elif isinstance(cfg.get("data"), dict) or cfg.get("panels"):
             cfg["mode"] = "chart_grammar"
+    if not cfg.get("mode"):
+        raise ValueError("ERR_CONFIG_VALIDATION: Missing required 'mode' (or declarative 'data'/'panels').")
     mode = str(cfg["mode"]).strip()
+    if not (
+        mode in _NATIVE_RENDER_PATH_MODES
+        or chart_grammar.resolve_grammar_mode_alias(mode) is not None
+        or mode in domain_workflows.DOMAIN_TEMPLATES
+    ):
+        raise ValueError(f"Unsupported pipeline mode: {mode}. Supported: {list(CANONICAL_ALL_MODES)}")
 
     raw_od = cfg.get("output_dir")
     if not isinstance(raw_od, str) or not raw_od.strip():
@@ -1704,6 +1731,19 @@ def cmd_run_config(
         raise ValueError("ERR_CONFIG_OUTPUT_DIR: task_config.json requires a non-empty string 'output_dir'.")
     out_dir = tc.resolve_asset_path(raw_od, cfg_p.parent)
     assert out_dir is not None
+    return cfg, mode, out_dir
+
+
+def cmd_run_config(
+    config_path: str | Path,
+    skip_origin: bool = False,
+    journal_spec: Optional[str] = None,
+    paper_style: Optional[str | Path | Dict[str, Any]] = None,
+    *,
+    allow_origin_extension: bool = False,
+) -> Dict[str, Any]:
+    cfg_p = Path(config_path).resolve()
+    cfg, mode, out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     findings: List[Dict[str, str]] = []
@@ -1890,40 +1930,7 @@ def cmd_validate_config(
     """
     cfg_p = Path(config_path).resolve()
     try:
-        if not cfg_p.exists():
-            raise FileNotFoundError(f"Config file not found: {cfg_p}")
-        cfg = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
-        if not isinstance(cfg, dict):
-            raise ValueError(f"ERR_CONFIG_VALIDATION: Root JSON value must be an object, got {type(cfg).__name__}.")
-        cfg["_config_dir"] = str(cfg_p.parent)
-
-        if paper_style is not None:
-            if isinstance(paper_style, dict):
-                cfg["paper_style"] = copy.deepcopy(paper_style)
-            else:
-                ps_tok = str(paper_style).strip()
-                if ps_tok:
-                    ps_cand = Path(ps_tok)
-                    cfg["paper_style"] = str(ps_cand.resolve()) if ps_cand.exists() else ps_tok
-        if journal_spec:
-            cfg["journal_spec"] = str(journal_spec).strip()
-        if not cfg.get("mode"):
-            rp_hint = str(cfg.get("render_path") or "").strip().lower()
-            if rp_hint in ("render_template", "update_existing", "compose_figure"):
-                cfg["mode"] = rp_hint
-            elif isinstance(cfg.get("data"), dict) or cfg.get("panels"):
-                cfg["mode"] = "chart_grammar"
-        if not cfg.get("mode"):
-            raise ValueError("ERR_CONFIG_VALIDATION: Missing required 'mode' (or declarative 'data'/'panels').")
-        mode = str(cfg["mode"]).strip()
-
-        raw_od = cfg.get("output_dir")
-        if not isinstance(raw_od, str) or not raw_od.strip():
-            if mode == "compose_figure":
-                raise ValueError("ERR_COMPOSE_CONFIG: compose_figure requires non-empty 'output_dir'.")
-            raise ValueError("ERR_CONFIG_OUTPUT_DIR: task_config.json requires a non-empty string 'output_dir'.")
-        out_dir = tc.resolve_asset_path(raw_od, cfg_p.parent)
-        assert out_dir is not None
+        cfg, mode, out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
 
         findings: List[Dict[str, str]] = []
         summary: Dict[str, Any] = {}

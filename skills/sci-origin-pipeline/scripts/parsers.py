@@ -14,6 +14,7 @@ import pandas as pd
 
 from tabular_core import (
     FALLBACK_XLRD_CANDIDATES,
+    is_numeric_or_missing_token,
     load_xls_sheets_via_xlrd_or_bridge as _load_xls_sheets_via_xlrd_or_bridge,
     match_sheet_name,
     read_text_auto as _read_text_auto,
@@ -1268,17 +1269,7 @@ def inspect_data_file(path: str | Path) -> Dict[str, Any]:
                 else:
                     toks = [t.strip() for t in first_line.split()]
 
-                def _is_numeric_or_missing_token(tok: str) -> bool:
-                    tl = tok.strip().lower()
-                    if tl in ("", "na", "n/a", "nan", "null", "none", "inf", "-inf", "+inf"):
-                        return True
-                    try:
-                        float(tl)
-                        return True
-                    except ValueError:
-                        return False
-
-                if len(toks) >= 2 and any(not _is_numeric_or_missing_token(t) for t in toks):
+                if len(toks) >= 2 and any(not is_numeric_or_missing_token(t) for t in toks):
                     out_xy["columns"] = toks
         except Exception:
             pass

@@ -1166,6 +1166,10 @@ def load_paper_style(
     }
     if source_path is not None:
         out["_source_path"] = source_path
+        out["_source_dir"] = str(Path(source_path).parent)
+    elif base_dir is not None:
+        # Inline paper_style: a relative `base_theme` file resolves against the config directory.
+        out["_source_dir"] = str(Path(base_dir).resolve())
     return out
 
 
@@ -1239,9 +1243,7 @@ def apply_paper_style_to_theme(
 
     # If paper_style specifies a `base_theme` that differs from the current preset, merge its differences as paper_style layer
     if ps.get("base_theme"):
-        ps_src = ps.get("_source_path")
-        ps_base_dir = Path(ps_src).parent if ps_src else None
-        ps_base = load_theme(ps["base_theme"], base_dir=ps_base_dir)
+        ps_base = load_theme(ps["base_theme"], base_dir=ps.get("_source_dir"))
         if ps_base.get("preset_id") != orig_preset_id:
             before_snap = _extract_theme_runtime_snapshot(out)
             after_snap = _extract_theme_runtime_snapshot(ps_base)
@@ -1536,10 +1538,9 @@ def resolve_runtime_spec(
     elif theme_or_name is not None:
         th = load_theme(theme_or_name)
     else:
-        ps_src = kw_ps.get("_source_path") if kw_ps else None
         th = load_theme(
             kw_ps.get("base_theme") if kw_ps else None,
-            base_dir=(Path(ps_src).parent if ps_src else None),
+            base_dir=(kw_ps.get("_source_dir") if kw_ps else None),
         )
 
     preset_id = str(th.get("preset_id") or DEFAULT_STYLE_PRESET)
@@ -2972,6 +2973,33 @@ def strip_origin_rich_text(text: str) -> str:
     return _convert_segment(raw)
 
 
+def resolve_theme_file_source(
+    preset_raw: str | Path,
+    base_dir: Optional[str | Path] = None,
+) -> Tuple[Path, bool]:
+    """Canonical theme-file locator shared by `load_theme` and portable repro rewriting.
+
+    Precedence: bare built-in alias > absolute file > `base_dir`-relative file > bundled preset
+    (`presets/<name>` or `presets/<name>.json`) > CWD-relative file.
+    Returns `(target_file, is_builtin)`; `is_builtin` means the spec stays a portable preset name.
+    """
+    raw_spec = str(preset_raw).strip()
+    if raw_spec in BUILTIN_STYLE_ALIASES:
+        return PRESET_DIR / f"{BUILTIN_STYLE_ALIASES[raw_spec]}.json", True
+    cand = Path(raw_spec)
+    if cand.is_absolute() and cand.exists():
+        return cand, False
+    if base_dir is not None and (Path(base_dir) / cand).exists():
+        return (Path(base_dir) / cand).resolve(), False
+    if (PRESET_DIR / raw_spec).exists():
+        return PRESET_DIR / raw_spec, True
+    if (PRESET_DIR / f"{raw_spec}.json").exists():
+        return PRESET_DIR / f"{raw_spec}.json", True
+    if cand.exists():
+        return cand.resolve(), False
+    raise FileNotFoundError(f"Style preset not found: {preset_raw}")
+
+
 def load_theme(
     preset_name_or_path: Optional[str | Path] = None,
     *,
@@ -2990,23 +3018,7 @@ def load_theme(
     if preset_name_or_path is None or str(preset_name_or_path).strip() == "":
         return copy.deepcopy(base_theme)
 
-    raw_spec = str(preset_name_or_path).strip()
-    if raw_spec in BUILTIN_STYLE_ALIASES:
-        target = PRESET_DIR / f"{BUILTIN_STYLE_ALIASES[raw_spec]}.json"
-    else:
-        cand = Path(raw_spec)
-        if cand.is_absolute() and cand.exists():
-            target = cand
-        elif base_dir is not None and (Path(base_dir) / cand).exists():
-            target = (Path(base_dir) / cand).resolve()
-        elif (PRESET_DIR / raw_spec).exists():
-            target = PRESET_DIR / raw_spec
-        elif (PRESET_DIR / f"{raw_spec}.json").exists():
-            target = PRESET_DIR / f"{raw_spec}.json"
-        elif cand.exists():
-            target = cand.resolve()
-        else:
-            raise FileNotFoundError(f"Style preset not found: {preset_name_or_path}")
+    target, _ = resolve_theme_file_source(preset_name_or_path, base_dir)
 
     loaded: Dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
     if target.stem == DEFAULT_STYLE_PRESET:
@@ -3109,8 +3121,7 @@ def resolve_style_bundle(
         style_base_dir: Optional[str | Path] = eff_base_dir
     elif paper_style_norm and paper_style_norm.get("base_theme"):
         style_name = str(paper_style_norm["base_theme"])
-        ps_src = paper_style_norm.get("_source_path")
-        style_base_dir = Path(ps_src).parent if ps_src else eff_base_dir
+        style_base_dir = paper_style_norm.get("_source_dir") or eff_base_dir
     else:
         style_name = DEFAULT_STYLE_PRESET
         style_base_dir = eff_base_dir

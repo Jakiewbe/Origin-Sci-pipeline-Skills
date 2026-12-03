@@ -771,7 +771,7 @@ def validate_plot_data_contract(
 
     data_blk = cfg_obj.get("data")
     if isinstance(data_blk, dict):
-        src = data_blk.get("source") or data_blk.get("file") or data_blk.get("input_file")
+        src = data_blk.get("source")
         has_inline = bool(cfg_obj.get("series") or cfg_obj.get("panels"))
         if not src and not has_inline:
             findings.append(
@@ -1008,6 +1008,95 @@ def validate_plot_data_contract(
                             }
                         )
 
+    return findings
+
+
+# Targeted grammar typo table: `{misspelled_key: canonical hint}` per JSON scope. Each entry is a key the
+# compiler silently ignores (verified per scope); deliberately NOT a generic dataclass-field walker.
+_GRAMMAR_DATA_TYPO_KEYS: Dict[str, Tuple[str, str]] = {
+    "file": ("source", "use `data.source` (the `data` contract loader reads only `source`)"),
+    "input_file": ("source", "use `data.source` (the `data` contract loader reads only `source`)"),
+    "path": ("source", "use `data.source` (the `data` contract loader reads only `source`)"),
+    "csv": ("source", "use `data.source` (the `data` contract loader reads only `source`)"),
+    "yerr": ("y_error", "use `data.y_error` (error column name) plus `data.error_type`"),
+    "err": ("y_error", "use `data.y_error` (error column name) plus `data.error_type`"),
+    "error": ("y_error", "use `data.y_error` (error column name) plus `data.error_type`"),
+    "y_err": ("y_error", "use `data.y_error` (error column name) plus `data.error_type`"),
+    "y_err_low": ("y_error", "the `data` contract supports symmetric `y_error` only; use `layers[].series[].y_low`/`y_high` for asymmetric bands"),
+    "y_err_high": ("y_error", "the `data` contract supports symmetric `y_error` only; use `layers[].series[].y_low`/`y_high` for asymmetric bands"),
+    "ci_low": ("y_error", "the `data` contract supports symmetric `y_error` only; use `layers[].series[].y_low`/`y_high` for asymmetric bands"),
+    "ci_high": ("y_error", "the `data` contract supports symmetric `y_error` only; use `layers[].series[].y_low`/`y_high` for asymmetric bands"),
+    "xlabel": ("x_unit", "use `data.x` (column name) with `data.x_unit`; the axis title derives from them"),
+    "ylabel": ("y_unit", "use `data.y` (column name) with `data.y_unit`; the axis title derives from them"),
+}
+_GRAMMAR_AXIS_TYPO_KEYS: Dict[str, Tuple[str, str]] = {
+    "lims": ("limits", "use `limits: [lo, hi]`"),
+    "lim": ("limits", "use `limits: [lo, hi]`"),
+    "range": ("limits", "use `limits: [lo, hi]`"),
+    "bounds": ("limits", "use `limits: [lo, hi]`"),
+    "title": ("label", "use `label` for the axis title"),
+    "log": ("scale", "use `scale: \"log10\"`"),
+}
+_GRAMMAR_LAYER_TYPO_KEYS: Dict[str, Tuple[str, str]] = {
+    "errorbar": ("", "put per-point errors in `series[].y_err`"),
+    "error_bars": ("", "put per-point errors in `series[].y_err`"),
+    "yerr": ("", "put per-point errors in `series[].y_err`"),
+}
+_GRAMMAR_SERIES_TYPO_KEYS: Dict[str, Tuple[str, str]] = {
+    "yerr": ("y_err", "use `y_err`"),
+    "y_error": ("y_err", "use `y_err` (`y_error` is the `data` contract column key)"),
+    "error": ("y_err", "use `y_err`"),
+}
+
+
+def audit_grammar_config_key_typos(cfg: Any) -> List[Dict[str, str]]:
+    """Path-aware `WARN_CONFIG_UNKNOWN_KEY` findings for known misspellings the grammar compiler silently drops.
+
+    Scopes: `data` contract block, `panels[].x_axis|y1_axis|y2_axis` (and a stray panel-level `y_axis`
+    dict), `panels[].layers[]`, and `panels[].layers[].series[]` of layer-built panels. A typo is reported
+    only when its canonical key is absent from the same dict.
+    """
+    findings: List[Dict[str, str]] = []
+    if not isinstance(cfg, Mapping):
+        return findings
+
+    def _scan(node: Any, path: str, table: Mapping[str, Tuple[str, str]]) -> None:
+        if not isinstance(node, Mapping):
+            return
+        for bad_k, (canon_k, hint) in table.items():
+            if bad_k in node and not (canon_k and canon_k in node):
+                findings.append(
+                    {
+                        "level": "WARN_CONFIG_UNKNOWN_KEY",
+                        "region": f"{path}.{bad_k}",
+                        "detail": f"Key `{path}.{bad_k}` is ignored by the grammar compiler; {hint}.",
+                    }
+                )
+
+    _scan(cfg.get("data"), "data", _GRAMMAR_DATA_TYPO_KEYS)
+    panels = cfg.get("panels")
+    if not isinstance(panels, list):
+        return findings
+    for p_idx, pnl in enumerate(panels):
+        if not isinstance(pnl, Mapping) or pnl.get("panel_mode") or not isinstance(pnl.get("layers"), list):
+            continue
+        p_path = f"panels[{p_idx}]"
+        if isinstance(pnl.get("y_axis"), Mapping) and "y1_axis" not in pnl:
+            findings.append(
+                {
+                    "level": "WARN_CONFIG_UNKNOWN_KEY",
+                    "region": f"{p_path}.y_axis",
+                    "detail": f"Key `{p_path}.y_axis` is ignored by the grammar compiler; use `y1_axis` (and `y2_axis` for the right axis).",
+                }
+            )
+        for ax_k in ("x_axis", "y1_axis", "y2_axis"):
+            _scan(pnl.get(ax_k), f"{p_path}.{ax_k}", _GRAMMAR_AXIS_TYPO_KEYS)
+        for l_idx, ly in enumerate(pnl["layers"]):
+            l_path = f"{p_path}.layers[{l_idx}]"
+            _scan(ly, l_path, _GRAMMAR_LAYER_TYPO_KEYS)
+            if isinstance(ly, Mapping) and isinstance(ly.get("series"), list):
+                for s_idx, s_item in enumerate(ly["series"]):
+                    _scan(s_item, f"{l_path}.series[{s_idx}]", _GRAMMAR_SERIES_TYPO_KEYS)
     return findings
 
 
@@ -3136,11 +3225,15 @@ def audit_compose_layout(
     }
 
 
+_AESTHETIC_LAYOUT_TARGETS = ("grammar_layout", "grammar_no_layout", "compose")
+
+
 def _build_aesthetics_hints(
     blocking_errors: Sequence[Mapping[str, Any]],
     warnings: Sequence[Mapping[str, Any]],
     *,
     export_spec: Optional[Mapping[str, Any]] = None,
+    layout_target: str = "grammar_layout",
 ) -> List[Dict[str, Any]]:
     """Map visual/export audit findings to machine-valid JSON patch objects and concise actions."""
     exp_d = dict(export_spec) if isinstance(export_spec, Mapping) else {}
@@ -3173,14 +3266,31 @@ def _build_aesthetics_hints(
     if target_w_mm is not None:
         width_patch["export"]["target_width_mm"] = target_w_mm
 
+    # Margin/spacing patches must merge into a schema-valid config for the producing workflow:
+    # grammar `layout.margins_mm`/`layout.gap_mm` only when `layout` already exists (a new `layout`
+    # without `type` fails validation), compose `canvas.margin_mm`/`canvas.gap_mm`, otherwise text only.
+    if layout_target not in _AESTHETIC_LAYOUT_TARGETS:
+        raise ValueError(f"layout_target must be one of {_AESTHETIC_LAYOUT_TARGETS}, got {layout_target!r}.")
+    ws_patch: Optional[Dict[str, Any]] = None
+    clip_patch: Dict[str, Any] = {"export": {"crop": "page"}}
+    drift_patch: Optional[Dict[str, Any]] = None
+    if layout_target == "grammar_layout":
+        ws_patch = {"layout": {"margins_mm": {"left": 4.0, "right": 4.0, "top": 4.0, "bottom": 4.0}}}
+        clip_patch["layout"] = {"margins_mm": {"left": 8.0, "right": 6.0, "top": 6.0, "bottom": 8.0}}
+        drift_patch = {"layout": {"gap_mm": 3.0}}
+    elif layout_target == "compose":
+        ws_patch = {"canvas": {"margin_mm": 2.0}}
+        clip_patch["canvas"] = {"margin_mm": {"left": 6.0, "right": 4.0, "top": 4.0, "bottom": 6.0}}
+        drift_patch = {"canvas": {"gap_mm": 3.0}}
+
     hint_map: Dict[str, tuple[str, Optional[Dict[str, Any]]]] = {
         "WARN_VISUAL_WHITESPACE": (
             "Reduce outer layout margins or decrease figure height_mm closer to 0.65-0.80 * width_mm to eliminate asymmetric whitespace.",
-            {"layout": {"margin_mm": [4.0, 4.0, 4.0, 4.0]}},
+            ws_patch,
         ),
         "WARN_VISUAL_EDGE_CLIP": (
             "Increase outer margins and set export.crop='page' so axis titles/ticks do not collide with the canvas border.",
-            {"export": {"crop": "page"}, "layout": {"margin_mm": [6.0, 6.0, 8.0, 8.0]}},
+            clip_patch,
         ),
         "WARN_VISUAL_STRAY_LINE": (
             "Remove extraneous border spines or switch axis frame style to open_l.",
@@ -3224,7 +3334,7 @@ def _build_aesthetics_hints(
         ),
         "ERR_RENDER_LAYOUT_DRIFT": (
             "Re-run layout solver with explicit gap_mm/margin_mm so sibling panel edges align within 1e-4 in.",
-            {"layout": {"gap_mm": 3.0}},
+            drift_patch,
         ),
     }
     hints: List[Dict[str, Any]] = []
@@ -4072,7 +4182,15 @@ def audit_rendered_deliverables(
             warnings.append(dict(c_warn))
 
     status = "error" if (blocking_errors or not passed_file_integrity) else ("warn" if warnings else "pass")
-    aesthetics_hints = _build_aesthetics_hints(blocking_errors, warnings, export_spec=exp_d)
+    if is_compose_layout or compose_plan or compose_receipt:
+        hint_layout_target = "compose"
+    elif fig_d and isinstance(fig_d.get("layout"), Mapping) and fig_d["layout"]:
+        hint_layout_target = "grammar_layout"
+    else:
+        hint_layout_target = "grammar_no_layout"
+    aesthetics_hints = _build_aesthetics_hints(
+        blocking_errors, warnings, export_spec=exp_d, layout_target=hint_layout_target
+    )
     result_out: Dict[str, Any] = {
         "schema_version": 1,
         "status": status,

@@ -60,15 +60,67 @@ def is_missing_scalar(val: Any) -> bool:
     return False
 
 
-def read_text_auto(path: str | Path) -> str:
-    """Decode text file across UTF-8 BOM, UTF-8, GB18030, and Latin-1 with zero third-party deps."""
-    raw = Path(path).read_bytes()
+def _decode_text_bytes(raw: bytes) -> str:
     for enc in ("utf-8-sig", "utf-8", "gb18030", "latin1"):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
             continue
     return raw.decode("latin1", errors="ignore")
+
+
+def read_text_auto(path: str | Path) -> str:
+    """Decode text file across UTF-8 BOM, UTF-8, GB18030, and Latin-1 with zero third-party deps."""
+    return _decode_text_bytes(Path(path).read_bytes())
+
+
+def is_numeric_or_missing_token(tok: str) -> bool:
+    """True for a CSV cell that parses as a float or is a conventional missing/inf marker."""
+    tl = str(tok).strip().lower()
+    if tl in STRICT_MISSING_STR_TOKENS or tl in STRICT_INF_STR_TOKENS:
+        return True
+    try:
+        float(tl)
+        return True
+    except ValueError:
+        return False
+
+
+# Header columns that mark a domain export owning its own `inspect` parser (Neware BTS CSV).
+DOMAIN_CSV_HEADER_MARKERS = frozenset({"电压(V)"})
+
+
+def sniff_generic_header_table(file_path: str | Path, *, max_data_rows: int = 50) -> Optional[List[str]]:
+    """
+    Stdlib-only sniff for generic multi-column/categorical `.csv`/`.tsv` tables (zero discipline imports).
+
+    Returns the header columns when the first non-empty line is a confirmed header (>= 2 cells, every cell
+    non-empty and non-numeric, followed by data rows), the file is not a domain export
+    (`DOMAIN_CSV_HEADER_MARKERS`), and it has >= 3 columns or a non-numeric data cell. Otherwise `None`,
+    so headerless numeric files and 2-column numeric XY files keep the spectrum inspection path.
+    """
+    p = Path(file_path)
+    ext = p.suffix.lower()
+    if ext not in (".csv", ".tsv") or not p.is_file():
+        return None
+    with p.open("rb") as fh:
+        head = fh.read(65536)
+        truncated = bool(fh.read(1))
+    if truncated and b"\n" in head:
+        head = head[: head.rindex(b"\n")]
+    lines = [ln for ln in _decode_text_bytes(head).splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+    rows = list(csv.reader(lines[: max_data_rows + 1], delimiter=("\t" if ext == ".tsv" else ",")))
+    header = [c.strip() for c in rows[0]]
+    if len(header) < 2 or any((not c) or is_numeric_or_missing_token(c) for c in header):
+        return None
+    if DOMAIN_CSV_HEADER_MARKERS & set(header):
+        return None
+    if len(header) >= 3:
+        return header
+    has_categorical = any(not is_numeric_or_missing_token(c) for r in rows[1:] for c in r)
+    return header if has_categorical else None
 
 
 def dedup_stripped_columns(raw_cols: Sequence[Any]) -> List[str]:
@@ -270,15 +322,7 @@ def peek_table_columns(
         if ext in (".csv", ".tsv", ".txt"):
             with p.open("rb") as fh:
                 head_bytes = fh.read(16384)
-            txt: Optional[str] = None
-            for enc in ("utf-8-sig", "utf-8", "gb18030", "latin1"):
-                try:
-                    txt = head_bytes.decode(enc)
-                    break
-                except UnicodeDecodeError:
-                    continue
-            if txt is None:
-                txt = head_bytes.decode("latin1", errors="ignore")
+            txt = _decode_text_bytes(head_bytes)
             for raw_ln in txt.splitlines():
                 s = raw_ln.strip()
                 if not s:

@@ -3,6 +3,9 @@ verified_demos/
 docs/
 progress.md
 
+# Packaged skill zips (package_skill_zip.py)
+/dist/
+
 # OriginPro & Excel temporary / project artifacts outside examples
 *.opju
 *_unlocked_*.opju
