@@ -70,6 +70,7 @@ def export_origin_publication_figures(
         export_tif=export_tif,
         tif_compression=tif_compression,
         export_png=export_png,
+        export_pdf=False,
         prepare_page=prep_mode,
     )
     if export_pdf:
@@ -650,10 +651,11 @@ def _python_fmt_to_origin_fmt(fmt: Optional[str]) -> str:
 
 
 def _format_origin_guide_text(raw_text: str) -> str:
-    """Convert scientific guide/span labels (`Delta V_0,app`, `ΔVslow`, `cm^-1`) into clean Origin rich text."""
+    """Convert scientific guide/span labels (`Delta V_0,app`, `ΔVslow`, `cm^-1`, `Al₂O₃`, `g⁻¹`) into clean Origin rich text."""
     s = str(raw_text or "").strip()
     if not s:
         return ""
+    s = ot.convert_unicode_scripts_to_origin(s)
     s = s.replace("$", "").replace("\\mathrm", "")
     s = s.replace("\\Delta", "\\g(D)").replace("Δ", "\\g(D)")
     s = re.sub(r"\bDelta\s*", lambda _: "\\g(D)", s)
@@ -1196,6 +1198,11 @@ def _infer_panel_xy_bounds(
             y_bounds = (float(ry_st["from"]), float(ry_st["to"]))
         else:
             has_bar_mark = any("bar" in ly.mark for ly in panel.layers if ly.y_axis == y_axis_filter)
+            has_yerr_nonbar = (not has_bar_mark) and any(
+                any(s.y_err is not None and any(abs(float(e)) > 0.0 for e in s.y_err) for s in ly.series)
+                for ly in panel.layers
+                if ly.y_axis == y_axis_filter
+            )
             has_lbl = any(
                 (ly.show_value_labels or any(s.show_value_labels for s in ly.series))
                 for ly in panel.layers
@@ -1203,8 +1210,12 @@ def _infer_panel_xy_bounds(
             )
             zero_anchor_y = bool(panel.align_zero or (y_lo >= 0.0 and has_bar_mark))
             touches_zero = (not has_bar_mark) and (not panel.align_zero) and (y_lo >= 0.0) and (y_lo <= 0.05 * span)
+            y_lo_eff = y_lo
+            if has_yerr_nonbar and not zero_anchor_y and not touches_zero:
+                y_lo_pad = y_lo - 0.06 * span
+                y_lo_eff = max(0.0, y_lo_pad) if y_lo > 0.0 else y_lo_pad
             ry = ot.compute_nice_axis_range(
-                y_lo,
+                y_lo_eff,
                 y_hi,
                 axis_kind="quantitative",
                 zero_anchor=bool(zero_anchor_y or touches_zero),
@@ -1868,7 +1879,13 @@ def _plot_layer_into_glayer(
                     wks_dt.from_list(ci, c_vs, lname=c_nm, axis=ax_r)
                 wks_dt.cols_axis("".join(c[0] for c in dot_cols))
                 ob.activate_layer(op, gp, layer_num_1based)
-                dot_sz = max(5.8, float(spec["marker_size_pt"]) * 0.88)
+                explicit_dot_sz = layer.style_overrides.get("dot_size_pt", layer.style_overrides.get("marker_size_pt"))
+                if explicit_dot_sz is not None:
+                    dot_sz = max(2.0, float(explicit_dot_sz))
+                else:
+                    page_w_cur = float(spec.get("page_rect_w_in", 10.4))
+                    min_dot = 3.2 if page_w_cur < 5.0 else (4.2 if page_w_cur < 7.5 else 5.8)
+                    dot_sz = max(min_dot, float(spec["marker_size_pt"]) * 0.88)
                 for b_col, c_hex in dot_meta:
                     pb_d = ot.compute_pastel_fill_and_border(c_hex)
                     bdr_oc = ob._hex_to_origin_color(op, pb_d["border_hex"])
@@ -7531,8 +7548,20 @@ def render_figure_spec_origin(
         journal_spec=spec.journal_spec,
     )
     want_pdf = bool(export_pdf) if export_pdf is not None else bool(exp_spec["export_pdf"])
+    auto_page_w_in = float(exp_spec["target_width_in"])
+    if layout_plan is not None:
+        auto_page_w_in = float(layout_plan.page_w_in)
+    elif (
+        auto_page_w_in <= 0.0
+        and int(exp_spec["margin_mode"]) == 2
+        and spec.journal_spec
+        and str(spec.journal_spec).strip().lower() != "presentation_4_3"
+    ):
+        act_sp = ob.get_active_spec()
+        is_sq_single = bool(len(spec.panels) == 1 and spec.panels[0].equal_aspect)
+        auto_page_w_in = float(act_sp.get("page_sq_w_in" if is_sq_single else "page_rect_w_in", 0.0))
     exp_kw: Dict[str, Any] = {
-        "width_in": float(layout_plan.page_w_in) if layout_plan is not None else float(exp_spec["target_width_in"]),
+        "width_in": auto_page_w_in,
         "make_qa_preview": bool(exp_spec["make_qa_preview"]),
         "export_pdf": want_pdf,
         "tif_dpi": int(exp_spec["dpi"]),
@@ -9497,9 +9526,9 @@ def compose_figure_origin(
     else:
         exp_spec = ot.resolve_export_spec(cfg, journal_spec=cfg.get("journal_spec"))
         raw_exp = cfg.get("export") or cfg.get("export_spec") or {}
-        if isinstance(raw_exp, dict) and "crop" not in raw_exp and "margin_mode" not in cfg:
+        if isinstance(raw_exp, dict) and "crop" not in raw_exp and "margin_mode" not in raw_exp and "margin_mode" not in cfg:
             exp_spec["crop"] = "page"
-            exp_spec["margin_mode"] = 0
+            exp_spec["margin_mode"] = 2
         if not exp_spec.get("target_width_mm") and canvas_cfg.get("width_mm"):
             exp_spec["target_width_mm"] = float(canvas_cfg["width_mm"])
     exp_formats = [str(f).strip().lower() for f in (exp_spec.get("formats") or ["tif"])]
@@ -9511,7 +9540,7 @@ def compose_figure_origin(
     make_qa_preview = bool(exp_spec.get("make_qa_preview", True))
     build_opju_flag = bool(exp_spec.get("build_opju", True))
     crop_mode = str(exp_spec.get("crop") or "page").strip().lower()
-    margin_mode = 0 if crop_mode == "page" else int(exp_spec.get("margin_mode", 0))
+    margin_mode = 2 if crop_mode == "page" else int(exp_spec.get("margin_mode", 2))
 
     # Determine output `.opju` path
     if out_opju is not None:

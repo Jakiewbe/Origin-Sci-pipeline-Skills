@@ -1,6 +1,6 @@
 # 出版级出图质感规范与 OriginPro 全版本原生渲染实战手册
 
-> **核心定位**：SciOrigin 默认以 **OriginPro 全版本原生（2021–2026+ 全功能 / 2018–2020b 自动兼容降级 / `< 2018` `.opj` 兜底）构建可编辑工程 + `expGraph`（`tr.Margin:=3` 级联 `1->0->2` / GUI `tr.Margin:=1`，输出 `300 DPI` RGB 无损 LZW `.tif`）同源直出** 作为正式出版成图流水线；全局默认主题为 [style_publication_minimal.json](../presets/style_publication_minimal.json)。
+> **核心定位**：SciOrigin 默认以 **OriginPro 全版本原生（2021–2026+ 全功能 / 2018–2020b 自动兼容降级 / `< 2018` `.opj` 兜底）构建可编辑工程 + `expGraph`（`tr.Margin:=3` 级联 `1->2->0` / GUI `tr.Margin:=1`，输出 `300 DPI` RGB 无损 LZW `.tif`）同源直出** 作为正式出版成图流水线；全局默认主题为 [style_publication_minimal.json](../presets/style_publication_minimal.json)。
 > **配套核心模块**：[origin_compat.py](../scripts/origin_compat.py)（全版本探测与降级适配层）、[origin_theme.py](../scripts/origin_theme.py)（语义色板、刻度决策矩阵、1052B RIFF `.pal` 生成器）、[chart_grammar.py](../scripts/chart_grammar.py)（声明式图型语法）、[origin_renderer.py](../scripts/origin_renderer.py) / [origin_builder.py](../scripts/origin_builder.py)（Origin COM 原生渲染引擎）；[pubstyle.py](../scripts/pubstyle.py) 仅作 `--skip-origin` 无 Origin 环境下的离线兜底参考。
 
 ---

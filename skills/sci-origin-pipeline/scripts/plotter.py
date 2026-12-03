@@ -92,43 +92,79 @@ def save_publication_figure(
     fig: plt.Figure,
     out_stem: str | Path,
     style: Dict[str, Any],
+    *,
+    export_spec: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
-    """Save 300dpi PNG + 300dpi lossless LZW TIFF + lightweight <=960px JPEG QA preview."""
+    """Save publication raster/vector figures + lightweight <=960px JPEG QA preview (honors optional export_spec)."""
     stem = Path(out_stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     qa_dir = stem.parent / "_qa_previews"
-    qa_dir.mkdir(parents=True, exist_ok=True)
 
     exp_cfg = style.get("export", {})
-    png_dpi = int(exp_cfg.get("png_dpi", 300))
-    tif_dpi = int(exp_cfg.get("tif_dpi", 300))
+    eff_es = (
+        export_spec
+        if (isinstance(export_spec, dict) and export_spec)
+        else (style.get("_offline_export_spec") if isinstance(style, dict) and isinstance(style.get("_offline_export_spec"), dict) else None)
+    )
+    if isinstance(eff_es, dict) and eff_es:
+        explicit_dpi = eff_es.get("dpi")
+        if explicit_dpi is not None:
+            png_dpi = int(explicit_dpi)
+            tif_dpi = int(explicit_dpi)
+        else:
+            png_dpi = int(exp_cfg.get("png_dpi", 300))
+            tif_dpi = int(exp_cfg.get("tif_dpi", 300))
+        want_png = bool(eff_es.get("export_png", False))
+        want_tif = bool(eff_es.get("export_tif", True))
+        want_pdf = bool(eff_es.get("export_pdf", False))
+        want_qa = bool(eff_es.get("make_qa_preview", True))
+        comp_k = str(eff_es.get("compression") or "lzw").strip().lower()
+        pil_comp = "raw" if comp_k in ("none", "uncompressed", "raw") else ("packbits" if comp_k in ("packbits", "tiff_packbits") else "tiff_lzw")
+    else:
+        png_dpi = int(exp_cfg.get("png_dpi", 300))
+        tif_dpi = int(exp_cfg.get("tif_dpi", 300))
+        want_png = True
+        want_tif = True
+        want_pdf = False
+        want_qa = True
+        pil_comp = "tiff_lzw"
+    if want_qa:
+        qa_dir.mkdir(parents=True, exist_ok=True)
     max_px = int(exp_cfg.get("qa_preview_max_px", 960))
     jpg_q = int(exp_cfg.get("qa_preview_jpeg_quality", 82))
 
     png_path = stem.with_suffix(".png")
     tif_path = stem.with_suffix(".tif")
+    pdf_path = stem.with_suffix(".pdf")
     qa_path = qa_dir / f"{stem.name}_preview.jpg"
 
-    fig.savefig(png_path, dpi=png_dpi, bbox_inches="tight", facecolor="white")
-    tmp_png_600 = qa_dir / f"__tmp600_{stem.name}.png"
-    fig.savefig(tmp_png_600, dpi=tif_dpi, bbox_inches="tight", facecolor="white")
-    with Image.open(tmp_png_600) as im600:
-        im_rgb = im600.convert("RGB")
-        im_rgb.save(tif_path, format="TIFF", compression="tiff_lzw", dpi=(tif_dpi, tif_dpi))
-        im_prev = im_rgb.copy()
-        im_prev.thumbnail((max_px, max_px))
-        im_prev.save(qa_path, format="JPEG", quality=jpg_q)
-    try:
-        tmp_png_600.unlink()
-    except OSError:
-        pass
-    plt.close(fig)
+    out_paths: Dict[str, str] = {}
+    if want_png:
+        fig.savefig(png_path, dpi=png_dpi, bbox_inches="tight", facecolor="white")
+        out_paths["png"] = str(png_path)
+    if want_pdf:
+        fig.savefig(pdf_path, dpi=tif_dpi, bbox_inches="tight", facecolor="white")
+        out_paths["pdf"] = str(pdf_path)
 
-    return {
-        "png": str(png_path),
-        "tif": str(tif_path),
-        "qa_preview_jpg": str(qa_path),
-    }
+    if want_tif or want_qa:
+        import io as _io_plt
+
+        buf = _io_plt.BytesIO()
+        fig.savefig(buf, format="png", dpi=tif_dpi if want_tif else png_dpi, bbox_inches="tight", facecolor="white")
+        buf.seek(0)
+        with Image.open(buf) as im_tmp:
+            im_rgb = im_tmp.convert("RGB")
+            if want_tif:
+                im_rgb.save(tif_path, format="TIFF", compression=pil_comp, dpi=(tif_dpi, tif_dpi))
+                out_paths["tif"] = str(tif_path)
+            if want_qa:
+                im_prev = im_rgb.copy()
+                im_prev.thumbnail((max_px, max_px))
+                im_prev.save(qa_path, format="JPEG", quality=jpg_q)
+                out_paths["qa_preview_jpg"] = str(qa_path)
+
+    plt.close(fig)
+    return out_paths
 
 
 def _bold_ticks(ax: plt.Axes) -> None:
@@ -481,11 +517,13 @@ def plot_waterfall(
     invert_x: bool = False,
     x_window: Optional[Tuple[float, float]] = None,
     markers: Optional[List[Dict[str, Any]]] = None,
+    reference_sticks: Optional[List[Dict[str, Any]]] = None,
     normalize_each: bool = True,
     offset_step: float = 1.18,
     norm_exclude_windows: Optional[List[List[float]]] = None,
     clip_top_factor: Optional[float] = None,
     style: Optional[Dict[str, Any]] = None,
+    export_spec: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, str], List[Dict[str, Any]]]:
     """Render stacked waterfall multi-sample comparison (with optional substrate-peak exclusion normalization)."""
     st = style or load_style()
@@ -507,7 +545,9 @@ def plot_waterfall(
     processed_curves: List[Dict[str, Any]] = []
 
     all_xmin, all_xmax = [], []
-    top_y_max = 0.0
+    top_y_max = float("-inf")
+    bottom_y_min = float("inf")
+    step_vals_seen: List[float] = []
 
     for idx, item in enumerate(series_list):
         x = np.asarray(item["x"], dtype=float)
@@ -520,6 +560,7 @@ def plot_waterfall(
         span_raw = max(float(np.max(y) - np.min(y)), 1e-9)
         y_norm = _normalize_with_exclusions(x, y, normalize_each, norm_exclude_windows, clip_top_factor)
         step_val = offset_step if normalize_each else offset_step * span_raw
+        step_vals_seen.append(abs(float(step_val)))
         y_off = y_norm + idx * step_val
 
         col = item.get("color") or pal[idx % len(pal)]
@@ -555,6 +596,7 @@ def plot_waterfall(
         all_xmin.append(float(np.min(x)))
         all_xmax.append(float(np.max(x)))
         top_y_max = max(top_y_max, float(np.max(y_off)))
+        bottom_y_min = min(bottom_y_min, float(np.min(y_off)))
         processed_curves.append(
             {
                 "name": item["name"],
@@ -571,9 +613,76 @@ def plot_waterfall(
     else:
         ax.set_xlim(xmin_g, xmax_g)
 
+    if not np.isfinite(top_y_max):
+        top_y_max = 1.0
+    if not np.isfinite(bottom_y_min):
+        bottom_y_min = 0.0
+    yspan_plt = max(top_y_max - bottom_y_min, 1e-6)
+    step_ref = max(max(step_vals_seen) if step_vals_seen else abs(float(offset_step)), 1e-6)
+
     has_floating_top_marker = bool(markers and any("y_frac" not in mk for mk in markers))
     top_pad_mult = 0.96 if (has_floating_top_marker or not minimal_mode) else 0.32
-    ax.set_ylim(-0.14 * offset_step, top_y_max + top_pad_mult * offset_step)
+
+    valid_refs = []
+    ref_pal = ["#2B6CB0", "#D84B5C", "#4A5568", "#2E7D32", "#8E44AD"]
+    for r_i, rc in enumerate(reference_sticks or []):
+        if not isinstance(rc, dict):
+            continue
+        raw_pks = rc.get("peaks", rc.get("positions", []))
+        raw_ins = rc.get("intensities")
+        pks_in = []
+        for pk_i, pv in enumerate(raw_pks or []):
+            try:
+                px = float(pv)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(px) or px < xmin_g or px > xmax_g:
+                continue
+            if isinstance(raw_ins, (list, tuple)) and pk_i < len(raw_ins):
+                try:
+                    rv = float(raw_ins[pk_i])
+                except (TypeError, ValueError):
+                    continue
+                if not np.isfinite(rv) or rv <= 0.0:
+                    continue
+                ri = rv
+            else:
+                ri = 1.0
+            pks_in.append((px, ri))
+        if pks_in:
+            mx_ri = max(ri for _, ri in pks_in) or 1.0
+            valid_refs.append(
+                {
+                    "name": str(rc.get("name") or rc.get("label") or f"Ref. {r_i + 1}").strip(),
+                    "peaks": [(px, max(0.28, min(1.0, ri / mx_ri))) for px, ri in pks_in],
+                    "color": rc.get("color") or ref_pal[r_i % len(ref_pal)],
+                }
+            )
+
+    y_lo_plt = bottom_y_min - max(0.06 * yspan_plt, 0.14 * step_ref)
+    if valid_refs:
+        band_h = max(0.095 * yspan_plt, 0.24 * step_ref)
+        band_gap = max(0.035 * yspan_plt, 0.09 * step_ref)
+        for rc_i, rc in enumerate(valid_refs):
+            yt = y_lo_plt - band_gap - rc_i * (band_h + band_gap)
+            yb = yt - band_h
+            for px, rel_h in rc["peaks"]:
+                ax.plot([px, px], [yb, yb + rel_h * band_h], color=rc["color"], lw=max(1.0, guide_lw), zorder=3)
+            x_lbl_ref = xmax_g - 0.02 * (xmax_g - xmin_g) if invert_x else xmin_g + 0.02 * (xmax_g - xmin_g)
+            ax.text(
+                x_lbl_ref,
+                0.5 * (yb + yt),
+                rc["name"],
+                color=rc["color"],
+                fontsize=max(7.5, float(st.get("tick_label_size", 10.0)) * 0.85),
+                fontweight="bold",
+                ha="left",
+                va="center",
+                zorder=9,
+            )
+        y_lo_plt = y_lo_plt - (len(valid_refs) * band_h + (len(valid_refs) + 1) * band_gap + max(0.085 * yspan_plt, 0.10 * step_ref))
+
+    ax.set_ylim(y_lo_plt, top_y_max + top_pad_mult * step_ref)
 
     if markers:
         annot_fs = float(st.get("title_annot_size", 20.0)) if minimal_mode else 9.8
@@ -587,7 +696,7 @@ def plot_waterfall(
                     y_annot = top_y_max * float(mk["y_frac"])
                     va_annot = "center"
                 else:
-                    y_annot = top_y_max + (0.18 + 0.32 * (m_idx % 2)) * offset_step
+                    y_annot = top_y_max + (0.18 + 0.32 * (m_idx % 2)) * step_ref
                     va_annot = "bottom"
                 txt_kwargs: Dict[str, Any] = {
                     "fontsize": annot_fs,
@@ -620,7 +729,7 @@ def plot_waterfall(
     _bold_ticks(ax)
 
     fig.tight_layout()
-    paths = save_publication_figure(fig, out_stem, st)
+    paths = save_publication_figure(fig, out_stem, st, export_spec=export_spec)
     return paths, processed_curves
 
 

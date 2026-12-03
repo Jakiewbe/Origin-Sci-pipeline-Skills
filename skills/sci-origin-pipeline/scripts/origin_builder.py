@@ -27,6 +27,7 @@ get_session_capabilities = oc.get_session_capabilities
 
 # Active runtime style specification (Preset 1 TNR Bold by default; switchable to Preset 2 Arial Regular)
 _ACTIVE_SPEC: Dict[str, Any] = ot.resolve_runtime_spec()
+_ACTIVE_EXPORT_SPEC: Optional[Dict[str, Any]] = None
 
 # Session-scoped overlay registries (cleared on every origin_session start/exit)
 _FONT_FACE_CACHE: Dict[Tuple[int, str], int] = {}
@@ -39,6 +40,12 @@ _FLUSHED_PAGES: set[str] = set()
 _PAGE_TARGET_INCHES: Dict[str, Tuple[float, float]] = {}
 
 
+def set_active_export_spec(export_spec: Optional[Dict[str, Any]] = None) -> None:
+    """Set or clear the active resolved export specification for native domain builders."""
+    global _ACTIVE_EXPORT_SPEC
+    _ACTIVE_EXPORT_SPEC = dict(export_spec) if isinstance(export_spec, dict) else None
+
+
 def set_active_style(
     theme_or_name: Optional[Dict[str, Any] | str | Path] = None,
     *,
@@ -47,7 +54,8 @@ def set_active_style(
     journal_spec: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Set the active style preset (`style_publication_minimal` TNR Bold or `style_arial_clean` Arial Regular) with optional paper_style/L2/L3 overrides."""
-    global _ACTIVE_SPEC
+    global _ACTIVE_SPEC, _ACTIVE_EXPORT_SPEC
+    _ACTIVE_EXPORT_SPEC = None
     _ACTIVE_SPEC = ot.resolve_runtime_spec(
         theme_or_name,
         paper_style=paper_style,
@@ -319,6 +327,7 @@ def prepare_plot_label_rich_text(raw_text: str, format_math: bool = True) -> str
     s = _unwrap_origin_cmd_balanced(s, "\\b(")
     if format_math:
         s = ot.format_origin_axis_title(s, bold=False)
+    s = ot.convert_unicode_scripts_to_origin(s)
     s = re.sub(r"\bOhm\b", lambda _: "\\g(W)", s)
     s = s.replace("-CF2-", "-CF\\-(2)-").replace("-CF3", "-CF\\-(3)")
     s = _unwrap_origin_cmd_balanced(s, "\\f:Times New Roman(")
@@ -1887,19 +1896,21 @@ def export_origin_publication_figures(
     gp: Any,
     out_dir: str | Path,
     stem: str,
-    width_in: float = 0.0,
-    make_qa_preview: bool = True,
+    width_in: Optional[float] = None,
+    make_qa_preview: Optional[bool] = None,
     *,
-    tif_dpi: int = 300,
-    margin_mode: int = 3,
-    export_tif: bool = True,
-    tif_compression: str = "lzw",
-    export_png: bool = False,
+    tif_dpi: Optional[int] = None,
+    margin_mode: Optional[int] = None,
+    export_tif: Optional[bool] = None,
+    tif_compression: Optional[str] = None,
+    export_png: Optional[bool] = None,
+    export_pdf: Optional[bool] = None,
+    export_spec: Optional[Dict[str, Any]] = None,
     prepare_page: str = "generated",
 ) -> Dict[str, str]:
     """
     Export publication-grade 300/600 DPI lossless LZW RGB `.tif` via native `expGraph`
-    (`tr.Margin:=3` Tight-in-Page by default), optional `.png`, plus `<=960 px` JPEG QA preview.
+    (`tr.Margin:=3` Tight-in-Page by default), optional `.png`/`.pdf`, plus `<=960 px` JPEG QA preview.
 
     - `prepare_page="generated"` (default): 100% v8.4 behavior (inch guard, `flush_page_overlays`,
       `_strip_hidden_offcanvas_axis_titles`, and `_PAGE_TARGET_INCHES` re-assertion).
@@ -1911,9 +1922,24 @@ def export_origin_publication_figures(
     if prep_mode not in ("generated", "preserve"):
         raise ValueError(f"Unsupported prepare_page={prepare_page!r}; expected 'generated' or 'preserve'.")
 
+    es = (
+        export_spec
+        if isinstance(export_spec, dict)
+        else (_ACTIVE_EXPORT_SPEC if (isinstance(_ACTIVE_EXPORT_SPEC, dict) and prep_mode == "generated") else {})
+    )
+    eff_width_in = float(width_in) if width_in is not None else float(es.get("target_width_in") or 0.0)
+    eff_make_qa_preview = bool(make_qa_preview) if make_qa_preview is not None else bool(es.get("make_qa_preview", True))
+    eff_tif_dpi = int(tif_dpi) if tif_dpi is not None else int(es.get("dpi") or 300)
+    eff_margin_mode = int(margin_mode) if margin_mode is not None else int(es.get("margin_mode", 3))
+    eff_export_tif = bool(export_tif) if export_tif is not None else bool(es.get("export_tif", True))
+    eff_tif_compression = str(tif_compression) if tif_compression is not None else str(es.get("compression", "lzw"))
+    eff_export_png = bool(export_png) if export_png is not None else bool(es.get("export_png", False))
+    eff_export_pdf = bool(export_pdf) if export_pdf is not None else bool(es.get("export_pdf", False))
+
     out_p = Path(out_dir).resolve()
     out_p.mkdir(parents=True, exist_ok=True)
 
+    tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
     if prep_mode == "generated":
         if getattr(gp.obj, "Units", 0) != 0:
             w_cur = float(getattr(gp.obj, "Width", 8.0))
@@ -1930,29 +1956,44 @@ def export_origin_publication_figures(
         _strip_hidden_offcanvas_axis_titles(gp)
 
         # Re-assert exact target physical canvas dimensions AFTER `flush_page_overlays` (`add_layer(0)`)
-        tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
         if tgt_wh is not None:
             oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
+            if eff_width_in <= 0.0 and eff_margin_mode == 2 and float(tgt_wh[0]) < 10.0:
+                eff_width_in = float(tgt_wh[0])
 
     op.lt_exec(f'win -a "{gp.name}";')
-    res = oc.safe_expgraph_tif_and_png(
-        op,
-        gp,
-        out_p,
-        stem,
-        width_in=width_in,
-        tif_dpi=tif_dpi,
-        margin_mode=margin_mode,
-        export_tif=export_tif,
-        tif_compression=tif_compression,
-        export_png=export_png,
-        caps=oc.get_session_capabilities(),
-    )
+    caps_cur = oc.get_session_capabilities()
+    res: Dict[str, str] = {}
+    if eff_export_tif or eff_export_png:
+        res = oc.safe_expgraph_tif_and_png(
+            op,
+            gp,
+            out_p,
+            stem,
+            width_in=eff_width_in,
+            tif_dpi=eff_tif_dpi,
+            margin_mode=eff_margin_mode,
+            export_tif=eff_export_tif,
+            tif_compression=eff_tif_compression,
+            export_png=eff_export_png,
+            caps=caps_cur,
+        )
+    if eff_export_pdf:
+        op.lt_exec(f'win -a "{gp.name}";')
+        res["pdf"] = oc.safe_expgraph_pdf(
+            op,
+            gp,
+            out_p,
+            stem,
+            width_in=eff_width_in,
+            margin_mode=eff_margin_mode,
+            caps=caps_cur,
+        )
 
     from PIL import Image
     qa_src_raw = res.get("png") or res.get("tif")
 
-    if make_qa_preview and qa_src_raw:
+    if eff_make_qa_preview and qa_src_raw:
         qa_src_path = Path(qa_src_raw)
         qa_dir = out_p / "_qa_previews"
         qa_dir.mkdir(parents=True, exist_ok=True)
@@ -1969,7 +2010,7 @@ def export_origin_publication_figures(
                 "path": str(qa_path.resolve()),
                 "requested": True,
                 "backend": "preview",
-                "requested_margin": int(margin_mode),
+                "requested_margin": int(eff_margin_mode),
                 "effective_margin": None,
                 "requested_width_in": None,
                 "requested_dpi": None,
@@ -2842,6 +2883,8 @@ def build_waterfall_opju(
     minimal_ticks: bool = True,
     box_thickness: float = 3.0,
     markers: Optional[List[Dict[str, Any]]] = None,
+    reference_sticks: Optional[List[Dict[str, Any]]] = None,
+    export_spec: Optional[Dict[str, Any]] = None,
     export_dir: Optional[str | Path] = None,
     export_stem: Optional[str] = None,
     exported_figures_out: Optional[Dict[str, str]] = None,
@@ -2887,16 +2930,68 @@ def build_waterfall_opju(
             ymax_all.append(float(np.max(yv)))
             col_idx += 2
 
+        x_lo_all = min(xmin_all) if xmin_all else 0.0
+        x_hi_all = max(xmax_all) if xmax_all else 1.0
         ymin_g = min(ymin_all) if ymin_all else 0.0
         ymax_g = max(ymax_all) if ymax_all else 1.0
         yspan_g = max(ymax_g - ymin_g, 1e-6)
-        y_lo = ymin_g - 0.06 * yspan_g
-        # Reserve dedicated interior headroom for peak tags + 3-column horizontal in-box legend rows!
-        if n_curves >= 5:
-            y_hi = ymax_g + (1.24 if markers else 0.50) * yspan_g
+
+        # Parse optional native XRD/spectroscopy reference stick cards (JCPDS/PDF standards)
+        valid_ref_cards: List[Dict[str, Any]] = []
+        ref_pal = ["#2B6CB0", "#D84B5C", "#4A5568", "#2E7D32", "#8E44AD"]
+        for r_i, rc in enumerate(reference_sticks or []):
+            if not isinstance(rc, dict):
+                continue
+            raw_peaks = rc.get("peaks", rc.get("positions", []))
+            raw_ints = rc.get("intensities")
+            peaks_in: List[Tuple[float, float]] = []
+            for p_k, pv in enumerate(raw_peaks or []):
+                try:
+                    px = float(pv)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(px) or px < x_lo_all or px > x_hi_all:
+                    continue
+                if isinstance(raw_ints, (list, tuple)) and p_k < len(raw_ints):
+                    try:
+                        ri_val = float(raw_ints[p_k])
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(ri_val) or ri_val <= 0.0:
+                        continue
+                    rel_i = ri_val
+                else:
+                    rel_i = 1.0
+                peaks_in.append((px, rel_i))
+            if not peaks_in:
+                continue
+            max_ri = max(ri for _, ri in peaks_in) or 1.0
+            norm_peaks = [(px, max(0.28, min(1.0, ri / max_ri))) for px, ri in peaks_in]
+            valid_ref_cards.append(
+                {
+                    "name": str(rc.get("name") or rc.get("label") or f"Ref. {r_i + 1}").strip(),
+                    "peaks": norm_peaks,
+                    "color": ot.normalize_hex(rc.get("color") or ref_pal[r_i % len(ref_pal)]),
+                }
+            )
+
+        y_lo_curve = ymin_g - 0.05 * yspan_g
+        ref_band_h = max(0.22, 0.095 * yspan_g)
+        ref_band_gap = max(0.08, 0.035 * yspan_g)
+        if valid_ref_cards:
+            # Extra bottom clearance so inward major X-axis ticks never poke into the lowest reference label
+            ref_bottom_tick_pad = max(0.20, 0.085 * yspan_g)
+            ref_total_h = len(valid_ref_cards) * ref_band_h + (len(valid_ref_cards) + 1) * ref_band_gap
+            y_lo = y_lo_curve - ref_total_h - ref_bottom_tick_pad
         else:
-            y_hi = ymax_g + (0.78 if markers else 0.36) * yspan_g
-        x_span_wf = max((max(xmax_all) - min(xmin_all)) if xmin_all else 1.0, 1e-6)
+            y_lo = ymin_g - 0.06 * yspan_g
+
+        # Balanced interior headroom for peak tags + horizontal in-box legend (avoids 30%+ empty top band)
+        if n_curves >= 5:
+            y_hi = ymax_g + max((0.75 if markers else 0.26) * yspan_g, 0.90 if markers else 0.46)
+        else:
+            y_hi = ymax_g + max((0.54 if markers else 0.22) * yspan_g, 0.72 if markers else 0.42)
+        x_span_wf = max(x_hi_all - x_lo_all, 1e-6)
 
         def _local_top_curve_y(pos_x: float) -> float:
             loc_hi = ymin_g
@@ -2918,12 +3013,34 @@ def build_waterfall_opju(
                 m_col_hex = mk.get("color") or mk_col_pool[m_i % len(mk_col_pool)]
                 loc_top = _local_top_curve_y(m_pos) + 0.042 * yspan_g
                 wks.from_list(col_m, [m_pos, m_pos], lname=f"Guide_{m_i+1}_X", axis="X")
-                wks.from_list(col_m + 1, [y_lo, loc_top], lname=f"Guide_{m_i+1}_Y", axis="Y")
+                wks.from_list(col_m + 1, [y_lo_curve, loc_top], lname=f"Guide_{m_i+1}_Y", axis="Y")
                 p_mk = gl.add_plot(wks, coly=col_m + 1, colx=col_m, type="l")
                 p_mk.color = _hex_to_origin_color(op, m_col_hex)
                 mk_idx_1 = len(gl.plot_list())
                 gl.lt_exec(f"range rmk = !{mk_idx_1}; set rmk -d 1; set rmk -w {sub_w};")
                 col_m += 2
+
+        ref_label_specs: List[Tuple[str, float, str]] = []
+        if valid_ref_cards:
+            wks_ref = wb.add_sheet("ReferenceSticks")
+            wks_ref.cols = len(valid_ref_cards) * 2
+            stick_w_u = max(450, int(round(sub_w * 0.95)))
+            for rc_i, rc in enumerate(valid_ref_cards):
+                # Stack cards top-to-bottom below y_lo_curve inside dedicated bottom band
+                y_top_band = y_lo_curve - ref_band_gap - rc_i * (ref_band_h + ref_band_gap)
+                y_bot_band = y_top_band - ref_band_h
+                sx_pts: List[float] = []
+                sy_pts: List[float] = []
+                for px, rel_h in rc["peaks"]:
+                    sx_pts.extend([px, px, float("nan")])
+                    sy_pts.extend([y_bot_band, y_bot_band + rel_h * ref_band_h, float("nan")])
+                wks_ref.from_list(rc_i * 2, sx_pts, lname=f"{rc['name']}_2theta", axis="X")
+                wks_ref.from_list(rc_i * 2 + 1, sy_pts, lname=rc["name"], axis="Y")
+                p_rf = gl.add_plot(wks_ref, coly=rc_i * 2 + 1, colx=rc_i * 2, type="l")
+                p_rf.color = _hex_to_origin_color(op, rc["color"])
+                rf_idx_1 = len(gl.plot_list())
+                gl.lt_exec(f"range rrf = !{rf_idx_1}; set rrf -w {stick_w_u};")
+                ref_label_specs.append((rc["name"], 0.5 * (y_bot_band + y_top_band), rc["color"]))
 
         col_idx = 0
         cw_u = int(spec["curve_w_units"])
@@ -2948,7 +3065,6 @@ def build_waterfall_opju(
 
         gl.rescale()
         gl.set_ylim(y_lo, y_hi)
-        x_lo_all, x_hi_all = min(xmin_all), max(xmax_all)
         if invert_x:
             gl.set_xlim(x_hi_all, x_lo_all)
         else:
@@ -3022,6 +3138,27 @@ def build_waterfall_opju(
                     no_repel=True,
                 )
 
+        if ref_label_specs:
+            # Place unified-typography labels on left inside bottom reference band (data-coordinate mapped, zero attach=0 drift)
+            x_ref_lbl = (x_hi_all - 0.025 * x_span_wf) if invert_x else (x_lo_all + 0.025 * x_span_wf)
+            ref_fs = max(5.5, min(float(spec["callout_pt"]) * 0.82, float(spec["tick_label_pt"]) * 0.90))
+            for r_nm, r_ymid, r_col in ref_label_specs:
+                queue_overlay_data_text(
+                    op,
+                    gp,
+                    1,
+                    x_ref_lbl,
+                    r_ymid,
+                    (x_lo_all, x_hi_all),
+                    (y_lo, y_hi),
+                    rich_text=r_nm,
+                    fontsize=ref_fs,
+                    color_int=ot.hex_to_origin_rgb_int(r_col),
+                    invert_x=invert_x,
+                    pos_scatter=2,  # Right of anchor -> left-aligned cleanly inside left margin
+                    no_repel=True,
+                )
+
         configure_custom_legend(
             gl,
             list(reversed(leg_entries)),
@@ -3035,7 +3172,37 @@ def build_waterfall_opju(
         )
 
         if export_dir is not None:
-            figs = export_origin_publication_figures(op, gp, export_dir, export_stem or project_title)
+            es = export_spec if isinstance(export_spec, dict) else {}
+            exp_stem = export_stem or project_title
+            req_w_in = float(es.get("target_width_in") or 0.0)
+            req_margin = int(es.get("margin_mode", 3))
+            if req_w_in <= 0.0 and req_margin == 2 and pw < 10.0:
+                req_w_in = pw
+            figs = export_origin_publication_figures(
+                op,
+                gp,
+                export_dir,
+                exp_stem,
+                width_in=req_w_in,
+                make_qa_preview=bool(es.get("make_qa_preview", True)),
+                tif_dpi=int(es.get("dpi", 300)),
+                margin_mode=req_margin,
+                export_tif=bool(es.get("export_tif", True)),
+                tif_compression=str(es.get("compression", "lzw")),
+                export_png=bool(es.get("export_png", False)),
+                export_pdf=False,
+            )
+            if bool(es.get("export_pdf", False)):
+                op.lt_exec(f'win -a "{gp.name}";')
+                figs["pdf"] = oc.safe_expgraph_pdf(
+                    op,
+                    gp,
+                    export_dir,
+                    exp_stem,
+                    width_in=req_w_in,
+                    margin_mode=req_margin,
+                    caps=oc.get_session_capabilities(),
+                )
             if exported_figures_out is not None:
                 exported_figures_out.update(figs)
 

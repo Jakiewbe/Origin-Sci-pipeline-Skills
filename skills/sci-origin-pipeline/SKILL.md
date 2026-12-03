@@ -52,7 +52,7 @@ description: OriginPro-native scientific plotting, template reuse, and cross-OPJ
 {"title": "Charge_Curve", "output_dir": "./out", "data": {"source": "processed_data.csv", "x": "capacity", "y": "voltage", "group": "sample_id", "x_unit": "mAh/g", "y_unit": "V", "y_error": null, "mark": "line_scatter"}}
 ```
 2. **五层样式**（`default < preset < paper_style < journal_spec < style_overrides`，输出 `_provenance`）：双预设 `style_publication_minimal`（TNR Bold）/`style_arial_clean`（Arial Regular）；9 种栏宽（`presentation_4_3`、`nature/science/cell_single/double_*`、`acs_single_3.25in`、`ieee_single_3.5in`）；`style_overrides` 覆写 `typography`/`axes`(`open_l`/`box`)/`colors`/`plots`。
-3. **独立 `export` 契约**：`{"formats":["tif","png","pdf"],"dpi":300,"compression":"lzw","crop":"tight_in_page","target_width_mm":null,"build_opju":true}`（`crop`: `tight_in_page=3`/`tight=1`/`page=0`/`border=2`）。受控 L3 `origin_extension` 需显式 `--allow-origin-extension`，详见 [Origin 架构](references/origin_opju_architecture.md) 与 [出版排版工艺](references/publication_visual_and_origin_craft.md)。
+3. **独立 `export` 契约**：`{"formats":["tif","png","pdf"],"dpi":300,"compression":"lzw","crop":"tight_in_page","target_width_mm":null,"build_opju":true}`（`crop`: `tight_in_page=3`/`tight=1`/`page=2`/`border=0`）。受控 L3 `origin_extension` 需显式 `--allow-origin-extension`，详见 [Origin 架构](references/origin_opju_architecture.md) 与 [出版排版工艺](references/publication_visual_and_origin_craft.md)。
 
 ## 交付与 QA 门禁（多模态 & 纯文本双轨）
 

@@ -4370,7 +4370,7 @@ def _compile_universal_chart_grammar(
         x_ax = AxisSpec(
             which="x",
             label=x_cfg.get("label", p_cfg.get("x_label", "")),
-            unit=x_cfg.get("unit", p_cfg.get("x_unit")),
+            unit=x_cfg.get("unit") or p_cfg.get("x_unit"),
             axis_kind=x_cfg.get("axis_kind", "categorical" if cats_found or has_bar_bg else "quantitative"),
             scale=x_cfg.get("scale", "linear"),
             limits=tuple(x_cfg["limits"]) if x_cfg.get("limits") is not None else None,
@@ -4392,7 +4392,7 @@ def _compile_universal_chart_grammar(
         y1_ax = AxisSpec(
             which="y1",
             label=y1_cfg.get("label", p_cfg.get("y_label", "Y")),
-            unit=y1_cfg.get("unit", p_cfg.get("y_unit", p_cfg.get("y1_unit"))),
+            unit=y1_cfg.get("unit") or p_cfg.get("y_unit", p_cfg.get("y1_unit")),
             axis_kind=y1_cfg.get("axis_kind", "dual_y_left" if has_y2 else "quantitative"),
             scale=y1_cfg.get("scale", "linear"),
             limits=tuple(y1_cfg["limits"]) if y1_cfg.get("limits") is not None else None,
@@ -8658,12 +8658,17 @@ def compile_config_to_figure_spec(
 
     # Strict 5-layer precedence:
     #   Engine Defaults < Base Theme (preset) < Paper Style < Journal Spec < Figure Style Overrides
-    style_name = (
-        work_cfg.get("style_preset")
-        or (paper_style_norm.get("base_theme") if paper_style_norm else None)
-        or ot.DEFAULT_STYLE_PRESET
-    )
-    theme = ot.load_theme(style_name, base_dir=work_cfg.get("_config_dir"))
+    if work_cfg.get("style_preset"):
+        style_name = work_cfg["style_preset"]
+        style_base_dir = work_cfg.get("_config_dir")
+    elif paper_style_norm and paper_style_norm.get("base_theme"):
+        style_name = paper_style_norm["base_theme"]
+        ps_src = paper_style_norm.get("_source_path")
+        style_base_dir = Path(ps_src).parent if ps_src else work_cfg.get("_config_dir")
+    else:
+        style_name = ot.DEFAULT_STYLE_PRESET
+        style_base_dir = work_cfg.get("_config_dir")
+    theme = ot.load_theme(style_name, base_dir=style_base_dir)
     if paper_style_norm is not None:
         theme = ot.apply_paper_style_to_theme(theme, paper_style_norm)
     j_spec = work_cfg.get("journal_spec") or (paper_style_norm.get("journal_spec") if paper_style_norm else None)

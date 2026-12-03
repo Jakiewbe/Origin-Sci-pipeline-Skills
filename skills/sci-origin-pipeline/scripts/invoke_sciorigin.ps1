@@ -93,6 +93,7 @@ for ($i = 0; $i -lt $PipelineArgs.Count; $i++) {
     }
 }
 $HasSkipOrigin = ($PipelineArgs -contains "--skip-origin")
+$HasHelpFlag   = ($PipelineArgs -contains "-h") -or ($PipelineArgs -contains "--help")
 $InspectsOriginProject = $false
 if ($SubCmd -eq "inspect" -and $SubCmdIdx -ge 0) {
     for ($j = $SubCmdIdx + 1; $j -lt $PipelineArgs.Count; $j++) {
@@ -105,7 +106,7 @@ if ($SubCmd -eq "inspect" -and $SubCmdIdx -ge 0) {
         }
     }
 }
-$NeedsOriginPro = (-not $HasSkipOrigin) -and (($SubCmd -in @("run", "inspect-opju")) -or $InspectsOriginProject)
+$NeedsOriginPro = (-not $HasSkipOrigin) -and (-not $HasHelpFlag) -and (($SubCmd -in @("run", "inspect-opju")) -or $InspectsOriginProject)
 
 $SelectedPy = $null
 

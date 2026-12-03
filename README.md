@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.1.0-1D4ED8?style=flat-square" alt="Version 9.1.0" />
+  <img src="https://img.shields.io/badge/version-9.1.1-1D4ED8?style=flat-square" alt="Version 9.1.1" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-44%20native%20%2B%20grammar-334155?style=flat-square" alt="44 Modes" />
   <img src="https://img.shields.io/badge/agents-Global%20%2B%20WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
@@ -63,7 +63,7 @@
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/sci-origin-pipeline-v9.1.0-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/sci-origin-pipeline-v9.1.1-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
 
 ### 常用命令（5 步防幻觉闭环）
 
@@ -300,7 +300,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ```text
 sci-origin-pipeline/
-├── plugin.json                                     # 插件清单 (v9.1.0)
+├── plugin.json                                     # 插件清单 (v9.1.1)
 ├── README.md
 ├── assets/
 │   ├── hero_banner.svg                             # README 顶部宽幅门头图

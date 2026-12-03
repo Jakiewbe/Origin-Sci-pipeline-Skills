@@ -75,7 +75,9 @@ function Install-StagedSkillTree {
 
     try {
         New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-        Copy-Item -Recurse -Force (Join-Path $SourceDir "*") $stageDir
+        Get-ChildItem -LiteralPath $SourceDir -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $stageDir -Recurse -Force
+        }
         Scrub-PythonCaches -RootDir $stageDir
 
         $reqSkill = Join-Path $stageDir "SKILL.md"

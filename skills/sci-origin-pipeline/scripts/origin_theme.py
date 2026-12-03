@@ -1166,7 +1166,9 @@ def apply_paper_style_to_theme(
 
     # If paper_style specifies a `base_theme` that differs from the current preset, merge its differences as paper_style layer
     if ps.get("base_theme"):
-        ps_base = load_theme(ps["base_theme"])
+        ps_src = ps.get("_source_path")
+        ps_base_dir = Path(ps_src).parent if ps_src else None
+        ps_base = load_theme(ps["base_theme"], base_dir=ps_base_dir)
         if ps_base.get("preset_id") != orig_preset_id:
             before_snap = _extract_theme_runtime_snapshot(out)
             after_snap = _extract_theme_runtime_snapshot(ps_base)
@@ -1458,7 +1460,11 @@ def resolve_runtime_spec(
     elif theme_or_name is not None:
         th = load_theme(theme_or_name)
     else:
-        th = load_theme(kw_ps.get("base_theme") if kw_ps else None)
+        ps_src = kw_ps.get("_source_path") if kw_ps else None
+        th = load_theme(
+            kw_ps.get("base_theme") if kw_ps else None,
+            base_dir=(Path(ps_src).parent if ps_src else None),
+        )
 
     preset_id = str(th.get("preset_id") or DEFAULT_STYLE_PRESET)
     preset_tag = f"preset:{preset_id}"
@@ -2623,6 +2629,98 @@ _GREEK_UNICODE_TO_ORIGIN: Tuple[Tuple[str, str], ...] = (
 )
 
 
+_UNICODE_SUBSCRIPT_MAP: Dict[str, str] = {
+    "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4",
+    "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9",
+    "₊": "+", "₋": "-", "₌": "=",
+    "ₐ": "a", "ₑ": "e", "ₒ": "o", "ₓ": "x", "ₕ": "h",
+    "ₖ": "k", "ₗ": "l", "ₘ": "m", "ₙ": "n", "ₚ": "p",
+    "ₛ": "s", "ₜ": "t",
+}
+_UNICODE_SUPERSCRIPT_MAP: Dict[str, str] = {
+    "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+    "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+    "⁺": "+", "⁻": "-", "⁼": "=",
+    "ⁿ": "n", "ⁱ": "i",
+}
+_UNICODE_SUB_RUN_RE = re.compile("[" + "".join(re.escape(k) for k in _UNICODE_SUBSCRIPT_MAP) + "]+")
+_UNICODE_SUP_RUN_RE = re.compile("[" + "".join(re.escape(k) for k in _UNICODE_SUPERSCRIPT_MAP) + "]+")
+
+
+def convert_unicode_scripts_to_origin(text: str) -> str:
+    """
+    Convert Unicode subscript/superscript runs (e.g. `Al₂O₃`, `g⁻¹`, `cm⁻²`, `Li⁺`)
+    into Origin native rich text (`Al\\-(2)O\\-(3)`, `g\\+(-1)`, `cm\\+(-2)`, `Li\\+(+)`).
+    Uses standard ASCII `-` inside `\\+(...)` so ArialMT/Times New Roman never emit missing-glyph
+    boxes (`□`) in raster PNG/TIFF or embedded-font vector PDF exports.
+    Intentionally excludes Unicode parentheses (`₍₎⁽⁾`) from raw `(`/`)` substitution so Origin
+    `\\-(...)` / `\\+(...)` command delimiters can never become unbalanced.
+    """
+    s = str(text or "")
+    if not s:
+        return ""
+    if not (_UNICODE_SUB_RUN_RE.search(s) or _UNICODE_SUP_RUN_RE.search(s)):
+        return s
+
+    out: List[str] = []
+    i = 0
+    n = len(s)
+    sub_depth = 0
+    sup_depth = 0
+    script_stack: List[str] = []
+    while i < n:
+        if s[i : i + 3] == r"\-(":
+            out.append(r"\-(")
+            script_stack.append("sub")
+            sub_depth += 1
+            i += 3
+            continue
+        if s[i : i + 3] == r"\+(":
+            out.append(r"\+(")
+            script_stack.append("sup")
+            sup_depth += 1
+            i += 3
+            continue
+        ch = s[i]
+        if ch == "(" and script_stack:
+            script_stack.append("paren")
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ")" and script_stack:
+            top = script_stack.pop()
+            if top == "sub":
+                sub_depth -= 1
+            elif top == "sup":
+                sup_depth -= 1
+            out.append(ch)
+            i += 1
+            continue
+        if ch in _UNICODE_SUBSCRIPT_MAP:
+            j = i
+            buf: List[str] = []
+            while j < n and s[j] in _UNICODE_SUBSCRIPT_MAP:
+                buf.append(_UNICODE_SUBSCRIPT_MAP[s[j]])
+                j += 1
+            mapped = "".join(buf)
+            out.append(mapped if sub_depth > 0 else f"\\-({mapped})")
+            i = j
+            continue
+        if ch in _UNICODE_SUPERSCRIPT_MAP:
+            j = i
+            buf = []
+            while j < n and s[j] in _UNICODE_SUPERSCRIPT_MAP:
+                buf.append(_UNICODE_SUPERSCRIPT_MAP[s[j]])
+                j += 1
+            mapped = "".join(buf)
+            out.append(mapped if sup_depth > 0 else f"\\+({mapped})")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def format_origin_axis_title(label: str, bold: bool = True) -> str:
     """
     Convert plain/LaTeX scientific axis titles into Origin native GraphObject rich text.
@@ -2632,6 +2730,8 @@ def format_origin_axis_title(label: str, bold: bool = True) -> str:
       - Z' / -Z'' -> italic \i(Z') / -\i(Z'')
       - g-factor -> \i(g)-factor
       - I_D/I_G, A_D/A_G -> \i(I)\-(D) / \i(I)\-(G)
+      - Stoichiometric italic variable subscripts (`CFx`, `MO_x`)
+      - Unicode sub/superscripts (`Al₂O₃`, `g⁻¹`) -> Origin native `\-(...)` / `\+(...)`
     """
     s = str(label or "").strip()
     if not s:
@@ -2688,10 +2788,12 @@ def format_origin_axis_title(label: str, bold: bool = True) -> str:
     # Normalize multi-part subscript tokens
     s = s.replace("pulse_end", "pulse,end")
 
-    # Stoichiometric italic variable subscripts (e.g. MO_x -> MO\-(\i(x)), Li_x -> Li\-(\i(x)))
-    if r"\-(" not in s:
-        s = re.sub(r"\bCFx\b", r"CF\\-(\\i(x))", s)
-        s = re.sub(r"\b(CF|Li|Na|K|Fe|Co|Ni|Mn|O)_([xyn])\b", r"\1\\-(\\i(\2))", s)
+    # Stoichiometric italic variable subscripts (e.g. CFx -> CF\-(\i(x)), MO_x -> MO\-(\i(x)), Li_x -> Li\-(\i(x)))
+    s = re.sub(r"\bCFx\b", r"CF\\-(\\i(x))", s)
+    s = re.sub(r"\b(CF|MO|Li|Na|K|Fe|Co|Ni|Mn|O)_([xyn])\b", r"\1\\-(\\i(\2))", s)
+
+    # Unicode subscripts/superscripts (run AFTER CFx/MO_x rules so mixed `CFx / Al₂O₃` preserves italic subscript)
+    s = convert_unicode_scripts_to_origin(s)
 
     # Superscripts
     s = re.sub(r"\^\{([^{}]+)\}", r"\\+(\1)", s)
@@ -2747,12 +2849,12 @@ def load_theme(
         cand = Path(raw_spec)
         if cand.is_absolute() and cand.exists():
             target = cand
+        elif base_dir is not None and (Path(base_dir) / cand).exists():
+            target = (Path(base_dir) / cand).resolve()
         elif (PRESET_DIR / raw_spec).exists():
             target = PRESET_DIR / raw_spec
         elif (PRESET_DIR / f"{raw_spec}.json").exists():
             target = PRESET_DIR / f"{raw_spec}.json"
-        elif base_dir is not None and (Path(base_dir) / cand).exists():
-            target = (Path(base_dir) / cand).resolve()
         elif cand.exists():
             target = cand.resolve()
         else:
@@ -2779,10 +2881,11 @@ def load_theme(
 load_style = load_theme
 
 
+# OriginLab expGraph `tr.Margin` enum: 0=Border (auto outer margin), 1=Tight, 2=Page (exact page size), 3=Tight in Page
 _EXPORT_CROP_TO_MARGIN: Dict[str, int] = {
-    "page": 0,
+    "border": 0,
     "tight": 1,
-    "border": 2,
+    "page": 2,
     "tight_in_page": 3,
 }
 _EXPORT_MARGIN_TO_CROP: Dict[int, str] = {v: k for k, v in _EXPORT_CROP_TO_MARGIN.items()}
@@ -2920,7 +3023,7 @@ def resolve_export_spec(
     if target_width_mm is not None and margin_mode in (1, 3):
         advisories.append(
             f"target_width_mm={target_width_mm:g}mm combined with tight crop (margin_mode={margin_mode}, '{crop_key}') "
-            "crops outer whitespace; set crop='page' (margin_mode=0) when exact outer canvas width is required."
+            "crops outer whitespace; set crop='page' (margin_mode=2) when exact outer canvas width is required."
         )
     if journal_spec and target_width_mm is not None:
         advisories.append(

@@ -1,6 +1,6 @@
 # OriginPro 全版本（2018–2026+ & 9.0–2017 降级）无头工程与原生直出架构指南
 
-> **架构铁律**：本管线在默认模式下（`skip_origin=False`）由 **OriginPro 全版本自适应引擎**（[origin_compat.py](../scripts/origin_compat.py) 自动探测 `@V` 版本并切换三档能力）构建可编辑 `.opju`（Origin `< 9.5` 自动改存 `.opj`）工程，并在同一无头会话末尾先 `label -r` 清除无用隐藏轴标题，再通过 `expGraph` 边距级联（默认 `tr.Margin:=3` 级联 `1->0->2` 及 `gp.save_fig`+Pillow LZW 兜底）直出 **`300 DPI` RGB LZW 无损 `.tif`** 与 `_qa_previews/*_preview.jpg`。
+> **架构铁律**：本管线在默认模式下（`skip_origin=False`）由 **OriginPro 全版本自适应引擎**（[origin_compat.py](../scripts/origin_compat.py) 自动探测 `@V` 版本并切换三档能力）构建可编辑 `.opju`（Origin `< 9.5` 自动改存 `.opj`）工程，并在同一无头会话末尾先 `label -r` 清除无用隐藏轴标题，再通过 `expGraph` 边距级联（默认 `tr.Margin:=3` 级联 `1->2->0` 及 `gp.save_fig`+Pillow LZW 兜底）直出 **`300 DPI` RGB LZW 无损 `.tif`** 与 `_qa_previews/*_preview.jpg`。
 
 ---
 
@@ -107,7 +107,7 @@
   op.lt_exec(
       f'expGraph type:=tif filename:="{stem}" path:="{out_dir}" overwrite:=replace '
       f'tr.Margin:=3 {size_clause}'
-      f'tr2.TIF.dotsperinch:=300 tr2.TIF.BitsPerPixel:=24 tr2.TIF.compression:=LZW -sw;'
+      f'tr2.TIF.dotsperinch:=300 tr2.TIF.compression:=LZW -sw;'
   )
   tif_path = op.po.LT_get_str("__LASTEXP") or str(out_dir / f"{stem}.tif")
   # 校验 PIL 像素 max(w, h) <= 12000，随后直接由 tif_path 等比缩放 <=960 px 生成 _qa_previews/{stem}_preview.jpg

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 try:
     import importlib.metadata as _importlib_metadata
 except ImportError:  # Python < 3.8
@@ -19,6 +20,7 @@ import re
 import shlex
 import sys
 import tempfile
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
@@ -569,7 +571,7 @@ def build_capabilities(
         supports_originpro_native=is_modern,
         supports_tight_in_page_margin=is_modern,
         default_expgraph_margin=3 if is_modern else 1,
-        expgraph_margin_cascade=(3, 1, 0, 2) if is_modern else (1, 0, 2),
+        expgraph_margin_cascade=(3, 1, 2, 0) if is_modern else (1, 2, 0),
         supports_tif_lzw_str=sup_tif_lzw,
         supports_pdf_expgraph=(vf >= 9.6 or vf <= 0.0),
         supports_violin_template=(vf >= 9.7 or vf <= 0.0),
@@ -1396,6 +1398,28 @@ def safe_set_page_inches(gp: Any, width_in: float, height_in: float) -> None:
         record_compat_warning(f"Page inch sizing fallback warning for '{getattr(gp, 'name', gp)}': {exc}")
 
 
+def _resolve_owned_expgraph_file(last_exp: str, tmp_file: Path, tmp_stem: str) -> Optional[Path]:
+    """Accept only a non-empty export file owned by this call (`tmp_file` or matching `tmp_stem` in the same dir)."""
+    expected_dir = tmp_file.parent.resolve()
+    stem_lo = tmp_stem.lower()
+    if last_exp:
+        try:
+            cand = Path(last_exp).resolve()
+            if (
+                cand.parent == expected_dir
+                and cand.suffix.lower() == tmp_file.suffix.lower()
+                and (cand.stem.lower() == stem_lo or cand.stem.lower().startswith(f"{stem_lo}_"))
+                and cand.exists()
+                and cand.stat().st_size > 0
+            ):
+                return cand
+        except OSError:
+            pass
+    if tmp_file.exists() and tmp_file.stat().st_size > 0:
+        return tmp_file.resolve()
+    return None
+
+
 def _export_via_save_fig_and_pillow(
     gp: Any,
     tif_path: Optional[Path],
@@ -1403,35 +1427,45 @@ def _export_via_save_fig_and_pillow(
     tif_dpi: int,
     tif_compression: str = "lzw",
 ) -> None:
-    """Universal legacy fallback: render high-res PNG via `gp.save_fig` and convert to RGB TIFF/PNG."""
+    """Universal legacy fallback: render high-res PNG via `gp.save_fig` and atomically write RGB TIFF/PNG."""
     from PIL import Image
 
     anchor_p = tif_path if tif_path is not None else png_path
     if anchor_p is None:
         return
-    tmp_png = anchor_p.parent / f"__compat_tmp_{anchor_p.stem}.png"
-    target_px = max(1800, int(round(float(tif_dpi) * 8.0)))
-    res_p = gp.save_fig(str(tmp_png), width=target_px)
-    src_png = Path(res_p) if (res_p and Path(res_p).exists()) else tmp_png
-    if not src_png.exists() or src_png.stat().st_size == 0:
-        raise RuntimeError(f"Legacy gp.save_fig fallback failed to create non-empty PNG at {tmp_png}")
-
-    comp_map = {"lzw": "tiff_lzw", "packbits": "packbits", "none": None, "uncompressed": None}
-    pil_comp = comp_map.get(str(tif_compression or "lzw").strip().lower(), "tiff_lzw")
-    with Image.open(src_png) as im:
-        im_rgb = im.convert("RGB")
-        if tif_path is not None:
-            save_kw: Dict[str, Any] = {"format": "TIFF", "dpi": (int(tif_dpi), int(tif_dpi))}
-            if pil_comp is not None:
-                save_kw["compression"] = pil_comp
-            im_rgb.save(tif_path, **save_kw)
-        if png_path is not None:
-            im_rgb.save(png_path, format="PNG", dpi=(int(tif_dpi), int(tif_dpi)))
+    uid = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    tmp_stem = f"__compat_tmp_{anchor_p.stem}_{uid}"
+    tmp_png = anchor_p.parent / f"{tmp_stem}.png"
+    tmp_out_tif = tif_path.parent / f".{tif_path.stem}.{uid}.sf_tmp.tif" if tif_path is not None else None
+    tmp_out_png = png_path.parent / f".{png_path.stem}.{uid}.sf_tmp.png" if png_path is not None else None
+    src_png: Optional[Path] = None
     try:
-        if src_png.exists():
-            src_png.unlink()
-    except OSError:
-        pass
+        target_px = max(1800, int(round(float(tif_dpi) * 8.0)))
+        res_p = gp.save_fig(str(tmp_png), width=target_px)
+        src_png = _resolve_owned_expgraph_file(str(res_p or ""), tmp_png, tmp_stem)
+        if src_png is None:
+            raise RuntimeError(f"Legacy gp.save_fig fallback failed to create non-empty PNG at {tmp_png}")
+
+        comp_map = {"lzw": "tiff_lzw", "packbits": "packbits", "none": None, "uncompressed": None}
+        pil_comp = comp_map.get(str(tif_compression or "lzw").strip().lower(), "tiff_lzw")
+        with Image.open(io.BytesIO(src_png.read_bytes())) as im:
+            im_rgb = im.convert("RGB")
+            if tif_path is not None and tmp_out_tif is not None:
+                save_kw: Dict[str, Any] = {"format": "TIFF", "dpi": (int(tif_dpi), int(tif_dpi))}
+                if pil_comp is not None:
+                    save_kw["compression"] = pil_comp
+                im_rgb.save(tmp_out_tif, **save_kw)
+                os.replace(tmp_out_tif, tif_path)
+            if png_path is not None and tmp_out_png is not None:
+                im_rgb.save(tmp_out_png, format="PNG", dpi=(int(tif_dpi), int(tif_dpi)))
+                os.replace(tmp_out_png, png_path)
+    finally:
+        for stale_p in (tmp_png, src_png, tmp_out_tif, tmp_out_png):
+            if stale_p is not None and stale_p.exists():
+                try:
+                    stale_p.unlink()
+                except OSError:
+                    pass
 
 
 def ensure_rgb_lzw_tiff(
@@ -1444,6 +1478,7 @@ def ensure_rgb_lzw_tiff(
     Guarantee a publication-grade 24-bit `RGB` TIFF (converting Origin LayoutPage paletted
     `mode='P'` or alpha `RGBA` outputs losslessly onto a white background while preserving DPI).
     """
+    import io
     from PIL import Image
 
     tp = Path(tif_path).resolve()
@@ -1451,9 +1486,16 @@ def ensure_rgb_lzw_tiff(
         raise FileNotFoundError(f"ERR_COMPOSE_EXPORT: Exported TIFF not found or empty: {tp}")
 
     comp_norm = str(compression or "lzw").strip().lower()
-    pil_comp = "tiff_lzw" if comp_norm in ("lzw", "tiff_lzw") else ("raw" if comp_norm in ("none", "raw") else "tiff_lzw")
+    if comp_norm in ("none", "uncompressed", "raw"):
+        pil_comp = "raw"
+    elif comp_norm in ("packbits", "tiff_packbits"):
+        pil_comp = "packbits"
+    else:
+        pil_comp = "tiff_lzw"
 
-    with Image.open(tp) as im:
+    rgb_im = None
+    # Read via BytesIO so Pillow/libtiff never holds an OS file handle on `tp` on Windows
+    with Image.open(io.BytesIO(tp.read_bytes())) as im:
         orig_mode = str(im.mode)
         w_px, h_px = im.size
         raw_dpi = im.info.get("dpi")
@@ -1466,9 +1508,12 @@ def ensure_rgb_lzw_tiff(
         else:
             dpi_pair = (300.0, 300.0)
         orig_comp = str(im.info.get("compression") or "").lower()
-        needs_resave = (orig_mode != "RGB") or (
-            pil_comp == "tiff_lzw" and orig_comp not in ("tiff_lzw", "lzw")
+        comp_mismatch = (
+            (pil_comp == "tiff_lzw" and orig_comp not in ("tiff_lzw", "lzw"))
+            or (pil_comp == "packbits" and orig_comp not in ("packbits", "tiff_packbits"))
+            or (pil_comp == "raw" and orig_comp not in ("raw", "none", ""))
         )
+        needs_resave = (orig_mode != "RGB") or comp_mismatch
         if needs_resave:
             if orig_mode in ("RGBA", "LA") or (orig_mode == "P" and "transparency" in im.info):
                 rgba = im.convert("RGBA")
@@ -1477,18 +1522,25 @@ def ensure_rgb_lzw_tiff(
                 rgb_im = bg
             else:
                 rgb_im = im.convert("RGB")
-            tmp_out = tp.with_name(f".{tp.stem}.rgb_tmp{tp.suffix}")
-            try:
-                rgb_im.save(tmp_out, format="TIFF", compression=pil_comp, dpi=dpi_pair)
-                os.replace(tmp_out, tp)
-            finally:
-                if tmp_out.exists():
-                    try:
-                        tmp_out.unlink()
-                    except OSError:
-                        pass
+            rgb_im.load()
 
-    with Image.open(tp) as im_v:
+    if needs_resave and rgb_im is not None:
+        import uuid
+
+        buf = io.BytesIO()
+        rgb_im.save(buf, format="TIFF", compression=pil_comp, dpi=dpi_pair)
+        tmp_out = tp.with_name(f".{tp.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.rgb_tmp{tp.suffix}")
+        try:
+            tmp_out.write_bytes(buf.getvalue())
+            os.replace(tmp_out, tp)
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+
+    with Image.open(io.BytesIO(tp.read_bytes())) as im_v:
         fin_mode = str(im_v.mode)
         fin_comp = str(im_v.info.get("compression") or "")
         fin_dpi = im_v.info.get("dpi")
@@ -1521,11 +1573,11 @@ def safe_expgraph_tif_and_png(
     export_png: bool = False,
     caps: Optional[OriginCapabilities] = None,
     record_receipt: bool = True,
-    enforce_rgb_tif: bool = False,
+    enforce_rgb_tif: bool = True,
 ) -> Dict[str, str]:
     """
     Export DPI-controlled RGB `.tif` (and/or `.png`) across Origin 9.0–2026+
-    using margin cascade (`3 -> 1 -> 0 -> 2` or `1 -> 0 -> 2`), `overwrite` fallback,
+    using margin cascade (`3 -> 1 -> 2 -> 0` or `1 -> 2 -> 0`), `overwrite` fallback,
     and `gp.save_fig` + Pillow conversion if `expGraph` fails on older Origin releases.
     """
     from PIL import Image
@@ -1541,7 +1593,7 @@ def safe_expgraph_tif_and_png(
     if margin_mode is not None:
         m0 = int(margin_mode)
         if not c.supports_tight_in_page_margin and m0 == 3:
-            margins.extend([1, 3, 0, 2])
+            margins.extend([1, 2, 0])
             record_compat_warning(
                 f"{c.release_name} does not support Tight-in-Page (tr.Margin:=3); using Tight (tr.Margin:=1) first."
             )
@@ -1572,26 +1624,41 @@ def safe_expgraph_tif_and_png(
         exported_tif: Optional[Path] = None
         tif_backend: str = "expgraph"
         eff_tif_margin: Optional[int] = None
+        rgb_already_enforced: bool = False
         for m_val in margins:
             for ow_val in ("replace", "1"):
                 for lzw_cl in comp_clauses:
+                    tmp_stem = f"_sciorigin_tif_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                    tmp_tif = out_p / f"{tmp_stem}.tif"
+                    cand: Optional[Path] = None
                     try:
                         if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
                             op.po.LT_set_str("__LASTEXP", "")
                         op.lt_exec(
-                            f'expGraph type:=tif filename:="{stem}" path:="{out_p}" overwrite:={ow_val} '
+                            f'expGraph type:=tif filename:="{tmp_stem}" path:="{out_p}" overwrite:={ow_val} '
                             f"tr.Margin:={m_val} {size_clause}"
-                            f"tr2.TIF.dotsperinch:={dpi_val} tr2.TIF.BitsPerPixel:=24 {lzw_cl}-sw;"
+                            f"tr2.TIF.dotsperinch:={dpi_val} {lzw_cl}-sw;"
                         )
                         last_exp = op.po.LT_get_str("__LASTEXP") if (hasattr(op, "po") and hasattr(op.po, "LT_get_str")) else ""
-                        cand = Path(last_exp) if last_exp else tif_path
-                        if not cand.exists() or cand.stat().st_size == 0:
-                            cand = tif_path
-                        if cand.exists() and cand.stat().st_size > 0:
-                            with Image.open(cand) as it:
+                        cand = _resolve_owned_expgraph_file(last_exp, tmp_tif, tmp_stem)
+                        if cand is not None:
+                            with Image.open(io.BytesIO(cand.read_bytes())) as it:
                                 tw, th = it.size
                             if max(tw, th) <= 12000:
-                                exported_tif = cand.resolve()
+                                if enforce_rgb_tif:
+                                    rgb_meta = ensure_rgb_lzw_tiff(
+                                        cand,
+                                        expected_dpi=dpi_val,
+                                        compression=comp_key,
+                                    )
+                                    rgb_already_enforced = True
+                                    if rgb_meta.get("converted"):
+                                        record_compat_warning(
+                                            f"Converted TIFF from {rgb_meta.get('original_mode')!r} to 24-bit RGB ({rgb_meta.get('compression')})."
+                                        )
+                                if cand.resolve() != tif_path.resolve():
+                                    os.replace(cand, tif_path)
+                                exported_tif = tif_path.resolve()
                                 tif_backend = "expgraph"
                                 eff_tif_margin = int(m_val)
                                 if m_val != (margin_mode if margin_mode is not None else c.default_expgraph_margin):
@@ -1601,6 +1668,13 @@ def safe_expgraph_tif_and_png(
                                 break
                     except Exception:
                         continue
+                    finally:
+                        for stale_t in (tmp_tif, cand):
+                            if stale_t is not None and stale_t != tif_path.resolve() and stale_t.exists():
+                                try:
+                                    stale_t.unlink()
+                                except OSError:
+                                    pass
                 if exported_tif is not None:
                     break
             if exported_tif is not None:
@@ -1626,7 +1700,7 @@ def safe_expgraph_tif_and_png(
                 f"expGraph TIFF unavailable on {c.release_name}; used gp.save_fig + Pillow {comp_key} fallback."
             )
 
-        if enforce_rgb_tif:
+        if enforce_rgb_tif and not rgb_already_enforced:
             rgb_meta = ensure_rgb_lzw_tiff(
                 exported_tif,
                 expected_dpi=dpi_val,
@@ -1634,10 +1708,10 @@ def safe_expgraph_tif_and_png(
             )
             if rgb_meta.get("converted"):
                 record_compat_warning(
-                    f"Converted LayoutPage TIFF from {rgb_meta.get('original_mode')!r} to 24-bit RGB ({rgb_meta.get('compression')})."
+                    f"Converted TIFF from {rgb_meta.get('original_mode')!r} to 24-bit RGB ({rgb_meta.get('compression')})."
                 )
 
-        with Image.open(exported_tif) as it_final:
+        with Image.open(io.BytesIO(exported_tif.read_bytes())) as it_final:
             fw, fh = it_final.size
             if max(fw, fh) > 12000:
                 err_dim = RuntimeError(
@@ -1681,40 +1755,62 @@ def safe_expgraph_tif_and_png(
         if exported_png is None:
             for m_val in margins:
                 for ow_val in ("replace", "1"):
+                    tmp_stem_p = f"_sciorigin_png_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                    tmp_png = out_p / f"{tmp_stem_p}.png"
+                    cand_p: Optional[Path] = None
                     try:
                         if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
                             op.po.LT_set_str("__LASTEXP", "")
                         op.lt_exec(
-                            f'expGraph type:=png filename:="{stem}" path:="{out_p}" overwrite:={ow_val} '
+                            f'expGraph type:=png filename:="{tmp_stem_p}" path:="{out_p}" overwrite:={ow_val} '
                             f"tr.Margin:={m_val} {size_clause}tr2.PNG.dotsperinch:={dpi_val} -sw;"
                         )
                         last_p = op.po.LT_get_str("__LASTEXP") if (hasattr(op, "po") and hasattr(op.po, "LT_get_str")) else ""
-                        cand_p = Path(last_p) if last_p else png_path
-                        if not cand_p.exists() or cand_p.stat().st_size == 0:
-                            cand_p = png_path
-                        if cand_p.exists() and cand_p.stat().st_size > 0:
-                            exported_png = cand_p.resolve()
+                        cand_p = _resolve_owned_expgraph_file(last_p, tmp_png, tmp_stem_p)
+                        if cand_p is not None:
+                            if cand_p.resolve() != png_path.resolve():
+                                os.replace(cand_p, png_path)
+                            exported_png = png_path.resolve()
                             png_backend = "expgraph"
                             eff_png_margin = int(m_val)
                             break
                     except Exception:
                         continue
+                    finally:
+                        for stale_p in (tmp_png, cand_p):
+                            if stale_p is not None and stale_p != png_path.resolve() and stale_p.exists():
+                                try:
+                                    stale_p.unlink()
+                                except OSError:
+                                    pass
                 if exported_png is not None:
                     break
         if exported_png is None:
-            res_p = gp.save_fig(str(png_path), width=max(1800, int(round(dpi_val * 8.0))))
-            cand_p = Path(res_p) if (res_p and Path(res_p).exists()) else png_path
-            if not cand_p.exists() or cand_p.stat().st_size == 0:
-                err_png = RuntimeError(
-                    f"Origin expGraph failed to export {dpi_val} DPI PNG for '{gp.name}' -> {png_path}"
-                )
-                record_session_diagnostic(
-                    format_origin_failure_report(err_png, stage="export", operation="expGraph:png", caps=c)
-                )
-                raise err_png
-            exported_png = cand_p.resolve()
-            png_backend = "save_fig_pillow"
-            eff_png_margin = None
+            tmp_sf_stem = f"_sciorigin_sfpng_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+            tmp_sf_png = out_p / f"{tmp_sf_stem}.png"
+            cand_sf: Optional[Path] = None
+            try:
+                res_p = gp.save_fig(str(tmp_sf_png), width=max(1800, int(round(dpi_val * 8.0))))
+                cand_sf = _resolve_owned_expgraph_file(str(res_p or ""), tmp_sf_png, tmp_sf_stem)
+                if cand_sf is None:
+                    err_png = RuntimeError(
+                        f"Origin expGraph failed to export {dpi_val} DPI PNG for '{gp.name}' -> {png_path}"
+                    )
+                    record_session_diagnostic(
+                        format_origin_failure_report(err_png, stage="export", operation="expGraph:png", caps=c)
+                    )
+                    raise err_png
+                os.replace(cand_sf, png_path)
+                exported_png = png_path.resolve()
+                png_backend = "save_fig_pillow"
+                eff_png_margin = None
+            finally:
+                for stale_sf in (tmp_sf_png, cand_sf):
+                    if stale_sf is not None and stale_sf != png_path.resolve() and stale_sf.exists():
+                        try:
+                            stale_sf.unlink()
+                        except OSError:
+                            pass
         res["png"] = str(exported_png)
         if record_receipt:
             record_export_receipt(
@@ -1757,7 +1853,7 @@ def safe_expgraph_pdf(
     if margin_mode is not None:
         m0 = int(margin_mode)
         if not c.supports_tight_in_page_margin and m0 == 3:
-            margins.extend([1, 3, 0, 2])
+            margins.extend([1, 2, 0])
         else:
             margins.append(m0)
     for mc in c.expgraph_margin_cascade:
@@ -1769,36 +1865,48 @@ def safe_expgraph_pdf(
 
     for m_val in margins:
         for ow_val in ("replace", "1"):
-            try:
-                if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
-                    op.po.LT_set_str("__LASTEXP", "")
-                op.lt_exec(
-                    f'expGraph type:=pdf filename:="{stem}" path:="{out_p}" overwrite:={ow_val} '
-                    f"tr.Margin:={m_val} {size_clause}-sw;"
-                )
-                last_exp = op.po.LT_get_str("__LASTEXP") if (hasattr(op, "po") and hasattr(op.po, "LT_get_str")) else ""
-                cand = Path(last_exp) if last_exp else pdf_p
-                if not cand.exists() or cand.stat().st_size == 0:
-                    cand = pdf_p
-                if cand.exists() and cand.stat().st_size > 0:
-                    resolved_pdf = str(cand.resolve())
-                    if record_receipt:
-                        record_export_receipt(
-                            {
-                                "graph_name": gp_name,
-                                "format": "pdf",
-                                "path": resolved_pdf,
-                                "requested": True,
-                                "backend": "expgraph",
-                                "requested_margin": req_margin,
-                                "effective_margin": int(m_val),
-                                "requested_width_in": req_width_in,
-                                "requested_dpi": None,
-                            }
-                        )
-                    return resolved_pdf
-            except Exception:
-                continue
+            for embed_cl in ("tr2.PDF.Fonts.Embed:=1 ", ""):
+                tmp_stem = f"_sciorigin_pdf_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                tmp_pdf = out_p / f"{tmp_stem}.pdf"
+                cand: Optional[Path] = None
+                try:
+                    if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
+                        op.po.LT_set_str("__LASTEXP", "")
+                    op.lt_exec(
+                        f'expGraph type:=pdf filename:="{tmp_stem}" path:="{out_p}" overwrite:={ow_val} '
+                        f"tr.Margin:={m_val} {size_clause}{embed_cl}-sw;"
+                    )
+                    last_exp = op.po.LT_get_str("__LASTEXP") if (hasattr(op, "po") and hasattr(op.po, "LT_get_str")) else ""
+                    cand = _resolve_owned_expgraph_file(last_exp, tmp_pdf, tmp_stem)
+                    if cand is not None:
+                        if cand.resolve() != pdf_p.resolve():
+                            os.replace(cand, pdf_p)
+                        resolved_pdf = str(pdf_p.resolve())
+                        if record_receipt:
+                            record_export_receipt(
+                                {
+                                    "graph_name": gp_name,
+                                    "format": "pdf",
+                                    "path": resolved_pdf,
+                                    "requested": True,
+                                    "backend": "expgraph",
+                                    "requested_margin": req_margin,
+                                    "effective_margin": int(m_val),
+                                    "requested_width_in": req_width_in,
+                                    "requested_dpi": None,
+                                    "fonts_embed_requested": bool(embed_cl),
+                                }
+                            )
+                        return resolved_pdf
+                except Exception:
+                    continue
+                finally:
+                    for stale_f in (tmp_pdf, cand):
+                        if stale_f is not None and stale_f != pdf_p.resolve() and stale_f.exists():
+                            try:
+                                stale_f.unlink()
+                            except OSError:
+                                pass
 
     err_pdf = RuntimeError(
         f"Origin expGraph failed to export vector PDF on {c.release_name} for '{gp.name}' -> {pdf_p}"

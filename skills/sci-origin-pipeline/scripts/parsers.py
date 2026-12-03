@@ -1297,13 +1297,49 @@ def inspect_data_file(path: str | Path) -> Dict[str, Any]:
         return {"file": str(p), "modality": "EIS", "freq_range_Hz": [float(d["freq_Hz"].min()), float(d["freq_Hz"].max())], "n_points": int(len(d["freq_Hz"]))}
 
     d = parse_xy_text(p, despike=False)
-    return {
+    out_xy: Dict[str, Any] = {
         "file": str(p),
         "modality": d["modality"],
         "x_range": [round(float(d["x"].min()), 3), round(float(d["x"].max()), 3)],
         "approx_snr": _estimate_snr_quick(d["y"]),
         "n_points": int(len(d["x"])),
     }
+    if ext in (".csv", ".tsv", ".txt"):
+        try:
+            import csv as _csv_mod
+
+            with p.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+                first_line = ""
+                for _ in range(10):
+                    ln = fh.readline()
+                    if not ln:
+                        break
+                    if ln.strip() and not ln.lstrip().startswith("#"):
+                        first_line = ln.strip()
+                        break
+            if first_line:
+                if ext == ".csv" or "," in first_line:
+                    toks = [t.strip() for t in next(_csv_mod.reader([first_line], delimiter=","))]
+                elif "\t" in first_line:
+                    toks = [t.strip() for t in next(_csv_mod.reader([first_line], delimiter="\t"))]
+                else:
+                    toks = [t.strip() for t in first_line.split()]
+
+                def _is_numeric_or_missing_token(tok: str) -> bool:
+                    tl = tok.strip().lower()
+                    if tl in ("", "na", "n/a", "nan", "null", "none", "inf", "-inf", "+inf"):
+                        return True
+                    try:
+                        float(tl)
+                        return True
+                    except ValueError:
+                        return False
+
+                if len(toks) >= 2 and any(not _is_numeric_or_missing_token(t) for t in toks):
+                    out_xy["columns"] = toks
+        except Exception:
+            pass
+    return out_xy
 
 
 def parse_fitted_deconv_excel(

@@ -3576,13 +3576,13 @@ def audit_rendered_deliverables(
                     file=p_str,
                 )
 
-        # Effective crop & physical width check (`crop == "page"` / `effective_margin == 0` ONLY)
+        # Effective crop & physical width check (`crop == "page"` / `effective_margin == 2` ONLY; OriginLab tr.Margin: 0=Border, 1=Tight, 2=Page, 3=Tight-in-Page)
         eff_margin = rec.get("effective_margin") if rec is not None else None
         if eff_margin is None and rec is not None:
             eff_margin = rec.get("requested_margin")
         if eff_margin is None:
             eff_margin = exp_margin_global
-        is_page_crop = (eff_margin == 0) or (eff_margin is None and exp_crop_global == "page")
+        is_page_crop = (eff_margin == 2) or (eff_margin is None and exp_crop_global == "page")
 
         req_w_mm: Optional[float] = None
         if rec and rec.get("requested_width_in") is not None and float(rec["requested_width_in"]) > 0.0:

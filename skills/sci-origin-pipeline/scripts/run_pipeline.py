@@ -56,15 +56,25 @@ try:
     import origin_renderer
     import origin_theme
     import validator
-except ModuleNotFoundError as _exc_dep:
+except (ModuleNotFoundError, ImportError) as _exc_dep:
     if __name__ == "__main__":
+        if any(f in sys.argv[1:] for f in ("-h", "--help")):
+            _sub = next((a for a in sys.argv[1:] if not a.startswith("-")), "")
+            print(
+                f"usage: run_pipeline.py {_sub + ' ' if _sub else ''}[options]\n"
+                "SciOrigin Pipeline CLI (zero-dependency help).\n"
+                "Subcommands: doctor, check-origin, list-modes, list-packs, scan, inspect, inspect-opju, init-template, validate, run.\n"
+                "Note: plotting/validation requires numpy, scipy, pandas, openpyxl, pillow, matplotlib (plus originpro on Windows)."
+            )
+            sys.exit(0)
+        _missing_nm = getattr(_exc_dep, "name", None) or str(_exc_dep)
         print(
             json.dumps(
                 {
                     "status": "error",
                     "execution_mode": "error",
                     "error_code": "ERR_DEPENDENCY_MISSING",
-                    "message": f"Required Python package is missing: {_exc_dep.name}",
+                    "message": f"Required Python package is missing: {_missing_nm}",
                     "hint": "Install required packages: pip install numpy scipy pandas openpyxl pillow matplotlib (plus originpro on Windows).",
                 },
                 ensure_ascii=False,
@@ -662,6 +672,7 @@ TEMPLATES: Dict[str, Dict[str, Any]] = {
     "waterfall": {
         "mode": "waterfall",
         "style_preset": "style_publication_minimal",
+        "journal_spec": "nature_single_89mm",
         "modality": "XRD",
         "title": "XRD_Waterfall_Comparison",
         "output_dir": "path/to/new_output_folder",
@@ -670,6 +681,7 @@ TEMPLATES: Dict[str, Dict[str, Any]] = {
         "x_window": [8.0, 72.0],
         "invert_x": False,
         "markers": [{"pos": 13.4, "label": "CF$_x$ (001)"}],
+        "reference_sticks": [],
         "series": [{"name": "Sample A", "file": "A.rasx"}],
     },
     "nyquist": {
@@ -1198,7 +1210,7 @@ def _inspect_tabular_fallback(target_p: Path) -> Dict[str, Any]:
     import pandas as pd
 
     sheet_names: Optional[List[str]] = None
-    if target_p.suffix.lower() in (".xlsx", ".xls"):
+    if target_p.suffix.lower() in (".xlsx", ".xls", ".xlsm"):
         with pd.ExcelFile(target_p) as xf:
             sheet_names = [str(s) for s in xf.sheet_names]
     df = _load_plain_tabular_sheet(target_p)
@@ -1249,7 +1261,7 @@ def cmd_inspect(args: argparse.Namespace) -> Dict[str, Any]:
     try:
         return _get_parsers().inspect_data_file(args.target)
     except ValueError:
-        if target_p.exists() and target_p.suffix.lower() in (".csv", ".tsv", ".txt", ".xlsx", ".xls"):
+        if target_p.exists() and target_p.suffix.lower() in (".csv", ".tsv", ".txt", ".xlsx", ".xls", ".xlsm"):
             return _inspect_tabular_fallback(target_p)
         raise
 
@@ -2197,12 +2209,18 @@ def _preload_grammar_config_data(
         if mode == "chart_grammar" and not work_cfg.get("panels"):
             x_lbl = work_cfg.get("x_label") or str(xc)
             y_lbl = work_cfg.get("y_label") or str(yc)
-            x_unit = str(data_blk.get("x_unit") or "")
-            y_unit = str(data_blk.get("y_unit") or "")
+            x_unit = str(work_cfg.get("x_unit") or data_blk.get("x_unit") or "")
+            y_unit = str(work_cfg.get("y_unit") or work_cfg.get("y1_unit") or data_blk.get("y_unit") or "")
+            x_ax_d: Dict[str, Any] = {"label": x_lbl}
+            y1_ax_d: Dict[str, Any] = {"label": y_lbl}
+            if x_unit:
+                x_ax_d["unit"] = x_unit
+            if y_unit:
+                y1_ax_d["unit"] = y_unit
             panel_entry: Dict[str, Any] = {
                 "panel_id": "panel_a",
-                "x_axis": {"label": x_lbl, "unit": x_unit},
-                "y1_axis": {"label": y_lbl, "unit": y_unit},
+                "x_axis": x_ax_d,
+                "y1_axis": y1_ax_d,
                 "layers": [
                     {
                         "mark": str(data_blk.get("mark") or work_cfg.get("mark") or "line_scatter"),
@@ -2451,7 +2469,7 @@ def _preload_grammar_config_data(
                 sub_c = {"mode": "chart_grammar", "data": copy.deepcopy(p_cfg["data"])}
                 if work_cfg.get("_config_dir"):
                     sub_c["_config_dir"] = work_cfg["_config_dir"]
-                for passthrough_k in ("x_label", "y_label", "mark"):
+                for passthrough_k in ("x_label", "y_label", "x_unit", "y_unit", "y1_unit", "mark"):
                     if passthrough_k in p_cfg:
                         sub_c[passthrough_k] = p_cfg[passthrough_k]
                 pre_sub, sub_lt, sub_st, sub_notes = _preload_grammar_config_data(sub_c, findings)
@@ -2460,8 +2478,15 @@ def _preload_grammar_config_data(
                 if pre_sub.get("panels"):
                     p_built_d = pre_sub["panels"][0]
                     p_cfg["layers"] = p_built_d.get("layers", [])
-                    p_cfg.setdefault("x_axis", p_built_d.get("x_axis", {}))
-                    p_cfg.setdefault("y1_axis", p_built_d.get("y1_axis", {}))
+                    for _ax_k in ("x_axis", "y1_axis"):
+                        _built_ax = p_built_d.get(_ax_k)
+                        if isinstance(_built_ax, dict):
+                            if not isinstance(p_cfg.get(_ax_k), dict):
+                                p_cfg[_ax_k] = dict(_built_ax)
+                            else:
+                                for _ak, _av in _built_ax.items():
+                                    if not p_cfg[_ax_k].get(_ak) and _av:
+                                        p_cfg[_ax_k][_ak] = _av
             else:
                 for l_idx, l_cfg in enumerate(p_cfg.get("layers", [])):
                     if not isinstance(l_cfg, dict):
@@ -3782,6 +3807,19 @@ def parse_and_prepare_origin_extension(
     }
 
 
+def _resolve_theme_name_and_base_dir(
+    cfg: Dict[str, Any],
+    ps_norm: Optional[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[str | Path]]:
+    """Resolve effective theme token and its relative base_dir (paper_style.base_theme resolves relative to paper_style.json)."""
+    if cfg.get("style_preset"):
+        return str(cfg["style_preset"]), cfg.get("_config_dir")
+    if ps_norm and ps_norm.get("base_theme"):
+        ps_src = ps_norm.get("_source_path")
+        return str(ps_norm["base_theme"]), (Path(ps_src).parent if ps_src else cfg.get("_config_dir"))
+    return None, cfg.get("_config_dir")
+
+
 def _run_grammar_mode(
     cfg: Dict[str, Any],
     out_dir: Path,
@@ -3797,8 +3835,8 @@ def _run_grammar_mode(
     if ps_raw is not None and not (isinstance(ps_raw, dict) and not ps_raw):
         ps_norm = origin_theme.load_paper_style(ps_raw, base_dir=cfg.get("_config_dir"))
 
-    style_name = cfg.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else None)
-    style_g = origin_theme.load_theme(style_name, base_dir=cfg.get("_config_dir"))
+    style_name, style_base_dir = _resolve_theme_name_and_base_dir(cfg, ps_norm)
+    style_g = origin_theme.load_theme(style_name, base_dir=style_base_dir)
     if ps_norm is not None:
         style_g = origin_theme.apply_paper_style_to_theme(style_g, ps_norm)
     js_name = cfg.get("journal_spec") or (ps_norm.get("journal_spec") if ps_norm else None)
@@ -5861,10 +5899,8 @@ def cmd_run_config(
         if (ps_raw is not None and not (isinstance(ps_raw, dict) and not ps_raw))
         else None
     )
-    style = origin_theme.load_theme(
-        cfg.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else None),
-        base_dir=cfg.get("_config_dir"),
-    )
+    style_name_dom, style_base_dom = _resolve_theme_name_and_base_dir(cfg, ps_norm)
+    style = origin_theme.load_theme(style_name_dom, base_dir=style_base_dom)
     if ps_norm is not None:
         style = origin_theme.apply_paper_style_to_theme(style, ps_norm)
     apply_js_fn = getattr(origin_theme, "apply_journal_spec", None)
@@ -5878,8 +5914,32 @@ def cmd_run_config(
     box_thickness = float(style.get("figure_box_linewidth", 3.0))
 
     # Default (`skip_origin=False`): 100% OriginPro native rendering + `expGraph` direct export (zero matplotlib!)
+    exp_spec_dom = origin_theme.resolve_export_spec(cfg, journal_spec=eff_js)
+    origin_builder.set_active_export_spec(exp_spec_dom)
+    raw_exp_dom = (
+        cfg.get("export")
+        if isinstance(cfg.get("export"), dict)
+        else (cfg.get("export_spec") if isinstance(cfg.get("export_spec"), dict) else {})
+    )
+    has_explicit_fmt = any(
+        k in raw_exp_dom for k in ("formats", "export_png", "export_pdf", "export_tif")
+    ) or any(k in cfg for k in ("export_png", "export_pdf", "export_tif"))
+    has_explicit_dpi = (
+        any(k in raw_exp_dom for k in ("dpi", "tif_dpi", "png_dpi"))
+        or ("tif_dpi" in cfg)
+        or bool(eff_js)
+    )
+    offline_exp_spec_dom = dict(exp_spec_dom)
+    if not has_explicit_fmt:
+        offline_exp_spec_dom["formats"] = ["png", "tif"]
+        offline_exp_spec_dom["export_png"] = True
+        offline_exp_spec_dom["export_tif"] = True
+        offline_exp_spec_dom["export_pdf"] = False
+    if not has_explicit_dpi:
+        offline_exp_spec_dom["dpi"] = None
+    style["_offline_export_spec"] = offline_exp_spec_dom
     use_origin_native = not bool(skip_origin)
-    want_opju_saved = use_origin_native and bool(cfg.get("build_opju", True))
+    want_opju_saved = use_origin_native and bool(exp_spec_dom["build_opju"])
 
     if mode == "deconvolve":
         preset_data, merged_regions = _load_explicit_preset_and_regions(cfg)
@@ -6130,6 +6190,9 @@ def cmd_run_config(
         y_label = cfg.get("y_label", "Intensity (a.u.)")
         x_win = tuple(cfg["x_window"]) if "x_window" in cfg else None
         markers = cfg.get("markers", [])
+        reference_sticks = cfg.get("reference_sticks", [])
+        exp_spec_wf = origin_theme.resolve_export_spec(cfg, journal_spec=cfg.get("journal_spec"))
+        norm_each_wf = bool(cfg.get("normalize_each", True))
 
         raw_series = []
         feature_rows: List[Dict[str, Any]] = []
@@ -6147,14 +6210,17 @@ def cmd_run_config(
             raw_series.append({"name": s_item["name"], "x": parsed["x"], "y": parsed["y"], "color": s_item.get("color")})
 
         if use_origin_native:
-            # Adaptive offset_step based on number of curves when not explicitly set
+            # Adaptive offset_step: normalized spectra need >=1.12 step so peaks never pierce upper baselines
             n_s = len(raw_series)
-            default_step = 0.58 if n_s <= 2 else (0.52 if n_s <= 4 else 0.46)
+            if norm_each_wf:
+                default_step = 1.24 if n_s <= 3 else (1.18 if n_s <= 5 else 1.12)
+            else:
+                default_step = 0.58 if n_s <= 2 else (0.52 if n_s <= 4 else 0.46)
             proc_curves = _prepare_waterfall_curves(
                 raw_series,
                 style,
                 x_window=x_win,
-                normalize_each=bool(cfg.get("normalize_each", True)),
+                normalize_each=norm_each_wf,
                 offset_step=float(cfg.get("offset_step", default_step)),
                 norm_exclude_windows=cfg.get("norm_exclude_windows"),
                 clip_top_factor=cfg.get("clip_top_factor"),
@@ -6171,6 +6237,8 @@ def cmd_run_config(
                 minimal_ticks=minimal_ticks,
                 box_thickness=box_thickness,
                 markers=markers,
+                reference_sticks=reference_sticks,
+                export_spec=exp_spec_wf,
                 export_dir=out_dir,
                 export_stem=title,
                 exported_figures_out=fig_paths,
@@ -6186,11 +6254,13 @@ def cmd_run_config(
                 invert_x=invert_x,
                 x_window=x_win,
                 markers=markers,
-                normalize_each=bool(cfg.get("normalize_each", True)),
-                offset_step=float(cfg.get("offset_step", 1.18)),
+                reference_sticks=reference_sticks,
+                normalize_each=norm_each_wf,
+                offset_step=float(cfg.get("offset_step", 1.24 if len(raw_series) <= 3 else 1.18)),
                 norm_exclude_windows=cfg.get("norm_exclude_windows"),
                 clip_top_factor=cfg.get("clip_top_factor"),
                 style=style,
+                export_spec=offline_exp_spec_dom,
             )
             opju_path = None
 
@@ -7230,8 +7300,8 @@ def cmd_validate_config(
             ps_norm: Optional[Dict[str, Any]] = None
             if ps_raw is not None and not (isinstance(ps_raw, dict) and not ps_raw):
                 ps_norm = origin_theme.load_paper_style(ps_raw, base_dir=cfg.get("_config_dir"))
-            style_name = cfg.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else None)
-            style_g = origin_theme.load_theme(style_name, base_dir=cfg.get("_config_dir"))
+            style_name, style_base_dir = _resolve_theme_name_and_base_dir(cfg, ps_norm)
+            style_g = origin_theme.load_theme(style_name, base_dir=style_base_dir)
             if ps_norm is not None:
                 style_g = origin_theme.apply_paper_style_to_theme(style_g, ps_norm)
             js_name = cfg.get("journal_spec") or (ps_norm.get("journal_spec") if ps_norm else None)
@@ -7302,8 +7372,8 @@ def cmd_validate_config(
                 if (ps_raw is not None and not (isinstance(ps_raw, dict) and not ps_raw))
                 else None
             )
-            eff_sp = cfg.get("style_preset") or (ps_norm.get("base_theme") if ps_norm else None)
-            style_d = origin_theme.load_theme(eff_sp, base_dir=cfg.get("_config_dir"))
+            eff_sp, eff_sp_base = _resolve_theme_name_and_base_dir(cfg, ps_norm)
+            style_d = origin_theme.load_theme(eff_sp, base_dir=eff_sp_base)
             eff_js = cfg.get("journal_spec") or (ps_norm.get("journal_spec") if ps_norm else None)
             if eff_js and callable(getattr(origin_theme, "apply_journal_spec", None)):
                 style_d = origin_theme.apply_journal_spec(style_d, eff_js)
