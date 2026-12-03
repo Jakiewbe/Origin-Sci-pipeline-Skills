@@ -1,17 +1,60 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import layout_solver as ls
 import origin_theme as ot
+
+
+def classify_finding(finding: Any) -> Tuple[str, str, str]:
+    """
+    Canonical finding schema classifier unifying legacy (`level: 'ERROR_X'|'WARN_X'|'INFO_X'`)
+    and modern (`level: 'error'|'warning'|'info'`, `code: 'ERR_X'|'WARN_X'`) finding dicts.
+
+    Returns `(severity, code, message)` where `severity` is `'error' | 'warning' | 'info'`.
+    """
+    if not isinstance(finding, Mapping):
+        txt = str(finding or "").strip()
+        if txt.startswith(("ERR_", "ERROR_")):
+            return ("error", txt.split(":", 1)[0].strip(), txt)
+        if txt.startswith("WARN_"):
+            return ("warning", txt.split(":", 1)[0].strip(), txt)
+        return ("info", "INFO_NOTE", txt)
+
+    lvl_raw = str(finding.get("level") or "").strip()
+    lvl_up = lvl_raw.upper()
+    code_raw = str(finding.get("code") or "").strip()
+    code_up = code_raw.upper()
+    msg = str(finding.get("detail") or finding.get("message") or "").strip()
+
+    if (
+        lvl_up == "ERROR"
+        or lvl_up.startswith(("ERROR_", "ERR_"))
+        or code_up.startswith(("ERR_", "ERROR_"))
+    ):
+        eff_code = code_raw or (lvl_raw if lvl_up != "ERROR" else "ERR_SEMANTIC_VALIDATION")
+        return ("error", eff_code, msg)
+
+    if (
+        lvl_up in ("WARN", "WARNING")
+        or lvl_up.startswith("WARN_")
+        or code_up.startswith("WARN_")
+    ):
+        eff_code = code_raw or (lvl_raw if lvl_up not in ("WARN", "WARNING") else "WARN_VALIDATION")
+        return ("warning", eff_code, msg)
+
+    eff_code = code_raw or lvl_raw or "INFO_VALIDATION"
+    return ("info", eff_code, msg)
 
 
 def audit_deconv_region(
@@ -1896,23 +1939,13 @@ def audit_project_update(
 
 
 def _obj_to_plain_dict(obj: Any) -> Optional[Dict[str, Any]]:
-    """Convert dataclass or object with `.to_dict()` or plain `dict` into a dictionary."""
+    """Convert dataclass or object with `.to_dict()` or plain `dict` into a dictionary via `layout_solver.to_jsonable`."""
     if obj is None:
         return None
     if isinstance(obj, dict):
         return obj
-    if hasattr(obj, "to_dict") and callable(obj.to_dict):
-        res = obj.to_dict()
-        if isinstance(res, dict):
-            return res
-    try:
-        from dataclasses import asdict, is_dataclass
-
-        if is_dataclass(obj) and not isinstance(obj, type):
-            return asdict(obj)
-    except Exception:
-        pass
-    return None
+    converted = ls.to_jsonable(obj)
+    return converted if isinstance(converted, dict) else None
 
 
 def _norm_axis_scale_tok(raw: Any) -> str:
@@ -4057,3 +4090,222 @@ def audit_rendered_deliverables(
     if is_compose_layout:
         result_out["layouts"] = layouts_meta
     return result_out
+
+
+def skipped_rendered_audit(
+    reason: Optional[str] = None,
+    offline_preview: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Construct canonical skipped `rendered_audit` envelope when native OriginPro rendering is bypassed."""
+    out: Dict[str, Any] = {
+        "schema_version": 1,
+        "status": "skipped",
+        "passed": True,
+        "passed_file_integrity": True,
+        "blocking_errors": [],
+        "warnings": [],
+        "findings": [],
+        "files": {},
+        "graphs": {},
+        "aesthetics_hints": [],
+    }
+    if reason:
+        out["skip_reason"] = str(reason)
+    if isinstance(offline_preview, dict):
+        out["offline_preview"] = offline_preview
+        if isinstance(offline_preview.get("aesthetics_hints"), list):
+            out["aesthetics_hints"] = list(offline_preview["aesthetics_hints"])
+    return out
+
+
+def finalize_audit(
+    out_dir: Path,
+    payload: Dict[str, Any],
+    expected_files: List[str],
+    extra_findings: List[Dict[str, str]],
+    do_origin: Optional[bool] = None,
+    *,
+    fail_on_semantic_errors: bool = False,
+    rendered_audit: Optional[Dict[str, Any]] = None,
+    origin_extension_receipt: Optional[Dict[str, Any]] = None,
+    native_origin_used: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Assemble final pipeline execution status, deliverable integrity checks, and `quality_audit.json`.
+    Skips redundant `verify_deliverable_files` disk re-reads for deliverables already verified cleanly
+    by `rendered_audit`.
+    """
+    already_verified_keys: Dict[str, Dict[str, Any]] = {}
+    if (
+        isinstance(rendered_audit, dict)
+        and str(rendered_audit.get("status") or "").strip().lower() not in ("", "skipped", "error")
+        and rendered_audit.get("passed_file_integrity") is True
+        and not (rendered_audit.get("blocking_errors") or [])
+        and isinstance(rendered_audit.get("files"), Mapping)
+    ):
+        for raw_fp, f_meta in rendered_audit["files"].items():
+            if isinstance(f_meta, Mapping) and f_meta.get("exists") is True and int(f_meta.get("size_bytes") or 0) > 0:
+                try:
+                    norm_k = str(Path(str(raw_fp)).resolve()).lower()
+                except OSError:
+                    norm_k = str(raw_fp).lower()
+                already_verified_keys[norm_k] = dict(f_meta)
+
+    unverified_files: List[str] = []
+    cached_issues: List[Dict[str, str]] = []
+    for p_str in expected_files:
+        if not p_str:
+            continue
+        p_obj = Path(p_str)
+        try:
+            k_lookup = str(p_obj.resolve()).lower()
+        except OSError:
+            k_lookup = str(p_obj).lower()
+        cached_meta = already_verified_keys.get(k_lookup)
+        if cached_meta is not None:
+            sz_cached = int(cached_meta.get("size_bytes") or 0)
+            if p_obj.suffix.lower() == ".jpg" and "_preview" in p_obj.name and sz_cached > 180 * 1024:
+                cached_issues.append(
+                    {
+                        "level": "WARN_PREVIEW_LARGE",
+                        "file": str(p_obj),
+                        "detail": f"QA preview is {sz_cached // 1024} KB (>180 KB).",
+                    }
+                )
+        else:
+            unverified_files.append(p_str)
+
+    file_issues = cached_issues + (verify_deliverable_files(unverified_files) if unverified_files else [])
+    all_findings = list(extra_findings) + file_issues
+    passed_integrity = not any(classify_finding(f)[0] == "error" for f in file_issues)
+
+    first_semantic_code: Optional[str] = None
+    for f in extra_findings:
+        sev, f_code, _ = classify_finding(f)
+        if sev == "error":
+            first_semantic_code = f_code
+            break
+    has_blocking_semantic = first_semantic_code is not None
+
+    def _inspect_audit_dict(aud: Any) -> Tuple[bool, Optional[str], bool]:
+        if not isinstance(aud, dict):
+            return False, None, True
+        st_v = str(aud.get("status") or "").strip().lower()
+        blk = [f for f in (aud.get("blocking_errors") or []) if isinstance(f, dict)]
+        if not blk:
+            blk = [
+                f
+                for f in (aud.get("findings") or [])
+                if isinstance(f, dict) and classify_finding(f)[0] == "error"
+            ]
+        fi_ok = aud.get("passed_file_integrity") is not False
+        failed = (
+            st_v == "error"
+            or aud.get("passed") is False
+            or (not fi_ok)
+            or bool(blk)
+        )
+        first_c: Optional[str] = None
+        if blk:
+            _, c_blk, _ = classify_finding(blk[0])
+            first_c = c_blk or None
+        return failed, first_c, fi_ok
+
+    ra_failed, ra_first_code, ra_fi_ok = _inspect_audit_dict(rendered_audit)
+    if not ra_fi_ok:
+        passed_integrity = False
+
+    off_aud = payload.get("offline_preview_audit")
+    off_failed, off_first_code, off_fi_ok = _inspect_audit_dict(off_aud)
+    if not off_fi_ok:
+        passed_integrity = False
+
+    ext_failed = False
+    ext_err_code: Optional[str] = None
+    if isinstance(origin_extension_receipt, dict):
+        ext_st = str(origin_extension_receipt.get("status") or "").strip().lower()
+        if ext_st in ("rejected", "failed"):
+            ext_failed = True
+            if origin_extension_receipt.get("error_code"):
+                ext_err_code = str(origin_extension_receipt["error_code"])
+
+    if ra_failed or off_failed or ext_failed:
+        payload["status"] = "error"
+        if not payload.get("error_code"):
+            payload["error_code"] = ext_err_code or ra_first_code or off_first_code
+    elif fail_on_semantic_errors and (
+        not passed_integrity or has_blocking_semantic or payload.get("status") == "error"
+    ):
+        payload["status"] = "error"
+        if not payload.get("error_code"):
+            if first_semantic_code:
+                payload["error_code"] = first_semantic_code
+            elif not passed_integrity:
+                for fi in file_issues:
+                    sev_fi, code_fi, _ = classify_finding(fi)
+                    if sev_fi == "error":
+                        payload["error_code"] = code_fi
+                        break
+    elif not passed_integrity:
+        payload["status"] = "failed_integrity"
+
+    if do_origin is False or ("opju" in payload and payload["opju"] is None):
+        payload["opju"] = None
+        payload.setdefault("skipped_formats", [])
+        if "opju" not in payload["skipped_formats"]:
+            payload["skipped_formats"].append("opju")
+
+    final_st = str(payload.get("status") or "").strip().lower()
+    if native_origin_used is not None:
+        native_executed = bool(native_origin_used)
+    elif final_st == "preflight_only":
+        native_executed = False
+    elif do_origin is not None:
+        native_executed = bool(do_origin)
+    else:
+        native_executed = False
+
+    if final_st == "preflight_only":
+        exec_mode = "preflight_only"
+    elif native_executed:
+        exec_mode = "origin_native"
+    elif payload.get("execution_mode") == "offline_preview":
+        exec_mode = "offline_preview"
+    elif final_st in ("error", "failed_integrity"):
+        exec_mode = "error"
+    elif payload.get("execution_mode"):
+        exec_mode = str(payload["execution_mode"])
+    elif do_origin is False:
+        exec_mode = "offline_preview"
+    else:
+        exec_mode = "origin_native"
+        native_executed = True
+
+    payload["execution_mode"] = exec_mode
+    payload["native_origin_executed"] = native_executed
+
+    audit_obj: Dict[str, Any] = {
+        "execution_mode": exec_mode,
+        "native_origin_executed": native_executed,
+        "passed_file_integrity": passed_integrity,
+        "passed_semantic_audit": (not has_blocking_semantic) and (not ra_failed) and (not off_failed) and (not ext_failed),
+        "finding_count": len(all_findings),
+        "findings": all_findings,
+    }
+    if rendered_audit is not None:
+        audit_obj["rendered_audit"] = rendered_audit
+    if isinstance(off_aud, dict):
+        audit_obj["offline_preview_audit"] = off_aud
+    if origin_extension_receipt is not None:
+        audit_obj["origin_extension"] = origin_extension_receipt
+
+    audit_path = out_dir / "quality_audit.json"
+    audit_path.write_text(json.dumps(audit_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if rendered_audit is not None:
+        payload["rendered_audit"] = rendered_audit
+    if origin_extension_receipt is not None:
+        payload["origin_extension"] = origin_extension_receipt
+    payload["quality_audit"] = audit_obj
+    payload["quality_audit_file"] = str(audit_path)
+    return payload
