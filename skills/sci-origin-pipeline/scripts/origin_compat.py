@@ -1198,63 +1198,101 @@ def detect_installed_origins() -> Dict[str, Any]:
     }
 
 
-_SESSION_CAPS: Optional[OriginCapabilities] = None
-_SESSION_COMPAT_WARNINGS: List[str] = []
-_SESSION_DIAGNOSTICS: List[OriginDiagnostic] = []
-_SESSION_EXPORT_RECEIPTS: List[Dict[str, Any]] = []
-_SESSION_OC_BRIDGE_STATE: Dict[int, bool] = {}
-_SESSION_OC_TEMP_FILES: List[str] = []
+@dataclass
+class OriginCompatSessionState:
+    """Session-scoped OriginPro compatibility, diagnostic, export-receipt, and OC-bridge state."""
+
+    caps: Optional[OriginCapabilities] = None
+    warnings: List[str] = field(default_factory=list)
+    diagnostics: List[OriginDiagnostic] = field(default_factory=list)
+    export_receipts: List[Dict[str, Any]] = field(default_factory=list)
+    oc_bridge_state: Dict[Tuple[int, str], bool] = field(default_factory=dict)
+    oc_temp_files: List[str] = field(default_factory=list)
+
+
+_COMPAT_STATE = OriginCompatSessionState()
+_LAST_SESSION_COMPAT_SNAPSHOT: Optional[Dict[str, Any]] = None
+
+
+def snapshot_session_compat_state() -> Dict[str, Any]:
+    """Capture a detached, read-only snapshot of active session capabilities, warnings, diagnostics, and receipts."""
+    caps_obj = _COMPAT_STATE.caps or build_capabilities(0.0, detected_via="default_unprobed")
+    return {
+        "capabilities": caps_obj.to_dict(),
+        "warnings": list(_COMPAT_STATE.warnings),
+        "diagnostics": [d.to_dict() for d in _COMPAT_STATE.diagnostics],
+        "export_receipts": [dict(r) for r in _COMPAT_STATE.export_receipts],
+    }
+
+
+def get_last_session_compat_snapshot() -> Optional[Dict[str, Any]]:
+    """Return the most recently completed session snapshot preserved prior to `reset_session_compat_state()`."""
+    if _LAST_SESSION_COMPAT_SNAPSHOT is None:
+        return None
+    return {
+        "capabilities": dict(_LAST_SESSION_COMPAT_SNAPSHOT["capabilities"]),
+        "warnings": list(_LAST_SESSION_COMPAT_SNAPSHOT["warnings"]),
+        "diagnostics": [dict(d) for d in _LAST_SESSION_COMPAT_SNAPSHOT["diagnostics"]],
+        "export_receipts": [dict(r) for r in _LAST_SESSION_COMPAT_SNAPSHOT["export_receipts"]],
+    }
 
 
 def reset_session_compat_state() -> None:
-    global _SESSION_CAPS
-    _SESSION_CAPS = None
-    _SESSION_COMPAT_WARNINGS.clear()
-    _SESSION_DIAGNOSTICS.clear()
-    _SESSION_EXPORT_RECEIPTS.clear()
-    _SESSION_OC_BRIDGE_STATE.clear()
-    for fpath in list(_SESSION_OC_TEMP_FILES):
+    global _LAST_SESSION_COMPAT_SNAPSHOT
+    if (
+        _COMPAT_STATE.caps is not None
+        or _COMPAT_STATE.warnings
+        or _COMPAT_STATE.diagnostics
+        or _COMPAT_STATE.export_receipts
+    ):
+        _LAST_SESSION_COMPAT_SNAPSHOT = snapshot_session_compat_state()
+    _COMPAT_STATE.caps = None
+    _COMPAT_STATE.warnings.clear()
+    _COMPAT_STATE.diagnostics.clear()
+    _COMPAT_STATE.export_receipts.clear()
+    _COMPAT_STATE.oc_bridge_state.clear()
+    for fpath in list(_COMPAT_STATE.oc_temp_files):
         try:
             p = Path(fpath)
             if p.exists():
                 p.unlink()
         except OSError:
             pass
-    _SESSION_OC_TEMP_FILES.clear()
+    _COMPAT_STATE.oc_temp_files.clear()
 
 
 def record_compat_warning(msg: str) -> None:
     text = str(msg or "").strip()
-    if text and text not in _SESSION_COMPAT_WARNINGS:
-        _SESSION_COMPAT_WARNINGS.append(text)
+    if text and text not in _COMPAT_STATE.warnings:
+        _COMPAT_STATE.warnings.append(text)
 
 
 def get_session_compat_warnings() -> List[str]:
-    return list(_SESSION_COMPAT_WARNINGS)
+    return list(_COMPAT_STATE.warnings)
 
 
 def record_session_diagnostic(diag: OriginDiagnostic) -> None:
     key = (diag.code, diag.severity, diag.stage, diag.operation, diag.detail)
-    for existing in _SESSION_DIAGNOSTICS:
+    for existing in _COMPAT_STATE.diagnostics:
         if (existing.code, existing.severity, existing.stage, existing.operation, existing.detail) == key:
             return
-    _SESSION_DIAGNOSTICS.append(diag)
+    _COMPAT_STATE.diagnostics.append(diag)
 
 
 def get_session_diagnostics() -> List[Dict[str, Any]]:
-    return [d.to_dict() for d in _SESSION_DIAGNOSTICS]
+    return [d.to_dict() for d in _COMPAT_STATE.diagnostics]
 
 
 def mark_capability_live(cap_key: str, *, state: str = "available", detail: str = "") -> None:
     """Update a capability entry in the active session's matrix with `evidence='live'`."""
-    if _SESSION_CAPS is None or cap_key not in CAPABILITY_MATRIX_KEYS:
+    if _COMPAT_STATE.caps is None or cap_key not in CAPABILITY_MATRIX_KEYS:
         return
     st_norm: Literal["available", "unavailable", "unknown"] = (
         state if state in ("available", "unavailable", "unknown") else "available"  # type: ignore[assignment]
     )
-    prev_detail = str((_SESSION_CAPS.matrix.get(cap_key) or {}).get("detail") or "")
+    prev_detail = str((_COMPAT_STATE.caps.matrix.get(cap_key) or {}).get("detail") or "")
     eff_detail = str(detail or "").strip() or prev_detail
-    _SESSION_CAPS.matrix[cap_key] = CapabilityProbe(
+    _COMPAT_STATE.caps.matrix[cap_key] = CapabilityProbe(
         state=st_norm,
         evidence="live",
         detail=eff_detail,
@@ -1262,27 +1300,25 @@ def mark_capability_live(cap_key: str, *, state: str = "available", detail: str 
 
 
 def clear_session_export_receipts() -> None:
-    _SESSION_EXPORT_RECEIPTS.clear()
+    _COMPAT_STATE.export_receipts.clear()
 
 
 def record_export_receipt(receipt: Dict[str, Any]) -> None:
-    _SESSION_EXPORT_RECEIPTS.append(dict(receipt))
+    _COMPAT_STATE.export_receipts.append(dict(receipt))
 
 
 def get_session_export_receipts() -> List[Dict[str, Any]]:
-    return [dict(r) for r in _SESSION_EXPORT_RECEIPTS]
+    return [dict(r) for r in _COMPAT_STATE.export_receipts]
 
 
 def get_session_capabilities() -> OriginCapabilities:
-    if _SESSION_CAPS is not None:
-        return _SESSION_CAPS
+    if _COMPAT_STATE.caps is not None:
+        return _COMPAT_STATE.caps
     return build_capabilities(0.0, detected_via="default_unprobed")
 
 
 def detect_live_session_capabilities(op: Any) -> OriginCapabilities:
     """Probe the running Origin COM session (`@V`, `make_DataRange`) and cache `OriginCapabilities`."""
-    global _SESSION_CAPS
-
     vf = 0.0
     via = "default"
     try:
@@ -1326,7 +1362,7 @@ def detect_live_session_capabilities(op: Any) -> OriginCapabilities:
         detected_via=via,
         live_session=is_live,
     )
-    _SESSION_CAPS = caps
+    _COMPAT_STATE.caps = caps
     if is_live:
         mark_capability_live(
             "native_python",
@@ -1334,6 +1370,67 @@ def detect_live_session_capabilities(op: Any) -> OriginCapabilities:
             detail=f"Live Origin COM session responded to @V={vf} ({caps.release_name}).",
         )
     return caps
+
+
+def decode_origin_color_hex(
+    val: Any,
+    *,
+    zero_hex: str = "#000000",
+    nonpos_default: Optional[str] = None,
+) -> Optional[str]:
+    """Decode an Origin LabTalk RGB/COLORREF integer (`R + (G << 8) + (B << 16)`) into `#RRGGBB`."""
+    try:
+        iv = int(round(float(val)))
+    except (TypeError, ValueError):
+        return nonpos_default
+    if iv <= 0:
+        if nonpos_default is not None:
+            return nonpos_default
+        if iv == 0:
+            return zero_hex
+    rgb = iv & 0xFFFFFF
+    r = rgb & 0xFF
+    g = (rgb >> 8) & 0xFF
+    b = (rgb >> 16) & 0xFF
+    if r == 0 and g == 0 and b == 0:
+        return zero_hex
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def set_lt_str_safe(op: Any, var_name: str, value: str, *, quiet: bool = False) -> bool:
+    """Bind a LabTalk string variable safely via `set_lt_str` or `po.LT_set_str` without raw string interpolation."""
+    if hasattr(op, "set_lt_str"):
+        op.set_lt_str(var_name, value)
+        return True
+    if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
+        op.po.LT_set_str(var_name, value)
+        return True
+    if quiet:
+        return False
+    raise RuntimeError("Origin session object lacks set_lt_str / po.LT_set_str")
+
+
+def get_lt_str_safe(op: Any, var_name: str) -> str:
+    """Read a LabTalk string variable safely via `get_lt_str` or `po.LT_get_str`."""
+    if hasattr(op, "get_lt_str"):
+        return str(op.get_lt_str(var_name) or "")
+    if hasattr(op, "po") and hasattr(op.po, "LT_get_str"):
+        return str(op.po.LT_get_str(var_name) or "")
+    return ""
+
+
+def lt_float_safe(op: Any, expr: str) -> float:
+    """Evaluate a numeric LabTalk expression safely via `lt_float` or `po.LT_evaluate`."""
+    if hasattr(op, "lt_float"):
+        return float(op.lt_float(expr))
+    if hasattr(op, "po") and hasattr(op.po, "LT_evaluate"):
+        return float(op.po.LT_evaluate(expr))
+    return float("nan")
+
+
+_set_lt_str_safe = set_lt_str_safe
+_get_lt_str_safe = get_lt_str_safe
+_lt_float_safe = lt_float_safe
 
 
 def safe_new_graph(
@@ -1559,6 +1656,30 @@ def ensure_rgb_lzw_tiff(
     }
 
 
+def _build_expgraph_margin_cascade(
+    margin_mode: Optional[int],
+    caps: OriginCapabilities,
+    *,
+    warn_unsupported_tight_in_page: bool = False,
+) -> List[int]:
+    """Build ordered `tr.Margin` fallback sequence (`0=Border, 1=Tight, 2=Page, 3=Tight-in-Page`)."""
+    margins: List[int] = []
+    if margin_mode is not None:
+        m0 = int(margin_mode)
+        if not caps.supports_tight_in_page_margin and m0 == 3:
+            margins.extend([1, 2, 0])
+            if warn_unsupported_tight_in_page:
+                record_compat_warning(
+                    f"{caps.release_name} does not support Tight-in-Page (tr.Margin:=3); using Tight (tr.Margin:=1) first."
+                )
+        else:
+            margins.append(m0)
+    for mc in caps.expgraph_margin_cascade:
+        if int(mc) not in margins:
+            margins.append(int(mc))
+    return margins
+
+
 def safe_expgraph_tif_and_png(
     op: Any,
     gp: Any,
@@ -1588,20 +1709,7 @@ def safe_expgraph_tif_and_png(
     gp_name = str(getattr(gp, "name", "") or "")
     req_margin: Optional[int] = int(margin_mode) if margin_mode is not None else int(c.default_expgraph_margin)
     req_width_in: Optional[float] = float(width_in) if (width_in and float(width_in) > 0.0) else None
-
-    margins: List[int] = []
-    if margin_mode is not None:
-        m0 = int(margin_mode)
-        if not c.supports_tight_in_page_margin and m0 == 3:
-            margins.extend([1, 2, 0])
-            record_compat_warning(
-                f"{c.release_name} does not support Tight-in-Page (tr.Margin:=3); using Tight (tr.Margin:=1) first."
-            )
-        else:
-            margins.append(m0)
-    for mc in c.expgraph_margin_cascade:
-        if int(mc) not in margins:
-            margins.append(int(mc))
+    margins = _build_expgraph_margin_cascade(margin_mode, c, warn_unsupported_tight_in_page=True)
 
     size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
     dpi_val = int(tif_dpi)
@@ -1632,14 +1740,15 @@ def safe_expgraph_tif_and_png(
                     tmp_tif = out_p / f"{tmp_stem}.tif"
                     cand: Optional[Path] = None
                     try:
-                        if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
-                            op.po.LT_set_str("__LASTEXP", "")
+                        has_exp_dir = set_lt_str_safe(op, "__so_exp_dir$", str(out_p), quiet=True)
+                        exp_path_arg = "%(__so_exp_dir$)" if has_exp_dir else str(out_p)
+                        set_lt_str_safe(op, "__LASTEXP", "", quiet=True)
                         op.lt_exec(
-                            f'expGraph type:=tif filename:="{tmp_stem}" path:="{out_p}" overwrite:={ow_val} '
+                            f'expGraph type:=tif filename:="{tmp_stem}" path:="{exp_path_arg}" overwrite:={ow_val} '
                             f"tr.Margin:={m_val} {size_clause}"
                             f"tr2.TIF.dotsperinch:={dpi_val} {lzw_cl}-sw;"
                         )
-                        last_exp = op.po.LT_get_str("__LASTEXP") if (hasattr(op, "po") and hasattr(op.po, "LT_get_str")) else ""
+                        last_exp = get_lt_str_safe(op, "__LASTEXP")
                         cand = _resolve_owned_expgraph_file(last_exp, tmp_tif, tmp_stem)
                         if cand is not None:
                             with Image.open(io.BytesIO(cand.read_bytes())) as it:
@@ -1759,13 +1868,14 @@ def safe_expgraph_tif_and_png(
                     tmp_png = out_p / f"{tmp_stem_p}.png"
                     cand_p: Optional[Path] = None
                     try:
-                        if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
-                            op.po.LT_set_str("__LASTEXP", "")
+                        has_exp_dir = set_lt_str_safe(op, "__so_exp_dir$", str(out_p), quiet=True)
+                        exp_path_arg = "%(__so_exp_dir$)" if has_exp_dir else str(out_p)
+                        set_lt_str_safe(op, "__LASTEXP", "", quiet=True)
                         op.lt_exec(
-                            f'expGraph type:=png filename:="{tmp_stem_p}" path:="{out_p}" overwrite:={ow_val} '
+                            f'expGraph type:=png filename:="{tmp_stem_p}" path:="{exp_path_arg}" overwrite:={ow_val} '
                             f"tr.Margin:={m_val} {size_clause}tr2.PNG.dotsperinch:={dpi_val} -sw;"
                         )
-                        last_p = op.po.LT_get_str("__LASTEXP") if (hasattr(op, "po") and hasattr(op.po, "LT_get_str")) else ""
+                        last_p = get_lt_str_safe(op, "__LASTEXP")
                         cand_p = _resolve_owned_expgraph_file(last_p, tmp_png, tmp_stem_p)
                         if cand_p is not None:
                             if cand_p.resolve() != png_path.resolve():
@@ -1848,17 +1958,7 @@ def safe_expgraph_pdf(
     gp_name = str(getattr(gp, "name", "") or "")
     req_margin: Optional[int] = int(margin_mode) if margin_mode is not None else int(c.default_expgraph_margin)
     req_width_in: Optional[float] = float(width_in) if (width_in and float(width_in) > 0.0) else None
-
-    margins: List[int] = []
-    if margin_mode is not None:
-        m0 = int(margin_mode)
-        if not c.supports_tight_in_page_margin and m0 == 3:
-            margins.extend([1, 2, 0])
-        else:
-            margins.append(m0)
-    for mc in c.expgraph_margin_cascade:
-        if int(mc) not in margins:
-            margins.append(int(mc))
+    margins = _build_expgraph_margin_cascade(margin_mode, c, warn_unsupported_tight_in_page=False)
 
     size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
     pdf_p = out_p / f"{stem}.pdf"
@@ -1870,13 +1970,14 @@ def safe_expgraph_pdf(
                 tmp_pdf = out_p / f"{tmp_stem}.pdf"
                 cand: Optional[Path] = None
                 try:
-                    if hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
-                        op.po.LT_set_str("__LASTEXP", "")
+                    has_exp_dir = set_lt_str_safe(op, "__so_exp_dir$", str(out_p), quiet=True)
+                    exp_path_arg = "%(__so_exp_dir$)" if has_exp_dir else str(out_p)
+                    set_lt_str_safe(op, "__LASTEXP", "", quiet=True)
                     op.lt_exec(
-                        f'expGraph type:=pdf filename:="{tmp_stem}" path:="{out_p}" overwrite:={ow_val} '
+                        f'expGraph type:=pdf filename:="{tmp_stem}" path:="{exp_path_arg}" overwrite:={ow_val} '
                         f"tr.Margin:={m_val} {size_clause}{embed_cl}-sw;"
                     )
-                    last_exp = op.po.LT_get_str("__LASTEXP") if (hasattr(op, "po") and hasattr(op.po, "LT_get_str")) else ""
+                    last_exp = get_lt_str_safe(op, "__LASTEXP")
                     cand = _resolve_owned_expgraph_file(last_exp, tmp_pdf, tmp_stem)
                     if cand is not None:
                         if cand.resolve() != pdf_p.resolve():
@@ -2123,44 +2224,19 @@ int sciorigin_hide_axis_end_ticks(string strGraph, int nLayer0, int nAxisSide, i
 """
 
 
-def _set_lt_str_safe(op: Any, var_name: str, value: str) -> None:
-    if hasattr(op, "set_lt_str"):
-        op.set_lt_str(var_name, value)
-    elif hasattr(op, "po") and hasattr(op.po, "LT_set_str"):
-        op.po.LT_set_str(var_name, value)
-    else:
-        raise RuntimeError("Origin session object lacks set_lt_str / po.LT_set_str")
-
-
-def _get_lt_str_safe(op: Any, var_name: str) -> str:
-    if hasattr(op, "get_lt_str"):
-        return str(op.get_lt_str(var_name) or "")
-    if hasattr(op, "po") and hasattr(op.po, "LT_get_str"):
-        return str(op.po.LT_get_str(var_name) or "")
-    return ""
-
-
-def _lt_float_safe(op: Any, expr: str) -> float:
-    if hasattr(op, "lt_float"):
-        return float(op.lt_float(expr))
-    if hasattr(op, "po") and hasattr(op.po, "LT_evaluate"):
-        return float(op.po.LT_evaluate(expr))
-    return float("nan")
-
-
 def ensure_origin_c_bridge(op: Any) -> bool:
     """Compile and load the narrow session-scoped Origin C helper bridge once per Origin session."""
-    key = id(op)
-    if key in _SESSION_OC_BRIDGE_STATE:
-        return _SESSION_OC_BRIDGE_STATE[key]
+    key = (id(op), "core")
+    if key in _COMPAT_STATE.oc_bridge_state:
+        return _COMPAT_STATE.oc_bridge_state[key]
 
     try:
         fd, tmp_name = tempfile.mkstemp(prefix="sciorigin_oc_bridge_", suffix=".c")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(_ORIGIN_C_BRIDGE_SOURCE)
-        _SESSION_OC_TEMP_FILES.append(tmp_name)
-        _set_lt_str_safe(op, "__sciorigin_oc_src$", tmp_name)
-        rc = _lt_float_safe(op, 'run.LoadOC("%(__sciorigin_oc_src$)", 16)')
+        _COMPAT_STATE.oc_temp_files.append(tmp_name)
+        set_lt_str_safe(op, "__sciorigin_oc_src$", tmp_name)
+        rc = lt_float_safe(op, 'run.LoadOC("%(__sciorigin_oc_src$)", 16)')
         try:
             op.lt_exec("del -vs __sciorigin_oc_src$;")
         except Exception:
@@ -2170,15 +2246,15 @@ def ensure_origin_c_bridge(op: Any) -> bool:
             p_tmp = Path(tmp_name)
             if p_tmp.exists():
                 p_tmp.unlink()
-            if tmp_name in _SESSION_OC_TEMP_FILES:
-                _SESSION_OC_TEMP_FILES.remove(tmp_name)
+            if tmp_name in _COMPAT_STATE.oc_temp_files:
+                _COMPAT_STATE.oc_temp_files.remove(tmp_name)
         except OSError:
             pass
         ok = math.isfinite(rc) and int(round(rc)) == 0
-        _SESSION_OC_BRIDGE_STATE[key] = ok
+        _COMPAT_STATE.oc_bridge_state[key] = ok
         return ok
     except Exception:
-        _SESSION_OC_BRIDGE_STATE[key] = False
+        _COMPAT_STATE.oc_bridge_state[key] = False
         return False
 
 
@@ -2888,21 +2964,34 @@ int sciorigin_layout_dump(string strLayout, string strOutFile)
 def ensure_compose_oc_loaded(op: Any, work_dir: str | Path) -> Path:
     """
     Write & compile the minimal `#include <Origin.h>` Origin C LayoutPage bridge into the
-    active Origin session via `run.LoadOC(..., 16)` and mark `layout_compose` live capability.
+    active Origin session via `run.LoadOC(..., 16)` once per session (`id(op)`) and mark
+    `layout_compose` live capability.
     """
     wd = Path(work_dir).resolve()
     wd.mkdir(parents=True, exist_ok=True)
     c_path = wd / "sciorigin_compose_oc_v90.c"
+    key = (id(op), "compose_v90")
+    if _COMPAT_STATE.oc_bridge_state.get(key) is True:
+        if not c_path.exists():
+            c_path.write_text(_COMPOSE_LAYOUT_OC_SOURCE, encoding="utf-8")
+        mark_capability_live(
+            "layout_compose",
+            state="available",
+            detail="Origin C LayoutPage bridge (#include <Origin.h>) compiled and verified live.",
+        )
+        return c_path
+
     if not c_path.exists() or c_path.read_text(encoding="utf-8") != _COMPOSE_LAYOUT_OC_SOURCE:
         c_path.write_text(_COMPOSE_LAYOUT_OC_SOURCE, encoding="utf-8")
 
-    _set_lt_str_safe(op, "__so_comp_oc$", str(c_path))
-    rc = _lt_float_safe(op, 'run.LoadOC("%(__so_comp_oc$)", 16)')
+    set_lt_str_safe(op, "__so_comp_oc$", str(c_path))
+    rc = lt_float_safe(op, 'run.LoadOC("%(__so_comp_oc$)", 16)')
     try:
         op.lt_exec("del -vs __so_comp_oc$;")
     except Exception:
         pass
     if not math.isfinite(rc) or int(round(rc)) != 0:
+        _COMPAT_STATE.oc_bridge_state[key] = False
         mark_capability_live(
             "layout_compose",
             state="unavailable",
@@ -2911,6 +3000,7 @@ def ensure_compose_oc_loaded(op: Any, work_dir: str | Path) -> Path:
         raise RuntimeError(
             f"ERR_COMPOSE_CAPABILITY: Failed to compile Origin C LayoutPage bridge (LoadOC rc={rc})."
         )
+    _COMPAT_STATE.oc_bridge_state[key] = True
     mark_capability_live(
         "layout_compose",
         state="available",

@@ -7,6 +7,7 @@ via `origin_compat` + native `expGraph`, with zero dependency on `matplotlib` an
 """
 from __future__ import annotations
 
+import io
 import math
 import re
 import sys
@@ -24,115 +25,12 @@ if str(SCRIPT_DIR) not in sys.path:
 import chart_grammar as cg
 import origin_builder as ob
 import origin_compat as oc
+import origin_project_io as pio
 import origin_theme as ot
 
-# Re-export bar gradient helper & wrap publication export with vector PDF support
+# Re-export unified bar-gradient & publication-export APIs from `origin_builder`
 apply_origin_bar_gradient_and_label = ob.apply_origin_bar_gradient_and_label
-
-
-def export_origin_publication_figures(
-    op: Any,
-    gp: Any,
-    out_dir: str | Path,
-    stem: str,
-    width_in: float = 0.0,
-    make_qa_preview: bool = True,
-    export_pdf: bool = False,
-    *,
-    tif_dpi: int = 300,
-    margin_mode: int = 3,
-    export_tif: bool = True,
-    tif_compression: str = "lzw",
-    export_png: bool = False,
-    prepare_page: str = "generated",
-) -> Dict[str, str]:
-    """
-    Export 300/600 DPI lossless LZW RGB `.tif` (`tr.Margin:=3` Tight-in-Page by default),
-    `<=960 px` `_qa_previews/*_preview.jpg`, optional `.png`, and optional native vector `.pdf`
-    (`export_pdf=True`) via OriginPro `expGraph`.
-
-    `prepare_page="preserve"` preserves native page units (cm/mm) and existing hidden axis titles
-    for user templates (`.otpu`/`.oth`) and projects (`.opju`/`.opj`).
-    """
-    prep_mode = str(prepare_page or "generated").strip().lower()
-    if prep_mode not in ("generated", "preserve"):
-        raise ValueError(f"Unsupported prepare_page={prepare_page!r}; expected 'generated' or 'preserve'.")
-
-    res = ob.export_origin_publication_figures(
-        op,
-        gp,
-        out_dir,
-        stem,
-        width_in=width_in,
-        make_qa_preview=make_qa_preview,
-        tif_dpi=tif_dpi,
-        margin_mode=margin_mode,
-        export_tif=export_tif,
-        tif_compression=tif_compression,
-        export_png=export_png,
-        export_pdf=False,
-        prepare_page=prep_mode,
-    )
-    if export_pdf:
-        out_p = Path(out_dir).resolve()
-        out_p.mkdir(parents=True, exist_ok=True)
-        if prep_mode == "generated":
-            tgt_wh = ob._PAGE_TARGET_INCHES.get(gp.name)
-            if tgt_wh is not None:
-                oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
-        op.lt_exec(f'win -a "{gp.name}";')
-        res["pdf"] = oc.safe_expgraph_pdf(
-            op,
-            gp,
-            out_p,
-            stem,
-            width_in=width_in,
-            margin_mode=margin_mode,
-            caps=oc.get_session_capabilities(),
-        )
-        # PDF-only QA preview: render a temporary PNG inside TemporaryDirectory and remove it after
-        if make_qa_preview and "qa_preview_jpg" not in res:
-            from PIL import Image
-
-            with tempfile.TemporaryDirectory(prefix="sciorigin_pdfqa_") as qa_tmp_str:
-                tmp_png_res = oc.safe_expgraph_tif_and_png(
-                    op,
-                    gp,
-                    Path(qa_tmp_str),
-                    stem,
-                    width_in=width_in,
-                    tif_dpi=min(int(tif_dpi), 300),
-                    margin_mode=margin_mode,
-                    export_tif=False,
-                    export_png=True,
-                    caps=oc.get_session_capabilities(),
-                    record_receipt=False,
-                )
-                tmp_png_raw = tmp_png_res.get("png")
-                if tmp_png_raw and Path(tmp_png_raw).exists():
-                    qa_dir = out_p / "_qa_previews"
-                    qa_dir.mkdir(parents=True, exist_ok=True)
-                    qa_path = qa_dir / f"{stem}_preview.jpg"
-                    with Image.open(tmp_png_raw) as im:
-                        im_rgb = im.convert("RGB")
-                        im_rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
-                        im_rgb.save(qa_path, format="JPEG", quality=80, optimize=True)
-                    resolved_qa = str(qa_path.resolve())
-                    res["qa_preview_jpg"] = resolved_qa
-                    oc.record_export_receipt(
-                        {
-                            "graph_name": str(getattr(gp, "name", "") or ""),
-                            "format": "qa_preview_jpg",
-                            "path": resolved_qa,
-                            "requested": True,
-                            "backend": "preview",
-                            "requested_margin": int(margin_mode),
-                            "effective_margin": None,
-                            "requested_width_in": None,
-                            "requested_dpi": None,
-                        }
-                    )
-    return res
+export_origin_publication_figures = ob.export_origin_publication_figures
 
 
 def _sanitize_file_stem(name: str, default: str = "SciOrigin_Figure") -> str:
@@ -143,9 +41,11 @@ def _sanitize_file_stem(name: str, default: str = "SciOrigin_Figure") -> str:
 
 # ---------------------------------------------------------------------------
 # v8.7 Per-Graph Render Metadata, Post-Render `opju_snapshot`, & L3 Extension
+# (Shared in-place with `OriginSessionContext.graph_render_meta` so session
+# resets always clear stale graph render metadata.)
 # ---------------------------------------------------------------------------
 
-_GRAPH_RENDER_META: Dict[str, Dict[str, Any]] = {}
+_GRAPH_RENDER_META: Dict[str, Dict[str, Any]] = ob._GRAPH_RENDER_META
 
 
 def _clear_graph_render_meta() -> None:
@@ -328,7 +228,7 @@ def _extension_property_kind(prop: str) -> str:
     return "float"
 
 
-def _require_strict_bool(raw: Any, field_name: str, default: bool) -> bool:
+def _require_renderer_bool(raw: Any, field_name: str, default: bool) -> bool:
     """Strictly require a JSON boolean (rejecting truthy strings like `'false'` or integers)."""
     if raw is None:
         return bool(default)
@@ -718,112 +618,6 @@ def _marker_cmd_and_interior(marker_style: str) -> Tuple[Optional[int], int]:
     if m in ("diamond", "d"):
         return 5, 1
     return 2, 1
-
-
-def _apply_raw_dp_solid_fill_fallback(dp_obj: Any, c_prim: int, border_color: int) -> None:
-    """Apply solid fill + border fallback safely on either `originpro.Plot` or raw `OriginExt.DataPlot`."""
-    if hasattr(dp_obj, "set_cmd"):
-        dp_obj.set_cmd("-pf 1")
-        dp_obj.set_cmd(f"-pfb {int(c_prim)}")
-        dp_obj.set_cmd(f"-pbc {int(border_color)}")
-        return
-    try:
-        idx_1 = int(dp_obj.GetIndex()) + 1 if hasattr(dp_obj, "GetIndex") else 1
-        parent_gl = dp_obj.GetParent() if hasattr(dp_obj, "GetParent") else None
-        lt_cmd = f"range rr = !{idx_1}; set rr -pf 1; set rr -pfb {int(c_prim)}; set rr -pbc {int(border_color)};"
-        if parent_gl is not None and hasattr(parent_gl, "LT_execute"):
-            parent_gl.LT_execute(lt_cmd)
-            return
-        if hasattr(dp_obj, "LT_execute"):
-            dp_obj.LT_execute(lt_cmd)
-    except Exception:
-        pass
-
-
-def _apply_dp_gradient_and_label_raw(
-    dp_obj: Any,
-    c_prim: int,
-    c_bottom: Optional[int] = None,
-    *,
-    shading_mode: int = 0,
-    grad_lightness: int = 90,
-    grad_dir: int = 0,
-    gap: int = 24,
-    border_color: int = -4,
-    border_width: float = 1.4,
-    label_color: Optional[int] = None,
-    label_size: float = 22.0,
-    label_fmt: str = ".2",
-    has_yerr: bool = True,
-    tnr_face_dword: int = 1852392883,
-) -> None:
-    bold_i = int(ob.get_active_spec()["bold_int"])
-    caps = oc.get_session_capabilities()
-    if not caps.supports_theme_treenode_gradient:
-        oc.record_compat_warning(
-            f"Bar Theme TreeNode gradient skipped on {caps.release_name} (< 9.8); applied LabTalk solid fill fallback."
-        )
-        _apply_raw_dp_solid_fill_fallback(dp_obj, c_prim, border_color)
-        return
-
-    try:
-        tr = dp_obj.Theme
-        pat = getattr(tr, "Pattern", None)
-        fill = getattr(pat, "Fill", None) if pat is not None else None
-        if fill is not None:
-            fill.SetIntValue(int(c_prim), "FillColor")
-            fill.SetIntValue(int(shading_mode), "ShadingMode")
-            dp_obj.Theme = tr
-
-            tr = dp_obj.Theme
-            pat = getattr(tr, "Pattern", None)
-            fill = getattr(pat, "Fill", None) if pat is not None else None
-            if fill is not None:
-                fill.SetIntValue(int(c_prim), "FillColor")
-                fill.SetIntValue(int(shading_mode), "ShadingMode")
-                fill.SetIntValue(int(grad_dir), "GradDirection")
-                if shading_mode == 2 and c_bottom is not None:
-                    fill.SetIntValue(int(c_bottom), "GradColor")
-                elif shading_mode == 1:
-                    fill.SetIntValue(int(grad_lightness), "GradLightness")
-
-        bdr = getattr(pat, "Border", None) if pat is not None else None
-        if bdr is not None:
-            bdr.SetIntValue(int(border_color), "Color")
-            bdr.SetDoubleValue(float(border_width), "Width")
-        if getattr(tr, "Spacing", None) is not None:
-            tr.Spacing.SetIntValue(int(gap), "Gap")
-
-        if label_color is not None and getattr(tr, "Label", None) is not None:
-            lbl = tr.Label
-            lbl.SetIntValue(1, "Enable")
-            lbl.SetIntValue(3, "PosColumn")
-            lbl.SetDoubleValue(float(label_size), "Size")
-            lbl.SetIntValue(bold_i, "Bold")
-            lbl.SetIntValue(int(label_color), "Color")
-            lbl.SetIntValue(0, "FrameType")
-            lbl.SetIntValue(0, "WhiteOut")
-            lbl.SetIntValue(1, "Form")
-            lbl.SetStrValue(str(label_fmt), "FormatString")
-            lbl.SetIntValue(20 if has_yerr else 10, "YOffset")
-            if tnr_face_dword:
-                lbl.SetIntValue(int(tnr_face_dword), "Face")
-
-        dp_obj.Theme = tr
-        if fill is None:
-            # Grouped bar plots styled via `plot1.colorlist` omit `tr.Pattern.Fill`; apply border cleanly without overwriting colorlist
-            try:
-                idx_1 = int(dp_obj.GetIndex()) + 1 if hasattr(dp_obj, "GetIndex") else 1
-                parent_gl = dp_obj.GetParent() if hasattr(dp_obj, "GetParent") else None
-                if parent_gl is not None and hasattr(parent_gl, "LT_execute"):
-                    parent_gl.LT_execute(f"range rr = !{idx_1}; set rr -pbc {int(border_color)};")
-            except Exception:
-                pass
-    except (AttributeError, TypeError, RuntimeError) as exc:
-        oc.record_compat_warning(
-            f"Bar Theme TreeNode gradient failed on {caps.release_name} ({exc}); applied solid fill fallback."
-        )
-        _apply_raw_dp_solid_fill_fallback(dp_obj, c_prim, border_color)
 
 
 def _resolve_1d_equal_aspect_bounds_and_step(
@@ -1266,7 +1060,7 @@ def _pick_cleanest_legend_corner(
     x_bounds: Tuple[float, float],
     y_bounds: Tuple[float, float],
 ) -> str:
-    """Choose the interior corner (`corner_upper_left/right` or `corner_lower_left/right`) with lowest data/inset/guide occupancy."""
+    """Choose the interior corner (`corner_upper_left/right` or `corner_lower_left/right`) via unified `ob.pick_cleanest_box_corner`."""
     style = (panel.legend_style or "").strip().lower()
     explicit_corner: Optional[str] = None
     if "lower_left" in style or "bottom_left" in style:
@@ -1278,65 +1072,33 @@ def _pick_cleanest_legend_corner(
     elif "upper_left" in style or "top_left" in style:
         explicit_corner = "corner_upper_left"
 
-    x_lo, x_hi = min(x_bounds), max(x_bounds)
-    y_lo, y_hi = min(y_bounds), max(y_bounds)
-    inv_x = bool(panel.x_axis.invert)
-    inv_y = bool(panel.y1_axis.invert)
-    is_log_x = panel.x_axis.scale == "log10"
-    is_log_y = panel.y1_axis.scale == "log10"
-
-    # Corners as (fx_min, fx_max, fy_min_from_bottom, fy_max_from_bottom)
-    boxes = {
-        "corner_upper_left": (0.0, 0.38, 0.72, 1.0),
-        "corner_upper_right": (0.62, 1.0, 0.72, 1.0),
-        "corner_lower_left": (0.0, 0.38, 0.0, 0.28),
-        "corner_lower_right": (0.62, 1.0, 0.0, 0.28),
-    }
-    scores = {
-        "corner_upper_left": 0.0,
-        "corner_upper_right": 0.1,
-        "corner_lower_left": 0.25,
-        "corner_lower_right": 0.35,
-    }
-
-    for ins in panel.insets:
-        il, it, iw, ih = ins.bbox_pct
-        ix0, ix1 = il / 100.0, (il + iw) / 100.0
-        iy1, iy0 = 1.0 - it / 100.0, 1.0 - (it + ih) / 100.0
-        for cname, (bx0, bx1, by0, by1) in boxes.items():
-            if min(ix1, bx1) > max(ix0, bx0) and min(iy1, by1) > max(iy0, by0):
-                scores[cname] += 1000.0
-
-    for ly in panel.layers:
-        for s in ly.series:
-            if not s.x or not s.y:
-                continue
-            step = max(1, len(s.y) // 120)
-            for xv, yv in zip(s.x[::step], s.y[::step]):
-                if not isinstance(xv, (int, float)) or not isinstance(yv, (int, float)):
-                    continue
-                fx = ob._map_data_to_frac(float(xv), x_lo, x_hi, inv_x, is_log_x)
-                fy_raw = ob._map_data_to_frac(float(yv), y_lo, y_hi, False, is_log_y)
-                fy = (1.0 - fy_raw) if inv_y else fy_raw
-                for cname, (bx0, bx1, by0, by1) in boxes.items():
-                    if bx0 <= fx <= bx1 and by0 <= fy <= by1:
-                        scores[cname] += 1.0
-
-    for g in panel.guides:
-        if g.kind == "hline" and g.value is not None:
-            fy_raw = ob._map_data_to_frac(float(g.value), y_lo, y_hi, False, is_log_y)
-            fy = (1.0 - fy_raw) if inv_y else fy_raw
-            for cname, (_bx0, _bx1, by0, by1) in boxes.items():
-                if by0 <= fy <= by1:
-                    scores[cname] += 6.0 if "right" in cname else 2.0
-
-    best_corner = min(scores.keys(), key=lambda k: scores[k])
-    if explicit_corner is not None:
-        # Honor explicit corner unless it is heavily collided (>= 5 hits) while another corner is nearly empty (< 1.0)
-        if scores[explicit_corner] >= 5.0 and scores[best_corner] < 1.0:
-            return best_corner
-        return explicit_corner
-    return best_corner
+    series_xy = [
+        {"x": s.x, "y": s.y}
+        for ly in panel.layers
+        for s in ly.series
+        if s.x and s.y
+    ]
+    return ob.pick_cleanest_box_corner(
+        series_xy,
+        x_bounds,
+        y_bounds,
+        invert_x=bool(panel.x_axis.invert),
+        box_w_frac=0.38,
+        box_h_frac=0.28,
+        invert_y=bool(panel.y1_axis.invert),
+        log_x=(panel.x_axis.scale == "log10"),
+        log_y=(panel.y1_axis.scale == "log10"),
+        obstacle_rects_pct=[ins.bbox_pct for ins in panel.insets],
+        hline_ys=[float(g.value) for g in panel.guides if g.kind == "hline" and g.value is not None],
+        explicit_corner=explicit_corner,
+        corner_priors={
+            "corner_upper_left": 0.0,
+            "corner_upper_right": 0.1,
+            "corner_lower_left": 0.25,
+            "corner_lower_right": 0.35,
+        },
+        max_points_per_series=120,
+    )
 
 
 def _plot_layer_into_glayer(
@@ -1501,7 +1263,7 @@ def _plot_layer_into_glayer(
 
         K_grp = len(layer.series)
         grp_gap = 20 if K_grp >= 5 else (28 if K_grp == 4 else (38 if K_grp == 3 else 50))
-        _apply_dp_gradient_and_label_raw(
+        ob.apply_origin_bar_gradient_and_label(
             dp0,
             ot.hex_to_origin_rgb_int(pastel_fills[0]),
             shading_mode=0,
@@ -7691,10 +7453,10 @@ def render_figure_spec_origin(
                 opju_snapshot = None
             else:
                 if export_images:
-                    primary_figures = export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
+                    primary_figures = ob.export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
                     all_exported_files.extend(primary_figures.values())
                     for pid, sub_stem, gp_sub in standalone_pages:
-                        p_figs = export_origin_publication_figures(op, gp_sub, out_p, sub_stem, **exp_kw)
+                        p_figs = ob.export_origin_publication_figures(op, gp_sub, out_p, sub_stem, **exp_kw)
                         panel_figures[pid] = p_figs
                         all_exported_files.extend(p_figs.values())
 
@@ -7772,7 +7534,7 @@ def _extract_error_code(exc: BaseException, default_code: str) -> str:
     return m_any.group(1) if m_any else default_code
 
 
-def _resolve_asset_path(raw: Optional[str | Path], base_dir: Optional[Path] = None) -> Optional[Path]:
+def _resolve_renderer_asset_path(raw: Optional[str | Path], base_dir: Optional[Path] = None) -> Optional[Path]:
     if raw is None:
         return None
     s = str(raw).strip()
@@ -8013,15 +7775,15 @@ def render_template_origin(
                 "ERR_TEMPLATE_LOAD_FAILED",
                 f"Unsupported template.kind {template_kind!r}; expected 'standard' or 'cloneable'.",
             )
-        tpl_path = _resolve_asset_path(tpl_cfg.get("path"), base_dir=base_dir)
-        legacy_path = _resolve_asset_path(tpl_cfg.get("legacy_path"), base_dir=base_dir)
+        tpl_path = _resolve_renderer_asset_path(tpl_cfg.get("path"), base_dir=base_dir)
+        legacy_path = _resolve_renderer_asset_path(tpl_cfg.get("legacy_path"), base_dir=base_dir)
         if tpl_path is None:
             return _fail("ERR_ASSET_NOT_FOUND", "template.path is required when template is specified.")
         if tpl_path.exists() and tpl_path.is_file():
             template_sha256 = oc.sha256_file(tpl_path)
 
     if raw_thm is not None:
-        theme_path = _resolve_asset_path(raw_thm, base_dir=base_dir)
+        theme_path = _resolve_renderer_asset_path(raw_thm, base_dir=base_dir)
         if theme_path is None or not theme_path.exists():
             return _fail("ERR_ASSET_NOT_FOUND", f"Graph theme file not found: {raw_thm}")
 
@@ -8049,9 +7811,9 @@ def render_template_origin(
     rescale_mode = str(cfg.get("rescale") or "auto").strip().lower()
     missing_policy = str(cfg.get("missing") or "error").strip().lower()
     axes_cfg = list(cfg.get("axes") or [])
-    verify_reopen = _require_strict_bool(cfg.get("verify_reopen"), "verify_reopen", True)
-    verify_bindings = _require_strict_bool(cfg.get("verify_bindings"), "verify_bindings", True)
-    apply_ps_colors = _require_strict_bool(cfg.get("apply_paper_style_colors"), "apply_paper_style_colors", False)
+    verify_reopen = _require_renderer_bool(cfg.get("verify_reopen"), "verify_reopen", True)
+    verify_bindings = _require_renderer_bool(cfg.get("verify_bindings"), "verify_bindings", True)
+    apply_ps_colors = _require_renderer_bool(cfg.get("apply_paper_style_colors"), "apply_paper_style_colors", False)
 
     if template_kind in ("standard", "theme_only") and not bindings:
         return _fail(
@@ -8266,7 +8028,7 @@ def render_template_origin(
                         )
 
             # --- Non-destructive native export (`prepare_page="preserve"`) ---
-            primary_figures = export_origin_publication_figures(op, gp, out_p, stem, **exp_kw)
+            primary_figures = ob.export_origin_publication_figures(op, gp, out_p, stem, **exp_kw)
             figures_by_graph[gp_short_name] = dict(primary_figures)
             all_exported_files.extend(primary_figures.values())
 
@@ -8276,31 +8038,20 @@ def render_template_origin(
 
             # --- In-session read-only reopen verification ---
             if verify_reopen and saved_opju:
-                ob.open_working_project(op, Path(saved_opju), readonly=True)
+                pio.reopen_project_readonly(op, saved_opju, open_fn=ob.open_working_project)
                 gp_re = op.find_graph(gp_short_name)
                 if gp_re is None:
                     raise RuntimeError(
                         f"ERR_REOPEN_VERIFY_FAILED: Reopened project '{saved_opju}' missing graph '{gp_short_name}'."
                     )
                 reopen_snapshot = ob.snapshot_graph_bindings(op, gp_re)
-                if reopen_snapshot["layer_count"] != pre_export_snapshot["layer_count"]:
-                    raise RuntimeError(
-                        f"ERR_REOPEN_VERIFY_FAILED: Layer count changed on reopen "
-                        f"({pre_export_snapshot['layer_count']} -> {reopen_snapshot['layer_count']})."
-                    )
-                for ly_pre, ly_re in zip(pre_export_snapshot["layers"], reopen_snapshot["layers"]):
-                    if ly_re["plot_count"] != ly_pre["plot_count"]:
-                        raise RuntimeError(
-                            f"ERR_REOPEN_VERIFY_FAILED: Layer {ly_pre['layer_num']} plot count changed on reopen "
-                            f"({ly_pre['plot_count']} -> {ly_re['plot_count']})."
-                        )
-                    for pt_pre, pt_re in zip(ly_pre["plots"], ly_re["plots"]):
-                        if not pt_pre.get("is_error_bar"):
-                            if pt_re.get("broken") or int(pt_re.get("valid_point_count") or 0) <= 0:
-                                raise RuntimeError(
-                                    f"ERR_REOPEN_VERIFY_FAILED: Layer {ly_pre['layer_num']} plot {pt_pre['plot_num']} "
-                                    f"broken after reopen (range={pt_re.get('range_string')!r}, valid_pts={pt_re.get('valid_point_count')})."
-                                )
+                reopen_ok, reopen_err = pio.verify_graph_layers_unbroken(
+                    pre_export_snapshot,
+                    reopen_snapshot,
+                    require_positive_points=True,
+                )
+                if not reopen_ok:
+                    raise RuntimeError(reopen_err or "ERR_REOPEN_VERIFY_FAILED: Reopened graph verification failed.")
                 reopen_verified = True
 
             # --- Assemble uniform post-render `opju_snapshot` inside the same COM session ---
@@ -8375,233 +8126,6 @@ def render_template_origin(
     if ext_receipt is not None:
         out_ok["origin_extension"] = ext_receipt
     return out_ok
-
-
-def _builtin_audit_project_update(
-    before_state: Dict[str, Any],
-    after_state: Dict[str, Any],
-    update_report: Dict[str, Any],
-    *,
-    rescale: str = "preserve",
-    clipping: str = "warn",
-) -> Dict[str, Any]:
-    """
-    Built-in audit fallback matching the exact `validator.audit_project_update` contract
-    (used only if `validator.audit_project_update` is not yet present).
-    """
-    blocking_errors: List[Dict[str, Any]] = []
-    warnings_out: List[Dict[str, Any]] = []
-    diffs: List[Dict[str, Any]] = []
-    clipping_report: List[Dict[str, Any]] = []
-
-    for w in (update_report.get("warnings") or ()):
-        if isinstance(w, dict):
-            warnings_out.append(dict(w))
-
-    # 1. Trailing clear & metadata verification on updated columns
-    updated_col_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-    for uc in (update_report.get("updated_columns") or ()):
-        key = (str(uc["book"]).lower(), str(uc["sheet"]).lower(), str(uc["target"]).lower())
-        updated_col_map[key] = uc
-        obj_id = f"[{uc['book']}]{uc['sheet']}!{uc['target']}"
-        diffs.append(
-            {
-                "object_id": obj_id,
-                "field": "row_count",
-                "before": uc.get("old_row_count"),
-                "after": uc.get("new_row_count"),
-                "allowed": True,
-                "code": "INFO_COLUMN_UPDATED",
-            }
-        )
-        if not uc.get("trailing_cleared_verified", True):
-            blocking_errors.append(
-                {
-                    "code": "ERR_ROW_COUNT_MISMATCH",
-                    "object_id": obj_id,
-                    "detail": f"Trailing rows after truncation were not cleanly cleared for '{obj_id}'.",
-                }
-            )
-        if not uc.get("metadata_preserved", True):
-            warnings_out.append(
-                {
-                    "code": "WARN_METADATA_DRIFT",
-                    "object_id": obj_id,
-                    "detail": f"Column metadata (L/U/C/designation) drifted for '{obj_id}'.",
-                }
-            )
-
-    # 2. Formula & operation recalc audit
-    recalc_policy = str(update_report.get("recalc_policy") or "auto_only")
-    before_wb = before_state.get("workbooks") or {}
-    after_wb = after_state.get("workbooks") or {}
-    for bname, b_after in after_wb.items():
-        b_before = before_wb.get(bname) or {}
-        for sname, s_after in (b_after.get("sheets") or {}).items():
-            s_before = (b_before.get("sheets") or {}).get(sname) or {}
-            pre_cols = {c["short_name"]: c for c in (s_before.get("columns") or [])}
-            for c_after in (s_after.get("columns") or []):
-                if not c_after.get("formula"):
-                    continue
-                c_pre = pre_cols.get(c_after["short_name"])
-                if c_pre and int(c_pre.get("finite_count", 0)) > 0 and int(c_after.get("finite_count", 0)) == 0:
-                    obj_id = f"[{bname}]{sname}!{c_after['short_name']}"
-                    blocking_errors.append(
-                        {
-                            "code": "ERR_RECALC_FAILED",
-                            "object_id": obj_id,
-                            "detail": f"Formula column '{obj_id}' ({c_after['formula']!r}) became empty/all-NaN after recalculation.",
-                        }
-                    )
-
-    for op_after in (after_state.get("operations") or ()):
-        if op_after.get("state") == "invalid":
-            blocking_errors.append(
-                {
-                    "code": "ERR_RECALC_FAILED",
-                    "object_id": f"op:{op_after.get('uid')}",
-                    "detail": f"Operation UID {op_after.get('uid')} ({op_after.get('name')}) is in invalid state after update.",
-                }
-            )
-        elif op_after.get("state") == "dirty" and op_after.get("recalc_mode") == "auto" and recalc_policy != "none":
-            blocking_errors.append(
-                {
-                    "code": "ERR_RECALC_FAILED",
-                    "object_id": f"op:{op_after.get('uid')}",
-                    "detail": f"Auto-recalc operation UID {op_after.get('uid')} remained dirty after op.wait('r').",
-                }
-            )
-
-    # 3. Graph integrity, fixed plot row-window, and axis clipping audit
-    before_graphs = before_state.get("graphs") or {}
-    after_graphs = after_state.get("graphs") or {}
-    for gname, g_before in before_graphs.items():
-        g_after = after_graphs.get(gname)
-        if g_after is None:
-            blocking_errors.append(
-                {
-                    "code": "ERR_BROKEN_PLOT_BINDING",
-                    "object_id": gname,
-                    "detail": f"Graph '{gname}' vanished after worksheet update.",
-                }
-            )
-            continue
-        if g_after.get("layer_count") != g_before.get("layer_count"):
-            blocking_errors.append(
-                {
-                    "code": "ERR_UNEXPECTED_OBJECT_DELTA",
-                    "object_id": gname,
-                    "detail": f"Graph '{gname}' layer count changed ({g_before.get('layer_count')} -> {g_after.get('layer_count')}).",
-                }
-            )
-            continue
-
-        for ly_b, ly_a in zip(g_before.get("layers") or [], g_after.get("layers") or []):
-            lid = f"{gname}[L{ly_b['layer_num']}]"
-            if ly_a.get("object_count") != ly_b.get("object_count"):
-                err = {
-                    "code": "ERR_UNEXPECTED_OBJECT_DELTA",
-                    "object_id": lid,
-                    "detail": f"GraphObjects count changed on {lid} ({ly_b.get('object_count')} -> {ly_a.get('object_count')}).",
-                }
-                blocking_errors.append(err)
-                diffs.append(
-                    {
-                        "object_id": lid,
-                        "field": "object_count",
-                        "before": ly_b.get("object_count"),
-                        "after": ly_a.get("object_count"),
-                        "allowed": False,
-                        "code": "ERR_UNEXPECTED_OBJECT_DELTA",
-                    }
-                )
-            if ly_a.get("plot_count") != ly_b.get("plot_count"):
-                blocking_errors.append(
-                    {
-                        "code": "ERR_BROKEN_PLOT_BINDING",
-                        "object_id": lid,
-                        "detail": f"Plot count changed on {lid} ({ly_b.get('plot_count')} -> {ly_a.get('plot_count')}).",
-                    }
-                )
-
-            for pt_a in (ly_a.get("plots") or []):
-                pid = f"{lid}!P{pt_a['plot_num']}"
-                if pt_a.get("broken"):
-                    blocking_errors.append(
-                        {
-                            "code": "ERR_BROKEN_PLOT_BINDING",
-                            "object_id": pid,
-                            "detail": f"Plot {pid} ({pt_a.get('range_string')}) is broken or has 0 valid points.",
-                        }
-                    )
-
-                # Fixed row-window audit against updated columns
-                fw = pt_a.get("fixed_row_window")
-                if fw and len(fw) == 2 and pt_a.get("book") and pt_a.get("sheet"):
-                    r1, r2 = int(fw[0]), int(fw[1])
-                    for cname in (pt_a.get("x_col"), pt_a.get("y_col")):
-                        if not cname:
-                            continue
-                        uc_hit = updated_col_map.get(
-                            (str(pt_a["book"]).lower(), str(pt_a["sheet"]).lower(), str(cname).lower())
-                        )
-                        if uc_hit is not None:
-                            new_n = int(uc_hit.get("new_row_count") or 0)
-                            if (r2 > 0 and r2 < new_n) or (r2 > new_n) or (r1 > 1):
-                                warnings_out.append(
-                                    {
-                                        "code": "WARN_FIXED_PLOT_ROW_WINDOW",
-                                        "object_id": pid,
-                                        "detail": (
-                                            f"Plot {pid} uses fixed row window [{r1}:{r2}] on updated column "
-                                            f"[{pt_a['book']}]{pt_a['sheet']}!{cname} (new_row_count={new_n})."
-                                        ),
-                                    }
-                                )
-                                break
-
-                cx = int(pt_a.get("clipped_x_count") or 0)
-                cy = int(pt_a.get("clipped_y_count") or 0)
-                if cx > 0 or cy > 0:
-                    clip_rec = {
-                        "graph_name": gname,
-                        "layer_num": ly_a["layer_num"],
-                        "plot_num": pt_a["plot_num"],
-                        "range_string": pt_a.get("range_string", ""),
-                        "clipped_x_count": cx,
-                        "clipped_y_count": cy,
-                        "pre_xlim": ly_b.get("xlim"),
-                        "post_xlim": ly_a.get("xlim"),
-                        "pre_ylim": ly_b.get("ylim"),
-                        "post_ylim": ly_a.get("ylim"),
-                        "x_data_bounds": pt_a.get("x_data_bounds"),
-                        "y_data_bounds": pt_a.get("y_data_bounds"),
-                    }
-                    clipping_report.append(clip_rec)
-                    if str(clipping or "warn").strip().lower() == "error":
-                        blocking_errors.append(
-                            {
-                                "code": "ERR_AXIS_CLIPPED_AFTER_UPDATE",
-                                "object_id": pid,
-                                "detail": f"Plot {pid} has clipped points after update (clipped_x={cx}, clipped_y={cy}).",
-                            }
-                        )
-                    else:
-                        warnings_out.append(
-                            {
-                                "code": "WARN_AXIS_CLIPPED_AFTER_UPDATE",
-                                "object_id": pid,
-                                "detail": f"Plot {pid} has clipped points under rescale={rescale!r} (clipped_x={cx}, clipped_y={cy}).",
-                            }
-                        )
-
-    return {
-        "passed": len(blocking_errors) == 0,
-        "blocking_errors": blocking_errors,
-        "warnings": warnings_out,
-        "diffs": diffs,
-        "clipping_report": clipping_report,
-    }
 
 
 def _select_graphs_to_export(
@@ -8681,7 +8205,7 @@ def update_existing_origin(
     }
 
     source_raw = cfg.get("source_opju")
-    source_path = _resolve_asset_path(source_raw, base_dir=base_dir)
+    source_path = _resolve_renderer_asset_path(source_raw, base_dir=base_dir)
     formula_policy = str(cfg.get("formula_policy") or "protect").strip().lower()
     missing_policy = str(cfg.get("missing") or "error").strip().lower()
     recalc_cfg = cfg.get("recalc") if isinstance(cfg.get("recalc"), dict) else {"policy": "auto_only"}
@@ -8689,7 +8213,7 @@ def update_existing_origin(
     rescale_mode = str(cfg.get("rescale") or "preserve").strip().lower()
     clipping_mode = str(cfg.get("clipping") or "warn").strip().lower()
     graphs_cfg = cfg.get("graphs", "affected")
-    verify_reopen = _require_strict_bool(cfg.get("verify_reopen"), "verify_reopen", True)
+    verify_reopen = _require_renderer_bool(cfg.get("verify_reopen"), "verify_reopen", True)
     raw_wb_cfg = cfg.get("writeback")
     if raw_wb_cfg is None:
         writeback_cfg: Dict[str, Any] = {"enabled": False}
@@ -8699,16 +8223,16 @@ def update_existing_origin(
         raise TypeError(
             f"ERR_INVALID_CONFIG: Field 'writeback' must be a JSON object, got {type(raw_wb_cfg).__name__}."
         )
-    wb_enabled = _require_strict_bool(writeback_cfg.get("enabled"), "writeback.enabled", False)
-    allow_clipped_wb = _require_strict_bool(
+    wb_enabled = _require_renderer_bool(writeback_cfg.get("enabled"), "writeback.enabled", False)
+    allow_clipped_wb = _require_renderer_bool(
         writeback_cfg.get("allow_clipped_writeback"), "writeback.allow_clipped_writeback", False
     )
-    allow_fixed_row_wb = _require_strict_bool(
+    allow_fixed_row_wb = _require_renderer_bool(
         writeback_cfg.get("allow_fixed_row_window_writeback"),
         "writeback.allow_fixed_row_window_writeback",
         False,
     )
-    allow_fixed_alias_wb = _require_strict_bool(
+    allow_fixed_alias_wb = _require_renderer_bool(
         writeback_cfg.get("allow_fixed_window_writeback"),
         "writeback.allow_fixed_window_writeback",
         False,
@@ -8934,31 +8458,15 @@ def update_existing_origin(
 
             after_state = ob.snapshot_origin_project(op, target_sheets=target_sheets)
 
-            # Audit via `validator.audit_project_update` when available, else built-in equivalent
-            audit_fn = None
-            try:
-                import validator as _val_mod
+            import validator as _val_mod
 
-                audit_fn = getattr(_val_mod, "audit_project_update", None)
-            except Exception:
-                audit_fn = None
-
-            if callable(audit_fn):
-                audit_res = audit_fn(
-                    before_state,
-                    after_state,
-                    update_report,
-                    rescale=rescale_mode,
-                    clipping=clipping_mode,
-                )
-            else:
-                audit_res = _builtin_audit_project_update(
-                    before_state,
-                    after_state,
-                    update_report,
-                    rescale=rescale_mode,
-                    clipping=clipping_mode,
-                )
+            audit_res = _val_mod.audit_project_update(
+                before_state,
+                after_state,
+                update_report,
+                rescale=rescale_mode,
+                clipping=clipping_mode,
+            )
 
             for be in (audit_res.get("blocking_errors") or ()):
                 be_dict = dict(be) if isinstance(be, dict) else {"code": "ERR_WRITEBACK_AUDIT_FAILED", "detail": str(be)}
@@ -9008,7 +8516,7 @@ def update_existing_origin(
                     if gp_ex is None:
                         continue
                     g_stem = _sanitize_file_stem(f"{title_prefix}_{gname}", default=gname)
-                    figs = export_origin_publication_figures(op, gp_ex, out_p, g_stem, **exp_kw)
+                    figs = ob.export_origin_publication_figures(op, gp_ex, out_p, g_stem, **exp_kw)
                     figures_by_graph[gname] = dict(figs)
                     if not primary_figures:
                         primary_figures = dict(figs)
@@ -9018,81 +8526,25 @@ def update_existing_origin(
                 # Save working copy directly (without self-lock rename), enforcing source non-alias after redirect
                 saved_working_opju = ob.save_working_project(op, working_path, forbidden_paths=(source_path,))
 
-                # In-session read-only reopen verification
+                # In-session read-only reopen verification (preserves `ob.*` mock seams)
                 if verify_reopen and saved_working_opju:
-                    ob.open_working_project(op, Path(saved_working_opju), readonly=True)
+                    pio.reopen_project_readonly(op, saved_working_opju, open_fn=ob.open_working_project)
                     reopen_snapshot = ob.snapshot_origin_project(op, target_sheets=target_sheets)
-                    reopen_ok = True
-                    # Verify updated column row counts persisted
-                    re_wbs = reopen_snapshot.get("workbooks") or {}
-                    for uc in (update_report.get("updated_columns") or ()):
-                        sh_re = ((re_wbs.get(uc["book"]) or {}).get("sheets") or {}).get(uc["sheet"])
-                        if sh_re is None:
-                            reopen_ok = False
-                            break
-                        c_re = next((c for c in sh_re.get("columns") or [] if c["short_name"] == uc["target"]), None)
-                        if c_re is None or int(c_re.get("row_count", -1)) != int(uc["new_row_count"]):
-                            reopen_ok = False
-                            break
-                    # Verify all graphs remain intact: layer/plot/object counts, non-broken plots,
-                    # exact non-error-bar plot bindings, and non-None layer axis scale/invert
+                    reopen_ok = pio.verify_updated_columns_on_reopen(
+                        update_report.get("updated_columns") or (),
+                        reopen_snapshot,
+                    )
                     if reopen_ok:
                         for gname, g_after in (after_state.get("graphs") or {}).items():
                             g_re = (reopen_snapshot.get("graphs") or {}).get(gname)
-                            if g_re is None or g_re.get("layer_count") != g_after.get("layer_count"):
+                            g_ok, _ = pio.verify_graph_layers_unbroken(
+                                g_after,
+                                g_re,
+                                check_object_count=True,
+                                check_bindings_and_axes=True,
+                            )
+                            if not g_ok:
                                 reopen_ok = False
-                                break
-                            for ly_a, ly_r in zip(g_after.get("layers") or [], g_re.get("layers") or []):
-                                if ly_r.get("plot_count") != ly_a.get("plot_count") or ly_r.get("object_count") != ly_a.get("object_count"):
-                                    reopen_ok = False
-                                    break
-                                if any(pt.get("broken") for pt in (ly_r.get("plots") or [])):
-                                    reopen_ok = False
-                                    break
-                                # Compare non-error-bar plot bindings (book, sheet, x_col, y_col, data_kind)
-                                non_err_a = [pt for pt in (ly_a.get("plots") or []) if not pt.get("is_error_bar")]
-                                non_err_r = [pt for pt in (ly_r.get("plots") or []) if not pt.get("is_error_bar")]
-                                if len(non_err_a) != len(non_err_r):
-                                    reopen_ok = False
-                                    break
-                                for pt_a, pt_r in zip(non_err_a, non_err_r):
-                                    sig_a = (
-                                        str(pt_a.get("book") or ""),
-                                        str(pt_a.get("sheet") or ""),
-                                        str(pt_a.get("x_col") or ""),
-                                        str(pt_a.get("y_col") or ""),
-                                        str(pt_a.get("data_kind") or ""),
-                                    )
-                                    sig_r = (
-                                        str(pt_r.get("book") or ""),
-                                        str(pt_r.get("sheet") or ""),
-                                        str(pt_r.get("x_col") or ""),
-                                        str(pt_r.get("y_col") or ""),
-                                        str(pt_r.get("data_kind") or ""),
-                                    )
-                                    if sig_a != sig_r:
-                                        reopen_ok = False
-                                        break
-                                if not reopen_ok:
-                                    break
-                                # Compare non-None axes.{x,y}.{scale,invert} on non-overlay layers
-                                if not ly_a.get("is_typography_overlay"):
-                                    axes_a = ly_a.get("axes") if isinstance(ly_a.get("axes"), dict) else {}
-                                    axes_r = ly_r.get("axes") if isinstance(ly_r.get("axes"), dict) else {}
-                                    for ax_nm in ("x", "y"):
-                                        ax_a = axes_a.get(ax_nm) if isinstance(axes_a.get(ax_nm), dict) else {}
-                                        ax_r = axes_r.get(ax_nm) if isinstance(axes_r.get(ax_nm), dict) else {}
-                                        sc_a, sc_r = ax_a.get("scale"), ax_r.get("scale")
-                                        if sc_a is not None and sc_r is not None and str(sc_a) != str(sc_r):
-                                            reopen_ok = False
-                                            break
-                                        inv_a, inv_r = ax_a.get("invert"), ax_r.get("invert")
-                                        if inv_a is not None and inv_r is not None and bool(inv_a) != bool(inv_r):
-                                            reopen_ok = False
-                                            break
-                                    if not reopen_ok:
-                                        break
-                            if not reopen_ok:
                                 break
                     reopen_verified = reopen_ok
                     if not reopen_verified:
@@ -9304,7 +8756,7 @@ def _parse_svg_intrinsic_wh(svg_path: Path) -> Optional[Tuple[float, float]]:
 
 
 def _read_image_intrinsic_wh(img_path: Path) -> Optional[Tuple[float, float]]:
-    """Validate an image panel file and return `(w, h)` (or `None` only for dimensionless SVGs)."""
+    """Validate an image panel file via handle-lock-safe `io.BytesIO` and return `(w, h)` (or `None` only for dimensionless SVGs)."""
     suf = img_path.suffix.lower()
     if suf not in (".png", ".tif", ".tiff", ".jpg", ".jpeg", ".bmp", ".svg"):
         raise ValueError(f"ERR_COMPOSE_IMAGE: Unsupported image format {suf!r} for '{img_path}'.")
@@ -9313,7 +8765,7 @@ def _read_image_intrinsic_wh(img_path: Path) -> Optional[Tuple[float, float]]:
     from PIL import Image
 
     try:
-        with Image.open(img_path) as im:
+        with Image.open(io.BytesIO(img_path.read_bytes())) as im:
             im.load()
             w, h = im.size
     except Exception as exc:
@@ -9321,15 +8773,6 @@ def _read_image_intrinsic_wh(img_path: Path) -> Optional[Tuple[float, float]]:
     if w <= 0 or h <= 0:
         raise ValueError(f"ERR_COMPOSE_IMAGE: Image '{img_path}' has non-positive size ({w}x{h}).")
     return (float(w), float(h))
-
-
-def _hex_to_rgb_tuple(hex_color: str) -> Tuple[int, int, int]:
-    s = str(hex_color or "#000000").strip().lstrip("#")
-    if len(s) == 3:
-        s = "".join(ch * 2 for ch in s)
-    if not re.fullmatch(r"[0-9A-Fa-f]{6}", s):
-        return (0, 0, 0)
-    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
 
 
 def _sanitize_origin_short_name(raw: str, default: str = "ComposeFig", max_len: int = 13) -> str:
@@ -9393,28 +8836,7 @@ def _resolve_graph_selector(
     )
 
 
-def _format_graph_snap_for_compose(
-    snap: Dict[str, Any],
-    *,
-    graph_name: str,
-    pe_folder: str,
-) -> Dict[str, Any]:
-    """Normalize `ob.snapshot_graph_bindings` output into `opju_snapshot['graphs']` with plot/broken counts."""
-    layers = list(snap.get("layers") or []) if isinstance(snap, dict) else []
-    total_plots = 0
-    valid_plots = 0
-    for ly in layers:
-        for pl in (ly.get("plots") or ()):
-            total_plots += 1
-            if pl.get("book") or pl.get("data_kind") == "matrix":
-                valid_plots += 1
-    out = dict(snap) if isinstance(snap, dict) else {}
-    out["graph_name"] = str(out.get("graph_name") or graph_name)
-    out["pe_folder"] = str(pe_folder or "/")
-    out["plot_count"] = int(total_plots)
-    out["valid_bound_plots"] = int(valid_plots)
-    out["broken_plots"] = int(max(0, total_plots - valid_plots))
-    return out
+_format_graph_snap_for_compose = pio.format_graph_snap_for_compose
 
 
 def _build_svg_tag_markup(
@@ -9513,7 +8935,7 @@ def compose_figure_origin(
         max_len=13,
     )
 
-    verify_reopen = _require_strict_bool(cfg.get("verify_reopen", True), "verify_reopen", True)
+    verify_reopen = _require_renderer_bool(cfg.get("verify_reopen", True), "verify_reopen", True)
 
     panels_cfg = list(cfg.get("panels") or [])
     canvas_cfg = dict(cfg.get("canvas") or {})
@@ -9872,6 +9294,7 @@ def compose_figure_origin(
                         srec["pe_subfolder"],
                         oc_dir,
                         pre_import_graphs=pre_gs,
+                        bfs_fn=ob.list_project_pages_bfs,
                     )
                     g_details = imp["graph_details_by_orig"]
                     keep_imported_names_ci: set[str] = set()
@@ -9912,7 +9335,7 @@ def compose_figure_origin(
                             agn = str(ag["name"])
                             if agn.lower() not in keep_imported_names_ci:
                                 agf = str(ag.get("pe_folder") or "/")
-                                oc._set_lt_str_safe(op, "__so_pcd$", agf)
+                                oc.set_lt_str_safe(op, "__so_pcd$", agf)
                                 op.lt_exec(f'pe_cd "%(__so_pcd$)"; win -c "{agn}";')
                                 pruned_graphs.append(agn)
                         try:
@@ -9936,7 +9359,7 @@ def compose_figure_origin(
                 # 3c. Create root LayoutPage & set exact `page.unit=1` logical 1/1000-inch dimensions
                 op.lt_exec("pe_cd /;")
                 op.lt_exec(f'win -t layout Layout "{layout_name_req}";')
-                actual_layout_name = oc._get_lt_str_safe(op, "%H").strip() or layout_name_req
+                actual_layout_name = oc.get_lt_str_safe(op, "%H").strip() or layout_name_req
 
                 # Ensure initial canvas_lu from layout_plan
                 plan_canvas_lu = layout_plan["canvas_lu"]
@@ -9953,12 +9376,12 @@ def compose_figure_origin(
                 pre_inserted_image_objs: Dict[str, str] = {}
                 for pid in sorted(svg_needs_post_insert_size):
                     img_p = Path(str(panel_by_id[pid]["source_image"])).resolve()
-                    oc._set_lt_str_safe(op, "__so_imgf$", str(img_p))
+                    oc.set_lt_str_safe(op, "__so_imgf$", str(img_p))
                     op.lt_exec(
                         f'win -a "{actual_layout_name}"; string __so_imgo$ = ""; '
                         f'insertImg2g ipg:="{actual_layout_name}" fname:="%(__so_imgf$)" type:=img xyp:=page oname:=__so_imgo$;'
                     )
-                    imgo = oc._get_lt_str_safe(op, "__so_imgo$").strip()
+                    imgo = oc.get_lt_str_safe(op, "__so_imgo$").strip()
                     try:
                         op.lt_exec("del -vs __so_imgf$; del -vs __so_imgo$;")
                     except Exception:
@@ -10012,7 +9435,10 @@ def compose_figure_origin(
                 tag_bold = bool(pt_eff.get("bold", True))
                 tag_size_pt = float(pt_eff.get("size_pt") or 10.0)
                 tag_color_hex = str(pt_eff.get("color") or "#000000").strip()
-                tag_r, tag_g, tag_b = _hex_to_rgb_tuple(tag_color_hex)
+                try:
+                    tag_r, tag_g, tag_b = ot.parse_hex_rgb(tag_color_hex or "#000000")
+                except ValueError:
+                    tag_r, tag_g, tag_b = (0, 0, 0)
                 tag_color_norm = f"#{tag_r:02X}{tag_g:02X}{tag_b:02X}"
                 tag_font_id = ob.get_font_id(op, tag_font)
 
@@ -10046,12 +9472,12 @@ def compose_figure_origin(
                         if pid in pre_inserted_image_objs:
                             obj_name = pre_inserted_image_objs[pid]
                         else:
-                            oc._set_lt_str_safe(op, "__so_imgf$", str(img_p))
+                            oc.set_lt_str_safe(op, "__so_imgf$", str(img_p))
                             op.lt_exec(
                                 f'win -a "{actual_layout_name}"; string __so_imgo$ = ""; '
                                 f'insertImg2g ipg:="{actual_layout_name}" fname:="%(__so_imgf$)" type:=img xyp:=page oname:=__so_imgo$;'
                             )
-                            obj_name = oc._get_lt_str_safe(op, "__so_imgo$").strip()
+                            obj_name = oc.get_lt_str_safe(op, "__so_imgo$").strip()
                             try:
                                 op.lt_exec("del -vs __so_imgf$; del -vs __so_imgo$;")
                             except Exception:
@@ -10154,12 +9580,12 @@ def compose_figure_origin(
                         svg_path = tag_svg_dir / f"{tag_obj_name}.svg"
                         svg_path.write_text(svg_body, encoding="utf-8")
 
-                        oc._set_lt_str_safe(op, "__so_tsvg$", str(svg_path))
+                        oc.set_lt_str_safe(op, "__so_tsvg$", str(svg_path))
                         op.lt_exec(
                             f'win -a "{actual_layout_name}"; string __so_tso$ = ""; '
                             f'insertImg2g ipg:="{actual_layout_name}" fname:="%(__so_tsvg$)" type:=img xyp:=page oname:=__so_tso$;'
                         )
-                        raw_svg_obj = oc._get_lt_str_safe(op, "__so_tso$").strip()
+                        raw_svg_obj = oc.get_lt_str_safe(op, "__so_tso$").strip()
                         try:
                             op.lt_exec("del -vs __so_tsvg$; del -vs __so_tso$;")
                         except Exception:
@@ -10206,72 +9632,32 @@ def compose_figure_origin(
                     p_rec["tag_anchor_lu"] = [tx_lu, ty_lu]
                     p_rec["tag_backend"] = "svg_vector" if svg_inserted else "grobj_text"
 
-                # 3g. Export Publication Figures from LayoutPage (`expGraph` + 24-bit RGB LZW TIFF guard!)
-                op.lt_exec(f'pe_cd /; win -a "{actual_layout_name}";')
+                # 3g. Export Publication Figures from LayoutPage (`ob.export_origin_publication_figures` + 24-bit RGB LZW TIFF guard!)
                 lay_com = op.po.Pages(actual_layout_name)
                 lay_adapter = _ComposeLayoutPageAdapter(actual_layout_name, lay_com)
                 target_w_mm = float(exp_spec.get("target_width_mm") or final_plan["canvas_mm"]["width_mm"])
                 target_w_in = target_w_mm / 25.4
-
-                if export_tif or export_png:
-                    exp_res = oc.safe_expgraph_tif_and_png(
-                        op,
-                        lay_adapter,
-                        out_p,
-                        file_stem,
-                        width_in=target_w_in,
-                        tif_dpi=tif_dpi,
-                        margin_mode=margin_mode,
-                        export_tif=export_tif,
-                        tif_compression=tif_compression,
-                        export_png=export_png,
-                        caps=oc.get_session_capabilities(),
-                        enforce_rgb_tif=True,
-                    )
-                    for fk in ("tif", "png"):
-                        if exp_res.get(fk):
-                            figures_out[fk] = exp_res[fk]
-                            all_exported_files.append(exp_res[fk])
-
-                if export_pdf:
-                    op.lt_exec(f'pe_cd /; win -a "{actual_layout_name}";')
-                    pdf_p = oc.safe_expgraph_pdf(
-                        op,
-                        lay_adapter,
-                        out_p,
-                        file_stem,
-                        width_in=target_w_in,
-                        margin_mode=margin_mode,
-                        caps=oc.get_session_capabilities(),
-                    )
-                    figures_out["pdf"] = pdf_p
-                    all_exported_files.append(pdf_p)
-
-                qa_src = figures_out.get("png") or figures_out.get("tif")
-                if make_qa_preview and qa_src:
-                    from PIL import Image
-
-                    qa_dir = out_p / "_qa_previews"
-                    qa_dir.mkdir(parents=True, exist_ok=True)
-                    qa_path = (qa_dir / f"{file_stem}_preview.jpg").resolve()
-                    with Image.open(qa_src) as im_q:
-                        im_rgb = im_q.convert("RGB")
-                        im_rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
-                        im_rgb.save(qa_path, format="JPEG", quality=82, optimize=True)
-                    figures_out["qa_preview_jpg"] = str(qa_path)
-                    oc.record_export_receipt(
-                        {
-                            "graph_name": actual_layout_name,
-                            "format": "qa_preview_jpg",
-                            "path": str(qa_path),
-                            "requested": True,
-                            "backend": "preview",
-                            "requested_margin": margin_mode,
-                            "effective_margin": None,
-                            "requested_width_in": None,
-                            "requested_dpi": None,
-                        }
-                    )
+                exp_figs = ob.export_origin_publication_figures(
+                    op,
+                    lay_adapter,
+                    out_p,
+                    file_stem,
+                    width_in=target_w_in,
+                    make_qa_preview=make_qa_preview,
+                    export_pdf=export_pdf,
+                    tif_dpi=tif_dpi,
+                    margin_mode=margin_mode,
+                    export_tif=export_tif,
+                    tif_compression=tif_compression,
+                    export_png=export_png,
+                    prepare_page="preserve",
+                    activate_cmd=f'pe_cd /; win -a "{actual_layout_name}";',
+                    qa_jpeg_quality=82,
+                )
+                figures_out.update(exp_figs)
+                for fk in ("tif", "png", "pdf"):
+                    if exp_figs.get(fk):
+                        all_exported_files.append(exp_figs[fk])
 
                 overlap_pairs_eff = list(final_plan.get("overlap_pairs") or [])
 
@@ -10284,7 +9670,7 @@ def compose_figure_origin(
                     )
 
                 if verify_reopen and saved_opju:
-                    ob.open_working_project(op, Path(saved_opju), readonly=True)
+                    pio.reopen_project_readonly(op, saved_opju, open_fn=ob.open_working_project)
                     oc.ensure_compose_oc_loaded(op, oc_dir)
                     reopen_bfs = ob.list_project_pages_bfs(op, oc_dir)
                     reopen_folder_by_graph = {
@@ -10311,22 +9697,15 @@ def compose_figure_origin(
                         pe_folder=str(reopen_lay_entry.get("pe_folder") or "/"),
                         overlap_pairs=overlap_pairs_eff,
                     )
-                    for ig in imported_graph_records:
-                        gn = ig["graph_name"]
-                        gf = reopen_folder_by_graph.get(gn.lower(), ig["pe_folder"])
-                        oc._set_lt_str_safe(op, "__so_rcd$", gf)
-                        op.lt_exec('pe_cd "%(__so_rcd$)";')
-                        gp_r = op.find_graph(gn)
-                        if gp_r is None:
-                            raise RuntimeError(
-                                f"ERR_COMPOSE_REOPEN: Imported GraphPage '{gn}' not found in '{gf}' after readonly reopen."
-                            )
-                        g_b = ob.snapshot_graph_bindings(op, gp_r)
-                        graph_snaps.append(_format_graph_snap_for_compose(g_b, graph_name=gn, pe_folder=gf))
-                    try:
-                        op.lt_exec("del -vs __so_rcd$;")
-                    except Exception:
-                        pass
+                    graph_snaps.extend(
+                        pio.capture_compose_graphs_snapshot(
+                            op,
+                            imported_graph_records,
+                            folder_by_graph=reopen_folder_by_graph,
+                            snapshot_graph_fn=ob.snapshot_graph_bindings,
+                            strict_missing=True,
+                        )
+                    )
                     reopen_verified = True
                 else:
                     layout_snap = ob.dump_layout_page_state(
@@ -10336,18 +9715,14 @@ def compose_figure_origin(
                         pe_folder="/",
                         overlap_pairs=overlap_pairs_eff,
                     )
-                    for ig in imported_graph_records:
-                        gn = ig["graph_name"]
-                        gf = ig["pe_folder"]
-                        oc._set_lt_str_safe(op, "__so_rcd$", gf)
-                        op.lt_exec('pe_cd "%(__so_rcd$)";')
-                        gp_i = op.find_graph(gn)
-                        g_b = ob.snapshot_graph_bindings(op, gp_i) if gp_i is not None else {}
-                        graph_snaps.append(_format_graph_snap_for_compose(g_b, graph_name=gn, pe_folder=gf))
-                    try:
-                        op.lt_exec("del -vs __so_rcd$;")
-                    except Exception:
-                        pass
+                    graph_snaps.extend(
+                        pio.capture_compose_graphs_snapshot(
+                            op,
+                            imported_graph_records,
+                            snapshot_graph_fn=ob.snapshot_graph_bindings,
+                            strict_missing=False,
+                        )
+                    )
 
                 caps_final = oc.get_session_capabilities()
                 compat_warns = oc.get_session_compat_warnings()
