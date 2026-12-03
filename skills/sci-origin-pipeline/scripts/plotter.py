@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -12,24 +13,19 @@ import matplotlib.ticker as ticker
 import numpy as np
 from PIL import Image
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-DEFAULT_STYLE_PATH = Path(__file__).resolve().parents[1] / "presets" / "style_publication_minimal.json"
+import origin_theme as ot
+from layout_solver import _format_compose_panel_tag
+
+
+DEFAULT_STYLE_PATH = ot.PRESET_DIR / f"{ot.DEFAULT_STYLE_PRESET}.json"
 
 
 def load_style(style_path: Optional[str | Path] = None) -> Dict[str, Any]:
-    if not style_path:
-        p = DEFAULT_STYLE_PATH
-    else:
-        p = Path(style_path)
-        if not p.exists():
-            cand = DEFAULT_STYLE_PATH.parent / str(style_path)
-            if cand.exists():
-                p = cand
-            else:
-                cand_json = DEFAULT_STYLE_PATH.parent / f"{style_path}.json"
-                if cand_json.exists():
-                    p = cand_json
-    return json.loads(p.read_text(encoding="utf-8"))
+    return ot.load_theme(style_path)
 
 
 def apply_rcparams(style: Dict[str, Any]) -> None:
@@ -1372,16 +1368,7 @@ def plot_raw_spectrum(
     return save_publication_figure(fig, out_stem, st)
 
 
-_DEFAULT_OFFLINE_PALETTE = (
-    "#2563EB",
-    "#DC2626",
-    "#059669",
-    "#D97706",
-    "#7C3AED",
-    "#0891B2",
-    "#BE185D",
-    "#4B5563",
-)
+_DEFAULT_OFFLINE_PALETTE = tuple(ot.resolve_series_colors(8, scheme="paired_semantic"))
 
 _OFFLINE_LINESTYLE_MAP = {
     "solid": "-",
@@ -1551,8 +1538,9 @@ def _draw_simple_layers_for_subax(
 def _fmt_axis_label(ax_spec: Any) -> str:
     if ax_spec is None:
         return ""
-    lbl = str(getattr(ax_spec, "label", "") or "").strip()
-    unit = str(getattr(ax_spec, "unit", "") or "").strip()
+    raw_lbl = getattr(ax_spec, "label", "") or getattr(ax_spec, "origin_rich_label", "") or ""
+    lbl = ot.strip_origin_rich_text(str(raw_lbl)).strip()
+    unit = ot.strip_origin_rich_text(str(getattr(ax_spec, "unit", "") or "")).strip()
     if lbl and unit and (f"({unit})" not in lbl) and (f"[{unit}]" not in lbl):
         return f"{lbl} ({unit})"
     return lbl
@@ -1577,10 +1565,39 @@ def render_figure_spec_offline_preview(
     qa_dir = out_root / "_qa_previews"
     qa_dir.mkdir(parents=True, exist_ok=True)
 
-    st = dict(style) if isinstance(style, dict) else load_style()
+    base_st = (
+        dict(fig_spec.theme)
+        if isinstance(getattr(fig_spec, "theme", None), dict) and fig_spec.theme
+        else load_style(getattr(fig_spec, "style_preset", None))
+    )
+    st = {**base_st, **style} if isinstance(style, dict) else base_st
     font_fam = str(st.get("font_family") or "Times New Roman").strip()
     is_sans = any(tok in font_fam.lower() for tok in ("arial", "helvetica", "calibri", "sans"))
-    frame_style = str(st.get("axis_frame") or st.get("frame_style") or "open_l").strip().lower()
+    so_dict = st.get("style_overrides") if isinstance(st.get("style_overrides"), dict) else {}
+    axes_so = so_dict.get("axes") if isinstance(so_dict.get("axes"), dict) else {}
+    raw_frame = None
+    if isinstance(style, dict):
+        s_so = style.get("style_overrides") if isinstance(style.get("style_overrides"), dict) else {}
+        s_axes = s_so.get("axes") if isinstance(s_so.get("axes"), dict) else {}
+        raw_frame = (
+            style.get("axis_frame")
+            or style.get("frame_style")
+            or s_axes.get("frame")
+            or s_axes.get("axis_frame")
+            or s_so.get("axis_frame")
+        )
+    if not raw_frame:
+        raw_frame = (
+            st.get("axis_frame")
+            or axes_so.get("frame")
+            or axes_so.get("axis_frame")
+            or so_dict.get("axis_frame")
+            or st.get("frame_style")
+            or (getattr(fig_spec, "meta", None) or {}).get("axis_frame")
+            or ot.UNIFIED_SPEC.get("axis_frame", "box")
+        )
+    frame_tok = str(raw_frame).strip().lower()
+    frame_style = "open_l" if frame_tok in ("open_l", "l_frame", "open", "l") else "box"
     palette = list(st.get("series_palette") or st.get("palette") or _DEFAULT_OFFLINE_PALETTE)
     if not palette:
         palette = list(_DEFAULT_OFFLINE_PALETTE)
@@ -1752,9 +1769,9 @@ def render_figure_spec_offline_preview(
                         str(getattr(getattr(panel, "y1_axis", None), "label", "B") or "B"),
                         str(getattr(getattr(panel, "z_axis", None), "label", "C") or "C"),
                     ]
-                ax.text(0.5, h_tri + 0.04, str(comp_lbls[0]), ha="center", va="bottom", fontweight="bold")
-                ax.text(-0.04, -0.03, str(comp_lbls[1]), ha="right", va="top", fontweight="bold")
-                ax.text(1.04, -0.03, str(comp_lbls[2]), ha="left", va="top", fontweight="bold")
+                ax.text(0.5, h_tri + 0.04, ot.strip_origin_rich_text(str(comp_lbls[0])), ha="center", va="bottom", fontweight="bold")
+                ax.text(-0.04, -0.03, ot.strip_origin_rich_text(str(comp_lbls[1])), ha="right", va="top", fontweight="bold")
+                ax.text(1.04, -0.03, ot.strip_origin_rich_text(str(comp_lbls[2])), ha="left", va="top", fontweight="bold")
                 ax.set_xlim(-0.14, 1.14)
                 ax.set_ylim(-0.12, h_tri + 0.14)
                 ax.set_aspect("equal", adjustable="box")
@@ -2192,7 +2209,7 @@ def render_figure_spec_offline_preview(
                         solid_capstyle="butt",
                         zorder=6,
                     )
-                    lbl_s = str(getattr(gd, "label", "") or "").strip()
+                    lbl_s = ot.strip_origin_rich_text(str(getattr(gd, "label", "") or "")).strip()
                     if lbl_s:
                         ax.text(
                             0.5 * (x1_b + x2_b),
@@ -2207,7 +2224,7 @@ def render_figure_spec_offline_preview(
                         )
                     sig_max_y = y_bar + 0.10 * y_span if sig_max_y is None else max(sig_max_y, y_bar + 0.10 * y_span)
                 elif gk in ("text", "peak_tag") and getattr(gd, "x", None) is not None and getattr(gd, "y", None) is not None:
-                    lbl_s = str(getattr(gd, "label", "") or "").strip()
+                    lbl_s = ot.strip_origin_rich_text(str(getattr(gd, "label", "") or "")).strip()
                     if lbl_s:
                         ax.text(float(gd.x), float(gd.y), lbl_s, fontsize=8.0 * font_scale, color=gc, ha="center", va="bottom", zorder=6)
 
@@ -2219,7 +2236,7 @@ def render_figure_spec_offline_preview(
                 y_inv = bool(getattr(y1_spec, "invert", False)) if y1_spec is not None else False
                 if x_cat_labels is not None:
                     ax.set_xticks(np.arange(len(x_cat_labels)))
-                    ax.set_xticklabels(x_cat_labels)
+                    ax.set_xticklabels([ot.strip_origin_rich_text(str(c)) for c in x_cat_labels])
                 if x_spec is not None:
                     ax.set_xlabel(_fmt_axis_label(x_spec))
                     if str(getattr(x_spec, "scale", "linear")).startswith("log"):
@@ -2403,7 +2420,7 @@ def render_figure_spec_offline_preview(
                             ax_top.set_xticks([])
                             ax_top.set_xticklabels([])
                         if linked_top.get("label"):
-                            ax_top.set_xlabel(str(linked_top["label"]))
+                            ax_top.set_xlabel(ot.strip_origin_rich_text(str(linked_top["label"])))
                         ax_top.tick_params(axis="x", direction="in", top=True)
                         ax_top.spines["top"].set_visible(True)
                         if frame_style != "box" and ax2 is None:
@@ -2414,9 +2431,18 @@ def render_figure_spec_offline_preview(
                             ax.spines["right"].set_visible(False)
                         else:
                             ax2.spines["top"].set_visible(False)
+                    mirror_t = bool(st.get("mirror_ticks", False))
                     ax.tick_params(
-                        top=(frame_style == "box" and not (isinstance(linked_top, dict) and linked_top.get("formula"))),
-                        right=(frame_style == "box" and ax2 is None),
+                        top=(
+                            frame_style == "box"
+                            and (mirror_t or bool(st.get("tick_top", False)))
+                            and not (isinstance(linked_top, dict) and linked_top.get("formula"))
+                        ),
+                        right=(
+                            frame_style == "box"
+                            and (mirror_t or bool(st.get("tick_right", False)))
+                            and ax2 is None
+                        ),
                     )
 
                 # Insets (`curve_with_inset`: zoom or independent subchart)
@@ -2475,13 +2501,14 @@ def render_figure_spec_offline_preview(
 
             p_tag = getattr(panel, "tag", None)
             if not p_tag and len(panels) > 1:
-                p_tag = chr(ord("A") + p_idx) if is_sans else f"({chr(ord('a') + p_idx)})"
+                tag_case = str(st.get("panel_tag_case") or ("upper" if is_sans else "paren_lower")).strip().lower()
+                p_tag = _format_compose_panel_tag(p_idx, tag_case)
             if p_tag and coord == "cartesian":
                 tag_ax = ax_brk_quads["tl"] if ax_brk_quads else (ax_brk if brk_axis == "y" else ax)
                 tag_ax.text(
                     -0.14,
                     1.05,
-                    str(p_tag),
+                    ot.strip_origin_rich_text(str(p_tag)),
                     transform=tag_ax.transAxes,
                     fontsize=11.0 * font_scale,
                     fontweight="normal" if is_sans else "bold",
@@ -2490,21 +2517,22 @@ def render_figure_spec_offline_preview(
                 )
 
             if len(legend_labels) >= 2 and str(getattr(panel, "legend_style", "") or "").lower() != "none":
+                clean_leg_labels = [ot.strip_origin_rich_text(str(lb)) for lb in legend_labels]
                 if has_bar_layer:
                     ax.legend(
                         legend_handles,
-                        legend_labels,
+                        clean_leg_labels,
                         frameon=False,
                         loc="lower center",
                         bbox_to_anchor=(0.5, 1.02),
-                        ncol=min(len(legend_labels), 3),
+                        ncol=min(len(clean_leg_labels), 3),
                         handlelength=1.4,
                         columnspacing=1.0,
                     )
                 else:
                     ax.legend(
                         legend_handles,
-                        legend_labels,
+                        clean_leg_labels,
                         frameon=True,
                         facecolor="white",
                         framealpha=0.88,

@@ -55,10 +55,10 @@
       "interleaved_default": ["#2B6CB0", "#D84B5C", "#6579BE", "#A02333", "#3E86DE", "#8C3B5E"]
     },
     "sandwich_stack": {
-      "bottom_inert": ["#3E86DE", "#5B6FB6"],
-      "middle_conventional": ["#2B6CB0", "#8C3B5E"],
-      "top_active": ["#D96B7E", "#D84B5C", "#A02333"],
-      "ordered_7": ["#3E86DE", "#5B6FB6", "#2B6CB0", "#8C3B5E", "#D96B7E", "#D84B5C", "#A02333"]
+      "bottom_inert": ["#A8C4E8", "#C2D8F2"],
+      "middle_conventional": ["#6579BE", "#3E86DE"],
+      "top_active": ["#E88B9C", "#D84B5C", "#A02333"],
+      "ordered_7": ["#A8C4E8", "#C2D8F2", "#6579BE", "#3E86DE", "#E88B9C", "#D84B5C", "#A02333"]
     },
     "sequential_blue_red": [
       "#2B6CB0",
@@ -92,7 +92,8 @@
       "edge_linewidth_pt": 1.2,
       "origin_border_cmd": "-pbc -4",
       "light_luminance_threshold": 0.65,
-      "dark_bottom_white_mix": 0.45,
+      "dark_bottom_white_mix": 0.34,
+      "light_bottom_white_mix": 0.22,
       "light_bottom_accent_mix": 0.35,
       "cool_accent_hex": "#3E86DE",
       "warm_accent_hex": "#D84B5C",

@@ -1,7 +1,7 @@
 # 出版级出图质感规范与 OriginPro 全版本原生渲染实战手册
 
 > **核心定位**：SciOrigin 默认以 **OriginPro 全版本原生（2021–2026+ 全功能 / 2018–2020b 自动兼容降级 / `< 2018` `.opj` 兜底）构建可编辑工程 + `expGraph`（`tr.Margin:=3` 级联 `1->2->0` / GUI `tr.Margin:=1`，输出 `300 DPI` RGB 无损 LZW `.tif`）同源直出** 作为正式出版成图流水线；全局默认主题为 [style_publication_minimal.json](../presets/style_publication_minimal.json)。
-> **配套核心模块**：[origin_compat.py](../scripts/origin_compat.py)（全版本探测与降级适配层）、[origin_theme.py](../scripts/origin_theme.py)（语义色板、刻度决策矩阵、1052B RIFF `.pal` 生成器）、[chart_grammar.py](../scripts/chart_grammar.py)（声明式图型语法）、[origin_renderer.py](../scripts/origin_renderer.py) / [origin_builder.py](../scripts/origin_builder.py)（Origin COM 原生渲染引擎）；[pubstyle.py](../scripts/pubstyle.py) 仅作 `--skip-origin` 无 Origin 环境下的离线兜底参考。
+> **配套核心模块**：[origin_compat.py](../scripts/origin_compat.py)（全版本探测与降级适配层）、[origin_theme.py](../scripts/origin_theme.py)（语义色板、刻度决策矩阵、1052B RIFF `.pal` 生成器）、[layout_solver.py](../scripts/layout_solver.py)（物理多面板与 `LayoutPage` 组图几何求解器）、[chart_grammar.py](../scripts/chart_grammar.py)（声明式图型语法与模式注册表）、[origin_renderer.py](../scripts/origin_renderer.py) / [origin_builder.py](../scripts/origin_builder.py)（Origin COM 原生渲染引擎）；[plotter.py](../scripts/plotter.py) 仅作 `--skip-origin` 无 Origin 环境下的离线预览参考。
 
 ---
 
@@ -24,10 +24,10 @@
 ### 2. 分组渐变柱 vs 堆积三明治平涂白线的分工法则
 - **单组/簇状分组对比柱（`bar_grouped_gradient`）**：
   - 采用 **OriginPro 原生竖向柔白渐变填充** + 去生硬黑边框（`-pbc -4`）+ 细黑误差棒（`set re -w 600;`，即 `1.2 pt`）+ 原生 `tr.Label` 柱顶同色加粗数值标签。
-  - **亮度自适应混色（`origin_theme.compute_gradient_pair_and_label_color`）**：深/中色柱（`luminance < 0.65`，如 `#3E86DE`, `#6579BE`, `#D84B5C`, `#A02333`）柱顶取主色、柱底混入 `45%` 纯白 `#FFFFFF`、柱顶数字取主色；浅色柱（`luminance >= 0.65`，如 `#C5DBF5`, `#E8A3AF`, `#D8DEE9`）柱顶取浅主色、柱底按冷暖混入 `35%` `#3E86DE` 或 `#D84B5C` 轻微加深稳住重心，且柱顶数字自动加深一档，确保白纸背景上清晰锐利。柱总数 `≤7` 时字号 `21–22 pt`；多组密集并列柱自动收窄至 `16 pt` 防数字碰撞。
+  - **亮度自适应混色（`origin_theme.compute_gradient_pair_and_label_color`）**：深/中色柱（`luminance < 0.65`，如 `#3E86DE`, `#6579BE`, `#D84B5C`, `#A02333`）柱顶取主色、柱底混入 `34%` 纯白 `#FFFFFF`、柱顶数字取主色；浅色柱（`luminance >= 0.65`，如 `#C5DBF5`, `#E8A3AF`, `#D8DEE9`）柱顶按冷暖混入 `35%` `#3E86DE` 或 `#D84B5C` 轻微加深、柱底混入 `22%` 纯白 `#FFFFFF` 保持白纸背景轮廓清晰，且柱顶数字自动加深一档，确保清晰锐利。柱总数 `≤7` 时字号 `21–22 pt`；多组密集并列柱自动收窄至 `16 pt` 防数字碰撞。
 - **绝对值堆积柱 / 100% 百分比堆积柱（`bar_stacked` / `bar_stacked_100pct`）**：
   - **严禁对堆积柱每截各自做竖向渐变**（多层渐变会产生刺眼横纹并模糊定量分界），统一采用**高质感平涂实色 + 层间 `0.8 pt` 纯白 `#FFFFFF` 细分隔边线**。
-  - **三明治语义色带（`sandwich_stack`）**：不引入绿/黄/橙杂色，按物理角色自下而上排布——**底层惰性背景/基准项**（如惰性基底 `C-C`、基线分量 $\Delta E_0$）用中性冷灰/冰蓝（`#D8DEE9`、`#C5DBF5`）→ **中层常规过渡/慢速响应项**用蓝紫系（`#6579BE`、`#3E86DE`）→ **顶层核心活性物种/主导响应项**（如高活性组分、$\Delta V_{0,\text{pol}}$）用暖红系（`#E8A3AF`、`#D84B5C`、`#A02333`），一眼呈现蓝红消长演化。
+  - **三明治语义色带（`sandwich_stack`）**：不引入绿/黄/橙杂色，按物理角色自下而上排布——**底层惰性背景/基准项**（如惰性基底 `C-C`、基线分量 $\Delta E_0$）用柔冷钢蓝/冰蓝（`#A8C4E8`、`#C2D8F2`）→ **中层常规过渡/慢速响应项**用蓝紫系（`#6579BE`、`#3E86DE`）→ **顶层核心活性物种/主导响应项**（如高活性组分、$\Delta V_{0,\text{pol}}$）用暖红系（`#E88B9C`、`#D84B5C`、`#A02333`），一眼呈现蓝红消长演化。
 
 ### 3. 双 Y 轴复合图的“前景–背景”层次分离与物理相关性筛选
 - 当底层/右轴为堆积柱或分组柱、前景/左轴叠加元素含量或效率折线时，前景折线必须采用**高明度反差深色实线**（如深酒红 `#A02333`、碳黑 `#111111`、宝石蓝 `#3E86DE`，`-w 1400`）+ **Origin 原生 3D 高光球形点（`-k 20`, `-z 12`）**，严禁折线与所穿过柱段同色“隐身”。
@@ -47,11 +47,11 @@
   | `slate` | `#D8DEE9` | 惰性基底 / 导电剂背景（堆积最底层） |
   | `ink` | `#111111` | 坐标轴主色 / XPS `Raw` 黑球（Origin 内安全映射 `(1,1,1)` = `16843009`） |
   | `charcoal` | `#222222` | 基线 / 细描边 |
-- **连续多曲线簇（`sequential_blue_red`）**：当同一面板内有序物理曲线 `>5` 条（如 `0.1 C → 10 C` 倍率曲线簇、梯度温度/时间原位序列）时，弃用跳跃色，沿 `#C5DBF5 → #6579BE → #3E86DE → #D84B5C → #A02333` 单调线性插值过渡，配合图内一根同色趋势引导箭头替代冗长图例。
+- **连续多曲线簇（`sequential_blue_red`）**：当同一面板内有序物理曲线 `>5` 条（如 `0.1 C → 10 C` 倍率曲线簇、梯度温度/时间原位序列）时，弃用跳跃色，沿 `#2B6CB0 → #3E86DE → #6579BE → #D97B8D → #D84B5C → #A02333` 单调线性插值过渡，配合图内一根同色趋势引导箭头替代冗长图例。
 
-### 5. 二维伪彩云图与热力图的“零本底纯白”连续色阶
-- **单向强度云图 `pseudocolor_zero_white`**（原位 DRT $\gamma(\tau)$ 演化云图、原位 XRD/Raman 伪彩图）：延续“做减法留白”原则，**零本底强制设为纯白 `#FFFFFF`**（绝不用深黑或深蓝涂满整幅背景），随信号增强沿 `#FFFFFF → #C5DBF5 → #6579BE → #D84B5C → #A02333` 过渡，并彻底关闭等高线黑线（`ColorMap.LineShow=0`）。
-- **双极发散矩阵 `diverging_blue_white_red`**（残差矩阵、相关性热图）：以 `0` 为纯白中心，沿 `#3E86DE → #C5DBF5 → #FFFFFF → #E8A3AF → #D84B5C → #A02333` 对称展开。
+### 5. 二维伪彩云图与热力图的“零本底极浅白”连续色阶
+- **单向强度云图 `pseudocolor_zero_white`**（原位 DRT $\gamma(\tau)$ 演化云图、原位 XRD/Raman 伪彩图）：延续“做减法留白”原则，**零本底设为极浅冷白 `#F7FAFE`**（绝不用深黑或深蓝涂满整幅背景），随信号增强沿 `#F7FAFE → #CFE2FA → #5A98DC → #6579BE → #D84B5C → #A02333` 过渡，并彻底关闭等高线黑线（`ColorMap.LineShow=0`）。
+- **双极发散矩阵 `diverging_blue_white_red`**（残差矩阵、相关性热图）：以 `0` 为纯白中心，沿 `#2B6CB0 → #9EC5F0 → #FFFFFF → #F0A3B0 → #D84B5C → #A02333` 对称展开。
 
 ### 6. 贴肩无箭头标注、化学式富文本、图例防溢出与防错红线
 - **贴肩标注与等粗导线**：谱线与贯穿参考虚线等粗（`2.8–3.0 pt`，Origin `-w 1400~1500`），峰位标签（如 `D`/`G` 或 `dQ/dV` 平台峰）贴近峰肩（约 `77%` 高度处）并与导线同色；短脉冲压降分解（$\Delta V_{0,\text{app}}, \Delta V_{\text{slow,app}}$）采用水平特征电位虚线 + 紧凑双端横杠竖向跨度标注（`span_v`）。
@@ -210,7 +210,8 @@ Origin 内置 `STACKCOLUMN` / `StackColP` / `COLUMN` / `CONTOUR` 模板默认绑
 | `origin_theme.hex_to_origin_rgb_int(color)` | 转换 `#RRGGBB` / `(r,g,b)` 为 Origin 整数编码，自动将 `(0,0,0)` 安全映射为 `16843009` |
 | `origin_theme.write_discrete_riff_pal` / `write_continuous_riff_pal` | 生成标准 **1052 字节** 256 槽离散或连续插值 Microsoft RIFF `.pal` 色板文件 |
 | `origin_theme.format_origin_axis_title` / `clean_semantic_sample_name` | 转换 `\b(...)`/`\-(...)`/`\+(...)` 原生轴标题富文本；自动剥离 `A:`/`B:` 样品前缀 |
-| `pubstyle.py`（仅 `--skip-origin` 离线兜底） | 无 Origin 环境时供 Matplotlib 复现同款极简轴框、语义色与渐变柱预览，不用于正式 Origin 交付流 |
+| `origin_theme.resolve_style_bundle` / `strip_origin_rich_text` | 单次解析 `L0–L4` 样式层叠包；将 Origin `\g(...)`/`\-(...)` 富文本转写为可读 Unicode 供离线预览复用 |
+| `plotter.render_figure_spec_offline_preview`（仅 `--skip-origin` 离线兜底） | 无 Origin 环境时直接由 `FigureSpec` 复现统一闭合图框、语义色与面板标签预览，不用于正式 Origin 交付流 |
 
 
 ---

@@ -9,11 +9,11 @@ trees ready for OriginPro native `.opju` builders and Source-Data Excel exporter
 from __future__ import annotations
 
 import copy
+import importlib
 import math
 import re
 import sys
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -22,6 +22,42 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import origin_theme as ot
+from layout_solver import (
+    AxisPlan,
+    ISO_4_3_STEPS,
+    LayoutPlan,
+    LayoutSpec,
+    MM_PER_INCH,
+    PanelPlacement,
+    _LAYOUT_SPEC_ALLOWED_KEYS,
+    _MIN_LAYOUT_TRACK_IN,
+    _alpha_tag_for_index,
+    _apply_layout_to_figure_spec,
+    _check_finite_number,
+    _check_strict_int,
+    _format_compose_panel_tag,
+    _normalize_gap_mm,
+    _normalize_inner_label_mode,
+    _normalize_positive_ratios,
+    _normalize_share_axis_mode,
+    _quantize_rect_mm_to_lu,
+    _to_jsonable,
+    compute_isometric_4_3_bounds,
+    compute_panel_data_bounds,
+    fit_object_in_slot_mm,
+    pick_iso_4_3_step,
+    quantize_mm_to_lu,
+    solve_compose_layout_mm,
+    solve_figure_layout_inches,
+)
+
+
+def _lazy_import_sibling(mod_name: str) -> Any:
+    """Lazily import a sibling module in `scripts/` while keeping top-level imports zero-discipline."""
+    sc_dir = str(SCRIPT_DIR)
+    if sc_dir not in sys.path:
+        sys.path.insert(0, sc_dir)
+    return importlib.import_module(mod_name)
 
 SUPPORTED_LAYER_MARKS = (
     "line_scatter",
@@ -152,27 +188,6 @@ ORIGIN_TEMPLATE_BY_MARK: Dict[str, Optional[str]] = {
     "polar_line": "Polar",
     "vector_quiver": "VECTXYXY",
 }
-
-
-def _to_jsonable(obj: Any) -> Any:
-    """Recursively convert dataclasses, tuples, and numpy scalars/arrays into pure Python JSON types."""
-    if obj is None or isinstance(obj, (str, bool, int)):
-        return obj
-    if isinstance(obj, float):
-        if math.isnan(obj) or math.isinf(obj):
-            return None
-        return float(obj)
-    if hasattr(obj, "to_dict") and callable(obj.to_dict):
-        return obj.to_dict()
-    if hasattr(obj, "tolist") and callable(obj.tolist):
-        return _to_jsonable(obj.tolist())
-    if hasattr(obj, "item") and callable(obj.item):
-        return _to_jsonable(obj.item())
-    if isinstance(obj, dict):
-        return {str(k): _to_jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_to_jsonable(v) for v in obj]
-    return obj
 
 
 def _as_float_list(seq: Optional[Sequence[Any]], field_name: str = "values") -> Optional[List[float]]:
@@ -884,1762 +899,6 @@ class PanelSpec:
         allowed = set(cls.__dataclass_fields__.keys())
         d = {k: v for k, v in d.items() if k in allowed}
         return cls(**d)
-
-
-MM_PER_INCH = 25.4
-_MIN_LAYOUT_TRACK_IN = 0.25
-
-_LAYOUT_SPEC_ALLOWED_KEYS = frozenset(
-    {
-        "type",
-        "direction",
-        "nrows",
-        "ncols",
-        "share_x",
-        "share_y",
-        "gap_mm",
-        "ratios",
-        "width_ratios",
-        "height_ratios",
-        "align",
-        "inner_x_labels",
-        "inner_y_labels",
-        "margins_mm",
-        "legend",
-        "legend_band_mm",
-        "panel_tags",
-        "shared_x_title",
-        "shared_y_title",
-        "export_standalone_panels",
-    }
-)
-
-
-def _normalize_share_axis_mode(raw: Any, *, axis: str) -> str:
-    if raw is None or raw is False:
-        return "none"
-    if raw is True:
-        return "all"
-    tok = str(raw).strip().lower()
-    if tok in ("false", "off", "0", "none", ""):
-        return "none"
-    if tok in ("true", "on", "1", "all"):
-        return "all"
-    if axis == "x" and tok in ("col", "column", "cols"):
-        return "col"
-    if axis == "y" and tok in ("row", "rows"):
-        return "row"
-    expected = ("none", "col", "all") if axis == "x" else ("none", "row", "all")
-    raise ValueError(f"LayoutSpec.share_{axis} must be bool or one of {expected}, got {raw!r}.")
-
-
-def _normalize_inner_label_mode(raw: Any, *, field_name: str) -> str:
-    if raw is None:
-        return "auto"
-    tok = str(raw).strip().lower()
-    alias_map = {
-        "hidden": "hide",
-        "off": "hide",
-        "visible": "show",
-        "ticks": "ticks_only",
-    }
-    tok = alias_map.get(tok, tok)
-    if tok not in ("auto", "hide", "ticks_only", "show"):
-        raise ValueError(
-            f"LayoutSpec.{field_name} must be one of ('auto', 'hide', 'ticks_only', 'show') "
-            f"(alias 'hidden' accepted), got {raw!r}."
-        )
-    return tok
-
-
-def _normalize_gap_mm(raw: Any) -> Tuple[float, float]:
-    if raw is None:
-        return (5.0, 5.0)
-    if isinstance(raw, bool):
-        raise ValueError("LayoutSpec.gap_mm must be a non-negative number, [row, col], or {'row','col'}, not bool.")
-    if isinstance(raw, (int, float)):
-        v = float(raw)
-        if not math.isfinite(v) or v < 0.0:
-            raise ValueError(f"LayoutSpec.gap_mm must be finite and >= 0, got {raw!r}.")
-        return (v, v)
-    if isinstance(raw, (list, tuple)):
-        if len(raw) != 2 or any(isinstance(x, bool) for x in raw):
-            raise ValueError(f"LayoutSpec.gap_mm sequence must be [row_mm, col_mm], got {raw!r}.")
-        rg, cg = float(raw[0]), float(raw[1])
-        if not (math.isfinite(rg) and math.isfinite(cg)) or rg < 0.0 or cg < 0.0:
-            raise ValueError(f"LayoutSpec.gap_mm values must be finite and >= 0, got {raw!r}.")
-        return (rg, cg)
-    if isinstance(raw, dict):
-        bad_k = sorted(k for k in raw.keys() if k not in ("row", "col"))
-        if bad_k:
-            raise ValueError(f"Unknown key(s) in LayoutSpec.gap_mm: {bad_k}")
-        r_raw = raw.get("row", 5.0)
-        c_raw = raw.get("col", 5.0)
-        if isinstance(r_raw, bool) or isinstance(c_raw, bool):
-            raise ValueError("LayoutSpec.gap_mm dict values must be numeric, not bool.")
-        rg, cg = float(r_raw), float(c_raw)
-        if not (math.isfinite(rg) and math.isfinite(cg)) or rg < 0.0 or cg < 0.0:
-            raise ValueError(f"LayoutSpec.gap_mm values must be finite and >= 0, got {raw!r}.")
-        return (rg, cg)
-    raise TypeError(f"LayoutSpec.gap_mm must be float, [row, col], or dict, got {type(raw).__name__}.")
-
-
-def _normalize_positive_ratios(raw: Any, *, field_name: str) -> Optional[Tuple[float, ...]]:
-    if raw is None:
-        return None
-    if not isinstance(raw, (list, tuple)) or not raw:
-        raise ValueError(f"LayoutSpec.{field_name} must be a non-empty list of positive finite numbers.")
-    out: List[float] = []
-    for idx, val in enumerate(raw):
-        if isinstance(val, bool):
-            raise ValueError(f"LayoutSpec.{field_name}[{idx}] must be numeric, not bool.")
-        fv = float(val)
-        if not math.isfinite(fv) or fv <= 0.0:
-            raise ValueError(f"LayoutSpec.{field_name}[{idx}] must be finite and > 0, got {val!r}.")
-        out.append(fv)
-    return tuple(out)
-
-
-@dataclass(frozen=True)
-class LayoutSpec:
-    type: str = "grid"
-    direction: Optional[str] = None
-    nrows: Optional[int] = None
-    ncols: Optional[int] = None
-    share_x: str = "none"
-    share_y: str = "none"
-    gap_mm: Tuple[float, float] = (5.0, 5.0)
-    ratios: Optional[Tuple[float, ...]] = None
-    width_ratios: Optional[Tuple[float, ...]] = None
-    height_ratios: Optional[Tuple[float, ...]] = None
-    align: str = "plot_area"
-    inner_x_labels: str = "auto"
-    inner_y_labels: str = "auto"
-    margins_mm: Optional[Dict[str, float]] = None
-    legend: str = "per_panel"
-    legend_band_mm: Optional[float] = None
-    panel_tags: str = "top_left"
-    shared_x_title: Optional[str] = None
-    shared_y_title: Optional[str] = None
-    export_standalone_panels: bool = False
-
-    def __post_init__(self) -> None:
-        t_norm = str(self.type or "").strip().lower()
-        if t_norm not in ("stack", "grid"):
-            raise ValueError(f"LayoutSpec.type must be 'stack' or 'grid', got {self.type!r}.")
-        object.__setattr__(self, "type", t_norm)
-
-        if t_norm == "stack":
-            dir_raw = "vertical" if self.direction is None else str(self.direction).strip().lower()
-            if dir_raw not in ("vertical", "horizontal"):
-                raise ValueError(
-                    f"LayoutSpec.direction must be 'vertical' or 'horizontal' for type='stack', got {self.direction!r}."
-                )
-            object.__setattr__(self, "direction", dir_raw)
-            if self.nrows is not None or self.ncols is not None:
-                raise ValueError("LayoutSpec.nrows/ncols are only valid when type='grid'.")
-            if self.width_ratios is not None or self.height_ratios is not None:
-                raise ValueError("LayoutSpec.width_ratios/height_ratios are only valid when type='grid'; use 'ratios' for stack.")
-        else:
-            if self.direction is not None:
-                raise ValueError("LayoutSpec.direction is only valid when type='stack' (rejected on type='grid').")
-            if self.ratios is not None:
-                raise ValueError("LayoutSpec.ratios is only valid when type='stack'; use width_ratios/height_ratios for grid.")
-            for dim_k in ("nrows", "ncols"):
-                dv = getattr(self, dim_k)
-                if dv is not None:
-                    if isinstance(dv, bool) or not isinstance(dv, int) or dv < 1:
-                        raise ValueError(f"LayoutSpec.{dim_k} must be a positive int, got {dv!r}.")
-
-        object.__setattr__(self, "share_x", _normalize_share_axis_mode(self.share_x, axis="x"))
-        object.__setattr__(self, "share_y", _normalize_share_axis_mode(self.share_y, axis="y"))
-        object.__setattr__(self, "gap_mm", _normalize_gap_mm(self.gap_mm))
-        object.__setattr__(self, "ratios", _normalize_positive_ratios(self.ratios, field_name="ratios"))
-        object.__setattr__(self, "width_ratios", _normalize_positive_ratios(self.width_ratios, field_name="width_ratios"))
-        object.__setattr__(self, "height_ratios", _normalize_positive_ratios(self.height_ratios, field_name="height_ratios"))
-
-        al_norm = str(self.align or "plot_area").strip().lower()
-        if al_norm != "plot_area":
-            raise ValueError(f"LayoutSpec.align must be 'plot_area', got {self.align!r}.")
-        object.__setattr__(self, "align", al_norm)
-
-        object.__setattr__(self, "inner_x_labels", _normalize_inner_label_mode(self.inner_x_labels, field_name="inner_x_labels"))
-        object.__setattr__(self, "inner_y_labels", _normalize_inner_label_mode(self.inner_y_labels, field_name="inner_y_labels"))
-
-        if self.margins_mm is not None:
-            if not isinstance(self.margins_mm, dict):
-                raise TypeError(f"LayoutSpec.margins_mm must be a dict or None, got {type(self.margins_mm).__name__}.")
-            bad_mk = sorted(k for k in self.margins_mm.keys() if k not in ("left", "right", "top", "bottom"))
-            if bad_mk:
-                raise ValueError(f"Unknown key(s) in LayoutSpec.margins_mm: {bad_mk}")
-            clean_m: Dict[str, float] = {}
-            for mk, mv in self.margins_mm.items():
-                if isinstance(mv, bool):
-                    raise ValueError(f"LayoutSpec.margins_mm[{mk!r}] must be numeric, not bool.")
-                fv = float(mv)
-                if not math.isfinite(fv) or fv < 0.0:
-                    raise ValueError(f"LayoutSpec.margins_mm[{mk!r}] must be finite and >= 0, got {mv!r}.")
-                clean_m[mk] = fv
-            object.__setattr__(self, "margins_mm", clean_m)
-
-        leg_norm = str(self.legend or "per_panel").strip().lower()
-        if leg_norm not in ("per_panel", "shared_top", "shared_bottom", "none"):
-            raise ValueError(
-                f"LayoutSpec.legend must be one of ('per_panel', 'shared_top', 'shared_bottom', 'none'), got {self.legend!r}."
-            )
-        object.__setattr__(self, "legend", leg_norm)
-
-        if self.legend_band_mm is not None:
-            if isinstance(self.legend_band_mm, bool):
-                raise ValueError("LayoutSpec.legend_band_mm must be numeric, not bool.")
-            lb_val = float(self.legend_band_mm)
-            if not math.isfinite(lb_val) or lb_val <= 0.0:
-                raise ValueError(f"LayoutSpec.legend_band_mm must be finite and > 0, got {self.legend_band_mm!r}.")
-            object.__setattr__(self, "legend_band_mm", lb_val)
-
-        pt_norm = str(self.panel_tags or "top_left").strip().lower()
-        if pt_norm not in ("top_left", "none"):
-            raise ValueError(f"LayoutSpec.panel_tags must be 'top_left' or 'none', got {self.panel_tags!r}.")
-        object.__setattr__(self, "panel_tags", pt_norm)
-
-        if self.shared_x_title is not None:
-            sx = str(self.shared_x_title).strip()
-            object.__setattr__(self, "shared_x_title", sx if sx else None)
-        if self.shared_y_title is not None:
-            sy = str(self.shared_y_title).strip()
-            object.__setattr__(self, "shared_y_title", sy if sy else None)
-        object.__setattr__(self, "export_standalone_panels", bool(self.export_standalone_panels))
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "LayoutSpec":
-        if isinstance(data, cls):
-            return data
-        if not isinstance(data, dict):
-            raise TypeError(f"LayoutSpec.from_dict expects a dict, got {type(data).__name__}.")
-        if "type" not in data or not str(data.get("type") or "").strip():
-            raise ValueError("LayoutSpec requires explicit 'type' ('stack' or 'grid').")
-        bad_keys = sorted(k for k in data.keys() if k not in _LAYOUT_SPEC_ALLOWED_KEYS)
-        if bad_keys:
-            raise ValueError(f"Unknown key(s) in layout spec: {bad_keys}")
-        return cls(**copy.deepcopy(data))
-
-    def to_dict(self) -> Dict[str, Any]:
-        return _to_jsonable(self.__dict__)
-
-
-@dataclass(frozen=True)
-class AxisPlan:
-    share_group: Optional[str]
-    limits: Tuple[float, float]
-    major_step: Optional[float]
-    invert: bool
-    scale: str
-    label_mode: str
-    show_title: bool
-
-    def to_dict(self) -> Dict[str, Any]:
-        return _to_jsonable(self.__dict__)
-
-
-@dataclass(frozen=True)
-class PanelPlacement:
-    panel_id: str
-    rect_in: Tuple[float, float, float, float]
-    rect_pct: Tuple[float, float, float, float]
-    x_plan: AxisPlan
-    y1_plan: AxisPlan
-    tag_anchor_in: Optional[Tuple[float, float]]
-    yl_align_group: Optional[str]
-    row: int = 0
-    col: int = 0
-    row_span: int = 1
-    col_span: int = 1
-
-    def to_dict(self) -> Dict[str, Any]:
-        return _to_jsonable(self.__dict__)
-
-
-@dataclass(frozen=True)
-class LayoutPlan:
-    page_w_in: float
-    page_h_in: float
-    margins_in: Tuple[float, float, float, float]
-    row_gap_in: float
-    col_gap_in: float
-    col_tracks_in: Tuple[Tuple[float, float], ...]
-    row_tracks_in: Tuple[Tuple[float, float], ...]
-    placements: Tuple[PanelPlacement, ...]
-    legend_rect_in: Optional[Tuple[float, float, float, float]]
-    warnings: Tuple[str, ...]
-
-    def placement_by_id(self, panel_id: str) -> PanelPlacement:
-        for pl in self.placements:
-            if pl.panel_id == panel_id:
-                return pl
-        raise KeyError(f"PanelPlacement {panel_id!r} not found in LayoutPlan.")
-
-    def to_dict(self) -> Dict[str, Any]:
-        return _to_jsonable(self.__dict__)
-
-
-def _apply_layout_to_figure_spec(
-    fig_spec: "FigureSpec",
-    layout: LayoutSpec,
-    *,
-    explicit_panel_coords: Optional[Dict[str, Dict[str, bool]]] = None,
-) -> None:
-    """Normalize FigureSpec grid dimensions, ratios, and panel coordinates according to `layout`."""
-    panels = fig_spec.panels
-    n_p = len(panels)
-    if n_p == 0:
-        raise ValueError("FigureSpec.panels must contain at least one PanelSpec.")
-
-    if layout.type == "stack":
-        direction = layout.direction or "vertical"
-        for idx, p in enumerate(panels):
-            if p.row_span != 1 or p.col_span != 1:
-                raise ValueError(
-                    f"ERR_LAYOUT_CONFLICT: Panel '{p.panel_id}' has span ({p.row_span}x{p.col_span}); "
-                    "stack layout requires 1x1 spans."
-                )
-            exp_flags = (explicit_panel_coords or {}).get(p.panel_id, {})
-            if direction == "vertical":
-                if (exp_flags.get("col") and p.col != 0) or (not exp_flags and p.col != 0):
-                    raise ValueError(
-                        f"ERR_LAYOUT_CONFLICT: Panel '{p.panel_id}' has col={p.col}, conflicting with vertical stack."
-                    )
-                if exp_flags.get("row") and p.row != idx:
-                    raise ValueError(
-                        f"ERR_LAYOUT_CONFLICT: Panel '{p.panel_id}' has explicit row={p.row}, conflicting with vertical stack index {idx}."
-                    )
-                p.row = idx
-                p.col = 0
-            else:
-                if (exp_flags.get("row") and p.row != 0) or (not exp_flags and p.row != 0):
-                    raise ValueError(
-                        f"ERR_LAYOUT_CONFLICT: Panel '{p.panel_id}' has row={p.row}, conflicting with horizontal stack."
-                    )
-                if exp_flags.get("col") and p.col != idx:
-                    raise ValueError(
-                        f"ERR_LAYOUT_CONFLICT: Panel '{p.panel_id}' has explicit col={p.col}, conflicting with horizontal stack index {idx}."
-                    )
-                p.row = 0
-                p.col = idx
-
-        if direction == "vertical":
-            fig_spec.nrows = n_p
-            fig_spec.ncols = 1
-            fig_spec.width_ratios = [1.0]
-            if layout.ratios is not None:
-                if len(layout.ratios) != n_p:
-                    raise ValueError(
-                        f"ERR_LAYOUT_CONFLICT: len(layout.ratios)={len(layout.ratios)} must match len(panels)={n_p}."
-                    )
-                fig_spec.height_ratios = [float(r) for r in layout.ratios]
-            else:
-                fig_spec.height_ratios = [1.0] * n_p
-        else:
-            fig_spec.nrows = 1
-            fig_spec.ncols = n_p
-            fig_spec.height_ratios = [1.0]
-            if layout.ratios is not None:
-                if len(layout.ratios) != n_p:
-                    raise ValueError(
-                        f"ERR_LAYOUT_CONFLICT: len(layout.ratios)={len(layout.ratios)} must match len(panels)={n_p}."
-                    )
-                fig_spec.width_ratios = [float(r) for r in layout.ratios]
-            else:
-                fig_spec.width_ratios = [1.0] * n_p
-        return
-
-    # layout.type == "grid"
-    inferred_rows = max((p.row + p.row_span for p in panels), default=1)
-    inferred_cols = max((p.col + p.col_span for p in panels), default=1)
-    nrows = layout.nrows if layout.nrows is not None else max(fig_spec.nrows, inferred_rows)
-    ncols = layout.ncols if layout.ncols is not None else max(fig_spec.ncols, inferred_cols)
-
-    # If multiple panels were all left at default (0, 0) without explicit coords, auto-place row-major
-    all_default_origin = (
-        n_p > 1
-        and all(p.row == 0 and p.col == 0 and p.row_span == 1 and p.col_span == 1 for p in panels)
-        and not any((explicit_panel_coords or {}).get(p.panel_id, {}).get("row") or (explicit_panel_coords or {}).get(p.panel_id, {}).get("col") for p in panels)
-    )
-    if all_default_origin:
-        if layout.nrows is None and layout.ncols is None and nrows * ncols < n_p:
-            ncols = int(math.ceil(math.sqrt(n_p)))
-            nrows = int(math.ceil(n_p / ncols))
-        elif layout.nrows is not None and layout.ncols is None and nrows * ncols < n_p:
-            ncols = int(math.ceil(n_p / nrows))
-        elif layout.ncols is not None and layout.nrows is None and nrows * ncols < n_p:
-            nrows = int(math.ceil(n_p / ncols))
-        for idx, p in enumerate(panels):
-            p.row = idx // ncols
-            p.col = idx % ncols
-
-    fig_spec.nrows = nrows
-    fig_spec.ncols = ncols
-
-    if layout.width_ratios is not None:
-        if len(layout.width_ratios) != ncols:
-            raise ValueError(
-                f"ERR_LAYOUT_CONFLICT: len(layout.width_ratios)={len(layout.width_ratios)} != ncols={ncols}."
-            )
-        fig_spec.width_ratios = [float(r) for r in layout.width_ratios]
-    elif len(fig_spec.width_ratios) != ncols:
-        fig_spec.width_ratios = [1.0] * ncols
-
-    if layout.height_ratios is not None:
-        if len(layout.height_ratios) != nrows:
-            raise ValueError(
-                f"ERR_LAYOUT_CONFLICT: len(layout.height_ratios)={len(layout.height_ratios)} != nrows={nrows}."
-            )
-        fig_spec.height_ratios = [float(r) for r in layout.height_ratios]
-    elif len(fig_spec.height_ratios) != nrows:
-        fig_spec.height_ratios = [1.0] * nrows
-
-    # Validate bounds & non-overlapping cell occupancy (empty cells allowed)
-    occupied: Dict[Tuple[int, int], str] = {}
-    for p in panels:
-        if p.row + p.row_span > nrows or p.col + p.col_span > ncols:
-            raise ValueError(
-                f"ERR_LAYOUT_OUT_OF_BOUNDS: Panel '{p.panel_id}' span "
-                f"(row={p.row}+{p.row_span}, col={p.col}+{p.col_span}) exceeds {nrows}x{ncols} grid."
-            )
-        for rr in range(p.row, p.row + p.row_span):
-            for cc in range(p.col, p.col + p.col_span):
-                if (rr, cc) in occupied:
-                    raise ValueError(
-                        f"ERR_LAYOUT_OVERLAP: Panels '{occupied[(rr, cc)]}' and '{p.panel_id}' overlap at grid cell ({rr}, {cc})."
-                    )
-                occupied[(rr, cc)] = p.panel_id
-
-
-def compute_panel_data_bounds(
-    panel: PanelSpec,
-    y_axis: str = "y1",
-) -> Tuple[Tuple[float, float], Tuple[float, float]]:
-    """
-    Pure-Python data-range extractor shared by `solve_figure_layout_inches` and renderers.
-    Returns ascending finite `((x_min, x_max), (y_min, y_max))` across all layers bound to `y_axis`.
-    """
-    xs: List[float] = []
-    ys: List[float] = []
-
-    def _finite_floats(seq: Any) -> List[float]:
-        out: List[float] = []
-        if not isinstance(seq, (list, tuple)):
-            return out
-        for v in seq:
-            if isinstance(v, bool) or v is None:
-                continue
-            try:
-                fv = float(v)
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(fv):
-                out.append(fv)
-        return out
-
-    for ly in panel.layers:
-        if ly.y_axis != y_axis:
-            continue
-        if ly.mark == "bar_stacked_100pct":
-            ys.extend([0.0, 100.0])
-            n_c = len(ly.categories or (ly.series[0].y if ly.series and ly.series[0].y else []))
-            if n_c > 0:
-                xs.extend([0.5, float(n_c) + 0.5])
-            continue
-        if ly.mark == "bar_stacked":
-            if ly.series and all(s.y for s in ly.series):
-                n_pts = len(ly.series[0].y or [])
-                totals = [sum((s.y or [0.0])[i] for s in ly.series) for i in range(n_pts)]
-                ys.extend([0.0] + totals)
-                xs.extend([0.5, float(n_pts) + 0.5])
-            continue
-        if ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box"):
-            n_g = len(ly.series)
-            if n_g > 0:
-                xs.extend([0.5, float(n_g) + 0.5])
-            for s in ly.series:
-                v_arr = _finite_floats(s.y)
-                if v_arr:
-                    ys.extend(v_arr)
-                    if ly.mark == "violin_box" and len(v_arr) >= 2:
-                        mean_v = sum(v_arr) / len(v_arr)
-                        sd_v = math.sqrt(sum((vv - mean_v) ** 2 for vv in v_arr) / (len(v_arr) - 1))
-                        ys.extend([min(v_arr) - 0.35 * sd_v, max(v_arr) + 0.35 * sd_v])
-            continue
-        if ly.mark == "bar_dot_error":
-            n_g = len(ly.categories) if ly.categories else len(ly.series)
-            if n_g > 0:
-                xs.extend([0.5, float(n_g) + 0.5])
-            ys.append(0.0)
-            for s in ly.series:
-                if s.y:
-                    ys.extend(_finite_floats(s.y))
-                    if s.y_err:
-                        for yv, ev in zip(s.y, s.y_err):
-                            ys.extend([float(yv) - float(ev), float(yv) + float(ev)])
-                raw_pts = s.meta.get("raw_points")
-                if isinstance(raw_pts, (list, tuple)):
-                    for rp in raw_pts:
-                        if isinstance(rp, (list, tuple)):
-                            ys.extend(_finite_floats(rp))
-                        else:
-                            ys.extend(_finite_floats([rp]))
-            continue
-        if ly.mark == "forest_ci":
-            for s in ly.series:
-                xs.extend(_finite_floats(s.x))
-                for ci_k in ("ci_low", "ci_high"):
-                    xs.extend(_finite_floats(s.meta.get(ci_k)))
-                k_items = len(s.y or s.x or ly.categories or [])
-                if k_items > 0:
-                    ys.extend([0.5, float(k_items) + 0.5])
-            for g in panel.guides:
-                if g.kind == "vline" and g.value is not None:
-                    xs.append(float(g.value))
-            continue
-        if ly.mark == "energy_step":
-            n_m = len(ly.categories) if ly.categories else max((len(s.y or []) for s in ly.series), default=2)
-            hw_e = float(ly.style_overrides.get("plateau_half_width", 0.28))
-            xs.extend([1.0 - hw_e - 0.25, float(n_m) + hw_e + 0.25])
-            for s in ly.series:
-                ys.extend(_finite_floats(s.y))
-                for seg_key in ("connector_segments", "ts_segments"):
-                    for _sx_p, sy_p in (s.meta.get(seg_key) or []):
-                        ys.extend(_finite_floats(sy_p))
-            continue
-        if ly.mark == "km_step":
-            for s in ly.series:
-                xs.extend(_finite_floats(s.x))
-                ys.extend(_finite_floats(s.y))
-                ys.extend(_finite_floats(s.y_low))
-                ys.extend(_finite_floats(s.y_high))
-            ar_tbl = panel.meta.get("at_risk_table")
-            if isinstance(ar_tbl, dict):
-                xs.extend(_finite_floats(ar_tbl.get("times")))
-            continue
-        if ly.mark == "vector_quiver":
-            for s in ly.series:
-                xs.extend(_finite_floats(s.x))
-                ys.extend(_finite_floats(s.y))
-                xs.extend(_finite_floats(s.meta.get("x_end")))
-                ys.extend(_finite_floats(s.meta.get("y_end")))
-            continue
-        if ly.mark in ("contour_pseudocolor", "matrix_heatmap") and ly.series:
-            s0 = ly.series[0]
-            if ly.mark == "matrix_heatmap" and s0.matrix_z is not None:
-                ny_m = len(s0.matrix_z)
-                nx_m = len(s0.matrix_z[0]) if ny_m else 0
-                if nx_m > 0 and ny_m > 0:
-                    xs.extend([0.5, float(nx_m) + 0.5])
-                    ys.extend([0.5, float(ny_m) + 0.5])
-                continue
-            mx = _finite_floats(s0.matrix_x)
-            if mx:
-                xs.extend([min(mx), max(mx)])
-            my = _finite_floats(s0.matrix_y)
-            if my:
-                ys.extend([min(my), max(my)])
-            elif s0.matrix_y:
-                ys.extend([1.0, float(len(s0.matrix_y))])
-            continue
-
-        for s in ly.series:
-            if s.y:
-                ys.extend(_finite_floats(s.y))
-                if s.y_err:
-                    for yv, ev in zip(s.y, s.y_err):
-                        ys.extend([float(yv) - float(ev), float(yv) + float(ev)])
-                ys.extend(_finite_floats(s.y_low))
-                ys.extend(_finite_floats(s.y_high))
-            if s.x:
-                num_x = _finite_floats(s.x)
-                if len(num_x) == len(s.x):
-                    xs.extend(num_x)
-                else:
-                    xs.extend([0.5, float(len(s.x)) + 0.5])
-            elif ly.categories:
-                xs.extend([0.5, float(len(ly.categories)) + 0.5])
-
-    for g in panel.guides:
-        if g.kind == "slope_triangle" and g.axis == y_axis and g.x is not None and g.y is not None:
-            gx1 = float(g.x)
-            gx2 = float(g.x2 if g.x2 is not None else (g.x_end if g.x_end is not None else gx1))
-            gy1 = float(g.y)
-            xs.extend([gx1, gx2])
-            ys.append(gy1)
-            if g.y_end is not None:
-                ys.append(float(g.y_end))
-
-    if not xs:
-        if panel.x_axis.limits is not None:
-            xs = [float(panel.x_axis.limits[0]), float(panel.x_axis.limits[1])]
-        elif panel.x_axis.categories:
-            xs = [0.5, float(len(panel.x_axis.categories)) + 0.5]
-        else:
-            xs = [0.0, 1.0]
-
-    target_y_ax = panel.y2_axis if (y_axis == "y2" and panel.y2_axis is not None) else panel.y1_axis
-    if not ys:
-        if target_y_ax.limits is not None:
-            ys = [float(target_y_ax.limits[0]), float(target_y_ax.limits[1])]
-        else:
-            ys = [0.0, 1.0]
-
-    return (min(xs), max(xs)), (min(ys), max(ys))
-
-
-def solve_figure_layout_inches(
-    fig_spec: "FigureSpec",
-    runtime_spec: Optional[Dict[str, Any]] = None,
-) -> LayoutPlan:
-    """
-    Pure-Python physical inch layout solver for `FigureSpec` + `LayoutSpec` (`align="plot_area"`).
-    Guarantees bit-identical column/row plot-area inch tracks across shared panels (`<= 1e-4 in`),
-    auto-scales margins from `runtime_spec` across 55 mm..264 mm canvases, enforces shared-axis
-    compatibility (scale/invert/kind/unit/explicit-limits), and computes unified `AxisPlan` bounds.
-    """
-    rs = runtime_spec if isinstance(runtime_spec, dict) and runtime_spec else ot.resolve_runtime_spec(
-        fig_spec.theme if fig_spec.theme else fig_spec.style_preset,
-        journal_spec=fig_spec.journal_spec,
-    )
-    layout = fig_spec.layout
-    if layout is None:
-        layout = LayoutSpec(
-            type="grid",
-            nrows=fig_spec.nrows,
-            ncols=fig_spec.ncols,
-            width_ratios=tuple(fig_spec.width_ratios) if fig_spec.width_ratios else None,
-            height_ratios=tuple(fig_spec.height_ratios) if fig_spec.height_ratios else None,
-        )
-
-    panels = fig_spec.panels
-    if not panels:
-        raise ValueError("FigureSpec.panels must contain at least one PanelSpec.")
-
-    # Reject unsupported coordinate system + layout combinations
-    for p in panels:
-        if p.coord in ("ternary", "polar", "radar"):
-            if layout.share_x != "none" or layout.share_y != "none" or p.share_x_with or p.share_y_with:
-                raise ValueError(
-                    f"ERR_LAYOUT_UNSUPPORTED: Shared axes are not supported on panel '{p.panel_id}' with coord={p.coord!r}."
-                )
-            if layout.gap_mm[0] == 0.0 and layout.gap_mm[1] == 0.0 and len(panels) > 1:
-                raise ValueError(
-                    f"ERR_LAYOUT_UNSUPPORTED: Zero-gap layout is not supported on panel '{p.panel_id}' with coord={p.coord!r}."
-                )
-
-    nrows = int(fig_spec.nrows)
-    ncols = int(fig_spec.ncols)
-    width_ratios = [float(r) for r in (fig_spec.width_ratios or [1.0] * ncols)]
-    height_ratios = [float(r) for r in (fig_spec.height_ratios or [1.0] * nrows)]
-    if len(width_ratios) != ncols or len(height_ratios) != nrows:
-        raise ValueError(
-            f"ERR_LAYOUT_CONFLICT: ratios ({len(height_ratios)}x{len(width_ratios)}) do not match grid ({nrows}x{ncols})."
-        )
-
-    # Validate non-overlapping bounds
-    occupied: Dict[Tuple[int, int], str] = {}
-    for p in panels:
-        if p.row < 0 or p.col < 0 or p.row + p.row_span > nrows or p.col + p.col_span > ncols:
-            raise ValueError(
-                f"ERR_LAYOUT_OUT_OF_BOUNDS: Panel '{p.panel_id}' span "
-                f"(row={p.row}+{p.row_span}, col={p.col}+{p.col_span}) exceeds {nrows}x{ncols} grid."
-            )
-        for rr in range(p.row, p.row + p.row_span):
-            for cc in range(p.col, p.col + p.col_span):
-                if (rr, cc) in occupied:
-                    raise ValueError(
-                        f"ERR_LAYOUT_OVERLAP: Panels '{occupied[(rr, cc)]}' and '{p.panel_id}' overlap at ({rr}, {cc})."
-                    )
-                occupied[(rr, cc)] = p.panel_id
-
-    page_w_in = float(fig_spec.width_mm) / MM_PER_INCH
-    page_h_in = float(fig_spec.height_mm) / MM_PER_INCH
-    if not (math.isfinite(page_w_in) and math.isfinite(page_h_in)) or page_w_in <= 0.0 or page_h_in <= 0.0:
-        raise ValueError(f"ERR_LAYOUT_INSUFFICIENT_SPACE: Non-positive figure size ({fig_spec.width_mm}x{fig_spec.height_mm} mm).")
-
-    # Auto-derive margins from runtime_spec physical box proportions & typography scale
-    rs_pw = max(1.0, float(rs.get("page_rect_w_in", 10.40)))
-    rs_ph = max(1.0, float(rs.get("page_rect_h_in", 7.80)))
-    rs_left = max(0.20, float(rs.get("box_rect_left_in", 2.15)))
-    rs_top = max(0.10, float(rs.get("box_rect_top_in", 0.95)))
-    rs_w = max(0.50, float(rs.get("box_rect_w_in", 6.40)))
-    rs_h = max(0.50, float(rs.get("box_rect_h_in", 4.80)))
-    rs_right = max(0.12, rs_pw - rs_left - rs_w)
-    rs_bottom = max(0.20, rs_ph - rs_top - rs_h)
-
-    axis_pt = max(6.0, float(rs.get("axis_title_pt", 28.0)))
-    font_scale = axis_pt / 28.0
-
-    has_right_edge_y2_or_cbar = any(
-        (p.col + p.col_span == ncols)
-        and (
-            p.y2_axis is not None
-            or p.z_axis is not None
-            or any(ly.mark in ("contour_pseudocolor", "matrix_heatmap") for ly in p.layers)
-        )
-        for p in panels
-    )
-
-    m_left = min(rs_left, max(0.42, 2.15 * font_scale))
-    m_top = min(rs_top, max(0.18, 0.95 * font_scale))
-    m_bottom = min(rs_bottom, max(0.40, 2.05 * font_scale))
-    if has_right_edge_y2_or_cbar:
-        m_right = min(rs_right, max(0.52, 1.85 * font_scale))
-    else:
-        m_right = min(rs_right * 0.36, max(0.10, 0.65 * font_scale))
-
-    if layout.panel_tags == "top_left":
-        m_top = max(m_top, 0.14 + 0.22 * font_scale)
-    if layout.shared_x_title:
-        m_bottom = max(m_bottom, m_bottom + 0.12 * font_scale)
-    if layout.shared_y_title:
-        m_left = max(m_left, m_left + 0.12 * font_scale)
-
-    # Gracefully scale auto-margins if explicit canvas is significantly more compact than runtime_spec canvas
-    if page_w_in < 0.72 * rs_pw:
-        m_left = min(m_left, page_w_in * 0.22)
-        m_right = min(m_right, page_w_in * (0.20 if has_right_edge_y2_or_cbar else 0.08))
-    if page_h_in < 0.72 * rs_ph:
-        m_top = min(m_top, page_h_in * 0.12)
-        m_bottom = min(m_bottom, page_h_in * 0.22)
-
-    if layout.margins_mm:
-        if "left" in layout.margins_mm:
-            m_left = layout.margins_mm["left"] / MM_PER_INCH
-        if "right" in layout.margins_mm:
-            m_right = layout.margins_mm["right"] / MM_PER_INCH
-        if "top" in layout.margins_mm:
-            m_top = layout.margins_mm["top"] / MM_PER_INCH
-        if "bottom" in layout.margins_mm:
-            m_bottom = layout.margins_mm["bottom"] / MM_PER_INCH
-
-    legend_band_in = 0.0
-    if layout.legend in ("shared_top", "shared_bottom"):
-        if layout.legend_band_mm is not None:
-            legend_band_in = layout.legend_band_mm / MM_PER_INCH
-        else:
-            legend_band_in = max(0.16, (10.0 / MM_PER_INCH) * font_scale)
-
-    row_gap_in = float(layout.gap_mm[0]) / MM_PER_INCH
-    col_gap_in = float(layout.gap_mm[1]) / MM_PER_INCH
-
-    avail_w_in = page_w_in - m_left - m_right - col_gap_in * (ncols - 1)
-    avail_h_in = page_h_in - m_top - m_bottom - legend_band_in - row_gap_in * (nrows - 1)
-    if avail_w_in <= 0.0 or avail_h_in <= 0.0:
-        raise ValueError(
-            f"ERR_LAYOUT_INSUFFICIENT_SPACE: Available plot area ({avail_w_in:.3f} x {avail_h_in:.3f} in) "
-            f"is non-positive on {page_w_in:.3f} x {page_h_in:.3f} in page."
-        )
-
-    w_sum = sum(width_ratios)
-    h_sum = sum(height_ratios)
-    col_widths = [avail_w_in * (r / w_sum) for r in width_ratios]
-    row_heights = [avail_h_in * (r / h_sum) for r in height_ratios]
-
-    for c_i, cw in enumerate(col_widths):
-        if cw <= _MIN_LAYOUT_TRACK_IN:
-            raise ValueError(
-                f"ERR_LAYOUT_INSUFFICIENT_SPACE: Column {c_i} track width {cw:.4f} in <= {_MIN_LAYOUT_TRACK_IN} in (6.35 mm)."
-            )
-    for r_i, rh in enumerate(row_heights):
-        if rh <= _MIN_LAYOUT_TRACK_IN:
-            raise ValueError(
-                f"ERR_LAYOUT_INSUFFICIENT_SPACE: Row {r_i} track height {rh:.4f} in <= {_MIN_LAYOUT_TRACK_IN} in (6.35 mm)."
-            )
-
-    col_tracks_list: List[Tuple[float, float]] = []
-    cur_x = m_left
-    for cw in col_widths:
-        col_tracks_list.append((round(cur_x, 6), round(cw, 6)))
-        cur_x += cw + col_gap_in
-
-    grid_top_in = m_top + (legend_band_in if layout.legend == "shared_top" else 0.0)
-    row_tracks_list: List[Tuple[float, float]] = []
-    cur_y = grid_top_in
-    for rh in row_heights:
-        row_tracks_list.append((round(cur_y, 6), round(rh, 6)))
-        cur_y += rh + row_gap_in
-
-    col_tracks_in = tuple(col_tracks_list)
-    row_tracks_in = tuple(row_tracks_list)
-
-    legend_rect_in: Optional[Tuple[float, float, float, float]] = None
-    if layout.legend == "shared_top":
-        legend_rect_in = (round(m_left, 6), round(m_top, 6), round(avail_w_in, 6), round(legend_band_in, 6))
-    elif layout.legend == "shared_bottom":
-        grid_bottom_in = row_tracks_in[-1][0] + row_tracks_in[-1][1]
-        legend_rect_in = (round(m_left, 6), round(grid_bottom_in + m_bottom * 0.45, 6), round(avail_w_in, 6), round(legend_band_in, 6))
-
-    # Build Union-Find share groups for X and Y1
-    id_to_idx = {p.panel_id: i for i, p in enumerate(panels)}
-
-    def _build_groups(mode: str, *, is_x: bool) -> Dict[int, List[int]]:
-        parent = list(range(len(panels)))
-
-        def _find(x: int) -> int:
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        def _union(a: int, b: int) -> None:
-            ra, rb = _find(a), _find(b)
-            if ra != rb:
-                if ra < rb:
-                    parent[rb] = ra
-                else:
-                    parent[ra] = rb
-
-        if mode == "all":
-            for i in range(1, len(panels)):
-                _union(0, i)
-        elif mode == "col" and is_x:
-            by_span: Dict[Tuple[int, int], int] = {}
-            for i, p in enumerate(panels):
-                key = (p.col, p.col + p.col_span)
-                if key in by_span:
-                    _union(by_span[key], i)
-                else:
-                    by_span[key] = i
-        elif mode == "row" and not is_x:
-            by_span_r: Dict[Tuple[int, int], int] = {}
-            for i, p in enumerate(panels):
-                key = (p.row, p.row + p.row_span)
-                if key in by_span_r:
-                    _union(by_span_r[key], i)
-                else:
-                    by_span_r[key] = i
-
-        for i, p in enumerate(panels):
-            peer = p.share_x_with if is_x else p.share_y_with
-            if peer:
-                if peer not in id_to_idx:
-                    raise ValueError(
-                        f"ERR_SHARED_AXIS_CONFLICT: Panel '{p.panel_id}' share_{'x' if is_x else 'y'}_with={peer!r} not found."
-                    )
-                _union(i, id_to_idx[peer])
-
-        groups: Dict[int, List[int]] = {}
-        for i in range(len(panels)):
-            groups.setdefault(_find(i), []).append(i)
-        return groups
-
-    x_groups = _build_groups(layout.share_x, is_x=True)
-    y_groups = _build_groups(layout.share_y, is_x=False)
-    panel_x_group: Dict[int, Tuple[Optional[str], List[int]]] = {}
-    panel_y_group: Dict[int, Tuple[Optional[str], List[int]]] = {}
-    for g_idx, (_root, members) in enumerate(x_groups.items()):
-        g_name = f"share_x_{g_idx}" if len(members) >= 2 else None
-        for m in members:
-            panel_x_group[m] = (g_name, members)
-    for g_idx, (_root, members) in enumerate(y_groups.items()):
-        g_name = f"share_y_{g_idx}" if len(members) >= 2 else None
-        for m in members:
-            panel_y_group[m] = (g_name, members)
-
-    panel_bounds = [compute_panel_data_bounds(p, "y1") for p in panels]
-
-    def _compat_axis_kind(kind: str) -> str:
-        return "quantitative" if kind == "dual_y_left" else kind
-
-    def _resolve_group_axis_limits(
-        members: List[int],
-        *,
-        is_x: bool,
-    ) -> Tuple[Tuple[float, float], Optional[float], bool, str]:
-        ax_list = [panels[m].x_axis if is_x else panels[m].y1_axis for m in members]
-        ax_label = "X" if is_x else "Y1"
-        p_ids = [panels[m].panel_id for m in members]
-
-        scales = {ax.scale for ax in ax_list}
-        if len(scales) > 1:
-            raise ValueError(
-                f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has incompatible scales {sorted(scales)}."
-            )
-        scale = next(iter(scales))
-
-        inverts = {bool(ax.invert) for ax in ax_list}
-        if len(inverts) > 1:
-            raise ValueError(
-                f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has incompatible invert flags {sorted(inverts)}."
-            )
-        invert = next(iter(inverts))
-
-        kinds = {_compat_axis_kind(ax.axis_kind) for ax in ax_list}
-        if len(kinds) > 1:
-            raise ValueError(
-                f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has incompatible axis_kind {sorted(kinds)}."
-            )
-        kind = next(iter(kinds))
-
-        if len(members) >= 2:
-            units = {str(ax.unit).strip() for ax in ax_list if ax.unit is not None and str(ax.unit).strip()}
-            if len(units) > 1:
-                raise ValueError(
-                    f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has incompatible units {sorted(units)}."
-                )
-
-        if kind == "categorical":
-            cat_lists = [tuple(ax.categories) for ax in ax_list if ax.categories]
-            if len(set(cat_lists)) > 1:
-                raise ValueError(
-                    f"ERR_SHARED_AXIS_CONFLICT: Shared categorical {ax_label} group {p_ids} has mismatched categories."
-                )
-
-        explicit_lims: List[Tuple[float, float]] = []
-        for ax in ax_list:
-            if ax.limits is not None:
-                lo_e, hi_e = min(float(ax.limits[0]), float(ax.limits[1])), max(float(ax.limits[0]), float(ax.limits[1]))
-                if scale == "log10" and (lo_e <= 0.0 or hi_e <= 0.0):
-                    raise ValueError(
-                        f"ERR_SHARED_AXIS_CONFLICT: Log10 {ax_label} axis requires strictly positive limits, got ({lo_e}, {hi_e})."
-                    )
-                explicit_lims.append((lo_e, hi_e))
-        if len(explicit_lims) >= 2:
-            ref_lo, ref_hi = explicit_lims[0]
-            for lo_e, hi_e in explicit_lims[1:]:
-                if abs(lo_e - ref_lo) > 1e-6 or abs(hi_e - ref_hi) > 1e-6:
-                    raise ValueError(
-                        f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has conflicting explicit limits {explicit_lims}."
-                    )
-
-        explicit_step = next((float(ax.major_step) for ax in ax_list if ax.major_step is not None), None)
-        if explicit_lims:
-            lo_f, hi_f = explicit_lims[0]
-            step_out = explicit_step
-            if step_out is None and scale == "linear" and kind != "categorical":
-                rng = ot.compute_nice_axis_range(lo_f, hi_f, axis_kind="quantitative")
-                step_out = abs(float(rng["inc"]))
-            return (lo_f, hi_f), step_out, invert, scale
-
-        # Compute unified data range across all members
-        lo_vals = [panel_bounds[m][0][0] if is_x else panel_bounds[m][1][0] for m in members]
-        hi_vals = [panel_bounds[m][0][1] if is_x else panel_bounds[m][1][1] for m in members]
-        g_lo, g_hi = min(lo_vals), max(hi_vals)
-
-        if kind == "categorical":
-            n_cat = max((len(ax.categories or []) for ax in ax_list), default=0)
-            if n_cat <= 0:
-                n_cat = max(1, int(round(g_hi)))
-            rng_c = ot.compute_nice_axis_range(1.0, float(n_cat), axis_kind="categorical", n_categories=n_cat)
-            return (float(rng_c["from"]), float(rng_c["to"])), float(rng_c["inc"]), invert, scale
-
-        if scale == "log10":
-            if g_lo <= 0.0 or g_hi <= 0.0:
-                raise ValueError(
-                    f"ERR_SHARED_AXIS_CONFLICT: Log10 {ax_label} group {p_ids} has non-positive data bounds [{g_lo}, {g_hi}]."
-                )
-            dec_lo = 10.0 ** math.floor(math.log10(g_lo))
-            dec_hi = 10.0 ** math.ceil(math.log10(g_hi))
-            if dec_hi <= dec_lo:
-                dec_hi = dec_lo * 10.0
-            return (dec_lo, dec_hi), None, invert, scale
-
-        rng = ot.compute_nice_axis_range(
-            g_lo,
-            g_hi,
-            axis_kind="quantitative",
-            reversed_axis=False,
-            zero_anchor=False,
-        )
-        return (
-            (float(rng["from"]), float(rng["to"])),
-            abs(float(explicit_step if explicit_step is not None else rng["inc"])),
-            invert,
-            scale,
-        )
-
-    x_group_resolved: Dict[int, Tuple[Tuple[float, float], Optional[float], bool, str]] = {}
-    for root, members in x_groups.items():
-        x_group_resolved[root] = _resolve_group_axis_limits(members, is_x=True)
-    y_group_resolved: Dict[int, Tuple[Tuple[float, float], Optional[float], bool, str]] = {}
-    for root, members in y_groups.items():
-        y_group_resolved[root] = _resolve_group_axis_limits(members, is_x=False)
-
-    # Map panel index -> its group root for fast lookup
-    x_root_by_idx = {m: root for root, members in x_groups.items() for m in members}
-    y_root_by_idx = {m: root for root, members in y_groups.items() for m in members}
-
-    # Count how many panels share each starting column (for YL vertical alignment grouping)
-    col_counts: Dict[int, int] = {}
-    for p in panels:
-        col_counts[p.col] = col_counts.get(p.col, 0) + 1
-
-    warnings_list: List[str] = []
-    if ncols > 1 and layout.share_y == "none" and col_gap_in < 0.14 * font_scale:
-        warnings_list.append(
-            f"col_gap={layout.gap_mm[1]:g} mm may be tight for unshared inner Y labels across {ncols} columns."
-        )
-
-    placements_list: List[PanelPlacement] = []
-
-    for i, p in enumerate(panels):
-        left_in = col_tracks_in[p.col][0]
-        right_edge_in = col_tracks_in[p.col + p.col_span - 1][0] + col_tracks_in[p.col + p.col_span - 1][1]
-        width_in = round(right_edge_in - left_in, 6)
-
-        top_in = row_tracks_in[p.row][0]
-        bot_edge_in = row_tracks_in[p.row + p.row_span - 1][0] + row_tracks_in[p.row + p.row_span - 1][1]
-        height_in = round(bot_edge_in - top_in, 6)
-
-        rect_in = (left_in, top_in, width_in, height_in)
-        rect_pct = tuple(round(v, 4) for v in ot.rect_in_to_page_pct(left_in, top_in, width_in, height_in, page_w_in, page_h_in))
-
-        x_grp_name, x_members = panel_x_group[i]
-        y_grp_name, y_members = panel_y_group[i]
-        x_lims, x_step, x_inv, x_sc = x_group_resolved[x_root_by_idx[i]]
-        y_lims, y_step, y_inv, y_sc = y_group_resolved[y_root_by_idx[i]]
-
-        is_inner_x = len(x_members) >= 2 and any(
-            m != i
-            and panels[m].row >= p.row + p.row_span
-            and panels[m].col < p.col + p.col_span
-            and p.col < panels[m].col + panels[m].col_span
-            for m in x_members
-        )
-        if is_inner_x:
-            x_lbl_mode = "ticks_only" if layout.inner_x_labels == "auto" else layout.inner_x_labels
-            show_x_title = (x_lbl_mode == "show") and not bool(layout.shared_x_title)
-        else:
-            x_lbl_mode = "show"
-            show_x_title = not bool(layout.shared_x_title)
-
-        is_inner_y = len(y_members) >= 2 and any(
-            m != i
-            and panels[m].col + panels[m].col_span <= p.col
-            and panels[m].row < p.row + p.row_span
-            and p.row < panels[m].row + panels[m].row_span
-            for m in y_members
-        )
-        if is_inner_y:
-            y_lbl_mode = "ticks_only" if layout.inner_y_labels == "auto" else layout.inner_y_labels
-            show_y_title = (y_lbl_mode == "show") and not bool(layout.shared_y_title)
-        else:
-            y_lbl_mode = "show"
-            show_y_title = not bool(layout.shared_y_title)
-
-        x_plan = AxisPlan(
-            share_group=x_grp_name,
-            limits=x_lims,
-            major_step=x_step,
-            invert=x_inv,
-            scale=x_sc,
-            label_mode=x_lbl_mode,
-            show_title=show_x_title,
-        )
-        y1_plan = AxisPlan(
-            share_group=y_grp_name,
-            limits=y_lims,
-            major_step=y_step,
-            invert=y_inv,
-            scale=y_sc,
-            label_mode=y_lbl_mode,
-            show_title=show_y_title,
-        )
-
-        if layout.panel_tags == "top_left":
-            has_y_lbl = (y_lbl_mode == "show")
-            if p.col > 0:
-                prev_right = col_tracks_in[p.col - 1][0] + col_tracks_in[p.col - 1][1]
-                clear_pad = max(0.11, 0.38 * font_scale) if has_y_lbl else max(0.09, 0.30 * font_scale)
-                min_safe_x = prev_right + clear_pad
-                if has_y_lbl:
-                    desired_x = left_in - min(1.55 * font_scale, max(0.08, 0.72 * col_gap_in))
-                else:
-                    desired_x = left_in - min(max(0.08, 0.24 * font_scale), 0.55 * col_gap_in)
-                tag_x = min(left_in + width_in - 0.08, max(min_safe_x, desired_x))
-            else:
-                if has_y_lbl:
-                    tag_x = max(0.08, left_in - 1.55 * font_scale)
-                else:
-                    tag_x = max(0.08, left_in - max(0.08, 0.24 * font_scale))
-
-            if p.row > 0 and row_gap_in < max(0.10, 0.32 * font_scale):
-                # Touching or ultra-tight row seam: place tag cleanly just below seam in left margin
-                tag_y = min(page_h_in - 0.08, top_in + max(0.05, 0.16 * font_scale))
-            else:
-                tag_y = max(0.06, top_in - max(0.06, 0.20 * font_scale))
-                if p.row > 0:
-                    prev_bottom = row_tracks_in[p.row - 1][0] + row_tracks_in[p.row - 1][1]
-                    tag_y = max(prev_bottom + min(0.5 * row_gap_in, max(0.05, 0.18 * font_scale)), tag_y)
-            tag_anchor: Optional[Tuple[float, float]] = (round(tag_x, 6), round(tag_y, 6))
-        else:
-            tag_anchor = None
-        yl_grp = f"col_{p.col}" if col_counts.get(p.col, 0) > 1 else None
-
-        placements_list.append(
-            PanelPlacement(
-                panel_id=p.panel_id,
-                rect_in=rect_in,
-                rect_pct=rect_pct,  # type: ignore[arg-type]
-                x_plan=x_plan,
-                y1_plan=y1_plan,
-                tag_anchor_in=tag_anchor,
-                yl_align_group=yl_grp,
-                row=p.row,
-                col=p.col,
-                row_span=p.row_span,
-                col_span=p.col_span,
-            )
-        )
-
-    return LayoutPlan(
-        page_w_in=round(page_w_in, 6),
-        page_h_in=round(page_h_in, 6),
-        margins_in=(round(m_left, 6), round(m_right, 6), round(m_top, 6), round(m_bottom, 6)),
-        row_gap_in=round(row_gap_in, 6),
-        col_gap_in=round(col_gap_in, 6),
-        col_tracks_in=col_tracks_in,
-        row_tracks_in=row_tracks_in,
-        placements=tuple(placements_list),
-        legend_rect_in=legend_rect_in,
-        warnings=tuple(warnings_list),
-    )
-
-
-# ---------------------------------------------------------------------------
-# v9.0 Cross-OPJU LayoutPage Composition Solver (`compose_figure`)
-# Pure Python, zero Origin COM / zero optional discipline imports.
-# ---------------------------------------------------------------------------
-_LU_THOUSAND = Decimal("1000")
-_MM_PER_INCH_DEC = Decimal("25.4")
-
-
-def _check_finite_number(val: Any, name: str, *, err_code: str = "ERR_COMPOSE_LAYOUT") -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"{err_code}: {name} must be a finite number, got {type(val).__name__}: {val!r}.")
-    fv = float(val)
-    if not math.isfinite(fv):
-        raise ValueError(f"{err_code}: {name} must be finite, got {val!r}.")
-    return fv
-
-
-def _check_strict_int(val: Any, name: str, *, min_val: int = 0, err_code: str = "ERR_COMPOSE_CONFIG") -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"{err_code}: {name} must be an integer, got {type(val).__name__}: {val!r}.")
-    if val < min_val:
-        raise ValueError(f"{err_code}: {name} must be >= {min_val}, got {val}.")
-    return int(val)
-
-
-def quantize_mm_to_lu(mm: float) -> int:
-    """Convert millimeters to Origin LayoutPage logical units (1/1000 inch) using Decimal ROUND_HALF_UP."""
-    fv = _check_finite_number(mm, "mm")
-    dec = (Decimal(str(fv)) * _LU_THOUSAND) / _MM_PER_INCH_DEC
-    return int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-
-
-def _quantize_rect_mm_to_lu(rect_mm: Sequence[float]) -> List[int]:
-    """Shared-edge quantization: quantize L, T, R=L+W, B=T+H so adjacent slots never drift by 1 LU."""
-    L, T, W, H = float(rect_mm[0]), float(rect_mm[1]), float(rect_mm[2]), float(rect_mm[3])
-    L_lu = quantize_mm_to_lu(L)
-    T_lu = quantize_mm_to_lu(T)
-    R_lu = quantize_mm_to_lu(L + W)
-    B_lu = quantize_mm_to_lu(T + H)
-    return [L_lu, T_lu, R_lu - L_lu, B_lu - T_lu]
-
-
-def fit_object_in_slot_mm(
-    slot_mm: Sequence[float],
-    intrinsic_wh: Tuple[float, float],
-    *,
-    fit_mode: str = "contain",
-    align: str = "center",
-    slot_lu_override: Optional[Sequence[int]] = None,
-) -> Dict[str, Any]:
-    """Fit an object with intrinsic `(w, h)` inside `[left, top, width, height]` mm slot."""
-    if not isinstance(slot_mm, (list, tuple)) or len(slot_mm) != 4:
-        raise ValueError("ERR_COMPOSE_LAYOUT: slot_mm must be a 4-element [L, T, W, H] sequence.")
-    L = _check_finite_number(slot_mm[0], "slot_mm[0]")
-    T = _check_finite_number(slot_mm[1], "slot_mm[1]")
-    W = _check_finite_number(slot_mm[2], "slot_mm[2]")
-    H = _check_finite_number(slot_mm[3], "slot_mm[3]")
-    if W <= 0.0 or H <= 0.0:
-        raise ValueError(f"ERR_COMPOSE_LAYOUT: slot_mm width/height must be positive, got ({W}, {H}).")
-
-    if not isinstance(intrinsic_wh, (list, tuple)) or len(intrinsic_wh) != 2:
-        raise ValueError("ERR_COMPOSE_LAYOUT: intrinsic_wh must be a 2-element (w, h) tuple.")
-    iw = _check_finite_number(intrinsic_wh[0], "intrinsic_wh[0]")
-    ih = _check_finite_number(intrinsic_wh[1], "intrinsic_wh[1]")
-    if iw <= 0.0 or ih <= 0.0:
-        raise ValueError(f"ERR_COMPOSE_LAYOUT: intrinsic_wh must be positive, got ({iw}, {ih}).")
-
-    fm = str(fit_mode or "contain").strip().lower()
-    if fm not in ("contain", "fill"):
-        raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported fit_mode {fit_mode!r}; expected 'contain' or 'fill'.")
-    al = str(align or "center").strip().lower()
-    if al not in ("center", "top_left", "top", "left"):
-        raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported align {align!r}; expected 'center'|'top_left'|'top'|'left'.")
-
-    if slot_lu_override is not None:
-        slot_lu = [int(v) for v in slot_lu_override]
-    else:
-        slot_lu = _quantize_rect_mm_to_lu((L, T, W, H))
-    sL_lu, sT_lu, sW_lu, sH_lu = slot_lu
-    sR_lu = sL_lu + sW_lu
-    sB_lu = sT_lu + sH_lu
-
-    if fm == "fill":
-        obj_mm = [round(L, 6), round(T, 6), round(W, 6), round(H, 6)]
-        obj_lu = list(slot_lu)
-        sx = W / iw
-        sy = H / ih
-        distortion = max(sx / sy, sy / sx)
-    else:
-        scale = min(W / iw, H / ih)
-        ow = iw * scale
-        oh = ih * scale
-        if al == "top_left":
-            ol, ot_y = L, T
-        elif al == "top":
-            ol, ot_y = L + 0.5 * (W - ow), T
-        elif al == "left":
-            ol, ot_y = L, T + 0.5 * (H - oh)
-        else:
-            ol, ot_y = L + 0.5 * (W - ow), T + 0.5 * (H - oh)
-        obj_mm = [round(ol, 6), round(ot_y, 6), round(ow, 6), round(oh, 6)]
-        raw_lu = _quantize_rect_mm_to_lu((ol, ot_y, ow, oh))
-        oL_lu = max(sL_lu, min(sR_lu - 1, raw_lu[0]))
-        oT_lu = max(sT_lu, min(sB_lu - 1, raw_lu[1]))
-        oR_lu = min(sR_lu, max(oL_lu + 1, raw_lu[0] + raw_lu[2]))
-        oB_lu = min(sB_lu, max(oT_lu + 1, raw_lu[1] + raw_lu[3]))
-        obj_lu = [oL_lu, oT_lu, oR_lu - oL_lu, oB_lu - oT_lu]
-        distortion = 1.0
-
-    if obj_lu[2] <= 0 or obj_lu[3] <= 0:
-        raise ValueError(f"ERR_COMPOSE_LAYOUT: Quantized object rect has non-positive size: {obj_lu}.")
-    return {
-        "slot_lu": list(slot_lu),
-        "object_mm": obj_mm,
-        "object_lu": obj_lu,
-        "distortion_ratio": round(float(distortion), 6),
-        "fit_mode": fm,
-        "align": al,
-    }
-
-
-def _alpha_tag_for_index(idx: int) -> str:
-    chars: List[str] = []
-    n = int(idx)
-    while True:
-        chars.append(chr(ord("a") + (n % 26)))
-        n = n // 26 - 1
-        if n < 0:
-            break
-    return "".join(reversed(chars))
-
-
-def _format_compose_panel_tag(idx: int, style: str) -> str:
-    base = _alpha_tag_for_index(idx)
-    if style == "upper":
-        return base.upper()
-    if style == "paren_lower":
-        return f"({base})"
-    if style == "paren_upper":
-        return f"({base.upper()})"
-    return base
-
-
-def solve_compose_layout_mm(
-    canvas: Dict[str, Any],
-    layout: Dict[str, Any],
-    panels: Sequence[Dict[str, Any]],
-    *,
-    panel_tags: Optional[Dict[str, Any]] = None,
-    intrinsic_sizes: Optional[Dict[str, Tuple[float, float]]] = None,
-) -> Dict[str, Any]:
-    """
-    Pure-Python deterministic LayoutPage geometry solver for `mode == 'compose_figure'`.
-    Supports `grid`, structured `rows`, and `freeform` (with explicit `overlap_pairs`),
-    quantizing all four slot edges via shared-edge `Q(mm) = ROUND_HALF_UP(mm * 1000 / 25.4)`.
-    """
-    if not isinstance(canvas, dict):
-        raise ValueError("ERR_COMPOSE_CONFIG: canvas must be a dict.")
-    if not isinstance(layout, dict):
-        raise ValueError("ERR_COMPOSE_CONFIG: layout must be a dict.")
-    if not isinstance(panels, (list, tuple)) or not panels:
-        raise ValueError("ERR_COMPOSE_CONFIG: panels must be a non-empty list.")
-
-    l_type = str(layout.get("type", "grid")).strip().lower()
-    if l_type not in ("grid", "rows", "freeform"):
-        raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported compose layout.type {l_type!r}; expected 'grid'|'rows'|'freeform'.")
-
-    W = _check_finite_number(canvas.get("width_mm"), "canvas.width_mm", err_code="ERR_COMPOSE_CONFIG")
-    H = _check_finite_number(canvas.get("height_mm"), "canvas.height_mm", err_code="ERR_COMPOSE_CONFIG")
-    if W < 40.0 or W > 350.0 or H < 40.0 or H > 350.0:
-        raise ValueError(f"ERR_COMPOSE_CONFIG: canvas width_mm/height_mm must be within [40, 350] mm, got ({W}, {H}).")
-
-    raw_m = canvas.get("margin_mm")
-    default_m = 0.0 if l_type == "freeform" else 3.0
-    if raw_m is None:
-        ml = mr = mt = mb = default_m
-    elif isinstance(raw_m, (int, float)) and not isinstance(raw_m, bool):
-        mv = _check_finite_number(raw_m, "canvas.margin_mm", err_code="ERR_COMPOSE_CONFIG")
-        if mv < 0.0:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.margin_mm must be >= 0, got {mv}.")
-        ml = mr = mt = mb = mv
-    elif isinstance(raw_m, dict):
-        req_mk = {"left", "right", "top", "bottom"}
-        if set(raw_m.keys()) != req_mk:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.margin_mm dict must have exact keys {sorted(req_mk)}, got {sorted(raw_m.keys())}.")
-        ml = _check_finite_number(raw_m["left"], "canvas.margin_mm.left", err_code="ERR_COMPOSE_CONFIG")
-        mr = _check_finite_number(raw_m["right"], "canvas.margin_mm.right", err_code="ERR_COMPOSE_CONFIG")
-        mt = _check_finite_number(raw_m["top"], "canvas.margin_mm.top", err_code="ERR_COMPOSE_CONFIG")
-        mb = _check_finite_number(raw_m["bottom"], "canvas.margin_mm.bottom", err_code="ERR_COMPOSE_CONFIG")
-        if min(ml, mr, mt, mb) < 0.0:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.margin_mm sides must be >= 0, got {(ml, mr, mt, mb)}.")
-    else:
-        raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.margin_mm must be float or {{left,right,top,bottom}}, got {type(raw_m).__name__}.")
-
-    raw_g = canvas.get("gap_mm")
-    if l_type == "freeform":
-        if raw_g is not None:
-            raise ValueError("ERR_COMPOSE_CONFIG: canvas.gap_mm is not allowed when layout.type == 'freeform'.")
-        gx = gy = 0.0
-    else:
-        if raw_g is None:
-            gx = gy = 3.0
-        elif isinstance(raw_g, (int, float)) and not isinstance(raw_g, bool):
-            gv = _check_finite_number(raw_g, "canvas.gap_mm", err_code="ERR_COMPOSE_CONFIG")
-            if gv < 0.0:
-                raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.gap_mm must be >= 0, got {gv}.")
-            gx = gy = gv
-        elif isinstance(raw_g, dict):
-            if set(raw_g.keys()) != {"x", "y"}:
-                raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.gap_mm dict must have exact keys ['x', 'y'], got {sorted(raw_g.keys())}.")
-            gx = _check_finite_number(raw_g["x"], "canvas.gap_mm.x", err_code="ERR_COMPOSE_CONFIG")
-            gy = _check_finite_number(raw_g["y"], "canvas.gap_mm.y", err_code="ERR_COMPOSE_CONFIG")
-            if gx < 0.0 or gy < 0.0:
-                raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.gap_mm values must be >= 0, got ({gx}, {gy}).")
-        else:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.gap_mm must be float or {{x,y}}, got {type(raw_g).__name__}.")
-
-    inner_w = W - ml - mr
-    inner_h = H - mt - mb
-    if inner_w <= 0.0 or inner_h <= 0.0:
-        raise ValueError(f"ERR_COMPOSE_LAYOUT: Non-positive inner canvas ({inner_w:.3f} x {inner_h:.3f} mm).")
-
-    page_w_lu = quantize_mm_to_lu(W)
-    page_h_lu = quantize_mm_to_lu(H)
-
-    # Verify panel_id uniqueness (case-insensitive & post-underscore normalization, closing F5)
-    seen_pids_ci: Dict[str, str] = {}
-    seen_pids_norm: Dict[str, str] = {}
-    for idx, p in enumerate(panels):
-        if not isinstance(p, dict):
-            raise ValueError(f"ERR_COMPOSE_CONFIG: panels[{idx}] must be a dict.")
-        raw_pid = p.get("panel_id")
-        if not isinstance(raw_pid, str):
-            raise ValueError(f"ERR_COMPOSE_CONFIG: panels[{idx}] missing non-empty string panel_id.")
-        pid = raw_pid.strip()
-        if not pid:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: panels[{idx}] missing non-empty panel_id.")
-        pid_ci = pid.lower()
-        if pid_ci in seen_pids_ci:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: Duplicate panel_id (case-insensitive): {pid!r} vs {seen_pids_ci[pid_ci]!r}.")
-        pid_norm = re.sub(r"[^A-Za-z0-9_]+", "_", pid).strip("_").lower()
-        if not pid_norm:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: panels[{idx}].panel_id normalizes to empty identifier: {raw_pid!r}.")
-        if pid_norm in seen_pids_norm:
-            raise ValueError(
-                f"ERR_COMPOSE_CONFIG: Panel IDs {raw_pid!r} and {seen_pids_norm[pid_norm]!r} collide after Origin object-name normalization."
-            )
-        seen_pids_ci[pid_ci] = pid
-        seen_pids_norm[pid_norm] = raw_pid
-
-    def _validate_positive_ratios(raw_r: Any, expected_len: int, name: str) -> List[float]:
-        if raw_r is None:
-            return [1.0] * expected_len
-        if not isinstance(raw_r, (list, tuple)) or len(raw_r) != expected_len:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: {name} must have length {expected_len}.")
-        out_r = [_check_finite_number(v, f"{name}[{i}]", err_code="ERR_COMPOSE_CONFIG") for i, v in enumerate(raw_r)]
-        if any(v <= 0.0 for v in out_r):
-            raise ValueError(f"ERR_COMPOSE_CONFIG: {name} entries must be > 0, got {out_r}.")
-        return out_r
-
-    def _compute_tracks(
-        origin: float, inner_span: float, gap: float, ratios: List[float], label: str
-    ) -> Tuple[List[float], List[float], List[int], List[int]]:
-        """Compute unrounded track edges in mm AND directly quantized integer LU edges (closing F3)."""
-        n = len(ratios)
-        avail = inner_span - (n - 1) * gap
-        if avail <= 0.0:
-            raise ValueError(f"ERR_COMPOSE_LAYOUT: Available {label} span ({avail:.3f} mm) is non-positive for {n} tracks with gap {gap} mm.")
-        r_sum = sum(ratios)
-        lefts: List[float] = []
-        rights: List[float] = []
-        lefts_lu: List[int] = []
-        rights_lu: List[int] = []
-        acc = origin
-        for i, rv in enumerate(ratios):
-            sz = avail * (rv / r_sum)
-            if sz <= 0.0:
-                raise ValueError(f"ERR_COMPOSE_LAYOUT: Track {label}[{i}] has non-positive size.")
-            l_val = acc
-            r_val = (origin + inner_span) if i == (n - 1) else (acc + sz)
-            lefts.append(l_val)
-            rights.append(r_val)
-            # Reuse the exact quantized shared edge when gap == 0 so adjacent cells have 0-LU drift
-            if i > 0 and gap == 0.0:
-                l_lu = rights_lu[i - 1]
-            else:
-                l_lu = quantize_mm_to_lu(l_val)
-            r_lu = quantize_mm_to_lu(r_val)
-            lefts_lu.append(l_lu)
-            rights_lu.append(r_lu)
-            acc = r_val + gap
-        return lefts, rights, lefts_lu, rights_lu
-
-    allowed_overlap_set: set[Tuple[str, str]] = set()
-    overlap_pairs_norm: List[List[str]] = []
-    panel_slots: List[Tuple[Optional[int], Optional[int], int, int, List[float], List[int]]] = []
-
-    if l_type == "grid":
-        bad_lk = sorted(k for k in layout.keys() if k not in ("type", "rows", "cols", "row_ratios", "col_ratios"))
-        if bad_lk:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in grid layout: {bad_lk}.")
-        n_rows = _check_strict_int(layout.get("rows"), "layout.rows", min_val=1)
-        n_cols = _check_strict_int(layout.get("cols"), "layout.cols", min_val=1)
-        r_ratios = _validate_positive_ratios(layout.get("row_ratios"), n_rows, "layout.row_ratios")
-        c_ratios = _validate_positive_ratios(layout.get("col_ratios"), n_cols, "layout.col_ratios")
-        col_l, col_r, col_l_lu, col_r_lu = _compute_tracks(ml, inner_w, gx, c_ratios, "col")
-        row_t, row_b, row_t_lu, row_b_lu = _compute_tracks(mt, inner_h, gy, r_ratios, "row")
-
-        occ = [[False] * n_cols for _ in range(n_rows)]
-        for p in panels:
-            pid = str(p["panel_id"]).strip()
-            rs = _check_strict_int(p.get("row_span", 1), f"panel '{pid}'.row_span", min_val=1)
-            cs = _check_strict_int(p.get("col_span", 1), f"panel '{pid}'.col_span", min_val=1)
-            has_r = p.get("row") is not None
-            has_c = p.get("col") is not None
-            if has_r != has_c:
-                raise ValueError(f"ERR_COMPOSE_CONFIG: Panel '{pid}' in grid layout must specify both 'row' and 'col', or omit both.")
-            if has_r and has_c:
-                r0 = _check_strict_int(p["row"], f"panel '{pid}'.row", min_val=0)
-                c0 = _check_strict_int(p["col"], f"panel '{pid}'.col", min_val=0)
-                if r0 + rs > n_rows or c0 + cs > n_cols:
-                    raise ValueError(
-                        f"ERR_COMPOSE_LAYOUT: Panel '{pid}' span ({r0}:{r0+rs}, {c0}:{c0+cs}) out of grid ({n_rows}x{n_cols})."
-                    )
-                for rr in range(r0, r0 + rs):
-                    for cc in range(c0, c0 + cs):
-                        if occ[rr][cc]:
-                            raise ValueError(f"ERR_COMPOSE_LAYOUT: Panel '{pid}' overlaps occupied grid cell ({rr}, {cc}).")
-            else:
-                found: Optional[Tuple[int, int]] = None
-                for rr in range(0, n_rows - rs + 1):
-                    for cc in range(0, n_cols - cs + 1):
-                        if all(not occ[r_i][c_i] for r_i in range(rr, rr + rs) for c_i in range(cc, cc + cs)):
-                            found = (rr, cc)
-                            break
-                    if found is not None:
-                        break
-                if found is None:
-                    raise ValueError(
-                        f"ERR_COMPOSE_LAYOUT: Auto-flow could not place panel '{pid}' ({rs}x{cs}) in {n_rows}x{n_cols} grid."
-                    )
-                r0, c0 = found
-            for rr in range(r0, r0 + rs):
-                for cc in range(c0, c0 + cs):
-                    occ[rr][cc] = True
-            slot_mm = [
-                round(col_l[c0], 6),
-                round(row_t[r0], 6),
-                round(col_r[c0 + cs - 1] - col_l[c0], 6),
-                round(row_b[r0 + rs - 1] - row_t[r0], 6),
-            ]
-            slot_lu = [
-                col_l_lu[c0],
-                row_t_lu[r0],
-                col_r_lu[c0 + cs - 1] - col_l_lu[c0],
-                row_b_lu[r0 + rs - 1] - row_t_lu[r0],
-            ]
-            panel_slots.append((r0, c0, rs, cs, slot_mm, slot_lu))
-
-    elif l_type == "rows":
-        bad_lk = sorted(k for k in layout.keys() if k not in ("type", "rows", "row_ratios"))
-        if bad_lk:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in rows layout: {bad_lk}.")
-        raw_rows = layout.get("rows")
-        if not isinstance(raw_rows, list) or not raw_rows:
-            raise ValueError("ERR_COMPOSE_CONFIG: layout.type='rows' requires non-empty list 'rows'.")
-        n_rows = len(raw_rows)
-        r_ratios = _validate_positive_ratios(layout.get("row_ratios"), n_rows, "layout.row_ratios")
-        row_t, row_b, row_t_lu, row_b_lu = _compute_tracks(mt, inner_h, gy, r_ratios, "row")
-
-        row_col_tracks: List[Tuple[List[float], List[float], List[int], List[int], int]] = []
-        occ_rows: List[List[bool]] = []
-        for r_idx, r_spec in enumerate(raw_rows):
-            if not isinstance(r_spec, dict):
-                raise ValueError(f"ERR_COMPOSE_CONFIG: layout.rows[{r_idx}] must be a dict.")
-            bad_rk = sorted(k for k in r_spec.keys() if k not in ("cols", "col_ratios"))
-            if bad_rk:
-                raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in layout.rows[{r_idx}]: {bad_rk}.")
-            rc = _check_strict_int(r_spec.get("cols"), f"layout.rows[{r_idx}].cols", min_val=1)
-            cr = _validate_positive_ratios(r_spec.get("col_ratios"), rc, f"layout.rows[{r_idx}].col_ratios")
-            cl, crr, cl_lu, crr_lu = _compute_tracks(ml, inner_w, gx, cr, f"row[{r_idx}].col")
-            row_col_tracks.append((cl, crr, cl_lu, crr_lu, rc))
-            occ_rows.append([False] * rc)
-
-        for p in panels:
-            pid = str(p["panel_id"]).strip()
-            if p.get("row") is None:
-                raise ValueError(f"ERR_COMPOSE_CONFIG: Panel '{pid}' in layout.type='rows' requires 0-based 'row'.")
-            r0 = _check_strict_int(p["row"], f"panel '{pid}'.row", min_val=0)
-            if r0 >= n_rows:
-                raise ValueError(f"ERR_COMPOSE_LAYOUT: Panel '{pid}' row={r0} out of range (0..{n_rows - 1}).")
-            rs = _check_strict_int(p.get("row_span", 1), f"panel '{pid}'.row_span", min_val=1)
-            if rs != 1:
-                raise ValueError(f"ERR_COMPOSE_LAYOUT: Panel '{pid}' row_span={rs} unsupported in layout.type='rows' (must be 1).")
-            cs = _check_strict_int(p.get("col_span", 1), f"panel '{pid}'.col_span", min_val=1)
-            cl, crr, cl_lu, crr_lu, rc = row_col_tracks[r0]
-            if p.get("col") is not None:
-                c0 = _check_strict_int(p["col"], f"panel '{pid}'.col", min_val=0)
-                if c0 + cs > rc:
-                    raise ValueError(f"ERR_COMPOSE_LAYOUT: Panel '{pid}' col span ({c0}:{c0+cs}) exceeds row {r0} cols={rc}.")
-                if any(occ_rows[r0][cc] for cc in range(c0, c0 + cs)):
-                    raise ValueError(f"ERR_COMPOSE_LAYOUT: Panel '{pid}' overlaps occupied slot in row {r0}.")
-            else:
-                found_c: Optional[int] = None
-                for cc in range(0, rc - cs + 1):
-                    if all(not occ_rows[r0][ci] for ci in range(cc, cc + cs)):
-                        found_c = cc
-                        break
-                if found_c is None:
-                    raise ValueError(f"ERR_COMPOSE_LAYOUT: Row {r0} has no open space for panel '{pid}' (col_span={cs}).")
-                c0 = found_c
-            for cc in range(c0, c0 + cs):
-                occ_rows[r0][cc] = True
-            slot_mm = [
-                round(cl[c0], 6),
-                round(row_t[r0], 6),
-                round(crr[c0 + cs - 1] - cl[c0], 6),
-                round(row_b[r0] - row_t[r0], 6),
-            ]
-            slot_lu = [
-                cl_lu[c0],
-                row_t_lu[r0],
-                crr_lu[c0 + cs - 1] - cl_lu[c0],
-                row_b_lu[r0] - row_t_lu[r0],
-            ]
-            panel_slots.append((r0, c0, 1, cs, slot_mm, slot_lu))
-
-    else:  # freeform
-        bad_lk = sorted(k for k in layout.keys() if k not in ("type", "overlap_pairs"))
-        if bad_lk:
-            raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in freeform layout: {bad_lk}.")
-        raw_ov = layout.get("overlap_pairs")
-        if raw_ov is not None:
-            if not isinstance(raw_ov, list):
-                raise ValueError("ERR_COMPOSE_CONFIG: layout.overlap_pairs must be a list of [panel_a, panel_b] pairs.")
-            for oi, pair in enumerate(raw_ov):
-                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                    raise ValueError(f"ERR_COMPOSE_CONFIG: layout.overlap_pairs[{oi}] must be a 2-element list.")
-                a_raw, b_raw = str(pair[0] or "").strip(), str(pair[1] or "").strip()
-                a_ci, b_ci = a_raw.lower(), b_raw.lower()
-                if a_ci not in seen_pids_ci or b_ci not in seen_pids_ci:
-                    raise ValueError(f"ERR_COMPOSE_CONFIG: layout.overlap_pairs[{oi}] references unknown panel_id: {pair!r}.")
-                if a_ci == b_ci:
-                    raise ValueError(f"ERR_COMPOSE_CONFIG: layout.overlap_pairs[{oi}] must name two distinct panels: {pair!r}.")
-                key_pair = (min(a_ci, b_ci), max(a_ci, b_ci))
-                if key_pair in allowed_overlap_set:
-                    raise ValueError(f"ERR_COMPOSE_CONFIG: Duplicate pair in layout.overlap_pairs: {pair!r}.")
-                allowed_overlap_set.add(key_pair)
-                overlap_pairs_norm.append([seen_pids_ci[a_ci], seen_pids_ci[b_ci]])
-
-        tol = 1e-6
-        for p in panels:
-            pid = str(p["panel_id"]).strip()
-            rm = p.get("rect_mm")
-            if not isinstance(rm, (list, tuple)) or len(rm) != 4:
-                raise ValueError(f"ERR_COMPOSE_CONFIG: Panel '{pid}' in freeform layout requires rect_mm=[L, T, W, H].")
-            pL = _check_finite_number(rm[0], f"panel '{pid}'.rect_mm[0]", err_code="ERR_COMPOSE_LAYOUT")
-            pT = _check_finite_number(rm[1], f"panel '{pid}'.rect_mm[1]", err_code="ERR_COMPOSE_LAYOUT")
-            pW = _check_finite_number(rm[2], f"panel '{pid}'.rect_mm[2]", err_code="ERR_COMPOSE_LAYOUT")
-            pH = _check_finite_number(rm[3], f"panel '{pid}'.rect_mm[3]", err_code="ERR_COMPOSE_LAYOUT")
-            if pW <= 0.0 or pH <= 0.0:
-                raise ValueError(f"ERR_COMPOSE_LAYOUT: Panel '{pid}' rect_mm width/height must be positive, got ({pW}, {pH}).")
-            if pL < ml - tol or pT < mt - tol or (pL + pW) > (W - mr) + tol or (pT + pH) > (H - mb) + tol:
-                raise ValueError(
-                    f"ERR_COMPOSE_LAYOUT: Panel '{pid}' rect_mm={rm} exceeds inner canvas [{ml}, {W - mr}] x [{mt}, {H - mb}] mm."
-                )
-            slot_lu = _quantize_rect_mm_to_lu((pL, pT, pW, pH))
-            panel_slots.append((None, None, 1, 1, [round(pL, 6), round(pT, 6), round(pW, 6), round(pH, 6)], slot_lu))
-
-    # Panel tag config (paired typography defaults: Times New Roman -> '(a)' bold; Arial -> 'A' regular; explicit overrides always win)
-    pt_cfg = dict(panel_tags or {})
-    tags_enabled = pt_cfg.get("enabled", True)
-    if not isinstance(tags_enabled, bool):
-        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.enabled must be bool.")
-    tags_auto = pt_cfg.get("auto", True)
-    if not isinstance(tags_auto, bool):
-        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.auto must be bool.")
-    tag_font = str(pt_cfg.get("font", "Times New Roman") or "Times New Roman").strip()
-    if not tag_font:
-        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.font must be non-empty string.")
-    _is_arial_tag = ("arial" in tag_font.lower()) or ("helvetica" in tag_font.lower())
-    _def_tag_style = "upper" if _is_arial_tag else "paren_lower"
-    _def_tag_bold = False if _is_arial_tag else True
-    tags_bold = pt_cfg.get("bold", _def_tag_bold)
-    if not isinstance(tags_bold, bool):
-        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.bold must be bool.")
-    tag_style = str(pt_cfg.get("style", _def_tag_style)).strip().lower()
-    if tag_style not in ("lower", "upper", "paren_lower", "paren_upper"):
-        raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported panel_tags.style {tag_style!r}.")
-    tag_size_pt = _check_finite_number(pt_cfg.get("size_pt", 10.0), "panel_tags.size_pt", err_code="ERR_COMPOSE_CONFIG")
-    if tag_size_pt < 4.0 or tag_size_pt > 48.0:
-        raise ValueError(f"ERR_COMPOSE_CONFIG: panel_tags.size_pt must be in [4.0, 48.0], got {tag_size_pt}.")
-    tag_color = str(pt_cfg.get("color", "#000000") or "#000000").strip().upper()
-    tag_anchor_mode = str(pt_cfg.get("anchor", "slot_top_left")).strip().lower()
-    if tag_anchor_mode not in ("slot_top_left", "object_top_left"):
-        raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported panel_tags.anchor {tag_anchor_mode!r}.")
-    raw_off = pt_cfg.get("offset_mm", [0.8, 0.4])
-    if not isinstance(raw_off, (list, tuple)) or len(raw_off) != 2:
-        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.offset_mm must be [dx, dy].")
-    off_dx = _check_finite_number(raw_off[0], "panel_tags.offset_mm[0]", err_code="ERR_COMPOSE_CONFIG")
-    off_dy = _check_finite_number(raw_off[1], "panel_tags.offset_mm[1]", err_code="ERR_COMPOSE_CONFIG")
-    if off_dx < 0.0 or off_dy < 0.0:
-        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.offset_mm values must be >= 0.")
-
-    intr_map = dict(intrinsic_sizes or {})
-    placements: List[Dict[str, Any]] = []
-    placements_by_id: Dict[str, Dict[str, Any]] = {}
-    advisories: List[str] = []
-    seen_display_tags: set[str] = set()
-
-    for idx, (p, (r0, c0, rs, cs, slot_mm, slot_lu)) in enumerate(zip(panels, panel_slots)):
-        pid = str(p["panel_id"]).strip()
-        sL, sT, sW, sH = slot_lu
-        if sW <= 0 or sH <= 0 or sL < 0 or sT < 0 or (sL + sW) > page_w_lu or (sT + sH) > page_h_lu:
-            raise ValueError(
-                f"ERR_COMPOSE_LAYOUT: Panel '{pid}' quantized slot_lu={slot_lu} out of canvas ({page_w_lu}x{page_h_lu})."
-            )
-
-        fm = str(p.get("fit_mode", "contain")).strip().lower()
-        al = str(p.get("align", "center")).strip().lower()
-        intr = intr_map.get(pid) or p.get("_intrinsic_size")
-        if intr is not None:
-            fitted = fit_object_in_slot_mm(
-                slot_mm, (float(intr[0]), float(intr[1])), fit_mode=fm, align=al, slot_lu_override=slot_lu
-            )
-            obj_mm = fitted["object_mm"]
-            obj_lu = fitted["object_lu"]
-            dist_ratio = float(fitted["distortion_ratio"])
-            intr_list: Optional[List[float]] = [round(float(intr[0]), 6), round(float(intr[1]), 6)]
-            if fm == "fill" and dist_ratio > 1.05:
-                advisories.append(
-                    f"Panel '{pid}' fit_mode='fill' introduces {(dist_ratio - 1.0) * 100.0:.1f}% aspect-ratio distortion (ratio={dist_ratio:.3f})."
-                )
-        else:
-            if fm not in ("contain", "fill"):
-                raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported fit_mode {fm!r} on panel '{pid}'.")
-            if al not in ("center", "top_left", "top", "left"):
-                raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported align {al!r} on panel '{pid}'.")
-            obj_mm = list(slot_mm)
-            obj_lu = list(slot_lu)
-            dist_ratio = 1.0
-            intr_list = None
-
-        # Tag text resolution (strip before duplicate check, closing F5)
-        if not tags_enabled:
-            tag_txt = ""
-        elif "tag" in p and p["tag"] is not None:
-            raw_t = str(p["tag"])
-            tag_txt = raw_t.strip()
-            if raw_t != "" and tag_txt == "":
-                raise ValueError(f"ERR_COMPOSE_CONFIG: Panel '{pid}'.tag cannot be whitespace-only; use '' to suppress.")
-        elif tags_auto:
-            tag_txt = _format_compose_panel_tag(idx, tag_style)
-        else:
-            tag_txt = ""
-
-        if tag_txt:
-            if tag_txt in seen_display_tags:
-                raise ValueError(f"ERR_COMPOSE_CONFIG: Duplicate display panel tag {tag_txt!r} on panel '{pid}'.")
-            seen_display_tags.add(tag_txt)
-            base_rect = obj_mm if tag_anchor_mode == "object_top_left" else slot_mm
-            tx_mm = round(float(base_rect[0]) + off_dx, 6)
-            ty_mm = round(float(base_rect[1]) + off_dy, 6)
-            tx_lu = max(0, min(page_w_lu - 1, quantize_mm_to_lu(tx_mm)))
-            ty_lu = max(0, min(page_h_lu - 1, quantize_mm_to_lu(ty_mm)))
-            tag_anchor_mm: Optional[List[float]] = [tx_mm, ty_mm]
-            tag_anchor_lu: Optional[List[int]] = [tx_lu, ty_lu]
-        else:
-            tag_anchor_mm = None
-            tag_anchor_lu = None
-
-        entry: Dict[str, Any] = {
-            "panel_id": pid,
-            "kind": str(p.get("kind") or ""),
-            "row": r0,
-            "col": c0,
-            "row_span": rs,
-            "col_span": cs,
-            "slot_mm": slot_mm,
-            "slot_lu": slot_lu,
-            "object_mm": obj_mm,
-            "object_lu": obj_lu,
-            "intrinsic_size": intr_list,
-            "fit_mode": fm,
-            "align": al,
-            "distortion_ratio": dist_ratio,
-            "tag": tag_txt,
-            "tag_font": tag_font,
-            "tag_bold": tags_bold,
-            "tag_size_pt": tag_size_pt,
-            "tag_color": tag_color,
-            "tag_anchor_mm": tag_anchor_mm,
-            "tag_anchor_lu": tag_anchor_lu,
-        }
-        placements.append(entry)
-        placements_by_id[pid] = entry
-
-    # Post-quantization pairwise overlap guard in integer LU space (touching edges allowed!)
-    for i in range(len(placements)):
-        pi = placements[i]
-        l1, t1, w1, h1 = pi["slot_lu"]
-        for j in range(i + 1, len(placements)):
-            pj = placements[j]
-            pair_key = (min(pi["panel_id"].lower(), pj["panel_id"].lower()), max(pi["panel_id"].lower(), pj["panel_id"].lower()))
-            if pair_key in allowed_overlap_set:
-                continue
-            l2, t2, w2, h2 = pj["slot_lu"]
-            if l1 < (l2 + w2) and l2 < (l1 + w1) and t1 < (t2 + h2) and t2 < (t1 + h1):
-                raise ValueError(
-                    f"ERR_COMPOSE_LAYOUT: Panels '{pi['panel_id']}' ({pi['slot_lu']}) and "
-                    f"'{pj['panel_id']}' ({pj['slot_lu']}) overlap in quantized layout space."
-                )
-
-    return {
-        "schema_version": 1,
-        "layout_type": l_type,
-        "canvas_mm": {
-            "width_mm": round(W, 6),
-            "height_mm": round(H, 6),
-            "margin_mm": {"left": round(ml, 6), "right": round(mr, 6), "top": round(mt, 6), "bottom": round(mb, 6)},
-            "gap_mm": {"x": round(gx, 6), "y": round(gy, 6)},
-        },
-        "canvas_lu": {"width_lu": page_w_lu, "height_lu": page_h_lu},
-        "panel_tags": {
-            "enabled": tags_enabled,
-            "auto": tags_auto,
-            "style": tag_style,
-            "font": tag_font,
-            "bold": tags_bold,
-            "size_pt": tag_size_pt,
-            "color": tag_color,
-            "anchor": tag_anchor_mode,
-            "offset_mm": [off_dx, off_dy],
-        },
-        "overlap_pairs": overlap_pairs_norm,
-        "advisories": advisories,
-        "placements": placements,
-        "placements_by_id": placements_by_id,
-    }
 
 
 @dataclass
@@ -4291,10 +2550,17 @@ def _compile_universal_chart_grammar(
         if p_cfg.get("panel_mode") and not p_cfg.get("layers"):
             sub_cfg = copy.deepcopy(p_cfg)
             sub_cfg["mode"] = sub_cfg.pop("panel_mode")
+            has_panel_style_override = any(
+                k in p_cfg for k in ("paper_style", "style_preset", "journal_spec", "style_overrides")
+            )
             for inherited_k in ("paper_style", "style_preset", "journal_spec", "style_overrides", "_config_dir"):
                 if inherited_k in cfg and inherited_k not in sub_cfg:
                     sub_cfg[inherited_k] = copy.deepcopy(cfg[inherited_k])
-            sub_fig = compile_config_to_figure_spec(sub_cfg, loaded_tables=loaded_tables)
+            sub_fig = compile_config_to_figure_spec(
+                sub_cfg,
+                loaded_tables=loaded_tables,
+                resolved_theme=(None if has_panel_style_override else theme),
+            )
             p_built = sub_fig.panels[0]
             p_built.panel_id = pid
             p_built.tag = tag
@@ -4486,12 +2752,7 @@ def _compile_xy_fit_and_band(
     'exp_decay', 'arrhenius', 'michaelis_menten', 'dose_response_4pl', 'langmuir') across
     `>= 1` experimental series, plus subtype='band_only' for pre-computed CI bands.
     """
-    import importlib as _il
-
-    _sc_path = str(Path(__file__).resolve().parent)
-    if _sc_path not in sys.path:
-        sys.path.insert(0, _sc_path)
-    _cm = _il.import_module("curve_models")
+    _cm = _lazy_import_sibling("curve_models")
     fit_curve_with_ci95 = _cm.fit_curve_with_ci95
 
     raw_mode = str(cfg.get("mode") or "xy_fit_and_band").strip()
@@ -4926,11 +3187,7 @@ def _compile_bode_dual_panel(
         )
         if not freq and (s.get("file") or cfg.get("input_file")):
             try:
-                import sys as _sys, importlib as _il
-                _sc_dir = str(Path(__file__).resolve().parent)
-                if _sc_dir not in _sys.path:
-                    _sys.path.insert(0, _sc_dir)
-                _parsers = _il.import_module("parsers")
+                _parsers = _lazy_import_sibling("parsers")
                 _pr = _parsers.parse_eis(Path(s.get("file") or cfg["input_file"]))
                 freq = _as_float_list(_pr["freq_Hz"].tolist(), "freq")
                 z_mag = _as_float_list(_pr["z_mod"].tolist(), "z_mag")
@@ -5076,11 +3333,7 @@ def _compile_stat_distribution_new(
 
     if not raw_series and cfg.get("input_file"):
         try:
-            import sys as _sys, importlib as _il
-            _sc_dir = str(Path(__file__).resolve().parent)
-            if _sc_dir not in _sys.path:
-                _sys.path.insert(0, _sc_dir)
-            _et = _il.import_module("electrochem_transforms")
+            _et = _lazy_import_sibling("electrochem_transforms")
             _df = _et.load_tabular_sheet(
                 cfg["input_file"],
                 sheet=cfg.get("sheet", 0),
@@ -5210,11 +3463,7 @@ def _compile_matrix_heatmap_new(
 
     if cfg.get("input_file") and (matrix_z_raw is None or (x_lbls_cfg is None and y_lbls_cfg is None)):
         try:
-            import sys as _sys, importlib as _il
-            _sc_dir = str(Path(__file__).resolve().parent)
-            if _sc_dir not in _sys.path:
-                _sys.path.insert(0, _sc_dir)
-            _et = _il.import_module("electrochem_transforms")
+            _et = _lazy_import_sibling("electrochem_transforms")
             _m_res = _et.load_2d_field_matrix(cfg)
             if matrix_z_raw is None:
                 matrix_z_raw = _safe_matrix_z(_m_res.get("matrix_z"))
@@ -5361,89 +3610,6 @@ def _compile_matrix_heatmap_new(
     )
 
 
-ISO_4_3_STEPS: Tuple[float, ...] = (
-    0.05,
-    0.1,
-    0.2,
-    0.25,
-    0.3,
-    0.5,
-    1.0,
-    2.0,
-    2.5,
-    3.0,
-    5.0,
-    10.0,
-    15.0,
-    20.0,
-    25.0,
-    30.0,
-    50.0,
-    75.0,
-    100.0,
-    150.0,
-    200.0,
-    250.0,
-    300.0,
-    500.0,
-    750.0,
-    1000.0,
-    1500.0,
-    2000.0,
-    2500.0,
-    3000.0,
-    5000.0,
-    10000.0,
-)
-
-
-def pick_iso_4_3_step(req_x_span: float, req_y_span: float) -> float:
-    """Pick a clean shared `step` so `(4 * step) >= req_x_span` and `(3 * step) >= req_y_span`."""
-    need = max(float(req_x_span) / 4.0, float(req_y_span) / 3.0, 1e-6)
-    for st in ISO_4_3_STEPS:
-        if st + 1e-9 >= need:
-            return float(st)
-    return float(math.ceil(need / 5000.0) * 5000.0)
-
-
-def compute_isometric_4_3_bounds(
-    xs: Sequence[float],
-    ys: Sequence[float],
-) -> Tuple[Tuple[float, float], Tuple[float, float], float]:
-    """
-    Compute physical 1:1 Ohm/inch bounds `(x_bounds, y_bounds, step)` inside a `4:3` (`6.40 x 4.80 in`) frame
-    so `X_span : Y_span == 4 : 3` (`x_max = 4 * step`, `y_max = 3 * step` when `min >= 0`).
-    """
-    if not xs or not ys:
-        return (0.0, 4.0), (0.0, 3.0), 1.0
-    min_x, max_x = float(min(xs)), float(max(xs))
-    min_y, max_y = float(min(ys)), float(max(ys))
-
-    if min_x >= 0.0 and min_y >= 0.0:
-        if max_y > 2.2 * max(max_x, 1.0):
-            # Blocking-electrode low-frequency capacitive spike: frame the semicircle + Warburg transition cleanly
-            cap_y = min(max_y * 1.08, max(900.0, max_x * 1.45))
-            vis_xs = [float(xv) for xv, yv in zip(xs, ys) if float(yv) <= cap_y * 1.05]
-            req_x = max(max(vis_xs) if vis_xs else max_x, max_x * 0.85) * 1.08
-            req_y = cap_y
-        else:
-            req_x = max(max_x * 1.08, 1e-6)
-            req_y = max(max_y * 1.08, 1e-6)
-        step = pick_iso_4_3_step(req_x, req_y)
-        return (0.0, round(4.0 * step, 6)), (0.0, round(3.0 * step, 6)), step
-
-    sp_x = max((max_x - min_x) * 1.12, 1e-6)
-    sp_y = max((max_y - min_y) * 1.12, 1e-6)
-    step = pick_iso_4_3_step(sp_x, sp_y)
-    x0 = 0.0 if min_x >= 0.0 else math.floor(min_x / step) * step
-    y0 = 0.0 if min_y >= 0.0 else math.floor(min_y / step) * step
-    while (x0 + 4.0 * step < max_x * 1.04) or (y0 + 3.0 * step < max_y * 1.04):
-        step = pick_iso_4_3_step(4.0 * step * 1.05, 3.0 * step * 1.05)
-        x0 = 0.0 if min_x >= 0.0 else math.floor(min_x / step) * step
-        y0 = 0.0 if min_y >= 0.0 else math.floor(min_y / step) * step
-    return (round(x0, 6), round(x0 + 4.0 * step, 6)), (round(y0, 6), round(y0 + 3.0 * step, 6)), step
-
-
 def _extract_multi_group_replicates(
     cfg: Dict[str, Any],
     loaded_tables: Optional[Dict[str, Any]],
@@ -5510,9 +3676,7 @@ def _extract_multi_group_replicates(
     if not out:
         tbl = _lookup_loaded_table(loaded_tables, cfg.get("table_key"), cfg.get("input_file"), "main")
         if tbl is None and cfg.get("input_file"):
-            import importlib as _il
-
-            _et = _il.import_module("electrochem_transforms")
+            _et = _lazy_import_sibling("electrochem_transforms")
             tbl = _et.load_tabular_sheet(
                 cfg["input_file"],
                 sheet=cfg.get("sheet", 0),
@@ -5577,12 +3741,7 @@ def _compile_stat_bar_dot_sig(
     Compile `stat_bar_dot_sig`: mean±SD/SEM/CI95 column bars overlaid with individual replicate
     dots (`LayerSpec(mark='bar_dot_error')`) and auto-computed significance brackets (`sig_bracket`).
     """
-    import importlib as _il
-
-    _sc_path = str(Path(__file__).resolve().parent)
-    if _sc_path not in sys.path:
-        sys.path.insert(0, _sc_path)
-    _se = _il.import_module("stat_engine")
+    _se = _lazy_import_sibling("stat_engine")
 
     group_items = _extract_multi_group_replicates(cfg, loaded_tables, _se)
     group_names = [g["name"] for g in group_items]
@@ -5786,12 +3945,7 @@ def _compile_stat_violin_raincloud(
     Compile `stat_violin_raincloud`: multi-group raw distributions into `LayerSpec(mark='violin_box')`
     (default `color_scheme='okabe_ito'`) + optional `sig_bracket` guides (`show_stats=True` default).
     """
-    import importlib as _il
-
-    _sc_path = str(Path(__file__).resolve().parent)
-    if _sc_path not in sys.path:
-        sys.path.insert(0, _sc_path)
-    _se = _il.import_module("stat_engine")
+    _se = _lazy_import_sibling("stat_engine")
 
     group_items = _extract_multi_group_replicates(cfg, loaded_tables, _se)
     group_names = [g["name"] for g in group_items]
@@ -5985,9 +4139,7 @@ def _compile_volcano_plot(
     if fc_raw is None:
         tbl = _lookup_loaded_table(loaded_tables, cfg.get("table_key"), cfg.get("input_file"), "main")
         if tbl is None and cfg.get("input_file"):
-            import importlib as _il
-
-            _et = _il.import_module("electrochem_transforms")
+            _et = _lazy_import_sibling("electrochem_transforms")
             tbl = _et.load_tabular_sheet(
                 cfg["input_file"],
                 sheet=cfg.get("sheet", 0),
@@ -6205,9 +4357,7 @@ def _compile_forest_ablation_plot(
     if not raw_items and (loaded_tables or cfg.get("input_file")):
         tbl = _lookup_loaded_table(loaded_tables, cfg.get("table_key"), cfg.get("input_file"), "main")
         if tbl is None and cfg.get("input_file"):
-            import importlib as _il
-
-            _et = _il.import_module("electrochem_transforms")
+            _et = _lazy_import_sibling("electrochem_transforms")
             tbl = _et.load_tabular_sheet(
                 cfg["input_file"],
                 sheet=cfg.get("sheet", 0),
@@ -6731,7 +4881,7 @@ def _compile_kaplan_meier_plot(
     loaded_tables: Optional[Dict[str, Any]],
 ) -> FigureSpec:
     """Compile `kaplan_meier_plot`: clinical/reliability Kaplan-Meier step curves + Greenwood CI + censor ticks + Number-at-risk."""
-    import stat_engine as se
+    se = _lazy_import_sibling("stat_engine")
 
     tbl = _lookup_loaded_table(loaded_tables, cfg.get("table_key"), cfg.get("input_file"), "main")
     raw_groups = cfg.get("groups") or cfg.get("arms") or cfg.get("series")
@@ -6954,7 +5104,7 @@ def _compile_roc_pr_curve(
     loaded_tables: Optional[Dict[str, Any]],
 ) -> FigureSpec:
     """Compile `roc_pr_curve`: multi-model ROC (AUROC ± Hanley-McNeil CI + Youden point) or Precision-Recall curves."""
-    import stat_engine as se
+    se = _lazy_import_sibling("stat_engine")
 
     tbl = _lookup_loaded_table(loaded_tables, cfg.get("table_key"), cfg.get("input_file"), "main")
     raw_models = cfg.get("models") or cfg.get("series")
@@ -8207,37 +6357,61 @@ def _compile_vector_quiver_field(
     )
 
 
-_COMPILE_MODE_ALIASES: Dict[str, str] = {
-    "fit_band": "xy_fit_and_band",
-    "bode": "bode_dual_panel",
-    "stat_dist": "stat_distribution",
-    "heatmap": "matrix_heatmap",
-    "bar_dot_sig": "stat_bar_dot_sig",
-    "violin": "stat_violin_raincloud",
-    "raincloud": "stat_violin_raincloud",
-    "volcano": "volcano_plot",
-    "forest": "forest_ablation_plot",
-    "ablation": "forest_ablation_plot",
-    "free_energy": "free_energy_diagram",
-    "ic50": "dose_response_4pl",
-    "4pl": "dose_response_4pl",
-    "km": "kaplan_meier_plot",
-    "kaplan_meier": "kaplan_meier_plot",
-    "survival": "kaplan_meier_plot",
-    "roc": "roc_pr_curve",
-    "pr_curve": "roc_pr_curve",
-    "nmr": "nmr_spectrum",
-    "broken_axis": "broken_axis_plot",
-    "dual_x": "dual_x_optical_spectrum",
-    "optical_dual_x": "dual_x_optical_spectrum",
-    "ternary": "ternary_diagram",
-    "polar": "polar_radar_plot",
-    "radar": "polar_radar_plot",
-    "multi_track": "multi_track_profile",
-    "stratigraphic_profile": "multi_track_profile",
-    "quiver": "vector_quiver_field",
-    "vector_field": "vector_quiver_field",
+GRAMMAR_MODE_ALIASES: Dict[str, Tuple[str, Optional[str]]] = {
+    **{m: (m, None) for m in SUPPORTED_GRAMMAR_MODES},
+    # Short mode aliases
+    "fit_band": ("xy_fit_and_band", None),
+    "bode": ("bode_dual_panel", None),
+    "stat_dist": ("stat_distribution", None),
+    "heatmap": ("matrix_heatmap", None),
+    "bar_dot_sig": ("stat_bar_dot_sig", None),
+    "violin": ("stat_violin_raincloud", None),
+    "raincloud": ("stat_violin_raincloud", None),
+    "volcano": ("volcano_plot", None),
+    "forest": ("forest_ablation_plot", None),
+    "ablation": ("forest_ablation_plot", None),
+    "free_energy": ("free_energy_diagram", None),
+    "ic50": ("dose_response_4pl", None),
+    "4pl": ("dose_response_4pl", None),
+    "km": ("kaplan_meier_plot", None),
+    "kaplan_meier": ("kaplan_meier_plot", None),
+    "survival": ("kaplan_meier_plot", None),
+    "roc": ("roc_pr_curve", "roc"),
+    "pr_curve": ("roc_pr_curve", "pr"),
+    "nmr": ("nmr_spectrum", None),
+    "broken_axis": ("broken_axis_plot", None),
+    "dual_x": ("dual_x_optical_spectrum", None),
+    "optical_dual_x": ("dual_x_optical_spectrum", None),
+    "ternary": ("ternary_diagram", None),
+    "polar": ("polar_radar_plot", "polar"),
+    "radar": ("polar_radar_plot", "radar"),
+    "multi_track": ("multi_track_profile", None),
+    "stratigraphic_profile": ("multi_track_profile", None),
+    "quiver": ("vector_quiver_field", None),
+    "vector_field": ("vector_quiver_field", None),
+    # Subtype & qualified mode:subtype aliases
+    "pulse_align": ("electrochem_kinetics", "pulse_align"),
+    "galvanostatic_dqdv": ("electrochem_kinetics", "galvanostatic_dqdv"),
+    "ragone": ("electrochem_kinetics", "ragone"),
+    "electrochem_kinetics:pulse_align": ("electrochem_kinetics", "pulse_align"),
+    "electrochem_kinetics:galvanostatic_dqdv": ("electrochem_kinetics", "galvanostatic_dqdv"),
+    "electrochem_kinetics:ragone": ("electrochem_kinetics", "ragone"),
+    "polar_plot": ("polar_radar_plot", "polar"),
+    "radar_plot": ("polar_radar_plot", "radar"),
+    "polar_radar_plot:polar": ("polar_radar_plot", "polar"),
+    "polar_radar_plot:radar": ("polar_radar_plot", "radar"),
 }
+
+
+def resolve_grammar_mode_alias(raw_mode: str) -> Optional[Tuple[str, Optional[str]]]:
+    """
+    Canonical SSOT resolver mapping any supported grammar mode or mode/subtype alias
+    into `(canonical_mode, implied_subtype_or_none)`, or `None` if not a grammar mode.
+    """
+    key = str(raw_mode or "").strip()
+    if not key:
+        return None
+    return GRAMMAR_MODE_ALIASES.get(key)
 
 
 _SERIES_CONTAINER_KEYS: Tuple[str, ...] = (
@@ -8627,6 +6801,7 @@ def _reconcile_figure_spec_styles(
 def compile_config_to_figure_spec(
     cfg: Dict[str, Any],
     loaded_tables: Optional[Dict[str, Any]] = None,
+    resolved_theme: Optional[Dict[str, Any]] = None,
 ) -> FigureSpec:
     """
     Compile a declarative `task_config` dictionary (and optional pre-loaded tables)
@@ -8637,18 +6812,33 @@ def compile_config_to_figure_spec(
     raw_mode = str(cfg.get("mode", "")).strip()
     if not raw_mode:
         raise ValueError("Configuration dictionary is missing required `mode` field.")
-    mode = _COMPILE_MODE_ALIASES.get(raw_mode, raw_mode)
+    resolved_mode = resolve_grammar_mode_alias(raw_mode)
+    if resolved_mode is None:
+        raise ValueError(
+            f"Unsupported chart grammar mode {raw_mode!r}; expected one of {SUPPORTED_GRAMMAR_MODES}"
+        )
+    mode, implied_subtype = resolved_mode
     work_cfg = copy.deepcopy(cfg)
-    if raw_mode == "radar" and not work_cfg.get("subtype"):
-        work_cfg["subtype"] = "radar"
-    elif raw_mode == "pr_curve" and not work_cfg.get("curve_kind"):
-        work_cfg["curve_kind"] = "pr"
+    work_cfg["mode"] = mode
+    if implied_subtype is not None:
+        if mode == "roc_pr_curve":
+            if not work_cfg.get("curve_kind"):
+                work_cfg["curve_kind"] = implied_subtype
+        elif not work_cfg.get("subtype"):
+            work_cfg["subtype"] = implied_subtype
 
     # Resolve optional `paper_style` (path or inline dict) through the single style center
     raw_ps = work_cfg.get("paper_style")
     paper_style_norm: Optional[Dict[str, Any]] = None
     if raw_ps is not None and not (isinstance(raw_ps, dict) and not raw_ps):
-        paper_style_norm = ot.load_paper_style(raw_ps, base_dir=work_cfg.get("_config_dir"))
+        if (
+            isinstance(resolved_theme, dict)
+            and isinstance(resolved_theme.get("paper_style"), dict)
+            and resolved_theme["paper_style"].get("_normalized") is True
+        ):
+            paper_style_norm = copy.deepcopy(resolved_theme["paper_style"])
+        else:
+            paper_style_norm = ot.load_paper_style(raw_ps, base_dir=work_cfg.get("_config_dir"))
         work_cfg["paper_style"] = paper_style_norm
 
     # Record explicit per-series overrides BEFORE paper_style hydration
@@ -8658,25 +6848,29 @@ def compile_config_to_figure_spec(
 
     # Strict 5-layer precedence:
     #   Engine Defaults < Base Theme (preset) < Paper Style < Journal Spec < Figure Style Overrides
-    if work_cfg.get("style_preset"):
-        style_name = work_cfg["style_preset"]
-        style_base_dir = work_cfg.get("_config_dir")
-    elif paper_style_norm and paper_style_norm.get("base_theme"):
-        style_name = paper_style_norm["base_theme"]
-        ps_src = paper_style_norm.get("_source_path")
-        style_base_dir = Path(ps_src).parent if ps_src else work_cfg.get("_config_dir")
-    else:
-        style_name = ot.DEFAULT_STYLE_PRESET
-        style_base_dir = work_cfg.get("_config_dir")
-    theme = ot.load_theme(style_name, base_dir=style_base_dir)
-    if paper_style_norm is not None:
-        theme = ot.apply_paper_style_to_theme(theme, paper_style_norm)
-    j_spec = work_cfg.get("journal_spec") or (paper_style_norm.get("journal_spec") if paper_style_norm else None)
-    if j_spec:
-        theme = ot.apply_journal_spec(theme, j_spec)
     style_ov = work_cfg.get("style_overrides")
-    if isinstance(style_ov, dict) and style_ov:
-        theme = ot.apply_style_overrides_to_theme(theme, style_ov)
+    if isinstance(resolved_theme, dict) and resolved_theme:
+        theme = copy.deepcopy(resolved_theme)
+        j_spec = (
+            work_cfg.get("journal_spec")
+            or theme.get("journal_spec")
+            or (paper_style_norm.get("journal_spec") if paper_style_norm else None)
+        )
+        if j_spec:
+            theme = ot.apply_journal_spec(theme, str(j_spec))
+        runtime_spec = ot.resolve_runtime_spec(
+            theme,
+            paper_style=paper_style_norm,
+            style_overrides=(style_ov if isinstance(style_ov, dict) else None),
+            journal_spec=j_spec,
+        )
+    else:
+        theme, runtime_spec, _exp_unused, _ps_unused = ot.resolve_style_bundle(
+            work_cfg,
+            base_dir=work_cfg.get("_config_dir"),
+            validate_overrides=False,
+        )
+        j_spec = work_cfg.get("journal_spec") or (paper_style_norm.get("journal_spec") if paper_style_norm else None)
 
     fig_spec: Optional[FigureSpec] = None
     if mode == "bar_grouped_gradient":
@@ -8764,12 +6958,6 @@ def compile_config_to_figure_spec(
         fig_spec, theme, paper_style_norm, explicit_series_fields
     )
 
-    runtime_spec = ot.resolve_runtime_spec(
-        theme,
-        paper_style=paper_style_norm,
-        style_overrides=style_ov,
-        journal_spec=j_spec,
-    )
     fig_spec.meta["style_provenance"] = runtime_spec.get("_provenance", {})
     if paper_style_norm is not None:
         fig_spec.meta["paper_id"] = paper_style_norm["paper_id"]
@@ -9422,48 +7610,24 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
 def generate_mode_template(mode: str) -> Dict[str, Any]:
     """
     Return a standard JSON-ready configuration template dictionary for `init-template`
-    across all Chart Grammar modes (including cross-science modes and kinetics subtypes).
+    across all Chart Grammar modes (including cross-science modes and kinetics/radar subtypes).
     """
-    key = str(mode or "").strip()
-    subtype_aliases = {
-        "pulse_align": "electrochem_kinetics",
-        "electrochem_kinetics:pulse_align": "electrochem_kinetics",
-        "galvanostatic_dqdv": "electrochem_kinetics:galvanostatic_dqdv",
-        "ragone": "electrochem_kinetics:ragone",
-        # Mode aliases
-        "fit_band": "xy_fit_and_band",
-        "bode": "bode_dual_panel",
-        "stat_dist": "stat_distribution",
-        "heatmap": "matrix_heatmap",
-        "bar_dot_sig": "stat_bar_dot_sig",
-        "violin": "stat_violin_raincloud",
-        "raincloud": "stat_violin_raincloud",
-        "volcano": "volcano_plot",
-        "forest": "forest_ablation_plot",
-        "ablation": "forest_ablation_plot",
-        "free_energy": "free_energy_diagram",
-        "ic50": "dose_response_4pl",
-        "4pl": "dose_response_4pl",
-        "km": "kaplan_meier_plot",
-        "kaplan_meier": "kaplan_meier_plot",
-        "survival": "kaplan_meier_plot",
-        "roc": "roc_pr_curve",
-        "pr_curve": "roc_pr_curve",
-        "nmr": "nmr_spectrum",
-        "broken_axis": "broken_axis_plot",
-        "dual_x": "dual_x_optical_spectrum",
-        "optical_dual_x": "dual_x_optical_spectrum",
-        "ternary": "ternary_diagram",
-        "polar": "polar_radar_plot",
-        "radar": "polar_radar_plot:radar",
-        "multi_track": "multi_track_profile",
-        "stratigraphic_profile": "multi_track_profile",
-        "quiver": "vector_quiver_field",
-        "vector_field": "vector_quiver_field",
-    }
-    lookup = subtype_aliases.get(key, key)
+    resolved = resolve_grammar_mode_alias(mode)
+    if resolved is None:
+        raise ValueError(
+            f"Unknown chart grammar template mode {mode!r}; supported: {list(_MODE_TEMPLATES.keys())}"
+        )
+    canon_mode, implied_sub = resolved
+    sub_key = f"{canon_mode}:{implied_sub}" if implied_sub else canon_mode
+    lookup = sub_key if sub_key in _MODE_TEMPLATES else canon_mode
     if lookup not in _MODE_TEMPLATES:
         raise ValueError(
             f"Unknown chart grammar template mode {mode!r}; supported: {list(_MODE_TEMPLATES.keys())}"
         )
-    return copy.deepcopy(_MODE_TEMPLATES[lookup])
+    tpl = copy.deepcopy(_MODE_TEMPLATES[lookup])
+    if implied_sub and lookup == canon_mode:
+        if canon_mode == "roc_pr_curve":
+            tpl["curve_kind"] = implied_sub
+        else:
+            tpl["subtype"] = implied_sub
+    return tpl

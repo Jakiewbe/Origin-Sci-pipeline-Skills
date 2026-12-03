@@ -23,23 +23,23 @@
       "inset": "1.6pt frame, opaque #FFFFFF fill, parent-layer percentage bbox (Origin layer.unit=7), <=4 sparse inward major ticks, redundant axis titles omitted."
     },
     "semantic_color_system": {
-      "paired_semantic": "Control/baseline uses paired blues (#3E86DE, #C5DBF5, #6579BE); pulse/treatment uses paired reds (#D84B5C, #A02333, #E8A3AF).",
+      "paired_semantic": "Control/baseline uses paired blues (#2B6CB0, #3E86DE, #6579BE); pulse/treatment uses paired reds (#D84B5C, #A02333, #8C3B5E).",
       "okabe_ito": "8 discrete colorblind-safe high-contrast categorical colors (#0072B2, #D55E00, #009E73, #CC79A7, #E69F00, #56B4E9, #222222, #F0E442).",
       "tol_muted": "10 discrete balanced colors for multi-cluster omics/ML (#332288, #88CCEE, #44AA99, #117733, #999933, #DDCC77, #CC6677, #882255, #AA4499, #6699CC).",
       "perceptual_continuous": "Perceptually uniform continuous & diverging ramps ('viridis', 'cividis', 'batlow', 'vik', 'magma') wired into both series interpolation and 1052-byte RIFF .pal colormaps.",
-      "sandwich_stack": "Stacked columns use flat solid fills + 0.8pt #FFFFFF dividers (never per-segment gradients): bottom inert (#D8DEE9, #C5DBF5) -> middle conventional (#6579BE, #3E86DE) -> top active (#E8A3AF, #D84B5C, #A02333).",
-      "sequential_blue_red": ">5 ordered physical curves interpolate across #2B6CB0 -> #3E86DE -> #6579BE -> #E8A3AF -> #D84B5C -> #A02333 (deep_blue_to_red for >=8 high-rate clusters).",
-      "pseudocolor_zero_white": "2D intensity/DRT maps force zero background to pure white #FFFFFF -> #C5DBF5 -> #6579BE -> #D84B5C -> #A02333 via 1052-byte RIFF .pal."
+      "sandwich_stack": "Stacked columns use flat solid fills + 0.8pt #FFFFFF dividers (never per-segment gradients): bottom inert (#A8C4E8, #C2D8F2) -> middle conventional (#6579BE, #3E86DE) -> top active (#E88B9C, #D84B5C, #A02333).",
+      "sequential_blue_red": ">5 ordered physical curves interpolate across #2B6CB0 -> #3E86DE -> #6579BE -> #D97B8D -> #D84B5C -> #A02333 (deep_blue_to_red for >=8 high-rate clusters).",
+      "pseudocolor_zero_white": "2D intensity/DRT maps force zero background to crisp near-white #F7FAFE -> #CFE2FA -> #5A98DC -> #6579BE -> #D84B5C -> #A02333 via 1052-byte RIFF .pal."
     }
   },
   "grammar_dataclasses": {
-    "FigureSpec": ["title", "mode", "subtype", "style_preset", "journal_spec", "layout", "nrows", "ncols", "width_ratios", "height_ratios", "width_mm", "height_mm", "panels", "output_dir", "build_opju", "template_override", "summary_metrics", "audit_notes", "meta"],
+    "FigureSpec": ["title", "mode", "subtype", "style_preset", "journal_spec", "theme", "nrows", "ncols", "width_ratios", "height_ratios", "width_mm", "height_mm", "panels", "layout", "output_dir", "build_opju", "template_override", "summary_metrics", "audit_notes", "meta"],
     "PanelSpec": ["panel_id", "tag", "row", "col", "row_span", "col_span", "coord", "x_axis", "y1_axis", "y2_axis", "z_axis", "layers", "insets", "guides", "equal_aspect", "align_zero", "legend_style", "box_linewidth_pt", "share_x_with", "share_y_with", "meta"],
-    "LayerSpec": ["layer_id", "mark", "y_axis", "series", "categories", "color_scheme", "palette_colors", "normalize_100", "divider_color", "divider_linewidth_pt", "edge_color", "edge_linewidth_pt", "show_value_labels", "value_label_size_pt", "origin_template", "origin_plot_type"],
-    "SeriesSpec": ["name", "x", "y", "y_err", "y_low", "y_high", "matrix_x", "matrix_y", "matrix_z", "role", "color", "gradient_top_color", "gradient_bottom_color", "label_color", "line_style", "line_width_pt", "marker_style", "marker_size_pt", "source_ref", "meta"],
+    "LayerSpec": ["layer_id", "mark", "y_axis", "series", "categories", "color_scheme", "palette_colors", "normalize_100", "bar_width_ratio", "divider_color", "divider_linewidth_pt", "edge_color", "edge_linewidth_pt", "show_value_labels", "value_label_size_pt", "show_ribbon_links", "z_levels_count", "hide_contour_lines", "origin_template", "origin_plot_type", "style_overrides"],
+    "SeriesSpec": ["name", "x", "y", "y_err", "y_low", "y_high", "matrix_x", "matrix_y", "matrix_z", "role", "color", "gradient_top_color", "gradient_bottom_color", "label_color", "line_style", "line_width_pt", "marker_style", "marker_size_pt", "fill_alpha", "show_value_labels", "value_format", "x_unit", "y_unit", "z_unit", "source_ref", "meta"],
     "AxisSpec": ["which", "label", "unit", "axis_kind", "scale", "limits", "invert", "categories", "color", "align_zero", "major_step", "origin_rich_label", "tick_policy", "breaks", "linked_top"],
-    "InsetSpec": ["inset_id", "mode", "bbox_pct", "xlim", "ylim", "equal_aspect", "show_zoom_box", "zoom_box_color", "background_color", "box_linewidth_pt", "x_axis", "y_axis", "layers"],
-    "GuideSpec": ["kind", "axis", "value", "start", "end", "anchor_pos", "x", "x2", "y", "tip_drop", "label", "color", "line_style", "line_width_pt", "shoulder_y_frac", "meta"]
+    "InsetSpec": ["inset_id", "mode", "bbox_pct", "xlim", "ylim", "equal_aspect", "show_zoom_box", "zoom_box_color", "background_color", "box_linewidth_pt", "x_axis", "y_axis", "layers", "guides"],
+    "GuideSpec": ["kind", "axis", "value", "start", "end", "anchor_pos", "x", "x2", "y", "x_end", "y_end", "tip_drop", "label", "color", "line_style", "line_width_pt", "font_size_pt", "shoulder_y_frac", "label_side", "meta"]
   },
   "modes": [
     {

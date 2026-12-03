@@ -22,6 +22,23 @@ PRESET_DIR = SCRIPT_DIR.parent / "presets"
 DEFAULT_STYLE_PRESET = "style_publication_minimal"
 LEGACY_ACS_STYLE_PRESET = "style_academic_acs_nature"
 
+BUILTIN_STYLE_ALIASES: Dict[str, str] = {
+    "style_publication_minimal": "style_publication_minimal",
+    "publication_minimal": "style_publication_minimal",
+    "minimal": "style_publication_minimal",
+    "times": "style_publication_minimal",
+    "tnr": "style_publication_minimal",
+    "style_arial_clean": "style_arial_clean",
+    "arial_clean": "style_arial_clean",
+    "style_arial": "style_arial_clean",
+    "arial": "style_arial_clean",
+    "style_academic_acs_nature": "style_academic_acs_nature",
+    "academic_acs_nature": "style_academic_acs_nature",
+    "acs_nature": "style_academic_acs_nature",
+    "style_acs_single_column": "style_acs_single_column",
+    "acs_single_column": "style_acs_single_column",
+}
+
 # Standard paired blue/red & neutral semantic palette
 SEMANTIC_PALETTE: Dict[str, str] = {
     "ice": "#C5DBF5",
@@ -327,7 +344,7 @@ def mix_hex(color_a: str, color_b: str, weight_b: float = 0.45) -> str:
 
 
 def relative_luminance(hex_color: str) -> float:
-    """Compute perceptual relative luminance in [0.0, 1.0] (matching pubstyle luminance)."""
+    """Compute perceptual relative luminance in [0.0, 1.0]."""
     r, g, b = parse_hex_rgb(hex_color)
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
 
@@ -366,6 +383,23 @@ def hex_to_origin_rgb_int(
     if g is None or b is None:
         raise TypeError("When passing integer r, both g and b must also be provided.")
     return origin_rgb_int(int(color_or_r), int(g), int(b))
+
+
+def origin_bgr_int_to_hex(val: int) -> str:
+    """
+    Decode an Origin LabTalk 24-bit BGR/COLORREF integer (`16777216 + r + (g << 8) + (b << 16)`
+    or raw `r + (g << 8) + (b << 16)`) into uppercase `'#RRGGBB'`.
+    """
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise TypeError(f"Expected integer Origin color value, got {type(val).__name__}")
+    iv = int(round(float(val)))
+    if iv <= 0:
+        return "#000000"
+    rgb = iv & 0xFFFFFF
+    r = rgb & 0xFF
+    g = (rgb >> 8) & 0xFF
+    b = (rgb >> 16) & 0xFF
+    return f"#{r:02X}{g:02X}{b:02X}"
 
 
 def interpolate_color_stops(hex_stops: Sequence[str], n_colors: int) -> List[str]:
@@ -783,6 +817,8 @@ def _apply_flat_overrides_to_theme_inplace(
     if "box_lw_pt" in flat:
         out["figure_box_linewidth"] = flat["box_lw_pt"]
         out["tick_width"] = flat["box_lw_pt"]
+        out["major_tick_length"] = max(2.4, round(flat["box_lw_pt"] * 3.6, 2))
+        out["log_minor_tick_length"] = max(1.5, round(flat["box_lw_pt"] * 2.2, 2))
         on["box_linewidth_pt"] = flat["box_lw_pt"]
     if "inset_box_lw_pt" in flat:
         out["inset_box_linewidth"] = flat["inset_box_lw_pt"]
@@ -793,7 +829,9 @@ def _apply_flat_overrides_to_theme_inplace(
         on["fit_envelope_w"] = int(round(flat["curve_lw_pt"] * 500.0))
     if "sub_lw_pt" in flat:
         out["guide_linewidth"] = flat["sub_lw_pt"]
+        out["callout_leader_linewidth"] = flat["sub_lw_pt"]
         on["component_w"] = int(round(flat["sub_lw_pt"] * 500.0))
+        on["baseline_w"] = int(round(flat["sub_lw_pt"] * 460.0))
         on["guide_w"] = int(round(flat["sub_lw_pt"] * 500.0))
     if "bar_border_lw_pt" in flat:
         on["bar_border_linewidth_pt"] = flat["bar_border_lw_pt"]
@@ -829,10 +867,45 @@ def _apply_flat_overrides_to_theme_inplace(
         out["color_scheme"] = flat["color_scheme"]
         out["_color_scheme_override"] = flat["color_scheme"]
     if "ink_color" in flat:
-        out["ink_color"] = flat["ink_color"]
+        out["ink_color"] = normalize_hex(flat["ink_color"])
     for ax_k in ("axis_frame", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log"):
         if ax_k in flat:
             out[ax_k] = flat[ax_k]
+
+    if ("box_lw_pt" in flat or "inset_box_lw_pt" in flat) and isinstance(out.get("axis_tick_matrix"), dict):
+        for ak, apol in out["axis_tick_matrix"].items():
+            if not isinstance(apol, dict):
+                continue
+            if ak == "inset" and "inset_box_lw_pt" in flat:
+                apol["box_linewidth_pt"] = flat["inset_box_lw_pt"]
+            elif ak != "inset" and "box_lw_pt" in flat:
+                apol["box_linewidth_pt"] = flat["box_lw_pt"]
+
+    if isinstance(out.get("bar_style"), dict) and isinstance(out["bar_style"].get("grouped_gradient"), dict):
+        gg = out["bar_style"]["grouped_gradient"]
+        if "bar_border_lw_pt" in flat:
+            gg["edge_linewidth_pt"] = flat["bar_border_lw_pt"]
+        if "callout_pt" in flat:
+            cp = float(flat["callout_pt"])
+            gg["value_label_size_pt"] = cp
+            gg["dense_value_label_size_pt"] = (
+                max(5.0, round(cp - 1.0, 2)) if cp <= 14.0 else max(5.0, round(cp * (16.0 / 22.0), 2))
+            )
+        if "sub_lw_pt" in flat:
+            gg["error_bar_linewidth_pt"] = flat["sub_lw_pt"]
+
+    if isinstance(out.get("composite_print_profile"), dict):
+        cpp = out["composite_print_profile"]
+        if "axis_title_pt" in flat:
+            cpp["axis_title_pt"] = flat["axis_title_pt"]
+        if "tick_label_pt" in flat:
+            cpp["tick_label_pt"] = flat["tick_label_pt"]
+        if "legend_pt" in flat:
+            cpp["legend_pt"] = flat["legend_pt"]
+        if "box_lw_pt" in flat:
+            cpp["box_linewidth_pt"] = flat["box_lw_pt"]
+        if "curve_lw_pt" in flat:
+            cpp["curve_linewidth_pt"] = flat["curve_lw_pt"]
 
 
 def apply_style_overrides_to_theme(
@@ -1323,6 +1396,9 @@ def apply_journal_spec(theme_dict: Dict[str, Any], journal_spec: Optional[str]) 
 
     raw_key = str(journal_spec).strip()
     spec_key = _JOURNAL_SPEC_ALIASES.get(raw_key.lower(), raw_key)
+    if spec_key in VALID_JOURNAL_SPECS and theme_dict.get("_journal_spec_applied") == spec_key:
+        out["journal_spec"] = spec_key
+        return out
     all_specs = load_journal_specs()
     if spec_key not in all_specs:
         raise ValueError(
@@ -2809,6 +2885,93 @@ def format_origin_axis_title(label: str, bold: bool = True) -> str:
     return s
 
 
+_ORIGIN_SYMBOL_TO_UNICODE: Dict[str, str] = {
+    "A": "Α", "B": "Β", "G": "Γ", "D": "Δ", "E": "Ε", "Z": "Ζ", "H": "Η", "Q": "Θ",
+    "I": "Ι", "K": "Κ", "L": "Λ", "M": "Μ", "N": "Ν", "X": "Ξ", "O": "Ο", "P": "Π",
+    "R": "Ρ", "S": "Σ", "T": "Τ", "U": "Υ", "F": "Φ", "C": "Χ", "Y": "Ψ", "W": "Ω",
+    "a": "α", "b": "β", "g": "γ", "d": "δ", "e": "ε", "z": "ζ", "h": "η", "q": "θ",
+    "i": "ι", "k": "κ", "l": "λ", "m": "μ", "n": "ν", "x": "ξ", "o": "ο", "p": "π",
+    "r": "ρ", "s": "σ", "t": "τ", "u": "υ", "f": "φ", "c": "χ", "y": "ψ", "w": "ω",
+}
+_ASCII_TO_UNICODE_SUB: Dict[str, str] = {
+    "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+    "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+    "+": "₊", "-": "₋", "=": "₌",
+}
+_ASCII_TO_UNICODE_SUP: Dict[str, str] = {
+    "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴",
+    "5": "⁵", "6": "⁶", "7": "⁷", "8": "⁸", "9": "⁹",
+    "+": "⁺", "-": "⁻", "=": "⁼", "n": "ⁿ", "i": "ⁱ",
+}
+_ORIGIN_FMT_CMD_RE = re.compile(
+    r"^\\(?:([biusg+-])|l|p\d+|c\d+|f:[^()]+)\("
+)
+
+
+def _find_matching_paren(s: str, open_idx: int) -> int:
+    """Return index of matching `)` for `s[open_idx] == '('`, or `-1` if unbalanced."""
+    depth = 0
+    for idx in range(open_idx, len(s)):
+        ch = s[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return -1
+
+
+def strip_origin_rich_text(text: str) -> str:
+    """
+    Convert Origin native GraphObject rich-text escape sequences (`\\g(D)` -> `Δ`,
+    `\\i(...)`, `\\b(...)`, `\\-(...)`, `\\+(...)`, `\\l(1)`) into clean readable
+    Unicode/plain text suitable for Matplotlib offline previews and plain-text reports.
+    """
+    raw = str(text or "")
+    if not raw or "\\" not in raw:
+        return raw
+
+    def _convert_segment(seg: str) -> str:
+        out: List[str] = []
+        i = 0
+        n = len(seg)
+        while i < n:
+            if seg[i] == "\\":
+                m_legend = re.match(r"^\\l\(\d+\)\s*", seg[i:])
+                if m_legend:
+                    i += m_legend.end()
+                    continue
+                m_cmd = _ORIGIN_FMT_CMD_RE.match(seg[i:])
+                if m_cmd:
+                    open_pos = i + m_cmd.end() - 1
+                    close_pos = _find_matching_paren(seg, open_pos)
+                    if close_pos != -1:
+                        inner = _convert_segment(seg[open_pos + 1 : close_pos])
+                        tag = m_cmd.group(1)
+                        if tag == "g":
+                            out.append("".join(_ORIGIN_SYMBOL_TO_UNICODE.get(ch, ch) for ch in inner))
+                        elif tag == "-":
+                            if inner and all(ch in _ASCII_TO_UNICODE_SUB for ch in inner):
+                                out.append("".join(_ASCII_TO_UNICODE_SUB[ch] for ch in inner))
+                            elif inner:
+                                out.append(f"_{inner}")
+                        elif tag == "+":
+                            if inner and all(ch in _ASCII_TO_UNICODE_SUP for ch in inner):
+                                out.append("".join(_ASCII_TO_UNICODE_SUP[ch] for ch in inner))
+                            elif inner:
+                                out.append(f"^{inner}")
+                        else:
+                            out.append(inner)
+                        i = close_pos + 1
+                        continue
+            out.append(seg[i])
+            i += 1
+        return "".join(out)
+
+    return _convert_segment(raw)
+
+
 def load_theme(
     preset_name_or_path: Optional[str | Path] = None,
     *,
@@ -2828,23 +2991,8 @@ def load_theme(
         return copy.deepcopy(base_theme)
 
     raw_spec = str(preset_name_or_path).strip()
-    alias_map = {
-        "style_publication_minimal": PRESET_DIR / "style_publication_minimal.json",
-        "publication_minimal": PRESET_DIR / "style_publication_minimal.json",
-        "minimal": PRESET_DIR / "style_publication_minimal.json",
-        "times": PRESET_DIR / "style_publication_minimal.json",
-        "tnr": PRESET_DIR / "style_publication_minimal.json",
-        "style_arial_clean": PRESET_DIR / "style_arial_clean.json",
-        "arial_clean": PRESET_DIR / "style_arial_clean.json",
-        "style_arial": PRESET_DIR / "style_arial_clean.json",
-        "arial": PRESET_DIR / "style_arial_clean.json",
-        "style_academic_acs_nature": PRESET_DIR / "style_academic_acs_nature.json",
-        "academic_acs_nature": PRESET_DIR / "style_academic_acs_nature.json",
-        "acs_nature": PRESET_DIR / "style_academic_acs_nature.json",
-    }
-
-    if raw_spec in alias_map:
-        target = alias_map[raw_spec]
+    if raw_spec in BUILTIN_STYLE_ALIASES:
+        target = PRESET_DIR / f"{BUILTIN_STYLE_ALIASES[raw_spec]}.json"
     else:
         cand = Path(raw_spec)
         if cand.is_absolute() and cand.exists():
@@ -2879,6 +3027,122 @@ def load_theme(
 
 # Alias for drop-in compatibility with existing pipeline callers
 load_style = load_theme
+
+
+def _validate_style_overrides_dict(style_overrides: Any) -> None:
+    """Validate structure and values of `style_overrides` when `validate_overrides=True`."""
+    if style_overrides is None:
+        return
+    if not isinstance(style_overrides, dict):
+        raise ValueError(
+            f"ERR_CONFIG_VALIDATION: 'style_overrides' must be a dict, got {type(style_overrides).__name__}."
+        )
+    if not style_overrides:
+        return
+    for sub_k in ("typography", "axes", "colors", "plots"):
+        if sub_k in style_overrides and style_overrides[sub_k] is not None and not isinstance(style_overrides[sub_k], dict):
+            raise ValueError(
+                f"ERR_CONFIG_VALIDATION: 'style_overrides.{sub_k}' must be a dict, got {type(style_overrides[sub_k]).__name__}."
+            )
+    axes_ov = style_overrides.get("axes") if isinstance(style_overrides.get("axes"), dict) else {}
+    for raw_fv in (axes_ov.get("frame"), axes_ov.get("axis_frame"), style_overrides.get("axis_frame")):
+        if raw_fv is not None:
+            fv = str(raw_fv).strip().lower()
+            if fv not in ("box", "closed", "full", "open_l", "l_frame", "open", "l"):
+                raise ValueError(
+                    f"ERR_CONFIG_VALIDATION: Unsupported axis frame {raw_fv!r}; expected 'box' or 'open_l'."
+                )
+    flat = _extract_flat_style_overrides(style_overrides)
+    if "color_scheme" in flat and flat["color_scheme"] not in VALID_COLOR_SCHEMES:
+        raise ValueError(
+            f"ERR_CONFIG_VALIDATION: Unsupported color_scheme {flat['color_scheme']!r}; expected one of {VALID_COLOR_SCHEMES}."
+        )
+    if "ink_color" in flat:
+        normalize_hex(flat["ink_color"])
+    if "series_palette" in flat:
+        for c_tok in flat["series_palette"]:
+            normalize_hex(c_tok)
+    for num_k in (
+        "axis_title_pt",
+        "tick_label_pt",
+        "legend_pt",
+        "callout_pt",
+        "inset_tick_pt",
+        "inset_title_pt",
+        "box_lw_pt",
+        "inset_box_lw_pt",
+        "bar_border_lw_pt",
+        "curve_lw_pt",
+        "sub_lw_pt",
+        "marker_size_pt",
+        "inset_marker_size_pt",
+    ):
+        if num_k in flat:
+            val = float(flat[num_k])
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.{num_k} must be finite and > 0, got {val!r}.")
+
+
+def resolve_style_bundle(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    cli_journal_spec: Optional[str] = None,
+    cli_paper_style: Optional[Dict[str, Any] | str | Path] = None,
+    base_dir: Optional[str | Path] = None,
+    validate_overrides: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
+    """
+    Single-pass canonical L0-L4 style & export resolver:
+        `default (L0) < preset (L1) < paper_style (L2) < journal_spec (L3) < style_overrides (L4)`
+    Returns `(theme, runtime_spec, export_spec, paper_style_norm)`.
+    """
+    c = cfg if isinstance(cfg, dict) else {}
+    eff_base_dir = base_dir if base_dir is not None else c.get("_config_dir")
+
+    raw_ps: Any = cli_paper_style if (cli_paper_style is not None and str(cli_paper_style).strip() != "") else c.get("paper_style")
+    paper_style_norm: Optional[Dict[str, Any]] = None
+    if raw_ps is not None and not (isinstance(raw_ps, dict) and not raw_ps) and not (isinstance(raw_ps, str) and not raw_ps.strip()):
+        paper_style_norm = load_paper_style(raw_ps, base_dir=eff_base_dir)
+
+    if c.get("style_preset") and str(c["style_preset"]).strip():
+        style_name: Optional[str] = str(c["style_preset"]).strip()
+        style_base_dir: Optional[str | Path] = eff_base_dir
+    elif paper_style_norm and paper_style_norm.get("base_theme"):
+        style_name = str(paper_style_norm["base_theme"])
+        ps_src = paper_style_norm.get("_source_path")
+        style_base_dir = Path(ps_src).parent if ps_src else eff_base_dir
+    else:
+        style_name = DEFAULT_STYLE_PRESET
+        style_base_dir = eff_base_dir
+
+    theme = load_theme(style_name, base_dir=style_base_dir)
+    if paper_style_norm is not None:
+        theme = apply_paper_style_to_theme(theme, paper_style_norm)
+
+    raw_js = (
+        cli_journal_spec
+        if (cli_journal_spec is not None and str(cli_journal_spec).strip())
+        else (c.get("journal_spec") or (paper_style_norm.get("journal_spec") if paper_style_norm else None))
+    )
+    eff_js: Optional[str] = str(raw_js).strip() if (raw_js is not None and str(raw_js).strip()) else None
+    if eff_js:
+        theme = apply_journal_spec(theme, eff_js)
+        eff_js = str(theme.get("journal_spec") or eff_js)
+
+    style_ov = c.get("style_overrides")
+    if validate_overrides:
+        _validate_style_overrides_dict(style_ov)
+    if isinstance(style_ov, dict) and style_ov:
+        theme = apply_style_overrides_to_theme(theme, style_ov)
+
+    runtime_spec = resolve_runtime_spec(
+        theme,
+        paper_style=paper_style_norm,
+        style_overrides=(style_ov if isinstance(style_ov, dict) else None),
+        journal_spec=eff_js,
+    )
+    export_spec = resolve_export_spec(c, journal_spec=eff_js)
+    return theme, runtime_spec, export_spec, paper_style_norm
 
 
 # OriginLab expGraph `tr.Margin` enum: 0=Border (auto outer margin), 1=Tight, 2=Page (exact page size), 3=Tight in Page
