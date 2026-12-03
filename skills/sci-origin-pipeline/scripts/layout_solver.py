@@ -1193,6 +1193,32 @@ def _check_strict_int(val: Any, name: str, *, min_val: int = 0, err_code: str = 
     return int(val)
 
 
+_AXIS_TITLE_UNIT_GROUP_RE = re.compile(r"\s[\(\[][^()\[\]]*[\)\]]$")
+
+
+def compose_axis_title_unit(label: str, unit: str) -> str:
+    """
+    Shared axis title + unit composition for native Origin and offline previews.
+
+    Empty label stays "" (never a bare "(unit)"); empty unit returns the label. A label that
+    already ends with the unit ("(u)", "[u]", "/u"; compared after Origin rich-text stripping,
+    case- and whitespace-insensitive) or with any whitespace-separated "(...)"/"[...]" unit
+    group is returned unchanged; otherwise returns "label (unit)". Backends format rich text.
+    """
+    lbl = str(label or "").strip()
+    u = str(unit or "").strip()
+    if not lbl or not u:
+        return lbl
+    plain_lbl = ot.strip_origin_rich_text(lbl).strip()
+    if _AXIS_TITLE_UNIT_GROUP_RE.search(plain_lbl):
+        return lbl
+    key_lbl = re.sub(r"\s+", "", plain_lbl).casefold()
+    key_u = re.sub(r"\s+", "", ot.strip_origin_rich_text(u)).casefold()
+    if key_lbl.endswith((f"({key_u})", f"[{key_u}]", f"/{key_u}")):
+        return lbl
+    return f"{lbl} ({u})"
+
+
 def quantize_mm_to_lu(mm: float) -> int:
     """Convert millimeters to Origin LayoutPage logical units (1/1000 inch) using Decimal ROUND_HALF_UP."""
     fv = _check_finite_number(mm, "mm")

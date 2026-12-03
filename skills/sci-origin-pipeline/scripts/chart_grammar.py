@@ -42,6 +42,7 @@ from layout_solver import (
     _normalize_share_axis_mode,
     _quantize_rect_mm_to_lu,
     _to_jsonable,
+    compose_axis_title_unit,
     compute_isometric_4_3_bounds,
     compute_panel_data_bounds,
     fit_object_in_slot_mm,

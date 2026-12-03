@@ -7,6 +7,7 @@ via `origin_compat` + native `expGraph`, with zero dependency on `matplotlib` an
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import io
 import math
@@ -3408,9 +3409,13 @@ def _apply_single_axis_layer_style(
                                 format_math=False,
                             )
 
-    xb_title_txt = (x_ax.label or x_ax.origin_rich_label) if (eff_show_x_title and x_mode == "show") else ""
+    xb_title_txt = (
+        cg.compose_axis_title_unit(x_ax.label or x_ax.origin_rich_label, x_ax.unit)
+        if (eff_show_x_title and x_mode == "show")
+        else ""
+    )
     yl_title_txt = (
-        (y_ax.label or y_ax.origin_rich_label)
+        cg.compose_axis_title_unit(y_ax.label or y_ax.origin_rich_label, y_ax.unit)
         if (eff_show_y_title and y_mode == "show" and not hide_y_override)
         else ""
     )
@@ -7266,6 +7271,22 @@ def _render_bode_dual_panel_page(
     return gp
 
 
+@contextlib.contextmanager
+def _tracked_origin_session(state: Dict[str, bool]):
+    """
+    Enter `ob.origin_session()` and flip `state["entered"] = True` the moment the live Origin
+    session yields. Any exception leaving the block is tagged with `_origin_session_entered`
+    so callers can tell pre-session failures (Origin never ran) from in-session failures.
+    """
+    try:
+        with ob.origin_session() as op:
+            state["entered"] = True
+            yield op
+    except BaseException as exc:
+        setattr(exc, "_origin_session_entered", bool(state.get("entered")))
+        raise
+
+
 def render_figure_spec_origin(
     fig_spec: cg.FigureSpec | Dict[str, Any],
     out_dir: str | Path,
@@ -7356,7 +7377,7 @@ def render_figure_spec_origin(
     _clear_graph_render_meta()
     with tempfile.TemporaryDirectory(prefix="sciorigin_pal_") as tmp_dir_str:
         pal_tmp_dir = Path(tmp_dir_str)
-        with ob.origin_session() as op:
+        with _tracked_origin_session({"entered": False}) as op:
             oc.clear_session_export_receipts()
             root_pe = op.pe.cd()
             standalone_pages: List[Tuple[str, str, Any]] = []
@@ -7698,6 +7719,7 @@ def render_template_origin(
     ext_receipt: Optional[Dict[str, Any]] = None
     opju_snapshot: Optional[Dict[str, Any]] = None
     session_diags: List[Dict[str, Any]] = []
+    session_state: Dict[str, bool] = {"entered": False}
 
     def _fail(code: str, detail: str, caps_dict: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         err_item = {"level": code, "code": code, "detail": detail}
@@ -7706,6 +7728,7 @@ def render_template_origin(
         out_f: Dict[str, Any] = {
             "status": "error",
             "error_code": code,
+            "session_entered": bool(session_state["entered"]),
             "opju": saved_opju,
             "primary_figures": primary_figures,
             "figures": figures_by_graph,
@@ -7803,7 +7826,7 @@ def render_template_origin(
         )
 
     try:
-        with ob.origin_session() as op:
+        with _tracked_origin_session(session_state) as op:
             wb, wb_report = ob.populate_template_workbook(
                 op,
                 sheets_spec,
@@ -8079,6 +8102,7 @@ def render_template_origin(
     out_ok: Dict[str, Any] = {
         "status": "ok",
         "error_code": None,
+        "session_entered": bool(session_state["entered"]),
         "opju": saved_opju,
         "primary_figures": primary_figures,
         "figures": figures_by_graph,
@@ -8235,6 +8259,7 @@ def update_existing_origin(
     opju_snapshot: Optional[Dict[str, Any]] = None
     ext_receipt: Optional[Dict[str, Any]] = None
     session_diags: List[Dict[str, Any]] = []
+    session_state: Dict[str, bool] = {"entered": False}
     reopen_verified = False
     figures_by_graph: Dict[str, Dict[str, str]] = {}
     primary_figures: Dict[str, str] = {}
@@ -8255,6 +8280,7 @@ def update_existing_origin(
         out_p_dict: Dict[str, Any] = {
             "status": status,
             "error_code": error_code,
+            "session_entered": bool(session_state["entered"]),
             "opju": saved_working_opju or working_opju_str,
             "working_opju": saved_working_opju or working_opju_str,
             "source_opju": str(source_path) if source_path else str(source_raw or ""),
@@ -8376,7 +8402,7 @@ def update_existing_origin(
     # 3. Execute all Origin operations strictly inside working_path
     ext_fail_tuple: Optional[Tuple[str, str, Dict[str, Any]]] = None
     try:
-        with ob.origin_session() as op:
+        with _tracked_origin_session(session_state) as op:
             ob.open_working_project(op, working_path, readonly=False)
             before_state = ob.snapshot_origin_project(op, target_sheets=target_sheets)
 
@@ -8956,6 +8982,7 @@ def compose_figure_origin(
     blocking_errors: List[Dict[str, Any]] = []
     warnings_out: List[Dict[str, Any]] = []
     findings: List[Dict[str, Any]] = []
+    session_state: Dict[str, bool] = {"entered": False}
 
     def _fail(code: str, detail: str, *, caps_dict: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         err_item = {"level": "error", "code": code, "detail": detail}
@@ -8964,6 +8991,7 @@ def compose_figure_origin(
         return {
             "status": "error",
             "error_code": code,
+            "session_entered": bool(session_state["entered"]),
             "mode": "compose_figure",
             "title": title,
             "opju": None,
@@ -9174,6 +9202,7 @@ def compose_figure_origin(
                     out_opju=p_in_opju,
                     export_images=False,
                 )
+                session_state["entered"] = True
                 in_opju_actual = Path(str(in_res.get("opju") or p_in_opju)).resolve()
                 if not in_opju_actual.exists():
                     raise RuntimeError(
@@ -9197,6 +9226,8 @@ def compose_figure_origin(
                 panel_to_source_id[pid] = source_id
                 inline_pre_rendered[pid] = {"opju": str(in_opju_actual), "source_id": source_id}
             except Exception as exc:
+                if getattr(exc, "_origin_session_entered", False):
+                    session_state["entered"] = True
                 return _fail(_extract_error_code(exc, "ERR_COMPOSE_INLINE"), str(exc))
 
         # --- 3. Master OriginPro Native LayoutPage Session ---
@@ -9219,7 +9250,7 @@ def compose_figure_origin(
         source_receipts: List[Dict[str, Any]] = []
 
         try:
-            with ob.origin_session() as op:
+            with _tracked_origin_session(session_state) as op:
                 oc.clear_session_export_receipts()
                 caps_live = oc.get_session_capabilities()
                 if not caps_live.supports_layout_compose:
@@ -9780,6 +9811,7 @@ def compose_figure_origin(
             return {
                 "status": "error",
                 "error_code": first_code,
+                "session_entered": bool(session_state["entered"]),
                 "mode": "compose_figure",
                 "title": title,
                 "opju": saved_opju,
@@ -9798,6 +9830,7 @@ def compose_figure_origin(
         return {
             "status": "ok",
             "error_code": None,
+            "session_entered": bool(session_state["entered"]),
             "mode": "compose_figure",
             "title": title,
             "opju": saved_opju,

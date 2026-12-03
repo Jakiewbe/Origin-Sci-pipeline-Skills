@@ -830,7 +830,7 @@ def run_render_template_mode(
         fail_on_semantic_errors=True,
         rendered_audit=rendered_audit,
         origin_extension_receipt=ext_receipt,
-        native_origin_used=True,
+        native_origin_used=bool(res.get("session_entered", True)),
     )
 
 
@@ -1257,7 +1257,7 @@ def run_update_existing_mode(
         fail_on_semantic_errors=True,
         rendered_audit=rendered_audit,
         origin_extension_receipt=ext_receipt,
-        native_origin_used=True,
+        native_origin_used=bool(res.get("session_entered", True)),
     )
 
 
@@ -1877,7 +1877,7 @@ def run_compose_figure_mode(
         do_origin=bool(opju_path is not None),
         fail_on_semantic_errors=True,
         rendered_audit=rendered_audit,
-        native_origin_used=True,
+        native_origin_used=bool(res.get("session_entered", True)),
     )
 
 

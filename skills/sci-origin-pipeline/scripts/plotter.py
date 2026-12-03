@@ -19,7 +19,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 import origin_theme as ot
 import tabular_core as tc
-from layout_solver import _format_compose_panel_tag
+from layout_solver import _format_compose_panel_tag, compose_axis_title_unit
 
 
 DEFAULT_STYLE_PATH = ot.PRESET_DIR / f"{ot.DEFAULT_STYLE_PRESET}.json"
@@ -1589,8 +1589,7 @@ def _fmt_axis_label(ax_spec: Any) -> str:
     raw_lbl = getattr(ax_spec, "label", "") or getattr(ax_spec, "origin_rich_label", "") or ""
     lbl = ot.strip_origin_rich_text(str(raw_lbl)).strip()
     unit = ot.strip_origin_rich_text(str(getattr(ax_spec, "unit", "") or "")).strip()
-    combined = f"{lbl} ({unit})" if (lbl and unit and (f"({unit})" not in lbl) and (f"[{unit}]" not in lbl)) else lbl
-    return _unicode_sub_sup_to_mathtext(combined)
+    return _unicode_sub_sup_to_mathtext(compose_axis_title_unit(lbl, unit))
 
 
 def render_figure_spec_offline_preview(
