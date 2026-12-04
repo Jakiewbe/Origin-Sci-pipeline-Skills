@@ -996,19 +996,24 @@ def _infer_panel_xy_bounds(
                 for ly in panel.layers
                 if ly.y_axis == y_axis_filter
             )
-            zero_anchor_y = bool(panel.align_zero or (y_lo >= 0.0 and has_bar_mark))
+            zero_anchor_y = bool(panel.align_zero or ((y_lo >= 0.0 or y_hi <= 0.0) and has_bar_mark))
             touches_zero = (not has_bar_mark) and (not panel.align_zero) and (y_lo >= 0.0) and (y_lo <= 0.05 * span)
             y_lo_eff = y_lo
-            if has_yerr_nonbar and not zero_anchor_y and not touches_zero:
+            y_hi_eff = y_hi
+            if has_bar_mark and y_lo < 0.0:
+                bar_full_sp = max(max(0.0, y_hi) - y_lo, 1e-6)
+                y_lo_eff = y_lo - (0.24 if has_lbl else 0.10) * bar_full_sp
+                y_hi_eff = max(0.0, y_hi)
+            elif has_yerr_nonbar and not zero_anchor_y and not touches_zero:
                 y_lo_pad = y_lo - 0.06 * span
                 y_lo_eff = max(0.0, y_lo_pad) if y_lo > 0.0 else y_lo_pad
             ry = ot.compute_nice_axis_range(
                 y_lo_eff,
-                y_hi,
+                y_hi_eff,
                 axis_kind="quantitative",
                 zero_anchor=bool(zero_anchor_y or touches_zero),
                 zero_breath_frac=(0.05 if touches_zero else 0.0),
-                top_legend_headroom=bool(reserve_top_legend_space or has_lbl),
+                top_legend_headroom=bool(reserve_top_legend_space or (has_lbl and y_hi > 0.0)),
             )
             y_bounds = (float(ry["from"]), float(ry["to"]))
             if reserve_top_legend_space and has_bar_mark and target_ax.limits is None and target_ax.scale != "log10":
@@ -1354,8 +1359,8 @@ def _plot_layer_into_glayer(
                 if err_c >= 0 and s_spec.y_err:
                     max_es = max((abs(float(v)) for v in s_spec.y_err if v is not None and math.isfinite(float(v))), default=0.0)
                     err_pt_h = (max_es / y_span_est) * max(box_h_est, 1.5) * 72.0
-                    y_off_mag = min(320, max(32, int(round((err_pt_h / max(eff_phys_pt, 8.0)) * 100.0 + 36.0))))
-                    y_off_s = -y_off_mag if (s_vals_num and all(v < 0.0 for v in s_vals_num)) else y_off_mag
+                    # Note: Origin `PosColumn=3` (`Outside End`) applies positive `YOffset` outward from bar end for BOTH + and - bars.
+                    y_off_s = min(320, max(32, int(round((err_pt_h / max(eff_phys_pt, 8.0)) * 100.0 + 36.0))))
                 ob.apply_origin_bar_gradient_and_label(
                     p_s,
                     ot.hex_to_origin_rgb_int(pastel_fills[s_idx]),
@@ -3513,13 +3518,23 @@ def _apply_single_axis_layer_style(
                         x_ci_anchor = (d_x_lo - 0.10 * d_x_sp) if x_invert else (d_x_hi + 0.10 * d_x_sp)
                         ci_rows_x: List[float] = []
                         ci_rows_y: List[float] = []
+                        ci_rows_est: List[float] = []
+                        ci_rows_lo: List[float] = []
+                        ci_rows_hi: List[float] = []
                         ci_rows_lbl: List[str] = []
                         y_pos_f = list(s_f.y or [float(i + 1) for i in range(len(fmt_cis))])
+                        ests_f = list(s_f.x or [])
+                        los_f = list(s_f.meta.get("ci_low") or ests_f)
+                        his_f = list(s_f.meta.get("ci_high") or ests_f)
                         for i_ci, ci_txt in enumerate(fmt_cis):
                             if not str(ci_txt or "").strip():
                                 continue
                             ci_rows_x.append(float(x_ci_anchor))
                             ci_rows_y.append(float(y_pos_f[i_ci]) if i_ci < len(y_pos_f) else float(i_ci + 1))
+                            est_v = float(ests_f[i_ci]) if i_ci < len(ests_f) else 0.0
+                            ci_rows_est.append(est_v)
+                            ci_rows_lo.append(float(los_f[i_ci]) if i_ci < len(los_f) else est_v)
+                            ci_rows_hi.append(float(his_f[i_ci]) if i_ci < len(his_f) else est_v)
                             ci_rows_lbl.append(str(ci_txt))
                         if ci_rows_lbl:
                             if wb is None:
@@ -3528,17 +3543,36 @@ def _apply_single_axis_layer_style(
                                 used_sheets = set()
                             fci_sh = ob.unique_origin_short_name(f"ForestCIL{layer_num_1based}", used_sheets, default="ForestCI")
                             wks_fci = wb.add_sheet(fci_sh)
-                            wks_fci.cols = 3
+                            wks_fci.cols = 6
                             wks_fci.from_list(0, ci_rows_x, lname="CI_Anchor_X", axis="X")
                             wks_fci.from_list(1, ci_rows_y, lname="Row_Y", axis="Y")
-                            wks_fci.from_list(2, ci_rows_lbl, lname="Formatted_CI", axis="L")
-                            wks_fci.cols_axis("XYL")
+                            wks_fci.from_list(2, ci_rows_est, lname="Estimate", axis="N")
+                            wks_fci.from_list(3, ci_rows_lo, lname="CI_Low", axis="N")
+                            wks_fci.from_list(4, ci_rows_hi, lname="CI_High", axis="N")
+                            wks_fci.from_list(5, ci_rows_lbl, lname="Formatted_CI", axis="L")
+                            wks_fci.cols_axis("XYNNNL")
+                            # Bind live Origin column formula on `Formatted_CI` when strings follow standard numeric `est [low, high]` format
+                            m_dec = re.match(r"^[+-]?\d+\.(\d+)\s*\[", ci_rows_lbl[0].strip())
+                            if m_dec and all(
+                                re.fullmatch(r"\d+(?:\.\d+)?\s*\[\s*[+-]?\d+(?:\.\d+)?,\s*[+-]?\d+(?:\.\d+)?\s*\]", s_l.strip().lstrip("+-"))
+                                for s_l in ci_rows_lbl
+                            ):
+                                dec_fci = len(m_dec.group(1))
+                                has_plus = ci_rows_lbl[0].strip().startswith("+") and ci_rows_est[0] > 0
+                                if not has_plus:
+                                    try:
+                                        wks_fci.set_formula(
+                                            5,
+                                            f'Text(C, ".{dec_fci}")$ + " [" + Text(D, ".{dec_fci}")$ + ", " + Text(E, ".{dec_fci}")$ + "]"',
+                                        )
+                                    except Exception:
+                                        pass
                             ob.activate_layer(op, gp, layer_num_1based)
                             pre_fci_cnt = len(gl.plot_list())
                             dr_fci = op.make_DataRange()
                             dr_fci.Add("X", wks_fci.obj, 0, 0, -1, 0)
                             dr_fci.Add("Y", wks_fci.obj, 0, 1, -1, 1)
-                            dr_fci.Add("L", wks_fci.obj, 0, 2, -1, 2)
+                            dr_fci.Add("L", wks_fci.obj, 0, 5, -1, 5)
                             gl.add_plot(dr_fci, type=201)
                             post_fci_plist = gl.plot_list()
                             if len(post_fci_plist) > pre_fci_cnt:
@@ -3550,13 +3584,13 @@ def _apply_single_axis_layer_style(
                                     tr_fci.SetDoubleValue(float(comp_ci_fs), "Size")
                                     tr_fci.SetIntValue(int(bold_i), "Bold")
                                     post_fci_plist[-1].obj.Theme = tr_fci
-                            # Re-lock exact X/Y bounds & categorical Y dataset ticks after `add_plot`
+                            # Re-lock exact X/Y bounds, disable edge clipping for margin CI column (`layer.clip=0`), & restore categorical Y ticks
                             xf_f0, xf_f1 = (x_bounds[1], x_bounds[0]) if x_invert else (x_bounds[0], x_bounds[1])
                             yf_f0, yf_f1 = (y_bounds[1], y_bounds[0]) if y_invert else (y_bounds[0], y_bounds[1])
                             gl.set_xlim(xf_f0, xf_f1)
                             gl.set_ylim(yf_f0, yf_f1)
                             gl.lt_exec(
-                                f"layer.y.showLabels=1; layer.y.ticks=0; layer.y2.ticks=0; "
+                                f"layer.clip=0; layer.y.showLabels=1; layer.y.ticks=0; layer.y2.ticks=0; "
                                 f"layer.y.minorTicks=0; layer.y.showMinorTicks=0; layer.y.inc={eff_yc_inc}; "
                                 f'layer.y.label.type=2; layer.y.label.dataset$="{rng_cat_y}"; '
                                 f"{f_yc_clause}layer.y.label.pt={comp_yc_pt:.4f}; layer.y.label.bold={bold_i}; layer.y.label.color={ink_int}; "
@@ -4069,8 +4103,21 @@ def _render_dual_y_panel_page(
             else:
                 y2_bounds = (0.0, eff_tc2)
         else:
-            raw_side_ys = [float(v) for ly in side_layers for s in ly.series for v in (s.y or []) if v is not None and math.isfinite(float(v))]
+            raw_side_ys: List[float] = []
+            raw_side_uppers: List[float] = []
+            for ly in side_layers:
+                for s in ly.series:
+                    s_ys = [float(v) for v in (s.y or []) if v is not None and math.isfinite(float(v))]
+                    raw_side_ys.extend(s_ys)
+                    raw_side_uppers.extend(s_ys)
+                    if s.y_err and s.y:
+                        for yv_i, ev_i in zip(s.y, s.y_err):
+                            if yv_i is not None and ev_i is not None and math.isfinite(float(yv_i)) and math.isfinite(float(ev_i)):
+                                raw_side_uppers.append(float(yv_i) + abs(float(ev_i)))
+                    if s.y_high:
+                        raw_side_uppers.extend(float(vh) for vh in s.y_high if vh is not None and math.isfinite(float(vh)))
             raw_side_max = max(raw_side_ys) if raw_side_ys else -1.0
+            raw_upper_max = max(raw_side_uppers) if raw_side_uppers else -1.0
             has_bar_side = any("bar" in ly.mark for ly in side_layers)
             ax_lbl_unit = f"{ax_spec.label or ''} {ax_spec.unit or ''}".lower()
             is_pct_axis = any(tok in ax_lbl_unit for tok in ("%", "percent", "pct"))
@@ -4083,6 +4130,7 @@ def _render_dual_y_panel_page(
                 and float(y_lim_use[1]) <= 135.0
                 and raw_side_ys
                 and all(0.0 <= v <= 100.0 for v in raw_side_ys)
+                and raw_upper_max <= 100.0
                 and 94.0 <= raw_side_max <= 100.0
             ):
                 eff_tpct = ob.apply_clamped_0_100_y_ticks(
@@ -4094,7 +4142,7 @@ def _render_dual_y_panel_page(
                     used_sheets,
                     x_lo_use,
                     x_hi_use,
-                    ylim_top=(134.0 if has_leg_any else 107.0),
+                    ylim_top=max(float(y_lim_use[1]), 134.0 if has_leg_any else 107.0),
                     max_tick_val=100.0,
                     step_val=20.0,
                     side=("left" if side == "y1" else "right"),
