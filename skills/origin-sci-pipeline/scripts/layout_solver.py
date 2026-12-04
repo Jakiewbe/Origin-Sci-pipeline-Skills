@@ -11,6 +11,9 @@ Provides:
      shared-edge Decimal `ROUND_HALF_UP` quantization (`1 LU = 1/1000 in`).
   3. Isometric `4:3` physical frame bounds (`ISO_4_3_STEPS`, `pick_iso_4_3_step`,
      `compute_isometric_4_3_bounds`).
+  4. Pure typography & native legend row-packing metrics (`estimate_origin_rich_text_em`,
+     `compute_legend_swatch_metrics_pct`, `pack_horizontal_legend_rows`,
+     `split_horizontal_legend_swatch_segments`) shared across `origin_builder` layout & export shield.
 """
 from __future__ import annotations
 
@@ -1923,3 +1926,121 @@ def compute_isometric_4_3_bounds(
         x0 = 0.0 if min_x >= 0.0 else math.floor(min_x / step) * step
         y0 = 0.0 if min_y >= 0.0 else math.floor(min_y / step) * step
     return (round(x0, 6), round(x0 + 4.0 * step, 6)), (round(y0, 6), round(y0 + 3.0 * step, 6)), step
+
+
+# ---------------------------------------------------------------------------
+# 4. Shared Pure Typography & Native Legend Row-Packing Metrics
+# ---------------------------------------------------------------------------
+
+
+def estimate_origin_rich_text_em(
+    text: str,
+    *,
+    upper_em: float = 0.64,
+    lower_em: float = 0.50,
+) -> float:
+    """Estimate visual character width in `em` after stripping Origin rich-text escape wrappers."""
+    vis = ot.strip_origin_rich_text(str(text or "")).strip()
+    return sum(
+        0.30
+        if ch in " .,'|!"
+        else (
+            0.36
+            if ch in "iltf()-/"
+            else (upper_em if (ch.isupper() or ch.isdigit() or ch in "%+*=#") else lower_em)
+        )
+        for ch in vis
+    )
+
+
+def compute_legend_swatch_metrics_pct(
+    fontsize_pt: float,
+    *,
+    pw_in: float,
+    ph_in: float,
+    units_per_in: float,
+    w_pct: float,
+    h_pct: float,
+    has_box_swatch: bool = False,
+    is_slide_scale: bool = False,
+) -> Dict[str, float]:
+    """Compute pure page-% swatch width, label gap, and vertical row step for an Origin native Legend."""
+    fs = float(fontsize_pt)
+    unit_to_pct_w = 100.0 / (float(pw_in) * float(units_per_in))
+    cap_to_pct_h = 100.0 / (float(ph_in) * 78.0)
+    sw_w = max(6.2 if w_pct >= 40.0 else 3.8, 2.55 * fs * unit_to_pct_w)
+    txt_gap = 0.65 if w_pct < 40.0 else 0.90
+    step_mult = 1.84 if has_box_swatch else 1.48
+    base_step_floor = (3.0 if h_pct < 45.0 else 4.2) if is_slide_scale else (2.1 if h_pct < 45.0 else 2.9)
+    row_step = max(base_step_floor, fs * step_mult * cap_to_pct_h)
+    return {
+        "unit_to_pct_w": unit_to_pct_w,
+        "cap_to_pct_h": cap_to_pct_h,
+        "sw_w": sw_w,
+        "txt_gap": txt_gap,
+        "step_mult": step_mult,
+        "row_step": row_step,
+    }
+
+
+def pack_horizontal_legend_rows(
+    rich_entries: Sequence[Tuple[str, str]],
+    *,
+    fs_pt: float,
+    sw_w_pct: float,
+    txt_gap_pct: float,
+    inter_gap_pct: float,
+    max_row_span_pct: float,
+    unit_to_pct_w: float,
+    txt_w_floor_pct: float = 2.0,
+) -> Tuple[List[str], float]:
+    """
+    Pack `(plot_token, formatted_rich_label)` entries into horizontal `\\l(tok) label` rows
+    bounded by `max_row_span_pct`. Returns `(packed_row_strings, max_packed_row_width_pct)`.
+    """
+    rows_str: List[str] = []
+    cur_tokens: List[str] = []
+    cur_w_acc = 0.0
+    max_row_w = 0.0
+    for p_tok, rl in rich_entries:
+        em_sum = estimate_origin_rich_text_em(rl)
+        iw = sw_w_pct + txt_gap_pct + max(txt_w_floor_pct, (em_sum + 0.15) * fs_pt * unit_to_pct_w) + inter_gap_pct
+        eff_w = iw - inter_gap_pct
+        tok_s = f"\\l({p_tok}) {rl}"
+        if cur_tokens and (cur_w_acc + eff_w > max_row_span_pct):
+            max_row_w = max(max_row_w, max(0.0, cur_w_acc - inter_gap_pct))
+            rows_str.append("   ".join(cur_tokens))
+            cur_tokens = [tok_s]
+            cur_w_acc = iw
+        else:
+            cur_tokens.append(tok_s)
+            cur_w_acc += iw
+    if cur_tokens:
+        max_row_w = max(max_row_w, max(0.0, cur_w_acc - inter_gap_pct))
+        rows_str.append("   ".join(cur_tokens))
+    return rows_str, max_row_w
+
+
+def split_horizontal_legend_swatch_segments(
+    line_str: str,
+    *,
+    phys_fs_pt: float,
+    w_pct: float,
+    unit_to_pct_w: float,
+    inter_gap_pct: float = 2.4,
+) -> Tuple[List[str], List[float], float]:
+    """
+    Split a multi-swatch horizontal legend row (`\\l(1.1) A   \\l(1.2) B`) into individual swatch
+    items and their page-% advance widths for zero-overline COM export shielding.
+    """
+    sw_parts = [sp.strip() for sp in re.split(r"(?=\\l\(\d+(?:\.\d+)?\))", str(line_str or "")) if sp.strip()]
+    if len(sw_parts) < 2:
+        return sw_parts, [], 0.0
+    sw_sym_w = max(6.2 if w_pct >= 40.0 else 3.8, 2.55 * phys_fs_pt * unit_to_pct_w)
+    seg_widths: List[float] = []
+    for sp_s in sw_parts:
+        em_s = estimate_origin_rich_text_em(sp_s)
+        seg_widths.append(sw_sym_w + 0.65 + max(2.0, (em_s + 0.15) * phys_fs_pt * unit_to_pct_w) + inter_gap_pct)
+    tot_row_w = sum(seg_widths) - inter_gap_pct
+    return sw_parts, seg_widths, tot_row_w
+
