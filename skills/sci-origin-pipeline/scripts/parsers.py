@@ -1253,23 +1253,40 @@ def inspect_data_file(path: str | Path) -> Dict[str, Any]:
             import csv as _csv_mod
 
             with p.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
-                first_line = ""
-                for _ in range(10):
+                sample_lines: List[str] = []
+                for _ in range(25):
                     ln = fh.readline()
                     if not ln:
                         break
-                    if ln.strip() and not ln.lstrip().startswith("#"):
-                        first_line = ln.strip()
-                        break
-            if first_line:
-                if ext == ".csv" or "," in first_line:
-                    toks = [t.strip() for t in next(_csv_mod.reader([first_line], delimiter=","))]
-                elif "\t" in first_line:
-                    toks = [t.strip() for t in next(_csv_mod.reader([first_line], delimiter="\t"))]
-                else:
-                    toks = [t.strip() for t in first_line.split()]
+                    s_ln = ln.strip()
+                    if s_ln and s_ln[0] not in ("#", "*", ";", "["):
+                        sample_lines.append(s_ln)
+                        if len(sample_lines) >= 2:
+                            break
+            if sample_lines:
+                def _split_hdr_line(s: str) -> List[str]:
+                    if ext == ".csv" or "," in s:
+                        return [t.strip() for t in next(_csv_mod.reader([s], delimiter=","))]
+                    if "\t" in s:
+                        return [t.strip() for t in next(_csv_mod.reader([s], delimiter="\t"))]
+                    return [t.strip() for t in s.split()]
 
-                if len(toks) >= 2 and any(not is_numeric_or_missing_token(t) for t in toks):
+                toks = _split_hdr_line(sample_lines[0])
+                non_num = [not is_numeric_or_missing_token(t) for t in toks]
+                is_hdr = False
+                if len(toks) >= 2 and all(bool(t) for t in toks) and any(non_num):
+                    if all(non_num):
+                        is_hdr = True
+                    elif non_num[0] and len({t.casefold() for t in toks}) == len(toks):
+                        if len(sample_lines) < 2:
+                            is_hdr = True
+                        else:
+                            toks2 = _split_hdr_line(sample_lines[1])
+                            is_hdr = len(toks2) == len(toks) and not any(
+                                is_txt and toks2[i].casefold() == t.casefold()
+                                for i, (t, is_txt) in enumerate(zip(toks, non_num))
+                            )
+                if is_hdr:
                     out_xy["columns"] = toks
         except Exception:
             pass

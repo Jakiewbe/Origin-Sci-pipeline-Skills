@@ -6250,7 +6250,7 @@ def _render_multi_panel_composite_page(
             compose_unit_in_title=(
                 panel.y2_axis is None
                 and panel.x_axis.linked_top is None
-                and spec.mode not in ("multi_track_profile", "bode_dual_panel")
+                and fig_spec.mode not in ("multi_track_profile", "bode_dual_panel")
             ),
         )
 

@@ -1507,7 +1507,12 @@ def _compile_grammar_spec_with_data_hint(
         )
     except ValueError as exc:
         data_blk = work_cfg.get("data")
-        if isinstance(data_blk, dict) and not data_blk.get("source") and "requires non-empty" in str(exc) and "panels" in str(exc):
+        if (
+            isinstance(data_blk, dict)
+            and not data_blk.get("source")
+            and not work_cfg.get("panels")
+            and "requires non-empty `panels` list" in str(exc)
+        ):
             for bad_src_k in ("file", "input_file", "path", "csv"):
                 if bad_src_k in data_blk:
                     raise ValueError(
