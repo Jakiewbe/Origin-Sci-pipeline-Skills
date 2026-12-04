@@ -2442,7 +2442,7 @@ int sciorigin_grobj_page_pct(string strGraph, int nLayer0, string strObj)
     TreeNode tnY;
     if (strObj.CompareNoCase("Legend") == 0 || strObj.CompareNoCase("SPECTRUM1") == 0 || strObj.CompareNoCase("ColorScale") == 0)
     {
-        if (strObj.CompareNoCase("Legend") == 0 && tnU.IsValid() && tnU.nVal == 7 && tnDim.GetNode("PosX").IsValid())
+        if (strObj.CompareNoCase("Legend") == 0 && tnU.IsValid() && tnU.nVal == UNITS_PAGE && tnDim.GetNode("PosX").IsValid())
             tnX = tnDim.GetNode("PosX");
         else
             tnX = tnDim.GetNode("Left");
@@ -2532,10 +2532,11 @@ int sciorigin_set_axis_ticks_dataset(string strGraph, int nLayer0, int nAxisCode
     tr = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
     TreeNode rt = tr.Root;
     if (!rt.IsValid()) return -3;
+    // Note: In Origin's GraphLayer format tree, Axes.Y.Scale governs BOTH Left (showAxes=1) and Right (showAxes=2) Y axes of the layer.
     TreeNode tnAx = (nAxisCode == 0) ? rt.GetNode("Axes").GetNode("X") : rt.GetNode("Axes").GetNode("Y");
     if (!tnAx.IsValid()) return -4;
     TreeNode tnSc = tnAx.GetNode("Scale");
-    if (!tnSc.IsValid()) return -5;
+    if (!tnSc.IsValid() || !tnSc.GetNode("IncrementBy").IsValid() || !tnSc.GetNode("MajorTicksFromDataset").IsValid()) return -5;
     _so_set_int_child(tnSc, "IncrementBy", 2);
     _so_set_str_child(tnSc, "MajorTicksFromDataset", strDataset);
     gl.UpdateThemeIDs(rt);
@@ -2559,8 +2560,8 @@ int sciorigin_set_grobj_page_pct(string strGraph, int nLayer0, string strObj, do
     TreeNode rt = tr.Root;
     if (!rt.IsValid()) return -4;
     TreeNode dm = rt.GetNode("Dimension");
-    if (!dm.IsValid()) return -5;
-    _so_set_int_child(dm, "Units", 7);
+    if (!dm.IsValid() || !dm.GetNode("Units").IsValid() || !dm.GetNode("Left").IsValid() || !dm.GetNode("Top").IsValid()) return -5;
+    _so_set_int_child(dm, "Units", UNITS_PAGE);
     _so_set_dbl_child(dm, "Left", dLeftPct);
     _so_set_dbl_child(dm, "Top", dYPct);
     _so_set_dbl_child(dm, "PosX", dPosXPct);

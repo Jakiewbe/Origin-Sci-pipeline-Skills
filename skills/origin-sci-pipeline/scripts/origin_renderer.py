@@ -4880,9 +4880,15 @@ def _render_ternary_page(
     elif panel.meta.get("component_labels") and len(panel.meta["component_labels"]) >= 3:
         cl_raw = list(panel.meta["component_labels"])
         comp_labels = [str(cl_raw[0]), str(cl_raw[1]), str(cl_raw[2])]
-    comp_labels_rich = [
-        re.sub(r"([A-Z][a-z]?)(\d+)", r"\1\\-(\2)", lbl) for lbl in comp_labels
-    ]
+    def _format_ternary_chem_label(lbl: str) -> str:
+        # Format multi-atom chemical formulas (`Li2O`, `La2O3`, `ZrO2`, `CO2`, `H2O`) without subscripting sample IDs (`S1`, `P2`)
+        return re.sub(
+            r"\b(?=[A-Za-z0-9]*[A-Z][a-z]?[A-Za-z0-9]*[A-Z])([A-Za-z0-9]+)\b",
+            lambda m: re.sub(r"([A-Z][a-z]?)(\d+)", r"\1\\-(\2)", m.group(1)),
+            lbl,
+        )
+
+    comp_labels_rich = [_format_ternary_chem_label(lbl) for lbl in comp_labels]
 
     plotted_info: List[Tuple[int, Any, cg.SeriesSpec, str, str]] = []
     for s_idx, (ly_mark_t, s) in enumerate(all_series_pairs):

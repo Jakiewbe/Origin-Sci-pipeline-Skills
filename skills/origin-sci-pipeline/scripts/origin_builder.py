@@ -1934,6 +1934,8 @@ def apply_clamped_0_100_y_ticks(
     if want_ds_headroom:
         n_steps = max(1, int(math.floor((float(max_tick_val) + 1e-9) / float(step_val))))
         raw_tks = [round(i * float(step_val), 8) for i in range(n_steps + 1)]
+        if raw_tks[-1] < float(max_tick_val) - 1e-6:
+            raw_tks.append(round(float(max_tick_val), 8))
         tk_vals = [int(round(v)) if abs(v - round(v)) < 1e-7 else v for v in raw_tks]
         tk_sh = unique_origin_short_name(f"YTkL{layer_num_1based}", used_sheets, default="YTk")
         wks_tk = wb.add_sheet(tk_sh)
@@ -1944,9 +1946,12 @@ def apply_clamped_0_100_y_ticks(
     activate_layer(op, gp, layer_num_1based)
     gl.set_ylim(0.0, eff_top)
     if side == "right":
+        # Note: Dual-Y right layer (`gp.add_layer(2)`) renders its primary `layer.y` scale on the right spine (`showAxes=2; showLabels=2`),
+        # and setting `layer.y2.from/to` in parallel also keeps unlinked `y2` axes synchronized.
         f_cl = f"layer.y.label.font={f_id}; layer.y2.label.font={f_id}; " if f_id > 0 else ""
         gl.lt_exec(
-            f"layer.y.from=0; layer.y.to={eff_top}; layer.y.inc={step_val}; layer.y2.inc={step_val}; "
+            f"layer.y.from=0; layer.y.to={eff_top}; layer.y2.from=0; layer.y2.to={eff_top}; "
+            f"layer.y.inc={step_val}; layer.y2.inc={step_val}; "
             f"layer.y.ticks=0; layer.y2.ticks=1; layer.y.showLabels=2; "
             f"layer.y.minorTicks=0; layer.y.showMinorTicks=0; layer.y2.minorTicks=0; layer.y2.showMinorTicks=0; "
             f"{f_cl}layer.y.label.pt={comp_pt:.4f}; layer.y2.label.pt={comp_pt:.4f}; "
