@@ -6247,7 +6247,11 @@ def _render_multi_panel_composite_page(
             show_y_title=(not bool(shared_y_title)),
             yl_align_group=(pl.yl_align_group if pl is not None else None),
             use_fixed_layer_scale=(layout_plan is not None),
-            compose_unit_in_title=(panel.y2_axis is None and panel.x_axis.linked_top is None),
+            compose_unit_in_title=(
+                panel.y2_axis is None
+                and panel.x_axis.linked_top is None
+                and spec.mode not in ("multi_track_profile", "bode_dual_panel")
+            ),
         )
 
         # Dual-Y twin layer inside a LayoutPlan cell at identical physical `rect_in` (`layer.unit=2`)
@@ -8648,11 +8652,25 @@ def update_existing_origin(
         pre_wb_files.append(saved_working_opju)
 
     if callable(audit_rendered_fn):
-        rendered_audit = audit_rendered_fn(
-            pre_wb_files,
-            export_spec=exp_spec,
-            opju_snapshot=opju_snapshot,
-        )
+        try:
+            rendered_audit = audit_rendered_fn(
+                pre_wb_files,
+                export_spec=exp_spec,
+                opju_snapshot=opju_snapshot,
+            )
+        except Exception as aud_exc:
+            aud_err = {
+                "level": "ERR_WRITEBACK_AUDIT_FAILED",
+                "code": "ERR_RENDER_AUDIT_EXCEPTION",
+                "detail": str(aud_exc),
+            }
+            rendered_audit = {
+                "status": "error",
+                "passed": False,
+                "passed_file_integrity": False,
+                "blocking_errors": [aud_err],
+                "findings": [aud_err],
+            }
         if isinstance(rendered_audit, dict):
             for be_r in (rendered_audit.get("blocking_errors") or ()):
                 be_rd = dict(be_r) if isinstance(be_r, dict) else {"code": "ERR_WRITEBACK_AUDIT_FAILED", "detail": str(be_r)}

@@ -706,13 +706,6 @@ def _preload_grammar_config_data(
     if cfg_base_dir is not None:
         _resolve_config_relative_paths_in_place(work_cfg, cfg_base_dir, findings)
     data_blk = work_cfg.get("data")
-    if isinstance(data_blk, dict) and not data_blk.get("source") and not work_cfg.get("series") and not work_cfg.get("panels"):
-        for bad_src_k in ("file", "input_file", "path", "csv"):
-            if bad_src_k in data_blk:
-                raise ValueError(
-                    f"ERR_CONFIG_VALIDATION: `data.{bad_src_k}` is not supported by the declarative `data` contract; "
-                    "use `data.source` instead."
-                )
     if isinstance(data_blk, dict) and data_blk.get("source") and not work_cfg.get("series"):
         src_p = _resolve_config_data_path(
             data_blk["source"],
@@ -1501,6 +1494,29 @@ def _run_grammar_semantic_audits(
                 raise
 
 
+def _compile_grammar_spec_with_data_hint(
+    work_cfg: Dict[str, Any],
+    *,
+    loaded_tables: Dict[str, Any],
+    resolved_theme: Dict[str, Any],
+) -> Any:
+    """Compile grammar config, rewriting empty-`panels` failure when `data.file|input_file|path|csv` was used instead of `data.source`."""
+    try:
+        return chart_grammar.compile_config_to_figure_spec(
+            work_cfg, loaded_tables=loaded_tables, resolved_theme=resolved_theme
+        )
+    except ValueError as exc:
+        data_blk = work_cfg.get("data")
+        if isinstance(data_blk, dict) and not data_blk.get("source") and "requires non-empty" in str(exc) and "panels" in str(exc):
+            for bad_src_k in ("file", "input_file", "path", "csv"):
+                if bad_src_k in data_blk:
+                    raise ValueError(
+                        f"ERR_CONFIG_VALIDATION: `data.{bad_src_k}` is not supported by the declarative `data` contract; "
+                        "use `data.source` instead."
+                    ) from exc
+        raise
+
+
 def _run_grammar_mode(
     cfg: Dict[str, Any],
     out_dir: Path,
@@ -1522,7 +1538,7 @@ def _run_grammar_mode(
         work_cfg["paper_style"] = ps_norm
     if js_name and not work_cfg.get("journal_spec"):
         work_cfg["journal_spec"] = js_name
-    fig_spec = chart_grammar.compile_config_to_figure_spec(
+    fig_spec = _compile_grammar_spec_with_data_hint(
         work_cfg, loaded_tables=loaded_tables, resolved_theme=style_g
     )
 
@@ -1598,13 +1614,29 @@ def _run_grammar_mode(
             deliv_files = list(render_res.get("all_exported_files") or [])
             if opju_path:
                 deliv_files.append(opju_path)
-            rendered_audit = audit_deliv_fn(
-                deliv_files,
-                fig_spec=fig_spec,
-                export_spec=exp_spec,
-                opju_snapshot=render_res.get("opju_snapshot"),
-                layout_plan=layout_plan_obj,
-            )
+            try:
+                rendered_audit = audit_deliv_fn(
+                    deliv_files,
+                    fig_spec=fig_spec,
+                    export_spec=exp_spec,
+                    opju_snapshot=render_res.get("opju_snapshot"),
+                    layout_plan=layout_plan_obj,
+                )
+            except Exception as aud_exc:
+                aud_err = {
+                    "level": "ERROR_RENDER_AUDIT",
+                    "code": "ERR_RENDER_AUDIT_EXCEPTION",
+                    "region": "Rendered_Audit",
+                    "detail": str(aud_exc),
+                }
+                findings.append(aud_err)
+                rendered_audit = {
+                    "status": "error",
+                    "passed": False,
+                    "passed_file_integrity": False,
+                    "blocking_errors": [aud_err],
+                    "findings": [aud_err],
+                }
         do_origin_flag = bool(opju_path is not None)
         exec_mode_str = "origin_native"
     else:
@@ -2023,7 +2055,7 @@ def cmd_validate_config(
                 work_cfg["paper_style"] = ps_norm
             if js_name and not work_cfg.get("journal_spec"):
                 work_cfg["journal_spec"] = js_name
-            fig_spec = chart_grammar.compile_config_to_figure_spec(
+            fig_spec = _compile_grammar_spec_with_data_hint(
                 work_cfg, loaded_tables=loaded_tables, resolved_theme=style_g
             )
             effective_mode = fig_spec.mode

@@ -2288,7 +2288,12 @@ def render_figure_spec_offline_preview(
                 if x_cat_labels is not None:
                     ax.set_xticks(np.arange(len(x_cat_labels)))
                     ax.set_xticklabels([_clean_mpl_text(c) for c in x_cat_labels])
-                is_general_cart = (y2_spec is None) and (getattr(x_spec, "linked_top", None) is None)
+                fig_mode_str = str(getattr(fig_spec, "mode", "") or "").strip().lower()
+                is_general_cart = (
+                    (y2_spec is None)
+                    and (getattr(x_spec, "linked_top", None) is None)
+                    and (fig_mode_str not in ("multi_track_profile", "bode_dual_panel"))
+                )
                 if x_spec is not None:
                     ax.set_xlabel(_fmt_axis_label(x_spec, use_shared_unit_composer=is_general_cart))
                     if str(getattr(x_spec, "scale", "linear")).startswith("log"):

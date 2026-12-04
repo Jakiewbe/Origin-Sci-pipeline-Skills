@@ -127,8 +127,17 @@ def sniff_generic_header_table(file_path: str | Path, *, max_data_rows: int = 50
     data_rows = [r for r in rows[1:] if any(str(c).strip() for c in r)]
     if not data_rows:
         return None
-    if not all(non_num_hdr) and any(len(r) != len(header) for r in data_rows):
-        return None
+    if not all(non_num_hdr):
+        # Mixed string+numeric header (e.g. `sample,2024,2025`): require non-numeric first column label,
+        # distinct column names, rectangular rows, and no non-numeric header token repeating in the same
+        # column across data rows (so headerless `1,2,R1\n2,3,R1...` stays on the XY spectrum path).
+        if not non_num_hdr[0] or len({c.casefold() for c in header}) != len(header):
+            return None
+        if any(len(r) != len(header) for r in data_rows):
+            return None
+        for col_i, (h_tok, is_txt_h) in enumerate(zip(header, non_num_hdr)):
+            if is_txt_h and any(str(r[col_i]).strip().casefold() == h_tok.casefold() for r in data_rows):
+                return None
     if DOMAIN_CSV_HEADER_MARKERS & set(header):
         return None
     if len(header) >= 3:

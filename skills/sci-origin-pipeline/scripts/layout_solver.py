@@ -1211,6 +1211,8 @@ def compose_axis_title_unit(label: str, unit: str) -> str:
     if not lbl or not u:
         return lbl
     plain_lbl = ot.strip_origin_rich_text(lbl).strip()
+    if not plain_lbl:
+        return lbl
     key_lbl = re.sub(r"\s+", "", plain_lbl).casefold()
     key_u = re.sub(r"\s+", "", ot.strip_origin_rich_text(u)).casefold()
     if not key_u:
