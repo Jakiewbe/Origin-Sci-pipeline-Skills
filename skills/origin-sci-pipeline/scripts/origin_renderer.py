@@ -1315,10 +1315,11 @@ def _plot_layer_into_glayer(
                 except Exception:
                     pass
             ob.activate_layer(op, gp, layer_num_1based)
+            post_add_cnt = len(gl.plot_list())
             if pre_cnt == 0:
                 gl.group()
-            else:
-                gl.lt_exec(f"layer -g {first_bar_num};")
+            elif post_add_cnt > pre_cnt:
+                gl.group(True, pre_cnt, post_add_cnt - 1)
 
             post_cnt = len(gl.plot_list())
             expected_post = pre_cnt + K_grp + expected_err_cnt
@@ -1357,18 +1358,47 @@ def _plot_layer_into_glayer(
                     pass
             post_cnt = len(gl.plot_list())
 
-        gl.set_str(f"plot{first_bar_num}.colorlist", str(pal_file))
-        gl.set_int(f"plot{first_bar_num}.cmap.stretchpal", 0)
-        gl.set_int(f"plot{first_bar_num}.colorinc", 1)
+        bar_plot_nums: List[int] = []
+        err_plot_nums: List[int] = []
+        if any_err:
+            for p_num in range(first_bar_num, post_cnt + 1):
+                rng_p = oc.query_dataplot_range_strings(op, gp.name, layer_num_1based - 1, p_num - 1)
+                parsed_p = pio._parse_origin_plot_range(
+                    rng_p.get("plain", ""),
+                    non_auto_str=rng_p.get("non_auto_rows", ""),
+                )
+                is_err_p = bool(parsed_p["err_cols"])
+                if not is_err_p and parsed_p["x_col"] is None and parsed_p["y_col"] is not None:
+                    _, y_ci_p = pio._resolve_col_short_name_and_idx(wks, parsed_p["y_col"])
+                    if y_ci_p >= 0:
+                        try:
+                            if int(wks.obj[y_ci_p].GetType()) in (2, 6):
+                                is_err_p = True
+                        except Exception:
+                            pass
+                if is_err_p:
+                    err_plot_nums.append(p_num)
+                else:
+                    bar_plot_nums.append(p_num)
+            if len(bar_plot_nums) != K_grp:
+                raise RuntimeError(
+                    f"Grouped bar primary/error plot classification mismatch on [{gp.name}]{layer_num_1based}: "
+                    f"expected {K_grp} bar plots, classified bars={bar_plot_nums}, errs={err_plot_nums}."
+                )
+        else:
+            bar_plot_nums = list(range(first_bar_num, first_bar_num + K_grp))
 
-        for s_idx in range(K_grp):
-            bar_num = first_bar_num + s_idx
+        grp_head_num = bar_plot_nums[0]
+        gl.set_str(f"plot{grp_head_num}.colorlist", str(pal_file))
+        gl.set_int(f"plot{grp_head_num}.cmap.stretchpal", 0)
+        gl.set_int(f"plot{grp_head_num}.colorinc", 1)
+
+        for s_idx, bar_num in enumerate(bar_plot_nums):
             gl.lt_exec(f"range rb = !{bar_num}; set rb -pbc {bdr_grp_int}; set rb -pbw {bdr_lw};")
             leg_entries.append((bar_num, layer.series[s_idx].name, s_colors[s_idx], "bar"))
 
-        if any_err:
-            for err_num in range(first_bar_num + K_grp, post_cnt + 1):
-                gl.lt_exec(f"range re = !{err_num}; set re -w {sub_w_u}; set re -c {err_ink};")
+        for err_num in err_plot_nums:
+            gl.lt_exec(f"range re = !{err_num}; set re -w {sub_w_u}; set re -c {err_ink};")
         return leg_entries
 
     # 2. Stacked Bars (`bar_stacked` / `bar_stacked_100pct` — Unified Pastel Fill + Crisp Solid Border)
@@ -8381,6 +8411,8 @@ def update_existing_origin(
                             (v for k, v in before_graphs_map.items() if str(k).lower() == str(gname).lower()),
                             None,
                         )
+                    if g_bef_snap is None:
+                        g_bef_snap = pio.snapshot_graph_bindings(op, gp_aff)
                     overlay_layer_nums = {
                         int(ly_b.get("layer_num", idx_b + 1))
                         for idx_b, ly_b in enumerate(
