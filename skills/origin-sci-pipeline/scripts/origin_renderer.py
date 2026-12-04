@@ -1327,7 +1327,9 @@ def _plot_layer_into_glayer(
         lbl_angle_grp = 90 if (show_lbl and K_grp * n_rows >= 15 and fit_phys_pt < 10.5) else 0
         eff_phys_pt = min(base_phys_pt, max(11.0, fit_phys_pt)) if lbl_angle_grp == 0 else min(base_phys_pt, 13.5)
         grp_lbl_sz = eff_phys_pt * (comp_val_pt / max(float(spec["callout_pt"]), 1.0))
-        y_span_est = max((max(all_y_grp, default=1.0) + max(all_err_grp, default=0.0)) * 1.32, 1e-6)
+        y_lo_est = min(0.0, min(all_y_grp, default=0.0) - max(all_err_grp, default=0.0))
+        y_hi_est = max(0.0, max(all_y_grp, default=0.0) + max(all_err_grp, default=0.0))
+        y_span_est = max((y_hi_est - y_lo_est) * 1.32, 1e-6)
 
         ob.activate_layer(op, gp, layer_num_1based)
         pre_cnt = len(gl.plot_list())
@@ -1346,12 +1348,14 @@ def _plot_layer_into_glayer(
                     if (layer.show_value_labels or s_spec.show_value_labels)
                     else None
                 )
-                s_fmt_use = _resolve_bar_lbl_fmt(s_spec.value_format, [float(v) for v in (s_spec.y or []) if v is not None])
+                s_vals_num = [float(v) for v in (s_spec.y or []) if v is not None and math.isfinite(float(v))]
+                s_fmt_use = _resolve_bar_lbl_fmt(s_spec.value_format, s_vals_num)
                 y_off_s: Optional[int] = None
                 if err_c >= 0 and s_spec.y_err:
                     max_es = max((abs(float(v)) for v in s_spec.y_err if v is not None and math.isfinite(float(v))), default=0.0)
                     err_pt_h = (max_es / y_span_est) * max(box_h_est, 1.5) * 72.0
-                    y_off_s = max(32, int(round((err_pt_h / max(eff_phys_pt, 8.0)) * 100.0 + 36.0)))
+                    y_off_mag = min(320, max(32, int(round((err_pt_h / max(eff_phys_pt, 8.0)) * 100.0 + 36.0))))
+                    y_off_s = -y_off_mag if (s_vals_num and all(v < 0.0 for v in s_vals_num)) else y_off_mag
                 ob.apply_origin_bar_gradient_and_label(
                     p_s,
                     ot.hex_to_origin_rgb_int(pastel_fills[s_idx]),
@@ -3490,33 +3494,73 @@ def _apply_single_axis_layer_style(
             )
             y_span_c = max(y_bounds[1] - y_bounds[0], 1e-6)
 
-            # Right-side formatted `est [low, high]` column inside reserved headroom for `forest_ci`
+            # Right-side formatted `est [low, high]` column bound to native `XYL` DataPlot Label inside reserved headroom
             for ly in panel.layers:
                 if ly.mark == "forest_ci" and ly.series:
                     s_f = ly.series[0]
                     fmt_cis = s_f.meta.get("formatted_ci") or []
                     if (ly.show_value_labels or s_f.show_value_labels) and fmt_cis:
                         ci_fs = min(float(spec["callout_pt"]), 17.5 if len(y_cats) >= 6 else 18.5)
-                        rx_ci_pct = eff_rect_pct[0] + eff_rect_pct[2] - 1.4
+                        comp_ci_fs = ci_fs if use_fixed_layer_scale else ot.compensate_origin_layer_pt(ci_fs, lw_in, lh_in, pw_in, ph_in)
+                        raw_ci_xs: List[float] = []
+                        for s_it in ly.series:
+                            raw_ci_xs.extend(float(v) for v in (s_it.x or []) if isinstance(v, (int, float)))
+                            for k_ci in ("ci_low", "ci_high"):
+                                raw_ci_xs.extend(float(v) for v in (s_it.meta.get(k_ci) or []) if isinstance(v, (int, float)))
+                        d_x_lo = min(raw_ci_xs) if raw_ci_xs else x_bounds[0]
+                        d_x_hi = max(raw_ci_xs) if raw_ci_xs else (x_bounds[0] + 0.4 * (x_bounds[1] - x_bounds[0]))
+                        d_x_sp = max(d_x_hi - d_x_lo, 1e-6)
+                        x_ci_anchor = (d_x_lo - 0.10 * d_x_sp) if x_invert else (d_x_hi + 0.10 * d_x_sp)
+                        ci_rows_x: List[float] = []
+                        ci_rows_y: List[float] = []
+                        ci_rows_lbl: List[str] = []
+                        y_pos_f = list(s_f.y or [float(i + 1) for i in range(len(fmt_cis))])
                         for i_ci, ci_txt in enumerate(fmt_cis):
-                            if not ci_txt:
+                            if not str(ci_txt or "").strip():
                                 continue
-                            yv_pos = float(i_ci + 1)
-                            frac_top = (yv_pos - y_bounds[0]) / y_span_c if y_invert else (y_bounds[1] - yv_pos) / y_span_c
-                            ry_ci_pct = eff_rect_pct[1] + frac_top * eff_rect_pct[3]
-                            ob.add_page_text_label(
-                                op,
-                                gp,
-                                gl,
-                                layer_num_1based,
-                                f"ForestCI_{i_ci+1}",
-                                str(ci_txt),
-                                rx_ci_pct,
-                                ry_ci_pct,
-                                fontsize=ci_fs,
-                                color_int=ink_int,
-                                pos_scatter=1,
-                                format_math=False,
+                            ci_rows_x.append(float(x_ci_anchor))
+                            ci_rows_y.append(float(y_pos_f[i_ci]) if i_ci < len(y_pos_f) else float(i_ci + 1))
+                            ci_rows_lbl.append(str(ci_txt))
+                        if ci_rows_lbl:
+                            if wb is None:
+                                wb = op.new_book("w", lname=f"{gp.name}_AxisCats")
+                            if used_sheets is None:
+                                used_sheets = set()
+                            fci_sh = ob.unique_origin_short_name(f"ForestCIL{layer_num_1based}", used_sheets, default="ForestCI")
+                            wks_fci = wb.add_sheet(fci_sh)
+                            wks_fci.cols = 3
+                            wks_fci.from_list(0, ci_rows_x, lname="CI_Anchor_X", axis="X")
+                            wks_fci.from_list(1, ci_rows_y, lname="Row_Y", axis="Y")
+                            wks_fci.from_list(2, ci_rows_lbl, lname="Formatted_CI", axis="L")
+                            wks_fci.cols_axis("XYL")
+                            ob.activate_layer(op, gp, layer_num_1based)
+                            pre_fci_cnt = len(gl.plot_list())
+                            dr_fci = op.make_DataRange()
+                            dr_fci.Add("X", wks_fci.obj, 0, 0, -1, 0)
+                            dr_fci.Add("Y", wks_fci.obj, 0, 1, -1, 1)
+                            dr_fci.Add("L", wks_fci.obj, 0, 2, -1, 2)
+                            gl.add_plot(dr_fci, type=201)
+                            post_fci_plist = gl.plot_list()
+                            if len(post_fci_plist) > pre_fci_cnt:
+                                post_fci_plist[pre_fci_cnt].symbol_size = 0
+                                tr_fci = post_fci_plist[-1].obj.Theme
+                                if tr_fci is not None:
+                                    tr_fci.SetIntValue(int(ink_int), "Color")
+                                    tr_fci.SetIntValue(int(ob.get_font_face_dword(op)), "Face")
+                                    tr_fci.SetDoubleValue(float(comp_ci_fs), "Size")
+                                    tr_fci.SetIntValue(int(bold_i), "Bold")
+                                    post_fci_plist[-1].obj.Theme = tr_fci
+                            # Re-lock exact X/Y bounds & categorical Y dataset ticks after `add_plot`
+                            xf_f0, xf_f1 = (x_bounds[1], x_bounds[0]) if x_invert else (x_bounds[0], x_bounds[1])
+                            yf_f0, yf_f1 = (y_bounds[1], y_bounds[0]) if y_invert else (y_bounds[0], y_bounds[1])
+                            gl.set_xlim(xf_f0, xf_f1)
+                            gl.set_ylim(yf_f0, yf_f1)
+                            gl.lt_exec(
+                                f"layer.y.showLabels=1; layer.y.ticks=0; layer.y2.ticks=0; "
+                                f"layer.y.minorTicks=0; layer.y.showMinorTicks=0; layer.y.inc={eff_yc_inc}; "
+                                f'layer.y.label.type=2; layer.y.label.dataset$="{rng_cat_y}"; '
+                                f"{f_yc_clause}layer.y.label.pt={comp_yc_pt:.4f}; layer.y.label.bold={bold_i}; layer.y.label.color={ink_int}; "
+                                f"label -r Legend;"
                             )
 
     raw_xb_lbl = x_ax.label or x_ax.origin_rich_label
@@ -4027,10 +4071,18 @@ def _render_dual_y_panel_page(
         else:
             raw_side_ys = [float(v) for ly in side_layers for s in ly.series for v in (s.y or []) if v is not None and math.isfinite(float(v))]
             raw_side_max = max(raw_side_ys) if raw_side_ys else -1.0
+            has_bar_side = any("bar" in ly.mark for ly in side_layers)
+            ax_lbl_unit = f"{ax_spec.label or ''} {ax_spec.unit or ''}".lower()
+            is_pct_axis = any(tok in ax_lbl_unit for tok in ("%", "percent", "pct"))
             if (
                 not y_log
+                and not has_bar_side
+                and is_pct_axis
                 and ax_spec.limits is None
                 and float(y_lim_use[0]) >= 0.0
+                and float(y_lim_use[1]) <= 135.0
+                and raw_side_ys
+                and all(0.0 <= v <= 100.0 for v in raw_side_ys)
                 and 94.0 <= raw_side_max <= 100.0
             ):
                 eff_tpct = ob.apply_clamped_0_100_y_ticks(

@@ -981,6 +981,9 @@ def _apply_native_grobj_on_layer(
         except Exception:
             go = None
         if go is None and obj_name == "Legend":
+            oc.record_compat_warning(
+                f"Native 'legend -r' did not create Legend on '{getattr(gp, 'name', '')}' L{lay_n}; falling back to named label."
+            )
             gl.lt_exec('label -s -n Legend " ";')
             try:
                 go = gl.obj.GraphObjects[obj_name]
@@ -2190,6 +2193,8 @@ def _shield_native_grobj_texts_for_com_export(
     op: Any,
     primary_gp: Any,
     linked_graphs: Optional[Sequence[Tuple[str, str]]] = None,
+    *,
+    preserve_user_objects: bool = False,
 ) -> Iterator[None]:
     """
     Transiently shield visible `GROBJ_TN_TEXT` objects (`XB`, `YL`, `YR`, `XT`, `ZF`, `Legend`, text notes)
@@ -2296,11 +2301,26 @@ def _shield_native_grobj_texts_for_com_export(
                             continue
 
                     try:
-                        raw_txt = str(go.Text or "").strip()
+                        raw_txt = str(go.Text or "")
                     except Exception:
                         continue
-                    if not raw_txt:
+                    if not raw_txt.strip():
                         continue
+                    # Never alter framed or shaded/whiteout GraphObjects (`box != 0` or `background != 0`),
+                    # and in `preserve_user_objects` mode (`render_template` / `update_existing`) only shield
+                    # unboxed single-line canonical axis titles so user notes/legends/boxes export untouched.
+                    box_lt = oc.lt_float_safe(op, f"{gnm}.box")
+                    bg_lt = oc.lt_float_safe(op, f"{gnm}.background")
+                    has_frame_or_bg = (
+                        (box_lt is not None and math.isfinite(box_lt) and int(round(box_lt)) != 0)
+                        or (bg_lt is not None and math.isfinite(bg_lt) and int(round(bg_lt)) != 0)
+                    )
+                    if has_frame_or_bg:
+                        continue
+                    if preserve_user_objects:
+                        if gnm.upper() not in {"XB", "YL", "YR", "XT", "ZF", "ZB"} or "\n" in raw_txt or "\r" in raw_txt:
+                            continue
+                    raw_txt = raw_txt.strip()
                     if "%(?" in raw_txt:
                         raw_txt = _resolve_placeholder_axis_text(op, g_item, lay_num, gnm, raw_txt)
                         if not raw_txt:
@@ -2367,11 +2387,19 @@ def _shield_native_grobj_texts_for_com_export(
                     bold_i = 1 if ("\\b(" in txt_upgraded) else default_bold
                     pos_sc = 0 if h_al == 1 else (1 if h_al == 2 else 2)
 
-                    lines_split = [ln_s.strip() for ln_s in txt_upgraded.splitlines() if ln_s.strip()]
+                    lines_split = [ln_s.strip() for ln_s in txt_upgraded.splitlines()]
+                    while lines_split and not lines_split[0]:
+                        lines_split.pop(0)
+                    while lines_split and not lines_split[-1]:
+                        lines_split.pop()
+                    if not lines_split:
+                        continue
                     sh_mult = 1.84 if ("\\l(" in txt_upgraded and gnm == "Legend") else 1.46
                     row_step_pct = max(2.0, phys_fs * sh_mult * cap_to_pct_h)
                     n_lns = len(lines_split)
                     for idx_ln, ln_str in enumerate(lines_split):
+                        if not ln_str:
+                            continue
                         if v_al == 0:
                             top_off_mult = 0.50 if gnm == "Legend" else 0.45
                             y_ln_top = y_top_pct + (idx_ln + top_off_mult) * row_step_pct
@@ -2662,7 +2690,12 @@ def export_origin_publication_figures(
     if not need_any_export:
         return res
 
-    with _shield_native_grobj_texts_for_com_export(op, gp, linked_graphs=linked_graphs):
+    with _shield_native_grobj_texts_for_com_export(
+        op,
+        gp,
+        linked_graphs=linked_graphs,
+        preserve_user_objects=(prep_mode == "preserve" and not linked_graphs),
+    ):
         if prep_mode == "generated" and tgt_wh is not None:
             oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
         op.lt_exec(win_cmd)
