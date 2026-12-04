@@ -1,9 +1,9 @@
 ---
 name: sci-origin-pipeline
-description: OriginPro-native scientific plotting, template reuse, and cross-OPJU composition pipeline (v9.1). Use for plotting CSV/Excel data, exporting editable OriginPro .opju/.opj or journal TIFF/PDF (Nature/Science/Cell/ACS/IEEE), reusing .otpu/.oth templates, safely updating .opju, composing multi-panel figures across OPJUs, or offline previews on macOS/Linux/cloud agents. 触发词：科研绘图、论文出图、OriginPro、.opju、跨OPJU组图、拼版、模板复用、统计显著性、XPS/Raman/XRD/FTIR/EIS/生存曲线/火山图。
+description: OriginPro-native scientific plotting, template reuse, and cross-OPJU composition pipeline (v9.2). Use for plotting CSV/Excel data, exporting editable OriginPro .opju/.opj or journal TIFF/PDF (Nature/Science/Cell/ACS/IEEE), reusing .otpu/.oth templates, safely updating .opju, composing multi-panel figures across OPJUs, or offline previews on macOS/Linux/cloud agents. 触发词：科研绘图、论文出图、OriginPro、.opju、跨OPJU组图、拼版、模板复用、统计显著性、XPS/Raman/XRD/FTIR/EIS/生存曲线/火山图。
 ---
 
-# SciOrigin v9.1 · 跨 Agent OriginPro 原生出图与可选科研工具箱
+# SciOrigin v9.2 · 跨 Agent OriginPro 原生出图与可选科研工具箱
 
 **分工**：Agent 负责数据核对、方法选型与视觉叙事；Skill 负责确定性 Origin 原生出图、五层样式解析、统一 `layout` 与跨 OPJU 组图、模板复用、副本更新、只读契约、离线预览与 `audit_rendered_deliverables` 自动 QA（普通 CSV 零学科包加载）。
 

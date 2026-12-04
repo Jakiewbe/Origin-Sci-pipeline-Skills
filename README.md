@@ -1,11 +1,12 @@
 <p align="center">
-  <img src="assets/hero_banner.svg" alt="SciOrigin v9.1 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
+  <img src="assets/hero_banner.svg" alt="SciOrigin v9.2 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.1.1-1D4ED8?style=flat-square" alt="Version 9.1.1" />
+  <img src="https://img.shields.io/badge/version-9.2.0-1D4ED8?style=flat-square" alt="Version 9.2.0" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-44%20native%20%2B%20grammar-334155?style=flat-square" alt="44 Modes" />
+  <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2028%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 28 Modules" />
   <img src="https://img.shields.io/badge/agents-Global%20%2B%20WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
   <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License" />
 </p>
@@ -13,6 +14,7 @@
 <p align="center">
   <a href="#quickstart"><strong>快速开始</strong></a> &nbsp;·&nbsp;
   <a href="#agents"><strong>多 Agent 部署</strong></a> &nbsp;·&nbsp;
+  <a href="#release-v92"><strong>v9.2 更新说明</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>核心能力</strong></a> &nbsp;·&nbsp;
   <a href="#gallery"><strong>实机拼版（6 组 / 42 图）</strong></a> &nbsp;·&nbsp;
   <a href="#compatibility"><strong>版本支持</strong></a> &nbsp;·&nbsp;
@@ -28,7 +30,7 @@
 <a id="hero"></a>
 
 <p align="center">
-  <img src="assets/gallery/composite_tnr_characterization.jpg" alt="SciOrigin v9.1 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
+  <img src="assets/gallery/composite_tnr_characterization.jpg" alt="SciOrigin v9.2 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
   <sub><strong>拼版 1 · 材料表征与谱学分峰</strong>（<code>mode: "compose_figure"</code> 原生 <code>LayoutPage</code> · 3×3 网格 · <code>183.0 × 158.6 mm</code> · <code>margin/gap = 2.0 mm</code> · Times New Roman Bold <code>(a)–(i)</code>；<a href="#gallery">查看全部 6 组拼版</a>）</sub><br/>
@@ -36,7 +38,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/workflow_banner.svg" alt="SciOrigin v9.1 architecture pipeline" width="100%" />
+  <img src="assets/workflow_banner.svg" alt="SciOrigin v9.2 architecture pipeline" width="100%" />
 </p>
 
 <a id="quickstart"></a>
@@ -63,7 +65,7 @@
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/sci-origin-pipeline-v9.1.1-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/sci-origin-pipeline-v9.2.0-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
 
 ### 常用命令（5 步防幻觉闭环）
 
@@ -142,19 +144,37 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ---
 
+<a id="release-v92"></a>
+
+## v9.2.0 更新说明（Release Highlights）
+
+`v9.2.0` 在 **100% 兼容既有 44 种模式配置、CLI 参数、`.opju` 工作流与外部 Python 导入契约** 的前提下，完成了 4 层深模块架构重构及多轮原生/离线保真与防幻觉门禁硬化（完整独立技能树共 **48 个文件 / 28 个 Python 模块**）：
+
+1. **4 层无环深模块架构与机械门禁（`L0–L3` DAG · 28 模块）**
+   - 拆解并收敛出零学科表格底座 [`tabular_core.py`](./skills/sci-origin-pipeline/scripts/tabular_core.py)、统一版面与组图几何求解器 [`layout_solver.py`](./skills/sci-origin-pipeline/scripts/layout_solver.py)、Origin 工程生命周期 [`origin_project_io.py`](./skills/sci-origin-pipeline/scripts/origin_project_io.py)、受控 L3 扩展沙箱 [`origin_extension.py`](./skills/sci-origin-pipeline/scripts/origin_extension.py)，以及 [`native_workflows.py`](./skills/sci-origin-pipeline/scripts/native_workflows.py) / [`domain_workflows.py`](./skills/sci-origin-pipeline/scripts/domain_workflows.py) 工作流层（`run_pipeline.py` 由 `7,682` 行收敛至 `2,277` 行编排入口，退役冗余 `pubstyle.py`）。
+   - `packs` 改用纯静态 `_PACK_SPECS` 描述符 + `importlib` 按需懒加载，`doctor`、`check-origin`、`list-packs` 保持零 `numpy`/`pandas` 依赖，普通 CSV/TSV、`validate`、`compose_figure`、`render_template`、`update_existing` 全链路 `0/6` 学科包加载；由架构门禁 `t1_v92_architecture_gate` 机械校验 0 循环依赖、0 跨模块同名顶层 `def` 与外部兼容接缝。
+2. **单一事实来源（SSOT）与原生 / 离线 / 复现保真升级**
+   - 统一 `44` 种规范模式与 `39` 条模式/子类型短别名（`GRAMMAR_MODE_ALIASES` 共 `66` 项语法路由键 = `27` 种规范语法模式 + `39` 条别名，合计 `83` 个 CLI `mode` 入口，如 `km`、`volcano`、`radar` 可直接用于 `init-template`、`validate` 与 `run`）；`resolve_style_bundle` 单次解析 `L0–L4` 五层样式层叠，`resolve_theme_file_source` 保证本地自定义主题在 `*_repro_config.json` 跨机重放时准确还原且内置预设裸别名不被同名文件劫持。
+   - `compose_axis_title_unit` 统一通用单轴笛卡尔图原生 `XB`/`YL` 与 Matplotlib `mathtext` 离线预览的轴标题 + 单位去重拼接（Windows Arial 离线上下标零缺字告警）；`ensure_compose_oc_loaded` 按会话缓存 Origin C 组图桥避免重复编译。
+3. **执行态诚实性、前置预检与防幻觉诊断**
+   - `_tracked_origin_session` 跨全部原生入口如实记录 COM 会话进入态，确保正常与异常回执中的 `execution_mode` 与 `native_origin_executed` 绝不虚报。
+   - `validate` / `run` 在创建 `output_dir` 前拦截无效配置与未知 `mode`；`aesthetics_hints` 按 `layout_target`（`grammar_layout` / `grammar_no_layout` / `compose`）输出不破坏配置 schema 的 `config_patch_hint`（无 `layout` 块时不注入残缺 `layout` 字典）；`audit_grammar_config_key_typos` 对 `data`、`panels[].*axis`、`panels[].layers[]` 与 `series[]` 四类作用域执行高频错键定点扫描，输出带精确 JSON 路径的 `WARN_CONFIG_UNKNOWN_KEY` 告警；有表头通用 CSV/TSV 在 `inspect` 中直走零学科包 `tabular_core`；全链路启用 `-B` / `PYTHONDONTWRITEBYTECODE=1` 零 `.pyc` 字节码污染。
+
+---
+
 <a id="capabilities"></a>
 
-## 核心能力（v9.1）
+## 核心能力（v9.2）
 
 <p align="center">
-  <img src="assets/compose_and_style.svg" alt="SciOrigin v9.1 5-layer style precedence and cross-OPJU compose_figure architecture" width="100%" />
+  <img src="assets/compose_and_style.svg" alt="SciOrigin v9.2 5-layer style precedence and cross-OPJU compose_figure architecture" width="100%" />
 </p>
 
-1. **普通 CSV 只读 `data` 契约与按需学科包**：[`validator.py`](./skills/sci-origin-pipeline/scripts/validator.py) 对输入表只做结构与有限值校验，不对曲线执行静默排序、平滑、插值或填零。普通 CSV、`paper_style`、`render_template`、`update_existing` 与 `compose_figure` 路径均不导入 `packs`、`parsers`、`fitting`、`stat_engine`、`curve_models`、`electrochem_transforms`。
-2. **五层样式解析与论文级 `paper_style.json`**：[`origin_theme.py`](./skills/sci-origin-pipeline/scripts/origin_theme.py) 按 `UNIFIED_SPEC < preset < paper_style < journal_spec < style_overrides` 顺序覆盖并输出字段级 `_provenance`；多张图共享同一份 `paper_style.json` 时自动沿用一致的样品名称、配色、线型与标记样式，单曲线显式参数仍可覆盖。
-3. **统一多面板 `layout` 与跨 OPJU 原生组图 `compose_figure`**：[`chart_grammar.py`](./skills/sci-origin-pipeline/scripts/chart_grammar.py) 提供纯 Python 多面板 `plot_area` 求解器（支持 `stack`/`grid`、`gap_mm=0` 共享边隐藏碰撞刻度）与 `LayoutPage` 组图求解器（`grid` / 不等列 `rows` / `freeform` + `overlap_pairs`、共享边整数 LU 量化）。跨工程导入前先将源 `.opju` 复制到临时隔离目录并以 `doc -a` 追加至独立 PE 文件夹，源工程文件全程零改写，合成后子图在 Origin 中仍为实时链接（`oc_type_id == 18`），双击可修改数据与坐标轴。
-4. **模板复用与副本优先工程更新**：`render_template` 直接复用已有 `.otpu`/`.otp` 模板与 `.oth` 主题；`update_existing` 先复制目标 `.opju` 更新数据并保护公式列与锁状态，只有通过只读重开校验与全部交付审计后才允许可选回写。
-5. **出图后自动视觉审计与受控 L3 扩展**：每次正式导出后自动运行 `audit_rendered_deliverables` 并将结果写入 `quality_audit.json`，核查文件完整性、DPI、24-bit RGB LZW 压缩、印刷页宽、空白/裁切/杂线像素质量以及 OPJU 绑定与布局漂移。需要 Origin 底层样式微调时可显式传 `--allow-origin-extension`，强制校验文件 SHA-256、17 项受控 LabTalk 属性白名单或在 `python -I -S` 隔离进程中生成补丁。
+1. **普通 CSV 只读 `data` 契约与按需学科包**：[`tabular_core.py`](./skills/sci-origin-pipeline/scripts/tabular_core.py) 与 [`validator.py`](./skills/sci-origin-pipeline/scripts/validator.py) 对输入表只做结构与有限值校验，不对曲线执行静默排序、平滑、插值或填零。普通 CSV、`paper_style`、`render_template`、`update_existing` 与 `compose_figure` 路径均不导入 `packs`、`parsers`、`fitting`、`stat_engine`、`curve_models`、`electrochem_transforms`。
+2. **五层样式解析与论文级 `paper_style.json`**：[`origin_theme.py`](./skills/sci-origin-pipeline/scripts/origin_theme.py) 经 `resolve_style_bundle` 按 `UNIFIED_SPEC < preset < paper_style < journal_spec < style_overrides` 单次顺序覆盖并输出字段级 `_provenance`；多张图共享同一份 `paper_style.json` 时自动沿用一致的样品名称、配色、线型与标记样式，单曲线显式参数仍可覆盖。
+3. **统一多面板 `layout` 与跨 OPJU 原生组图 `compose_figure`**：[`layout_solver.py`](./skills/sci-origin-pipeline/scripts/layout_solver.py) 与 [`chart_grammar.py`](./skills/sci-origin-pipeline/scripts/chart_grammar.py) 提供纯 Python 多面板 `plot_area` 求解器（支持 `stack`/`grid`、`gap_mm=0` 共享边隐藏碰撞刻度）与 `LayoutPage` 组图求解器（`grid` / 不等列 `rows` / `freeform` + `overlap_pairs`、共享边整数 LU 量化）。跨工程导入前先将源 `.opju` 复制到临时隔离目录并以 `doc -a` 追加至独立 PE 文件夹，源工程文件全程零改写，合成后子图在 Origin 中仍为实时链接（`oc_type_id == 18`），双击可修改数据与坐标轴。
+4. **模板复用与副本优先工程更新**：[`native_workflows.py`](./skills/sci-origin-pipeline/scripts/native_workflows.py) 与 [`origin_project_io.py`](./skills/sci-origin-pipeline/scripts/origin_project_io.py) 支持 `render_template` 直接复用已有 `.otpu`/`.otp` 模板与 `.oth` 主题；`update_existing` 先复制目标 `.opju` 更新数据并保护公式列与锁状态，只有通过只读重开校验与全部交付审计后才允许可选回写。
+5. **出图后自动视觉审计与受控 L3 扩展**：每次正式导出后自动运行 `audit_rendered_deliverables` 并将结果写入 `quality_audit.json`，核查文件完整性、DPI、24-bit RGB LZW 压缩、印刷页宽、空白/裁切/杂线像素质量以及 OPJU 绑定与布局漂移。需要 Origin 底层样式微调时可显式传 `--allow-origin-extension`，由 [`origin_extension.py`](./skills/sci-origin-pipeline/scripts/origin_extension.py) 强制校验文件 SHA-256、17 项受控 LabTalk 属性白名单或在 `python -I -S` 隔离进程中生成补丁。
 
 ---
 
@@ -300,29 +320,37 @@ powershell -ExecutionPolicy Bypass -File .\skills\sci-origin-pipeline\scripts\in
 
 ```text
 sci-origin-pipeline/
-├── plugin.json                                     # 插件清单 (v9.1.1)
+├── plugin.json                                     # 插件清单 (v9.2.0)
 ├── README.md
 ├── assets/
 │   ├── hero_banner.svg                             # README 顶部宽幅门头图
 │   ├── logo.svg                                    # 套件矢量徽标
-│   ├── workflow_banner.svg                         # v9.1 输入、引擎与 QA 闭环架构图
+│   ├── workflow_banner.svg                         # v9.2 输入、引擎与 QA 闭环架构图
 │   ├── compose_and_style.svg                       # 五层样式解析与跨 OPJU 组图架构图
 │   └── gallery/                                    # OriginPro 2024 实机合成展示图
-└── skills/sci-origin-pipeline/
+└── skills/sci-origin-pipeline/                     # 独立技能树（共 48 个文件 / 28 个 Python 模块）
     ├── SKILL.md                                    # 跨 Agent 技能入口、5 步 SOP 与四卡契约（<= 13.5 KB 静态提示预算）
     ├── presets/                                    # 双预设、9 种期刊栏宽、图型目录与可选谱学预设
     ├── references/                                 # 四张工作卡、Origin 架构与出版排版工艺手册
-    └── scripts/
-        ├── invoke_sciorigin.ps1                    # Python >=3.10 + originpro 启动脚本（UTF-8、锁定环境、零静默降级）
-        ├── run_pipeline.py                         # CLI 入口（doctor/scan/inspect/inspect-opju/list-modes/init-template -o/validate/run）
-        ├── origin_theme.py                         # 五层样式解析器、paper_style.json 与独立 export 契约
-        ├── chart_grammar.py                        # 27 种图型编译器、统一 layout 求解器与 compose_figure 几何求解器
-        ├── origin_compat.py                        # 9 项 doctor 能力矩阵、版本回退链与 Origin C LayoutPage 桥接
-        ├── origin_builder.py                       # 工程构建、PE 隔离导入、副本更新与只读重开快照
-        ├── origin_renderer.py                      # 图型渲染、render_template、update_existing 与 compose_figure_origin
-        ├── plotter.py                              # 无 Origin 离线高质量预览渲染器（chart_grammar + 领域离线回退）
-        ├── validator.py                            # data 契约、视觉/OPJU 交付审计、aesthetics_hints 与 LayoutPage 审计
-        └── packs/                                  # 6 个按需懒加载学科包
+    └── scripts/                                    # 4 层无环架构（L0 基础 -> L1 几何/I/O -> L2 引擎 -> L3 编排）
+        ├── invoke_sciorigin.ps1                    # Python >=3.10 + originpro 启动脚本（UTF-8、-B 零字节码、零静默降级）
+        ├── run_pipeline.py                         # [L3] CLI 编排入口（doctor/scan/inspect/list-modes/init-template -o/validate/run）
+        ├── native_workflows.py                     # [L3] 语法出图、render_template、update_existing 与 compose_figure 编排
+        ├── domain_workflows.py                     # [L3] 14 种可选表征/谱学/电化学领域工作流编排
+        ├── chart_grammar.py                        # [L2] 27 种声明式图型编译器与 66 项语法路由键（含 39 条短/子类型别名）SSOT
+        ├── validator.py                            # [L2] data 契约、视觉/OPJU 交付审计、拼错键诊断与 aesthetics_hints
+        ├── plotter.py                              # [L2] 无 Origin 高质量离线预览渲染器（mathtext 零缺字告警）
+        ├── origin_extension.py                     # [L2] 受控 L3 扩展沙箱（SHA-256 锁定、17 项白名单、-I -S 隔离）
+        ├── origin_builder.py                       # [L2] Origin 会话状态、出版级导出与领域工程构建器
+        ├── origin_renderer.py                      # [L2] 声明式图型原生渲染、模板/更新执行与 LayoutPage 合成
+        ├── layout_solver.py                        # [L1] 多面板 plot_area 求解器、组图 LU 量化与轴标题单位拼接
+        ├── origin_project_io.py                    # [L1] PE 目录隔离导入、公式/锁保护副本更新与只读重开快照
+        ├── parsers.py / fitting.py / stat_engine.py / electrochem_transforms.py   # [L1] 可选解析、分峰、统计与电化学变换
+        ├── origin_compat.py                        # [L0] 零依赖 9 项 doctor 能力矩阵、版本回退链与缓存 Origin C 桥
+        ├── origin_theme.py                         # [L0] 单次 L0–L4 五层样式解析、复现主题选址与独立 export 契约
+        ├── tabular_core.py                         # [L0] 零学科表格读取、有表头嗅探、严格布尔与 SHA-256 基础工具
+        ├── curve_models.py / excel_exporter.py     # [L0] 9 类回归置信带模型与 Source_Data.xlsx 导出器
+        └── packs/                                  # [L0 注册表 + L1 6 个按需懒加载学科子包]
 ```
 
 GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含多宿主原子安装脚本 `install_skill.ps1`、桌面/云端独立打包脚本 `package_skill_zip.py`、合成画廊脚本 `examples/generate_synthetic_gallery.py` 与 `LICENSE`。
