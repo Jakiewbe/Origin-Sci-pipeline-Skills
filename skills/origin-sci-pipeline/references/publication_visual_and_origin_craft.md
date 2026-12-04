@@ -13,7 +13,7 @@
 - **全局不变铁律**：
   - 四周闭合实线框：常规单图 `3.0 pt`，内插子图 `1.6 pt`，多面板拼版子图 `1.8–2.2 pt`；
   - **所有启用刻度一律朝内**（`ticks=1`）；**顶轴一律无刻度**（`x2.ticks=0`）；非双 Y 图**右轴一律无刻度**（`y2.ticks=0`）；**背景网格线一律关闭**；**删去图内冗余大标题**（不写 `"Raman"`、`"XPS"` 等标题，信息由轴标题与图例承担）；
-  - **直接编辑原生坐标轴标题 `XB`、`YL`、`YR`**（如 `go.Text = "\\b(...)"`、`XB.show=1; XB.fsize=28; XB.frame=0;`），**严禁** `label -r XB/YL/YR` 后新建浮动文本 `XBT/YLT/YRT`，以保留随图层缩放自动居中及双击编辑能力。
+  - **直接编辑原生坐标轴标题 `XB`、`YL`、`YR`、`XT`、`ZF`**（如 `go.Text = "\\b(...)"`、`XB.show=1; XB.fsize=28; XB.box=0; XB.background=0; XB.attach=0;`），**严禁** `label -r XB/YL/YR` 后新建浮动文本或伪覆盖层，确保 Origin 界面双击或编辑栏直接编辑真原生对象。
 - **按物理轴类型的 6 档刻度矩阵（`origin_theme.resolve_axis_tick_policy`）**：
   1. **无量纲任意强度轴 `intensity_arbitrary`**（Raman / XRD / FTIR / XPS / EPR / 定性 DRT 叠谱）：左 Y 轴主副刻度与刻度数字**全关**（`layer.y.ticks=0; layer.y.showMinorTicks=0; layer.y.showLabels=0;`），仅留轴标题 `Intensity (a.u.)`；底 X 轴保留朝内主刻度，连续线性光谱默认开 1 格朝内次刻度（`layer.x.ticks=5; layer.x.minorTicks=1;`；`log10` 为 `minorTicks=8`）。
   2. **离散分类轴 `categorical`**（分组柱、堆积柱、箱线图的样品组轴）：底 X 分类轴刻度线**全关**（`layer.x.ticks=0; layer.x.showMinorTicks=0;`），直接写清洗后的语义样品名（如 `Control`、`Treated-1`、`Treated-2`，自动剥离 `A:`、`B:`、`batch1_` 冗余前缀）；左 Y 定量数值轴（如 $I_D/I_G$、压降 `V`、占比 `0–100%`）**保留朝内主刻度与数字，关闭副刻度**（`minorTicks=0`）。
@@ -140,7 +140,7 @@ def apply_origin_bar_gradient_and_label(
 
 - **两类柱图调用分工**：
   1. **单指标多样品不同语义色柱（如 Raman $I_D/I_G$）**：构建 `1 + 2N` 对角稀疏工作表 `X + (Y_i, YErr_i)*N`（`wks.cols_axis("X" + "YE"*N)`），逐对 `add_plot(..., type="c")` **不调用 `gl.group()`**，逐柱传 `shading_mode=2` 与 `compute_gradient_pair_and_label_color` 算出的 `(c_top, c_bottom, c_lbl)`；
-  2. **多序列并排簇状分组柱**：`gl.group()` 会用组长 `plot1` 的 `Theme` 覆盖整组并重置边框色，因此必须严格按 **① `add_plot` 全部序列并调 `gl.group()` → ② `write_discrete_riff_pal` + `stretchpal=0` 绑定各序列离散主色 → ③ 对组长调 `shading_mode=1, grad_lightness=90, border_color=-4`** 顺序执行。
+  2. **多序列并排簇状分组柱（含可选 `y_err`）**：严禁对含 `E` 列的工作表直接调 `plotxy iy:=!(1,2:total_cols) plot:=203`（会把误差列误绘为独立矮柱）；必须逐序列调 `p_s = gl.add_plot(wks, coly=y_c, colx=0, colyerr=err_c, type="c")`，在 **`gl.group()` 之前**对各序列提交 `apply_origin_bar_gradient_and_label`（`shading_mode=1, grad_lightness=90`）与 `Spacing.Overlap=-18`，随后调用 `gl.group()` 并通过 `write_discrete_riff_pal` + `stretchpal=0` 绑定各序列离散主色。
 
 ### 2. 1052 字节 Microsoft RIFF `.pal` 动态色板注入法
 Origin 内置 `STACKCOLUMN` / `StackColP` / `COLUMN` / `CONTOUR` 模板默认绑定系统色板（如 `Candy`），单设 `-cl` 无法改填充色表。通过 `origin_theme.write_discrete_riff_pal` 或 `write_continuous_riff_pal` 在临时目录写出标准 **1052 字节** 256 槽 RIFF `.pal` 二进制文件（保存 `.opju` 后色板自动内嵌固化，零外部依赖）：
@@ -169,7 +169,7 @@ Origin 内置 `STACKCOLUMN` / `StackColP` / `COLUMN` / `CONTOUR` 模板默认绑
 | 4 | **`TreeNode.Set*Value` 参数顺序报错** | SWIG C++ 绑定为**值在前、键名在后**：`SetIntValue(int(val), "Key")`、`SetDoubleValue(float(val), "Key")`、`SetStrValue(str(val), "Key")` |
 | 5 | **柱体竖向柔白渐变与柱顶同色粗体标签** | 两步提交 `p.obj.Theme`：先设 `ShadingMode=2`（单指标对角表）或 `1`（多序列分组柱，`GradLightness=90`）提交物化子节点，再重取 `Theme` 设 `GradColor` + `tr.Label`（`Enable=1, PosColumn=3, Bold=1, FrameType=0`） |
 | 6 | **误用 `legend -r;` 删图例反而重建带框图例** | LabTalk `legend -r` 是 **Reconstruct（重建图例）**！删除/隐藏默认图例必须用 **`label -r Legend;`** 或 **`Legend.show=0;`** |
-| 7 | **导出图上轴标题/文本顶部出现假黑横线** | 根因是系统 `Origin.ini` 的 `GraphNewGraph=Light Grids` 主题给普通 `GraphObject` 加了顶框线；所有建图页统一执行 **`YL.frame=0; XB.frame=0; YR.frame=0;`**，自定义图例设 **`background=0; frame=0;`**（原生柱顶 `tr.Label` 天然无此横线） |
+| 7 | **导出图上轴标题/文本顶部出现假黑横线** | 原生 `GraphObject` 统一设 **`box=0; background=0;`**（禁写无效的 `.frame=0`）；外部 COM 无头 `expGraph` 统一走 `export_origin_publication_figures` 内置的 `try...finally` 瞬态护盾，零顶线导出后无损还原真原生 `XB`/`YL`/`Legend` |
 | 8 | **页面英寸 vs 图层单位混淆导致画布缩成 `7×5 px` 或插图飞出 48 英寸** | **`GraphPage` 设英寸必须用 `gp.obj.Units = 0; gp.obj.Width = 8.0; gp.obj.Height = 6.0;`**（严禁调 `page.unit=2`，Page 的 `2` 是像素！）；而 `GLayer` 中 `layer.unit=1` 为 `% of Page`、`2` 为 `Inch`（用于 Nyquist 正方形锁定）、`7` 为 `% of Linked Parent Layer`（用于内插图） |
 | 9 | **`expGraph` 导出 `34536 × 3306 px` 巨图或带大白边** | 导出前对隐藏反轴执行 `label -r XT; label -r YR;` 彻底清除画布外对象，再固定 **`tr.Margin:=3`（Tight in Page）** 或 GUI **`tr.Margin:=1`（Tight）**；默认 `300 DPI`，`tr2.TIF.compression:=LZW` 必传字符串，**禁传 `ColorSpace:=0`** |
 | 10 | **`layer -g 2;` 假堆叠 Bug** | `layer -g 2` 含义是“从第 2 条曲线起并排成组”而非堆叠！堆积柱必须用 `STACKCOLUMN` / `StackColP` 模板 + **`plotxy ... plot:=213`**（`IDM_PLOT_COLUMN_STACK`），且**严禁事后调用 `gl.group()` / `layer -g`** |

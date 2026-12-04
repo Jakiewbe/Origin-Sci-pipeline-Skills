@@ -46,6 +46,8 @@ class OriginSessionContext:
     pending_data_text_items: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     pending_legends: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     custom_y_label_layers: Dict[Tuple[str, int], float] = field(default_factory=dict)
+    tilted_cat_x_layers: set[Tuple[str, int]] = field(default_factory=set)
+    horiz_cat_x_layers: set[Tuple[str, int]] = field(default_factory=set)
     flushed_pages: set[str] = field(default_factory=set)
     page_target_inches: Dict[str, Tuple[float, float]] = field(default_factory=dict)
     graph_render_meta: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -58,6 +60,8 @@ class OriginSessionContext:
         self.pending_data_text_items.clear()
         self.pending_legends.clear()
         self.custom_y_label_layers.clear()
+        self.tilted_cat_x_layers.clear()
+        self.horiz_cat_x_layers.clear()
         self.flushed_pages.clear()
         self.page_target_inches.clear()
         self.graph_render_meta.clear()
@@ -78,6 +82,8 @@ _PENDING_TEXT_ITEMS = _SESSION_CTX.pending_text_items
 _PENDING_DATA_TEXT_ITEMS = _SESSION_CTX.pending_data_text_items
 _PENDING_LEGENDS = _SESSION_CTX.pending_legends
 _CUSTOM_Y_LABEL_LAYERS = _SESSION_CTX.custom_y_label_layers
+_TILTED_CAT_X_LAYERS = _SESSION_CTX.tilted_cat_x_layers
+_HORIZ_CAT_X_LAYERS = _SESSION_CTX.horiz_cat_x_layers
 _FLUSHED_PAGES = _SESSION_CTX.flushed_pages
 _PAGE_TARGET_INCHES = _SESSION_CTX.page_target_inches
 _GRAPH_RENDER_META = _SESSION_CTX.graph_render_meta
@@ -129,10 +135,23 @@ def _origin_units_per_inch(spec: Optional[Dict[str, Any]] = None) -> float:
 
 
 def register_custom_y_label_layer(gp: Any, layer_num_1based: int, extra_gap: float = 0.0) -> None:
-    """Mark `(gp.name, layer_num_1based)` as carrying custom overlay Y-tick labels even when `layer.y.showLabels=0`."""
+    """Mark `(gp.name, layer_num_1based)` as carrying wide/categorical Y-tick labels needing extra `YL` clearance."""
     if gp is not None:
         key = (gp.name, int(layer_num_1based))
         _CUSTOM_Y_LABEL_LAYERS[key] = max(_CUSTOM_Y_LABEL_LAYERS.get(key, 0.0), float(extra_gap))
+
+
+def register_categorical_x_layer(gp: Any, layer_num_1based: int, *, tilted: bool = False) -> None:
+    """Record native categorical X-axis label orientation on `(gp.name, layer_num_1based)` for `XB` clearance."""
+    if gp is None:
+        return
+    key = (gp.name, int(layer_num_1based))
+    if tilted:
+        _TILTED_CAT_X_LAYERS.add(key)
+        _HORIZ_CAT_X_LAYERS.discard(key)
+    else:
+        _HORIZ_CAT_X_LAYERS.add(key)
+        _TILTED_CAT_X_LAYERS.discard(key)
 
 
 def compute_nice_linear_step(lo: float, hi: float, max_ticks: int = 6) -> Optional[float]:
@@ -487,20 +506,38 @@ def sanitize_layer_frames_and_grids(
     layer_num_1based: Optional[int] = None,
 ) -> None:
     """
-    Suppress `Light Grids` system theme & `GraphObject` overline artifacts:
+    Suppress `Light Grids` system theme box/grid clutter while preserving active native axis titles & legends:
     - Turn off X/Y grid lines
-    - Hide native `XB`, `YL`, `YR`, `XT` `GraphObjects` (all typography is rendered via zero-overline `tr.Label` overlay)
-    - Remove default `Legend` via `label -r Legend;` (NEVER `legend -r;`, which reconstructs it!)
+    - Clear box/background on native axis titles (`XB`, `YL`, `YR`, `XT`, `ZF`, `ZB`), hiding only unconfigured ones
+    - Remove default `Legend` only when no native legend has been configured on `(gp.name, layer_num_1based)`
     """
+    lay_n = int(layer_num_1based or 1)
     if op is not None and gp is not None and layer_num_1based is not None:
-        activate_layer(op, gp, layer_num_1based)
+        activate_layer(op, gp, lay_n)
     gl.lt_exec("layer.x.grid.show=0; layer.y.grid.show=0;")
+
+    active_ax_on_layer: set[str] = set()
+    has_cfg_legend = False
+    if gp is not None:
+        gname = str(getattr(gp, "name", "") or "")
+        active_ax_on_layer = {
+            str(it.get("obj_name") or "")
+            for it in _PENDING_AXIS_TITLES.get(gname, ())
+            if int(it.get("layer_num") or 1) == lay_n and str(it.get("text") or "").strip()
+        }
+        has_cfg_legend = any(
+            int(it.get("layer_num") or 1) == lay_n for it in _PENDING_LEGENDS.get(gname, ())
+        )
+
     for nm in ("XB", "YL", "YR", "XT"):
         try:
-            gl.lt_exec(f"{nm}.show=0; {nm}.box=0; {nm}.background=0;")
+            if nm in active_ax_on_layer:
+                gl.lt_exec(f"if (exist({nm}, 16)) {{ {nm}.box=0; {nm}.background=0; }};")
+            else:
+                gl.lt_exec(f"if (exist({nm}, 16)) {{ {nm}.show=0; {nm}.box=0; {nm}.background=0; }};")
         except Exception:
             pass
-    if remove_default_legend:
+    if remove_default_legend and not has_cfg_legend:
         gl.lt_exec("label -r Legend;")
 
 
@@ -532,84 +569,71 @@ def render_categorical_x_labels_clean(
     tick_label_pt: Optional[float] = None,
     color_int: Optional[int] = None,
     show_outward_ticks: bool = False,
+    dataset_range: Optional[str] = None,
 ) -> bool:
     """
-    Render categorical X-axis labels strictly at full `tick_label_pt` (`24.0 pt` on single panels,
-    NEVER shrinking X labels smaller than Y ticks!): if labels fit horizontally within 90% of bar slot,
-    render horizontal; otherwise tilt cleanly at `30°` anchored by top-right tip below the bottom spine.
+    Configure 100% native Origin X-axis categorical labels (`layer.x.showLabels=1`, optional 1-based
+    `Text from dataset` `layer.x.label.type=2; dataset$=...` when `dataset_range` is given, horizontal when
+    fitting slot width or `28°` tilted otherwise). Returns `True` when tilted (`rotate > 0`), `False` otherwise.
     """
-    _ = show_outward_ticks
+    _ = (xlim_lo, xlim_hi, show_outward_ticks)
     n_cats = len(categories)
     if n_cats == 0:
         return False
     spec = get_active_spec()
-    x_hi = float(xlim_hi) if xlim_hi is not None else (float(n_cats) + 0.6)
     c_use = int(color_int) if color_int is not None else _active_ink_int()
     pt_full = float(spec["tick_label_pt"] if tick_label_pt is None else tick_label_pt)
+    bold_i = int(spec["bold_int"])
+    f_id = get_font_id(op) if op is not None else 0
+    f_clause = f"layer.x.label.font={f_id}; " if f_id > 0 else ""
 
     activate_layer(op, gp, layer_num_1based)
-    gl.lt_exec("layer.x.showLabels=0; layer.x.ticks=0; layer.x.showMinorTicks=0;")
-
     tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
     pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(gp.obj, "Width", spec["page_rect_w_in"])))
     ph_in = tgt_wh[1] if tgt_wh else max(1.2, float(getattr(gp.obj, "Height", spec["page_rect_h_in"])))
-    try:
-        lw_val = float(op.po.LT_evaluate("layer.width"))
-        lu_val = int(round(float(op.po.LT_evaluate("layer.unit"))))
-        layer_w_in = lw_val if lu_val == 2 else pw_in * (lw_val / 100.0)
-    except Exception:
-        layer_w_in = float(spec["box_rect_w_in"])
+    rect_c: Dict[int, Tuple[float, float, float, float, int, int]] = {}
+    _lp, _tp, w_p, h_p, _uc, _ysl = _query_layer_rect_page_pct(op, gp, layer_num_1based, rect_c)
+    lw_in = max(0.5, pw_in * (w_p / 100.0))
+    lh_in = max(0.5, ph_in * (h_p / 100.0))
 
+    is_fixed = int(round(oc.lt_float_safe(op, "layer.fixed") or 0)) == 1
+    fac = float(oc.lt_float_safe(op, "layer.factor") or 1.0)
     upi = _origin_units_per_inch(spec)
-    slot_in = layer_w_in / max(float(n_cats), 1.0)
-    cleaned_cats = [ot.clean_semantic_sample_name(str(c), True) for c in categories]
-    max_single_len = max((len(c) for c in cleaned_cats), default=6)
-    req_horiz_in = (0.55 * max_single_len * pt_full) / upi
-
-    if req_horiz_in <= 0.86 * slot_in and n_cats <= 5:
-        dy_h_pct = ((0.20 + 0.56 * (pt_full / upi)) / ph_in) * 100.0
-        for idx, clean_c in enumerate(cleaned_cats, start=1):
-            x_frac = (float(idx) - float(xlim_lo)) / max(x_hi - float(xlim_lo), 1e-6)
-            _PENDING_DATA_TEXT_ITEMS.setdefault(gp.name, []).append(
-                {
-                    "layer_num": int(layer_num_1based),
-                    "mode": "cat_x_horiz",
-                    "x_frac": x_frac,
-                    "dy_below_pct": dy_h_pct,
-                    "text": clean_c,
-                    "format_math": False,
-                    "fontsize": pt_full,
-                    "color_int": c_use,
-                    "rotate": 0,
-                    "pos_scatter": 0,
-                }
+    slot_in = lw_in / max(float(n_cats), 1.0)
+    vis_lens: List[int] = []
+    vis_ems: List[float] = []
+    for raw_cat in categories:
+        vis_s = re.sub(r"\\[A-Za-z+-]+\(([^()]*)\)", r"\1", ot.clean_semantic_sample_name(str(raw_cat), True))
+        vis_lens.append(len(vis_s))
+        vis_ems.append(
+            sum(
+                0.24
+                if ch in " .,'|!"
+                else (0.31 if ch in "iltfr1()-/" else (0.56 if (ch.isupper() or ch in "%+*=#") else 0.42))
+                for ch in vis_s
             )
-        return False
-
-    rot_deg = 30
-    rot_rad = math.radians(rot_deg)
-    char_h_in = pt_full / upi
-    for idx, clean_c in enumerate(cleaned_cats, start=1):
-        x_frac = (float(idx) - float(xlim_lo)) / max(x_hi - float(xlim_lo), 1e-6)
-        lbl_len_in = (0.55 * max(len(clean_c), 2) * pt_full) / upi
-        dx_tip_pct = ((0.46 * lbl_len_in * math.cos(rot_rad)) / pw_in) * 100.0
-        dy_tip_pct = ((0.22 + 0.50 * lbl_len_in * math.sin(rot_rad) + 0.52 * char_h_in * math.cos(rot_rad)) / ph_in) * 100.0
-        _PENDING_DATA_TEXT_ITEMS.setdefault(gp.name, []).append(
-            {
-                "layer_num": int(layer_num_1based),
-                "mode": "cat_x_tilt",
-                "x_frac": x_frac,
-                "dx_shift_pct": -dx_tip_pct + 0.14,
-                "dy_below_pct": dy_tip_pct,
-                "text": clean_c,
-                "format_math": False,
-                "fontsize": pt_full,
-                "color_int": c_use,
-                "rotate": rot_deg,
-                "pos_scatter": 0,
-            }
         )
-    return True
+    max_single_len = max(vis_lens, default=4)
+    max_em_cat = max(vis_ems, default=2.5)
+    fits_horiz = (
+        max_single_len <= 6
+        or (n_cats <= 4 and max_single_len <= 7)
+        or (n_cats <= 6 and ((1.38 * max_em_cat * pt_full) / upi) <= 0.84 * slot_in)
+    )
+    is_tilted = not fits_horiz
+    rot_deg = 28 if is_tilted else 0
+    eff_pt = (min(pt_full, 20.5 if max_single_len <= 11 else 19.0) if is_tilted else pt_full)
+    comp_pt = (eff_pt / max(fac, 0.1)) if is_fixed else ot.compensate_origin_layer_pt(eff_pt, lw_in, lh_in, pw_in, ph_in)
+
+    ds_clause = f'layer.x.label.type=2; layer.x.label.dataset$="{dataset_range}"; ' if dataset_range else ""
+    gl.lt_exec(
+        f"layer.x.showLabels=1; layer.x.ticks=0; layer.x2.ticks=0; layer.x.minorTicks=0; layer.x.showMinorTicks=0; layer.x.inc=1; "
+        f"{ds_clause}{f_clause}"
+        f"layer.x.label.pt={comp_pt:.4f}; layer.x.label.bold={bold_i}; "
+        f"layer.x.label.color={c_use}; layer.x.label.rotate={rot_deg};"
+    )
+    register_categorical_x_layer(gp, layer_num_1based, tilted=is_tilted)
+    return is_tilted
 
 
 def add_page_text_label(
@@ -629,17 +653,19 @@ def add_page_text_label(
     format_math: bool = True,
 ) -> None:
     """
-    Queue a borderless `Times New Roman` bold label in exact Page-% coordinates (`x_page_pct` from left,
-    `y_page_pct` from top) onto the page's zero-overline `tr.Label` overlay layer.
-    `pos_scatter`: `0` = Center, `1` = Left of anchor, `2` = Right of anchor (left-aligned starting at `x_page_pct`).
+    Queue a native borderless `GraphObject` text label in Page-% coordinates (`x_page_pct` from left,
+    `y_page_pct` from top) to be materialized onto its owning `GLayer` (`attach=0`).
+    `pos_scatter`: `0` = Center (`Horizontal=1`), `1` = Right-aligned (`Horizontal=2`), `2` = Left-aligned (`Horizontal=0`).
     """
-    _ = (op, gl, layer_num_1based, obj_name)
+    _ = (op, gl)
     txt = str(rich_text or "").strip()
-    if not txt:
+    if not txt or gp is None:
         return
     c_use = int(color_int) if color_int is not None else _active_ink_int()
     _PENDING_TEXT_ITEMS.setdefault(gp.name, []).append(
         {
+            "layer_num": int(layer_num_1based or 1),
+            "obj_name": str(obj_name or "TxtLbl"),
             "x_pct": float(x_page_pct),
             "y_top_pct": float(y_page_pct),
             "text": txt,
@@ -673,16 +699,18 @@ def queue_overlay_data_text(
     dy_top_pct: float = 0.0,
     format_math: bool = True,
     no_repel: bool = False,
+    obj_name: str = "Callout",
 ) -> None:
-    """Queue a data-anchored callout label to be mapped into exact Page-% coordinates at flush time."""
+    """Queue a data-anchored explanatory callout label to be materialized as a native `GraphObject` on `layer_num_1based`."""
     _ = op
     txt = str(rich_text or "").strip()
-    if not txt:
+    if not txt or gp is None:
         return
     c_use = int(color_int) if color_int is not None else _active_ink_int()
     _PENDING_DATA_TEXT_ITEMS.setdefault(gp.name, []).append(
         {
             "layer_num": int(layer_num_1based),
+            "obj_name": str(obj_name or "Callout"),
             "mode": "data_xy",
             "data_x": float(data_x),
             "data_y": float(data_y),
@@ -810,38 +838,48 @@ def configure_custom_legend(
     layer_num_1based: int = 1,
 ) -> None:
     """
-    Delete Origin's auto-reconstructing `Legend` (`label -r Legend;`) and queue a clean, borderless,
-    zero-overline `Times New Roman` vector-swatch legend on the page overlay layer.
-    `entries` accepts either `(plot_idx_1based, label)` 2-tuples or `(plot_idx_1based, label, color_hex, swatch_kind)` 4-tuples.
+    Configure Origin's native `Legend` `GraphObject` on `gl` with live `\\l(layer.plot)` plot swatches,
+    zero border (`box=0`), transparent background (`background=0`), and clean interior/band placement.
+    `entries` accepts `(plot_idx_or_ref, label)` 2-tuples or `(plot_idx_or_ref, label, color_hex, swatch_kind)` 4-tuples.
     """
+    lay_n = int(layer_num_1based or 1)
     if op is not None and gp is not None:
-        activate_layer(op, gp, layer_num_1based)
-    gl.lt_exec("label -r Legend;")
+        activate_layer(op, gp, lay_n)
 
     if not entries or pos_mode == "none" or gp is None:
+        gl.lt_exec("label -r Legend;")
         return
 
-    norm_entries: List[Tuple[str, str, str]] = []
-    for item in entries:
-        if len(item) >= 4:
-            _p_idx, lbl, c_hex, sw_kind = item[0], str(item[1]), str(item[2] or "#3E86DE"), str(item[3] or "line")
-        elif len(item) == 3:
-            _p_idx, lbl, c_hex = item[0], str(item[1]), str(item[2] or "#3E86DE")
-            sw_kind = "line_sphere"
+    norm_entries: List[Tuple[str, str, str, str]] = []
+    for idx_e, item in enumerate(entries, start=1):
+        raw_ref = item[0] if len(item) >= 1 else idx_e
+        if isinstance(raw_ref, str) and raw_ref.strip():
+            ref_s = raw_ref.strip()
+            p_tok = ref_s if "." in ref_s else f"{lay_n}.{ref_s}"
+        elif isinstance(raw_ref, (int, float)) and int(raw_ref) >= 1:
+            p_tok = f"{lay_n}.{int(raw_ref)}"
         else:
-            p_idx, lbl = int(item[0]), str(item[1])
-            c_hex = "#3E86DE"
-            try:
-                c_val = int(gl.get_int(f"plot{p_idx}.color"))
-                c_hex = oc.decode_origin_color_hex(c_val, zero_hex="#111111", nonpos_default="#3E86DE") or "#3E86DE"
-            except Exception:
-                pass
-            sw_kind = "line_sphere"
-        norm_entries.append((lbl, c_hex, sw_kind))
+            p_tok = f"{lay_n}.{idx_e}"
 
-    _PENDING_LEGENDS.setdefault(gp.name, []).append(
+        if len(item) >= 4:
+            lbl, c_hex, sw_kind = str(item[1]), str(item[2] or "#3E86DE"), str(item[3] or "line")
+        elif len(item) == 3:
+            lbl, c_hex, sw_kind = str(item[1]), str(item[2] or "#3E86DE"), "line_sphere"
+        else:
+            lbl = str(item[1])
+            c_hex = "#3E86DE"
+            sw_kind = "line_sphere"
+        norm_entries.append((p_tok, lbl, c_hex, sw_kind))
+
+    lst_leg = _PENDING_LEGENDS.setdefault(gp.name, [])
+    lst_leg[:] = [
+        it
+        for it in lst_leg
+        if not (int(it.get("layer_num") or 1) == lay_n and str(it.get("pos_mode")) == str(pos_mode))
+    ]
+    lst_leg.append(
         {
-            "layer_num": int(layer_num_1based),
+            "layer_num": lay_n,
             "entries": norm_entries,
             "fontsize": float(fontsize),
             "horizontal": bool(horizontal),
@@ -849,6 +887,138 @@ def configure_custom_legend(
             "fallback_rect_pct": tuple(float(v) for v in layer_rect_pct),
             "use_explicit_rect": bool(use_explicit_rect or str(pos_mode) == "shared_band"),
         }
+    )
+
+
+def _compute_compensated_layer_pt(
+    op: Any,
+    gp: Any,
+    layer_num_1based: int,
+    target_pt: float,
+    rect_cache: Optional[Dict[int, Tuple[float, float, float, float, int, int]]] = None,
+) -> float:
+    """Convert desired physical point size into Origin layer-compensated `.fsize` for `GraphObject`s on `layer_num_1based`."""
+    if op is None or gp is None:
+        return float(target_pt)
+    cache_use = rect_cache if rect_cache is not None else {}
+    _lp, _tp, w_p, h_p, _uc, _ysl = _query_layer_rect_page_pct(op, gp, layer_num_1based, cache_use)
+    activate_layer(op, gp, layer_num_1based)
+    is_fixed = int(round(oc.lt_float_safe(op, "layer.fixed") or 0)) == 1
+    fac = float(oc.lt_float_safe(op, "layer.factor") or 1.0)
+    if is_fixed:
+        return float(target_pt) / max(fac, 0.1)
+    tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
+    pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(gp.obj, "Width", 8.0)))
+    ph_in = tgt_wh[1] if tgt_wh else max(1.2, float(getattr(gp.obj, "Height", 6.0)))
+    lw_in = max(0.3, pw_in * (w_p / 100.0))
+    lh_in = max(0.3, ph_in * (h_p / 100.0))
+    return ot.compensate_origin_layer_pt(float(target_pt), lw_in, lh_in, pw_in, ph_in)
+
+
+def _read_physical_layer_pt(
+    op: Any,
+    gp: Any,
+    layer_num_1based: int,
+    raw_fsize: float,
+    rect_cache: Optional[Dict[int, Tuple[float, float, float, float, int, int]]] = None,
+) -> float:
+    """Inverse of `_compute_compensated_layer_pt`: recover rendered physical point size from `GraphObject.fsize`."""
+    if op is None or gp is None:
+        return float(raw_fsize)
+    cache_use = rect_cache if rect_cache is not None else {}
+    _lp, _tp, w_p, h_p, _uc, _ysl = _query_layer_rect_page_pct(op, gp, layer_num_1based, cache_use)
+    activate_layer(op, gp, layer_num_1based)
+    is_fixed = int(round(oc.lt_float_safe(op, "layer.fixed") or 0)) == 1
+    fac = float(oc.lt_float_safe(op, "layer.factor") or 1.0)
+    if is_fixed:
+        return float(raw_fsize) * (fac if fac > 0.0 else 1.0)
+    tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
+    pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(gp.obj, "Width", 8.0)))
+    ph_in = tgt_wh[1] if tgt_wh else max(1.2, float(getattr(gp.obj, "Height", 6.0)))
+    lw_in = max(0.3, pw_in * (w_p / 100.0))
+    lh_in = max(0.3, ph_in * (h_p / 100.0))
+    return float(raw_fsize) * ot.compute_origin_layer_scale(lw_in, lh_in, pw_in, ph_in)
+
+
+def _apply_native_grobj_on_layer(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    layer_num_1based: int,
+    obj_name: str,
+    rich_text: str,
+    *,
+    physical_pt: float,
+    color_int: int,
+    rotate_deg: int = 0,
+    x_lf: Optional[float] = None,
+    y_lf: Optional[float] = None,
+    h_align: int = 1,
+    v_align: int = 1,
+    rect_cache: Optional[Dict[int, Tuple[float, float, float, float, int, int]]] = None,
+) -> None:
+    """Create or update a true native `GraphObject` (`XB`, `YL`, `YR`, `XT`, `ZF`, `Legend`, or named text) on `gl`."""
+    lay_n = int(layer_num_1based or 1)
+    face_dw = get_font_face_dword(op) if op is not None else 0
+    if op is not None and gp is not None:
+        activate_layer(op, gp, lay_n)
+
+    go = None
+    try:
+        go = gl.obj.GraphObjects[obj_name]
+    except Exception:
+        go = None
+
+    if go is None:
+        if obj_name == "Legend":
+            gl.lt_exec("legend -r;")
+        elif obj_name in ("XB", "YL", "YR", "XT", "ZF", "ZB"):
+            gl.lt_exec(f'label -{obj_name.lower()} " ";')
+        else:
+            gl.lt_exec(f'label -s -n {obj_name} " ";')
+        try:
+            go = gl.obj.GraphObjects[obj_name]
+        except Exception:
+            go = None
+        if go is None and obj_name == "Legend":
+            gl.lt_exec('label -s -n Legend " ";')
+            try:
+                go = gl.obj.GraphObjects[obj_name]
+            except Exception:
+                go = None
+
+    if go is not None:
+        try:
+            go.Text = str(rich_text)
+        except Exception:
+            pass
+        if op is not None:
+            try:
+                tr_g = go.Theme
+                if getattr(tr_g, "Font", None) is not None:
+                    tr_g.Font.SetIntValue(int(face_dw), "Face")
+                    tr_g.Font.SetIntValue(0, "AutoFace")
+                if getattr(tr_g, "Alignment", None) is not None:
+                    tr_g.Alignment.SetIntValue(int(h_align), "Horizontal")
+                    tr_g.Alignment.SetIntValue(int(v_align), "Vertical")
+                tr_g.SetIntValue(1, "Show")
+                tr_g.SetIntValue(int(color_int), "Color")
+                tr_g.SetIntValue(int(rotate_deg), "Angle")
+                go.Theme = tr_g
+            except Exception:
+                pass
+
+    comp_fs = _compute_compensated_layer_pt(op, gp, lay_n, float(physical_pt), rect_cache)
+    f_id = get_font_id(op) if op is not None else 0
+    font_cl = f"{obj_name}.font={f_id}; " if f_id > 0 else ""
+    pos_cl = (
+        f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};"
+        if (x_lf is not None and y_lf is not None)
+        else ""
+    )
+    gl.lt_exec(
+        f"{obj_name}.show=1; {font_cl}{obj_name}.fsize={comp_fs:.4f}; {obj_name}.color={int(color_int)}; "
+        f"{obj_name}.rotate={int(rotate_deg)}; {obj_name}.box=0; {obj_name}.background=0; {pos_cl}"
     )
 
 
@@ -861,48 +1031,86 @@ def style_origin_native_axis_title(
     *,
     offset_in: Optional[float] = None,
     align_group: Optional[str] = None,
+    rotate: Optional[int] = None,
+    pos_page_pct: Optional[Tuple[float, float]] = None,
     op: Optional[Any] = None,
     gp: Optional[Any] = None,
     layer_num_1based: Optional[int] = None,
 ) -> bool:
     """
-    Hide overlined native `XB`/`YL`/`YR` `GraphObject` (`show=0; box=0; background=0;`) and queue
-    crisp zero-overline `Times New Roman` bold axis title onto the page overlay layer.
+    Populate and style Origin's true native `XB`/`YL`/`YR`/`XT`/`ZF` `GraphObject` directly on `gl`
+    (`show=1`, `box=0`, `background=0`, rich text, font, compensated size), and record geometry hints
+    so `flush_page_overlays` finalizes exact Layer-Frame (`attach=0`) placement.
     """
-    if op is not None and gp is not None and layer_num_1based is not None:
-        activate_layer(op, gp, layer_num_1based)
-
-    try:
-        gl.lt_exec(f"{obj_name}.show=0; {obj_name}.box=0; {obj_name}.background=0;")
-    except Exception:
-        pass
-
     lay_n = int(layer_num_1based or 1)
+    if op is not None and gp is not None and layer_num_1based is not None:
+        activate_layer(op, gp, lay_n)
+
     if gp is not None:
-        # Deduplicate/clear any prior queued title for the same (layer_num, obj_name)
         lst = _PENDING_AXIS_TITLES.setdefault(gp.name, [])
         lst[:] = [it for it in lst if not (it["layer_num"] == lay_n and it["obj_name"] == obj_name)]
 
     clean_txt = (text or "").strip()
-    if not clean_txt or gp is None:
+    if not clean_txt:
+        try:
+            go_empty = gl.obj.GraphObjects[obj_name]
+            if go_empty is not None:
+                go_empty.Text = ""
+        except Exception:
+            pass
+        try:
+            if obj_name in ("XT", "YR", "ZB", "ZF"):
+                gl.lt_exec(f"if (exist({obj_name}, 16)) {{ label -r {obj_name}; }};")
+            else:
+                gl.lt_exec(f"if (exist({obj_name}, 16)) {{ {obj_name}.show=0; {obj_name}.box=0; {obj_name}.background=0; }};")
+        except Exception:
+            pass
         return False
 
     c_use = int(color_int) if color_int is not None else _active_ink_int()
     ag_clean = (str(align_group).strip() or None) if align_group is not None else None
     off_clean = float(offset_in) if offset_in is not None else None
+    if rotate is not None:
+        rot_use = int(rotate)
+    elif obj_name in ("YL", "YR"):
+        rot_use = 90
+    elif obj_name == "ZF":
+        rot_use = 60
+    else:
+        rot_use = 0
 
-    lst = _PENDING_AXIS_TITLES.setdefault(gp.name, [])
-    lst.append(
-        {
-            "layer_num": lay_n,
-            "obj_name": obj_name,
-            "text": clean_txt,
-            "fontsize": float(fontsize),
-            "color_int": c_use,
-            "offset_in": off_clean,
-            "align_group": ag_clean,
-        }
+    rich = prepare_plot_label_rich_text(clean_txt, format_math=True)
+    _apply_native_grobj_on_layer(
+        op,
+        gp,
+        gl,
+        lay_n,
+        obj_name,
+        rich,
+        physical_pt=float(fontsize),
+        color_int=c_use,
+        rotate_deg=rot_use,
     )
+
+    if gp is not None:
+        lst = _PENDING_AXIS_TITLES.setdefault(gp.name, [])
+        lst.append(
+            {
+                "layer_num": lay_n,
+                "obj_name": obj_name,
+                "text": clean_txt,
+                "fontsize": float(fontsize),
+                "color_int": c_use,
+                "offset_in": off_clean,
+                "align_group": ag_clean,
+                "rotate": rot_use,
+                "pos_page_pct": (
+                    (float(pos_page_pct[0]), float(pos_page_pct[1]))
+                    if (pos_page_pct is not None and len(pos_page_pct) >= 2)
+                    else None
+                ),
+            }
+        )
     return True
 
 
@@ -1079,9 +1287,9 @@ def resolve_yl_align_group_x_in(
 
 def flush_page_overlays(op: Any, gp: Any) -> None:
     """
-    Materialize all queued axis titles, legends, categorical wrapped labels, and callouts onto a single
-    transparent `[0..100, 0..100]` `GLayer` using `tr.Label` (`Form=4`, `%(?,@LL)`, `Face=tnr_dword`),
-    achieving 100% crisp `Times New Roman` bold typography with ZERO `GraphObject` overline artifacts.
+    Finalize all queued axis titles (`XB`, `YL`, `YR`, `XT`, `ZF`), legends (`Legend` with live `\\l(lay.plot)`),
+    and explanatory annotations directly as 100% NATIVE Origin `GraphObject`s on their owning `GLayer`s
+    (`attach=0` Layer-Frame coordinates). Creates ZERO `_Typography_Overlay` books or `Anchors` layers.
     """
     gname = gp.name
     if gname in _FLUSHED_PAGES:
@@ -1105,16 +1313,32 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         return
 
     rect_cache: Dict[int, Tuple[float, float, float, float, int, int]] = {}
-    layers_with_cat2 = {
-        it["layer_num"]
+    layers_with_cat2: set[int] = {
+        ln for (gn, ln) in _TILTED_CAT_X_LAYERS if gn == gname
+    } | {
+        int(it["layer_num"])
         for it in dtxt_items
-        if it.get("mode") in ("cat_x_90", "cat_x_tilt") or (it.get("mode") == "cat_x_horiz" and float(it.get("dy_below_pct", 0.0)) > 5.2)
+        if it.get("mode") in ("cat_x_90", "cat_x_tilt")
+        or (it.get("mode") == "cat_x_horiz" and float(it.get("dy_below_pct", 0.0)) > 5.2)
     }
-    layers_with_cat1 = {
-        it["layer_num"]
+    layers_with_cat1: set[int] = {
+        ln for (gn, ln) in _HORIZ_CAT_X_LAYERS if gn == gname
+    } | {
+        int(it["layer_num"])
         for it in dtxt_items
         if it.get("mode") == "cat_x_horiz"
     }
+
+    # Also detect tilted native X tick labels set directly via `layer.x.label.rotate`
+    n_tot_layers = int(gp.obj.Layers.Count)
+    for l_chk in range(1, n_tot_layers + 1):
+        try:
+            activate_layer(op, gp, l_chk)
+            x_rot = abs(float(oc.lt_float_safe(op, "layer.x.label.rotate") or 0.0))
+            if x_rot >= 15.0:
+                layers_with_cat2.add(l_chk)
+        except Exception:
+            pass
 
     pw_in = tgt_ov_wh[0] if tgt_ov_wh else max(1.5, float(getattr(gp.obj, "Width", 8.0)))
     ph_in = tgt_ov_wh[1] if tgt_ov_wh else max(1.2, float(getattr(gp.obj, "Height", 6.0)))
@@ -1129,7 +1353,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
     # Query Y-axis tick width profile per layer so YL never collides with scientific/4-digit/categorical ticks
     y_wide_layers: Dict[int, float] = {}
     for ax in ax_items:
-        ln = ax["layer_num"]
+        ln = int(ax["layer_num"])
         if ax["obj_name"] == "YL" and ln not in y_wide_layers:
             extra_gap = _CUSTOM_Y_LABEL_LAYERS.get((gname, ln), 0.0)
             try:
@@ -1157,7 +1381,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         ag = ax.get("align_group")
         if not ag:
             continue
-        ln = ax["layer_num"]
+        ln = int(ax["layer_num"])
         l_p, t_p, w_p, h_p, u_code, y_sl = _query_layer_rect_page_pct(op, gp, ln, rect_cache)
         yl_group_buckets.setdefault(str(ag), []).append(
             {
@@ -1177,26 +1401,27 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         for ag, recs in yl_group_buckets.items()
     }
 
-    # Final list of text primitives: (x_pct, y_bot_pct, rich_str, fontsize, color_int, rotate, pos_scatter)
-    final_texts: List[Tuple[float, float, str, float, int, int, int]] = []
-    # Final list of line swatches: (x_list, y_bot_list, color_hex, width_units, style_code)
-    final_lines: List[Tuple[List[float], List[float], str, int, int]] = []
-    # Final list of marker swatches: (x_val, y_bot_val, color_hex, kind_code, interior_code, sym_size)
-    final_markers: List[Tuple[float, float, str, int, int, float]] = []
-
-    # 1. Resolve Axis Titles (`XB`, `XT`, `YL`, `YR`)
+    # 1. Finalize Native Axis Titles (`XB`, `XT`, `YL`, `YR`, `ZF`) directly on their owning `GLayer`
     for ax in ax_items:
-        ln = ax["layer_num"]
-        onm = ax["obj_name"]
-        fs = ax["fontsize"]
-        col_i = ax["color_int"]
+        ln = int(ax["layer_num"])
+        if ln < 1 or ln > n_tot_layers:
+            continue
+        gl_ln = gp[ln - 1]
+        onm = str(ax["obj_name"])
+        fs = float(ax["fontsize"])
+        col_i = int(ax["color_int"])
+        rot_use = int(ax.get("rotate", 90 if onm in ("YL", "YR") else (60 if onm == "ZF" else 0)))
         explicit_off = ax.get("offset_in")
+        explicit_pos = ax.get("pos_page_pct")
         rich = prepare_plot_label_rich_text(ax["text"], format_math=True)
         if not rich:
             continue
         l_p, t_p, w_p, h_p, u_code, y_sl = _query_layer_rect_page_pct(op, gp, ln, rect_cache)
 
-        if onm == "XB":
+        if explicit_pos is not None:
+            xp = float(explicit_pos[0])
+            y_top = float(explicit_pos[1])
+        elif onm == "XB":
             xp = l_p + 0.5 * w_p
             bot_in = ph_in * ((t_p + h_p) / 100.0)
             off_in, edge_pad = compute_axis_title_offset_in(
@@ -1215,8 +1440,6 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             )
             y_in = (bot_in + off_in) if edge_pad <= 0.0 else min(ph_in - edge_pad, bot_in + off_in)
             y_top = (y_in / ph_in) * 100.0
-            final_texts.append((xp, 100.0 - y_top, rich, fs, col_i, 0, 0))
-
         elif onm == "XT":
             xp = l_p + 0.5 * w_p
             top_in = ph_in * (t_p / 100.0)
@@ -1234,8 +1457,6 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             )
             y_in = max(edge_pad, top_in - off_in)
             y_top = (y_in / ph_in) * 100.0
-            final_texts.append((xp, 100.0 - y_top, rich, fs, col_i, 0, 0))
-
         elif onm in ("YL", "YR"):
             orig_fs = fs
             vis_txt = rich
@@ -1248,8 +1469,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             sy_j = 1.0 if is_slide_scale else s_font
             layer_h_in = max(0.65 * sy_j, ph_in * (h_p / 100.0))
             cy_in = ph_in * ((t_p + 0.5 * h_p) / 100.0)
-            edge_pad_y = 0.30 * sy_j
-            edge_safe_span_in = max(0.55 * sy_j, 2.0 * min(cy_in - edge_pad_y, ph_in - cy_in - edge_pad_y))
+            edge_safe_span_in = max(0.55 * sy_j, 2.0 * min(cy_in - 0.30 * sy_j, ph_in - cy_in - 0.30 * sy_j))
             max_span_in = min(edge_safe_span_in, layer_h_in * (0.94 if h_p < 42.0 else 1.22))
             max_pts_fit = (max_span_in * upi) / (0.55 * n_ch)
             min_fs_floor = 12.5 if is_slide_scale else max(5.0, min(12.5, 0.55 * active_ax_pt))
@@ -1295,48 +1515,319 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 )
                 x_in = min(pw_in - edge_pad, l_in + w_in + off_in)
                 xp = (x_in / pw_in) * 100.0
-            final_texts.append((xp, 100.0 - y_top, rich, fs, col_i, 90, 0))
+        else:
+            xp = l_p + 0.5 * w_p
+            y_top = t_p + 0.5 * h_p
 
-    # 2. Resolve Direct Page-% Text Items
-    for ti in txt_items:
+        x_lf = (xp - l_p) / max(w_p, 1e-6)
+        y_lf = (y_top - t_p) / max(h_p, 1e-6)
+        _apply_native_grobj_on_layer(
+            op,
+            gp,
+            gl_ln,
+            ln,
+            onm,
+            rich,
+            physical_pt=fs,
+            color_int=col_i,
+            rotate_deg=rot_use,
+            x_lf=x_lf,
+            y_lf=y_lf,
+            h_align=1,
+            v_align=1,
+            rect_cache=rect_cache,
+        )
+
+    # 2. Finalize Native `Legend` `GraphObject`(s) with live `\l(layer.plot)` swatches
+    ink_int = _active_ink_int()
+    layers_with_legend: set[int] = set()
+    # Merge Dual-Y `interior_top_row2` onto Layer 1's `interior_top` Legend as a second row so user edits 1 unified Legend!
+    merged_leg_items: List[Dict[str, Any]] = []
+    for lg in leg_items:
+        if str(lg.get("pos_mode")) == "interior_top_row2" and merged_leg_items:
+            prev_lg = merged_leg_items[-1]
+            prev_lg.setdefault("extra_rows", []).append(list(lg["entries"]))
+        else:
+            merged_leg_items.append(dict(lg))
+
+    for lg in merged_leg_items:
+        ln = int(lg["layer_num"])
+        if ln < 1 or ln > n_tot_layers:
+            ln = 1
+        gl_leg = gp[ln - 1]
+        lay_l_p, lay_t_p, lay_w_p, lay_h_p, _uc, _ysl = _query_layer_rect_page_pct(op, gp, ln, rect_cache)
+        fb = lg["fallback_rect_pct"]
+        pmode = str(lg["pos_mode"])
+        is_shared_band = pmode == "shared_band"
+        is_grid_hdr = pmode == "above_frame_grid"
+        if pmode == "page_upper_right" or is_shared_band or is_grid_hdr or lg.get("use_explicit_rect"):
+            l_p, t_p, w_p, h_p = fb
+        else:
+            l_p, t_p, w_p, h_p = lay_l_p, lay_t_p, lay_w_p, lay_h_p
+
+        fs = float(lg["fontsize"])
+        horiz = True if (is_shared_band or is_grid_hdr) else bool(lg["horizontal"])
+        ents: List[Tuple[str, str, str, str]] = list(lg["entries"])
+        extra_row_groups: List[List[Tuple[str, str, str, str]]] = list(lg.get("extra_rows") or [])
+        n_e = len(ents)
+        if n_e == 0:
+            continue
+
+        if pmode in ("above_frame", "above_frame_right"):
+            pmode = "interior_top"
+
+        sw_w = 2.2 if w_p < 40.0 else 3.0
+        txt_gap = 0.55 if w_p < 40.0 else 0.75
+        unit_to_pct_w = 100.0 / (pw_in * upi)
+        cap_to_pct_h = 100.0 / (ph_in * 78.0)
+        base_step_floor = (3.5 if h_p < 45.0 else 5.1) if is_slide_scale else (2.4 if h_p < 45.0 else 3.4)
+        row_step = max(base_step_floor, fs * 1.92 * cap_to_pct_h)
+
+        if horiz:
+            if not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 6 and fs > 19.0:
+                fs = 19.0
+                row_step = max(4.8, fs * 1.88 * cap_to_pct_h)
+            elif not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 4 and fs > 20.0:
+                fs = 20.0
+                row_step = max(5.0, fs * 1.90 * cap_to_pct_h)
+
+            inter_gap = 3.0 if is_grid_hdr else (2.2 if is_shared_band else (1.6 if w_p < 40.0 else (1.9 if n_e >= 5 else 2.2)))
+            txt_w_floor = 3.0 if is_slide_scale else 2.0
+            max_row_span = (
+                min(90.0, max(w_p + 8.0, 74.0))
+                if is_grid_hdr
+                else (max(16.0, w_p - 1.5) if is_shared_band else max(16.0, w_p - (2.4 if w_p < 40.0 else 3.6)))
+            )
+
+            def _pack_horiz_group(grp_ents: Sequence[Tuple[str, str, str, str]]) -> List[str]:
+                rows_str: List[str] = []
+                cur_tokens: List[str] = []
+                cur_w_acc = 0.0
+                for p_tok, raw_l, _chx, _sk in grp_ents:
+                    rl = prepare_plot_label_rich_text(raw_l, format_math=True)
+                    plain_vis = re.sub(r"\\[A-Za-z+-]+\(([^()]*)\)", r"\1", rl)
+                    em_sum = sum(
+                        0.30
+                        if ch in " .,'|!"
+                        else (0.36 if ch in "iltf()-/" else (0.64 if (ch.isupper() or ch.isdigit() or ch in "%+*=#") else 0.50))
+                        for ch in plain_vis
+                    )
+                    iw = sw_w + txt_gap + max(txt_w_floor, (em_sum + 0.15) * fs * unit_to_pct_w) + inter_gap
+                    eff_w = iw - inter_gap
+                    tok_s = f"\\l({p_tok}) {rl}"
+                    if cur_tokens and (cur_w_acc + eff_w > max_row_span):
+                        rows_str.append("   ".join(cur_tokens))
+                        cur_tokens = [tok_s]
+                        cur_w_acc = iw
+                    else:
+                        cur_tokens.append(tok_s)
+                        cur_w_acc += iw
+                if cur_tokens:
+                    rows_str.append("   ".join(cur_tokens))
+                return rows_str
+
+            packed_lines = _pack_horiz_group(ents)
+            for ex_grp in extra_row_groups:
+                packed_lines.extend(_pack_horiz_group(ex_grp))
+
+            n_rows_p = max(1, len(packed_lines))
+            if is_grid_hdr:
+                avail_top = max(2.5, t_p - 6.8 - 2.6)
+                eff_step = max(3.2, min(row_step, avail_top / max(1, n_rows_p - 1)) if n_rows_p > 1 else row_step)
+                y_bot_row = max(3.0 + (n_rows_p - 1) * eff_step, t_p - 6.8)
+                y_top_leg = max(2.2, y_bot_row - (n_rows_p - 1) * eff_step - 0.45 * row_step)
+                x_leg_pct = l_p + 0.5 * w_p
+            elif is_shared_band:
+                eff_step = min(row_step, max(2.0, (h_p * 0.85) / max(1, n_rows_p - 1))) if n_rows_p > 1 else row_step
+                tot_h_band = (n_rows_p - 1) * eff_step
+                y_top_leg = max(1.4, t_p + 0.5 * max(0.0, h_p - tot_h_band) - 0.45 * row_step)
+                x_leg_pct = l_p + 0.5 * w_p
+            else:
+                y_top_leg = t_p + (2.0 if h_p < 42.0 else 2.8)
+                x_leg_pct = l_p + 0.5 * w_p
+            leg_text = "\r\n".join(packed_lines)
+            h_al, v_al = 1, 0
+        else:
+            max_em_v = 3.4
+            for _ptk, raw_e, _ce, _ske in ents:
+                rl_e = prepare_plot_label_rich_text(raw_e, format_math=True)
+                pv_e = re.sub(r"\\[A-Za-z+-]+\(([^()]*)\)", r"\1", rl_e)
+                em_e = sum(
+                    0.30
+                    if ch in " .,'|!"
+                    else (0.36 if ch in "iltf()-/" else (0.65 if (ch.isupper() or ch.isdigit() or ch in "%+*=#") else 0.51))
+                    for ch in pv_e
+                )
+                max_em_v = max(max_em_v, em_e)
+            r_pad = 1.4 if w_p < 40.0 else 2.2
+            pad_blk = 1.2 if w_p < 40.0 else 1.8
+            block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
+            min_leg_fs = 14.5 if is_slide_scale else max(5.0, min(14.5, 0.65 * active_leg_pt))
+
+            if pmode == "page_upper_right":
+                max_allow_w = max(14.0, w_p - 1.2)
+                if block_w > max_allow_w:
+                    avail_txt = max(8.0, max_allow_w - sw_w - txt_gap - pad_blk)
+                    fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
+                    row_step = max(4.2 if is_slide_scale else 3.0, fs * 1.88 * cap_to_pct_h)
+                    block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
+                x_leg_pct = max(l_p, min(97.2 - block_w, l_p + w_p - block_w - 0.8))
+                y_top_leg = max(2.4, t_p - 0.35 * row_step)
+            else:
+                max_inbox_w = 0.52 * w_p
+                if block_w > max_inbox_w and w_p >= 35.0:
+                    avail_txt = max(8.0, max_inbox_w - sw_w - txt_gap - pad_blk)
+                    fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
+                    row_step = max((3.5 if h_p < 45.0 else 4.4) if is_slide_scale else 2.6, fs * 1.88 * cap_to_pct_h)
+                    block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
+
+                if pmode == "corner_upper_right":
+                    x_leg_pct = max(l_p + 1.8, l_p + w_p - block_w - r_pad)
+                    y_top_leg = t_p + (2.2 if h_p < 45.0 else 3.2)
+                elif pmode == "corner_lower_left":
+                    x_leg_pct = l_p + (1.8 if w_p < 40.0 else 2.6)
+                    y_top_leg = max(t_p + 3.0, t_p + h_p - max(0, n_e - 1) * row_step - 6.8)
+                elif pmode == "corner_lower_right":
+                    x_leg_pct = max(l_p + 1.8, l_p + w_p - block_w - r_pad)
+                    y_top_leg = max(t_p + 3.0, t_p + h_p - max(0, n_e - 1) * row_step - 6.8)
+                else:
+                    x_leg_pct = l_p + (1.8 if w_p < 40.0 else 2.6)
+                    y_top_leg = t_p + (2.2 if h_p < 45.0 else 3.2)
+
+            leg_lines = [
+                f"\\l({p_tok}) {prepare_plot_label_rich_text(raw_l, format_math=True)}"
+                for p_tok, raw_l, _ce, _ske in ents
+            ]
+            leg_text = "\r\n".join(leg_lines)
+            h_al, v_al = 0, 0
+
+        x_leg_lf = (x_leg_pct - lay_l_p) / max(lay_w_p, 1e-6)
+        y_leg_lf = (y_top_leg - lay_t_p) / max(lay_h_p, 1e-6)
+        _apply_native_grobj_on_layer(
+            op,
+            gp,
+            gl_leg,
+            ln,
+            "Legend",
+            leg_text,
+            physical_pt=fs,
+            color_int=ink_int,
+            rotate_deg=0,
+            x_lf=x_leg_lf,
+            y_lf=y_leg_lf,
+            h_align=h_al,
+            v_align=v_al,
+            rect_cache=rect_cache,
+        )
+        layers_with_legend.add(ln)
+
+    # Remove default `Legend` ONLY from layers that do NOT own a configured native Legend
+    for l_idx in range(n_tot_layers):
+        lay_num_chk = l_idx + 1
+        if lay_num_chk in layers_with_legend:
+            continue
+        try:
+            activate_layer(op, gp, lay_num_chk)
+            op.lt_exec("label -r Legend;")
+            lay_obj = gp[l_idx].obj
+            for go in list(lay_obj.GraphObjects):
+                if getattr(go, "Name", "").lower() == "legend":
+                    go.Destroy()
+        except Exception:
+            pass
+
+    # 3. Materialize Necessary Explanatory / Indicative Text Annotations as Native `GraphObject`s
+    used_grobj_names: set[str] = {"xb", "yl", "yr", "xt", "zf", "zb", "legend", "spectrum1", "colorscale"}
+    for l_idx in range(n_tot_layers):
+        try:
+            for go_ex in gp[l_idx].obj.GraphObjects:
+                used_grobj_names.add(str(getattr(go_ex, "Name", "") or "").lower())
+        except Exception:
+            pass
+
+    def _alloc_grobj_name(raw_nm: str, fallback_prefix: str = "Note") -> str:
+        base = sanitize_origin_short_name(raw_nm, fallback_prefix)[:20]
+        if base.lower() not in used_grobj_names:
+            used_grobj_names.add(base.lower())
+            return base
+        k = 2
+        while True:
+            cand = f"{base[:18]}{k}"
+            if cand.lower() not in used_grobj_names:
+                used_grobj_names.add(cand.lower())
+                return cand
+            k += 1
+
+    def _pos_scatter_to_h_align(ps: int) -> int:
+        # PosScatter: 0 = Center (Horizontal=1), 1 = Left of pt / Right-aligned (Horizontal=2), 2 = Right of pt / Left-aligned (Horizontal=0)
+        if ps == 2:
+            return 0
+        if ps == 1:
+            return 2
+        return 1
+
+    # Direct page-% annotations (panel tags `(a)`/`(b)`, sample headers, `S_BET`, `g=2.0023`)
+    for idx_ti, ti in enumerate(txt_items, start=1):
         rich = prepare_plot_label_rich_text(ti["text"], format_math=ti["format_math"])
         if not rich:
             continue
-        xp = max(1.0, min(99.0, ti["x_pct"]))
-        y_top = max(1.5, min(98.5, ti["y_top_pct"]))
-        final_texts.append((xp, 100.0 - y_top, rich, ti["fontsize"], ti["color_int"], ti["rotate"], ti["pos_scatter"]))
+        ln_t = int(ti.get("layer_num") or 1)
+        if ln_t < 1 or ln_t > n_tot_layers:
+            ln_t = 1
+        lay_lp, lay_tp, lay_wp, lay_hp, _u, _ysl = _query_layer_rect_page_pct(op, gp, ln_t, rect_cache)
+        xp = max(0.8, min(99.2, float(ti["x_pct"])))
+        y_top = max(1.2, min(98.8, float(ti["y_top_pct"])))
+        gnm_u = _alloc_grobj_name(str(ti.get("obj_name") or f"Note{idx_ti}"), f"Note{idx_ti}")
+        _apply_native_grobj_on_layer(
+            op,
+            gp,
+            gp[ln_t - 1],
+            ln_t,
+            gnm_u,
+            rich,
+            physical_pt=float(ti["fontsize"]),
+            color_int=int(ti["color_int"]),
+            rotate_deg=int(ti["rotate"]),
+            x_lf=(xp - lay_lp) / max(lay_wp, 1e-6),
+            y_lf=(y_top - lay_tp) / max(lay_hp, 1e-6),
+            h_align=_pos_scatter_to_h_align(int(ti["pos_scatter"])),
+            v_align=1,
+            rect_cache=rect_cache,
+        )
 
-    # 3. Resolve Data-Anchored & Categorical X Items (with vertical collision repulsion on data callouts!)
+    # Data-anchored callout annotations (with vertical collision repulsion!)
     resolved_callouts: List[List[Any]] = []
-    for di in dtxt_items:
-        ln = di["layer_num"]
-        l_p, t_p, w_p, h_p, _u, _ysl = _query_layer_rect_page_pct(op, gp, ln, rect_cache)
+    immediate_dtxt: List[Tuple[int, str, float, float, str, float, int, int, int]] = []
+    for idx_di, di in enumerate(dtxt_items, start=1):
+        ln_d = int(di["layer_num"])
+        if ln_d < 1 or ln_d > n_tot_layers:
+            ln_d = 1
+        l_p, t_p, w_p, h_p, _u, _ysl = _query_layer_rect_page_pct(op, gp, ln_d, rect_cache)
         rich = prepare_plot_label_rich_text(di["text"], format_math=di["format_math"])
         if not rich:
             continue
-
-        mode = di["mode"]
+        mode = str(di.get("mode") or "data_xy")
+        raw_dnm = str(di.get("obj_name") or f"Callout{idx_di}")
         if mode in ("cat_x_horiz", "cat_x_90", "cat_x_tilt"):
-            xp = l_p + di["x_frac"] * w_p + float(di.get("dx_shift_pct", 0.0))
-            y_top = min(97.5, t_p + h_p + di["dy_below_pct"])
-            final_texts.append((xp, 100.0 - y_top, rich, di["fontsize"], di["color_int"], di["rotate"], di["pos_scatter"]))
+            xp = l_p + float(di["x_frac"]) * w_p + float(di.get("dx_shift_pct", 0.0))
+            y_top = min(97.5, t_p + h_p + float(di["dy_below_pct"]))
+            immediate_dtxt.append((ln_d, raw_dnm, xp, y_top, rich, float(di["fontsize"]), int(di["color_int"]), int(di["rotate"]), int(di["pos_scatter"])))
         else:
             xf = _map_data_to_frac(di["data_x"], di["x_bounds"][0], di["x_bounds"][1], di["invert_x"], di["log_x"])
             yf = _map_data_to_frac(di["data_y"], di["y_bounds"][0], di["y_bounds"][1], False, di["log_y"])
-            xp = l_p + max(0.03, min(0.97, xf)) * w_p + di["dx_pct"]
-            y_top = t_p + (1.0 - max(0.04, min(0.96, yf))) * h_p + di["dy_top_pct"]
+            xp = l_p + max(0.03, min(0.97, xf)) * w_p + float(di["dx_pct"])
+            y_top = t_p + (1.0 - max(0.04, min(0.96, yf))) * h_p + float(di["dy_top_pct"])
             y_lo_clamp = t_p + 3.8
             y_hi_clamp = t_p + h_p - 3.8
             y_top = max(y_lo_clamp, min(y_hi_clamp, y_top))
             if di.get("no_repel"):
-                final_texts.append((xp, 100.0 - y_top, rich, di["fontsize"], di["color_int"], di["rotate"], di["pos_scatter"]))
+                immediate_dtxt.append((ln_d, raw_dnm, xp, y_top, rich, float(di["fontsize"]), int(di["color_int"]), int(di["rotate"]), int(di["pos_scatter"])))
             else:
-                est_w = max(8.0, len(rich) * (di["fontsize"] * 0.055))
-                pos_sc = di["pos_scatter"]
+                est_w = max(8.0, len(rich) * (float(di["fontsize"]) * 0.055))
+                pos_sc = int(di["pos_scatter"])
                 x_center = xp + (0.5 * est_w if pos_sc == 2 else (-0.5 * est_w if pos_sc == 1 else 0.0))
-                resolved_callouts.append([xp, y_top, rich, di["fontsize"], di["color_int"], di["rotate"], pos_sc, x_center, est_w, y_lo_clamp, y_hi_clamp])
+                resolved_callouts.append([xp, y_top, rich, float(di["fontsize"]), int(di["color_int"]), int(di["rotate"]), pos_sc, x_center, est_w, y_lo_clamp, y_hi_clamp, ln_d, raw_dnm])
 
-    # Iterative vertical separation solver for nearby data callouts
     if len(resolved_callouts) >= 2:
         for _pass in range(12):
             moved = False
@@ -1362,357 +1853,30 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 break
 
     for c_it in resolved_callouts:
-        final_texts.append((c_it[0], 100.0 - c_it[1], c_it[2], c_it[3], c_it[4], c_it[5], c_it[6]))
+        immediate_dtxt.append((c_it[11], c_it[12], c_it[0], c_it[1], c_it[2], c_it[3], c_it[4], c_it[5], c_it[6]))
 
-    # 4. Resolve Custom Vector-Swatch Legends (100% Inside Box on Single Panels; Grid Header / Shared Band on Multi-Panel)
-    ink_int = _active_ink_int()
-    last_interior_y_by_layer: Dict[int, float] = {}
-    for lg in leg_items:
-        ln = lg["layer_num"]
-        fb = lg["fallback_rect_pct"]
-        pmode = lg["pos_mode"]
-        is_shared_band = pmode == "shared_band"
-        if pmode == "page_upper_right" or is_shared_band or lg.get("use_explicit_rect"):
-            l_p, t_p, w_p, h_p = fb
-        else:
-            l_p, t_p, w_p, h_p, _u, _ysl = _query_layer_rect_page_pct(op, gp, ln, rect_cache, fallback=fb)
-        fs = lg["fontsize"]
-        horiz = True if is_shared_band else lg["horizontal"]
-        ents: List[Tuple[str, str, str]] = lg["entries"]
-        n_e = len(ents)
-        if n_e == 0:
-            continue
+    for idx_im, (ln_im, raw_nm_im, xp_im, ytop_im, rich_im, fs_im, col_im, rot_im, psc_im) in enumerate(immediate_dtxt, start=1):
+        lay_lp, lay_tp, lay_wp, lay_hp, _u, _ysl = _query_layer_rect_page_pct(op, gp, ln_im, rect_cache)
+        gnm_im = _alloc_grobj_name(raw_nm_im, f"Callout{idx_im}")
+        _apply_native_grobj_on_layer(
+            op,
+            gp,
+            gp[ln_im - 1],
+            ln_im,
+            gnm_im,
+            rich_im,
+            physical_pt=fs_im,
+            color_int=col_im,
+            rotate_deg=rot_im,
+            x_lf=(xp_im - lay_lp) / max(lay_wp, 1e-6),
+            y_lf=(ytop_im - lay_tp) / max(lay_hp, 1e-6),
+            h_align=_pos_scatter_to_h_align(psc_im),
+            v_align=1,
+            rect_cache=rect_cache,
+        )
 
-        # Remap any single-panel `above_frame` request into centered `interior_top` rows inside the black box!
-        if pmode in ("above_frame", "above_frame_right"):
-            pmode = "interior_top"
-
-        sw_w = 2.0 if w_p < 40.0 else 2.8
-        txt_gap = 0.55 if w_p < 40.0 else 0.75
-        unit_to_pct_w = 100.0 / (pw_in * upi)
-        cap_to_pct_h = 100.0 / (ph_in * 78.0)
-        base_step_floor = (3.5 if h_p < 45.0 else 5.1) if is_slide_scale else (2.4 if h_p < 45.0 else 3.4)
-        row_step = max(base_step_floor, fs * 1.92 * cap_to_pct_h)
-
-        if horiz:
-            is_grid_hdr = pmode == "above_frame_grid"
-            if is_grid_hdr or is_shared_band:
-                l_p, t_p, w_p, h_p = fb
-
-            if not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 6 and fs > 19.0:
-                fs = 19.0
-                row_step = max(4.8, fs * 1.88 * cap_to_pct_h)
-            elif not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 4 and fs > 20.0:
-                fs = 20.0
-                row_step = max(5.0, fs * 1.90 * cap_to_pct_h)
-
-            item_widths: List[float] = []
-            rich_labels: List[str] = []
-            if is_grid_hdr:
-                inter_gap = 3.0
-            elif is_shared_band:
-                inter_gap = 2.2
-            else:
-                inter_gap = 1.6 if w_p < 40.0 else (1.9 if n_e >= 5 else 2.2)
-            txt_w_floor = 3.0 if is_slide_scale else 2.0
-            for raw_l, _chx, _sk in ents:
-                rl = prepare_plot_label_rich_text(raw_l, format_math=True)
-                rich_labels.append(rl)
-                plain_vis = re.sub(r"\\[A-Za-z+-]+\(([^()]*)\)", r"\1", rl)
-                em_sum = sum(
-                    0.30
-                    if ch in " .,'|!"
-                    else (
-                        0.36
-                        if ch in "iltf()-/"
-                        else (0.64 if (ch.isupper() or ch.isdigit() or ch in "%+*=#") else 0.50)
-                    )
-                    for ch in plain_vis
-                )
-                txt_w_pct = max(txt_w_floor, (em_sum + 0.15) * fs * unit_to_pct_w)
-                item_widths.append(sw_w + txt_gap + txt_w_pct + inter_gap)
-
-            if is_grid_hdr:
-                max_row_span = min(90.0, max(w_p + 8.0, 74.0))
-            elif is_shared_band:
-                max_row_span = max(16.0, w_p - 1.5)
-            else:
-                max_row_span = max(16.0, w_p - (2.4 if w_p < 40.0 else 3.6))
-            rows_packed: List[List[Tuple[str, str, str, str, float]]] = []
-            cur_row: List[Tuple[str, str, str, str, float]] = []
-            cur_w = 0.0
-            for (raw_l, c_hex, sw_kind), rl, iw in zip(ents, rich_labels, item_widths):
-                eff_w = iw - inter_gap
-                if cur_row and (cur_w + eff_w > max_row_span):
-                    rows_packed.append(cur_row)
-                    cur_row = [(raw_l, c_hex, sw_kind, rl, iw)]
-                    cur_w = iw
-                else:
-                    cur_row.append((raw_l, c_hex, sw_kind, rl, iw))
-                    cur_w += iw
-            if cur_row:
-                rows_packed.append(cur_row)
-
-            n_rows_p = len(rows_packed)
-            if is_grid_hdr:
-                avail_top = max(2.5, t_p - 6.8 - 2.6)
-                eff_step = min(row_step, avail_top / max(1, n_rows_p - 1)) if n_rows_p > 1 else row_step
-                eff_step = max(3.2, eff_step)
-                y_bot_row = max(3.0 + (n_rows_p - 1) * eff_step, t_p - 6.8)
-                y_row0 = max(2.6, y_bot_row - (n_rows_p - 1) * eff_step)
-                x_min_clamp, x_max_clamp = 3.5, 96.5
-            elif is_shared_band:
-                eff_step = (
-                    min(row_step, max(2.0, (h_p * 0.85) / max(1, n_rows_p - 1)))
-                    if n_rows_p > 1
-                    else row_step
-                )
-                tot_h_band = (n_rows_p - 1) * eff_step
-                y_row0 = max(1.8, min(98.2 - tot_h_band, t_p + 0.5 * max(0.0, h_p - tot_h_band)))
-                x_min_clamp, x_max_clamp = max(1.5, l_p), min(98.5, l_p + w_p)
-            else:
-                if pmode == "interior_top_row2":
-                    prev_y = last_interior_y_by_layer.get(1, last_interior_y_by_layer.get(ln, t_p + 4.4))
-                    y_row0 = prev_y + row_step
-                else:
-                    y_row0 = t_p + (3.4 if h_p < 42.0 else 4.4)
-                eff_step = row_step
-                pad_in_x = 1.2 if w_p < 40.0 else 1.8
-                x_min_clamp, x_max_clamp = l_p + pad_in_x, l_p + w_p - pad_in_x
-
-            last_y_used = y_row0
-            for r_idx_p, r_items in enumerate(rows_packed):
-                row_tot_w = sum(it[4] for it in r_items) - inter_gap
-                cur_x = max(x_min_clamp, min(x_max_clamp - row_tot_w, l_p + 0.5 * (w_p - row_tot_w)))
-                cur_y_top = y_row0 + r_idx_p * eff_step
-                last_y_used = cur_y_top
-                yb = 100.0 - cur_y_top
-                for _raw_l, c_hex, sw_kind, rl, iw in r_items:
-                    _append_swatch_primitives(cur_x, yb, sw_w, c_hex, sw_kind, fs, final_lines, final_markers)
-                    final_texts.append((cur_x + sw_w + txt_gap, yb, rl, fs, ink_int, 0, 2))
-                    cur_x += iw
-            if not is_grid_hdr and not is_shared_band:
-                last_interior_y_by_layer[1] = last_y_used
-                last_interior_y_by_layer[ln] = last_y_used
-        else:
-            # Vertical stacked in-box corner legend (calibrated with true `em_upi` glyph widths)
-            max_em_v = 3.4
-            for raw_e, _ce, _ske in ents:
-                rl_e = prepare_plot_label_rich_text(raw_e, format_math=True)
-                pv_e = re.sub(r"\\[A-Za-z+-]+\(([^()]*)\)", r"\1", rl_e)
-                em_e = sum(
-                    0.30
-                    if ch in " .,'|!"
-                    else (
-                        0.36
-                        if ch in "iltf()-/"
-                        else (0.65 if (ch.isupper() or ch.isdigit() or ch in "%+*=#") else 0.51)
-                    )
-                    for ch in pv_e
-                )
-                max_em_v = max(max_em_v, em_e)
-            r_pad = 1.4 if w_p < 40.0 else 2.2
-            pad_blk = 1.2 if w_p < 40.0 else 1.8
-            block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
-            min_leg_fs = 14.5 if is_slide_scale else max(5.0, min(14.5, 0.65 * active_leg_pt))
-
-            if pmode == "page_upper_right":
-                max_allow_w = max(14.0, w_p - 1.2)
-                if block_w > max_allow_w:
-                    avail_txt = max(8.0, max_allow_w - sw_w - txt_gap - pad_blk)
-                    fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
-                    row_step = max(4.2 if is_slide_scale else 3.0, fs * 1.88 * cap_to_pct_h)
-                    block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
-                x0 = max(l_p, min(97.2 - block_w, l_p + w_p - block_w - 0.8))
-                y0_top = max(3.2, t_p)
-            else:
-                max_inbox_w = 0.52 * w_p
-                if block_w > max_inbox_w and w_p >= 35.0:
-                    avail_txt = max(8.0, max_inbox_w - sw_w - txt_gap - pad_blk)
-                    fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
-                    row_step = max((3.5 if h_p < 45.0 else 4.4) if is_slide_scale else 2.6, fs * 1.88 * cap_to_pct_h)
-                    block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
-
-                if pmode == "corner_upper_right":
-                    x0 = max(l_p + 1.8, l_p + w_p - block_w - r_pad)
-                    y0_top = t_p + (3.6 if h_p < 45.0 else 4.8)
-                elif pmode == "corner_lower_left":
-                    x0 = l_p + (1.8 if w_p < 40.0 else 2.6)
-                    y0_top = max(t_p + 4.6, t_p + h_p - max(0, n_e - 1) * row_step - 5.6)
-                elif pmode == "corner_lower_right":
-                    x0 = max(l_p + 1.8, l_p + w_p - block_w - r_pad)
-                    y0_top = max(t_p + 4.6, t_p + h_p - max(0, n_e - 1) * row_step - 5.6)
-                else:
-                    # corner_upper_left
-                    x0 = l_p + (1.8 if w_p < 40.0 else 2.6)
-                    y0_top = t_p + (3.6 if h_p < 45.0 else 4.8)
-
-            for idx_e, (raw_l, c_hex, sw_kind) in enumerate(ents):
-                rl = prepare_plot_label_rich_text(raw_l, format_math=True)
-                yb = 100.0 - (y0_top + idx_e * row_step)
-                _append_swatch_primitives(x0, yb, sw_w, c_hex, sw_kind, fs, final_lines, final_markers)
-                final_texts.append((x0 + sw_w + txt_gap, yb, rl, fs, ink_int, 0, 2))
-
-    if not final_texts and not final_lines and not final_markers:
-        _FLUSHED_PAGES.add(gname)
-        return
-
-    # 5. Materialize Overlay Worksheet & Transparent Full-Page GLayer
-    face_dword = get_font_face_dword(op)
-    bold_flag = int(active_spec["bold_int"])
-    prev_pe = op.pe.cd()
-    try:
-        ov_folder = op.pe.mkdir("_Typography_Overlay", True)
-        op.pe.cd(ov_folder)
-    except Exception:
-        pass
-
-    wb_ov = op.new_book("w", lname=f"{gname}_Typography")
-    wks_ov = wb_ov[0]
-    wks_ov.name = "Anchors"
-    total_cols = 2 * (len(final_lines) + len(final_markers) + len(final_texts))
-    wks_ov.cols = max(2, total_cols)
-
-    # Disable page-level Legend AutoUpdate (prevents CONTOUR.otp from auto-creating Legend on gl_ov!)
-    try:
-        tr_pg = gp.obj.Theme
-        if tr_pg.Legends is not None:
-            tr_pg.Legends.SetIntValue(0, "AutoUpdate")
-            tr_pg.Legends.SetIntValue(0, "Type")
-        gp.obj.Theme = tr_pg
-    except Exception:
-        pass
-
-    op.pe.cd(prev_pe)
-    op.lt_exec(f'win -a "{gname}";')
-    gl_ov = gp.add_layer(0)
-    ov_lay_num = int(gp.obj.Layers.Count)
-    activate_layer(op, gp, ov_lay_num)
-    try:
-        tr_lov = gl_ov.obj.Theme
-        if tr_lov.Misc is not None and tr_lov.Misc.Legend is not None:
-            tr_lov.Misc.Legend.SetIntValue(0, "AutoUpdateLegend")
-            tr_lov.Misc.Legend.SetIntValue(0, "Type")
-        gl_ov.obj.Theme = tr_lov
-    except Exception:
-        pass
-
-    c_ptr = 0
-    for xl, yl, c_hex, w_u, d_code in final_lines:
-        wks_ov.from_list(c_ptr, xl, axis="X")
-        wks_ov.from_list(c_ptr + 1, yl, axis="Y")
-        p_ln = gl_ov.add_plot(wks_ov, coly=c_ptr + 1, colx=c_ptr, type="l")
-        p_ln.color = _hex_to_origin_color(op, c_hex)
-        p_idx = len(gl_ov.plot_list())
-        gl_ov.lt_exec(f"range rl = !{p_idx}; set rl -w {int(w_u)}; set rl -d {int(d_code)};")
-        c_ptr += 2
-
-    for mx, my, c_hex, k_code, int_code, s_sz in final_markers:
-        wks_ov.from_list(c_ptr, [mx], axis="X")
-        wks_ov.from_list(c_ptr + 1, [my], axis="Y")
-        p_mk = gl_ov.add_plot(wks_ov, coly=c_ptr + 1, colx=c_ptr, type="s")
-        p_mk.color = _hex_to_origin_color(op, c_hex)
-        p_mk.symbol_size = float(s_sz)
-        p_idx = len(gl_ov.plot_list())
-        if k_code == 20:
-            gl_ov.lt_exec(f"range rm = !{p_idx}; set rm -k 20;")
-        else:
-            # Origin C `symbol.kind`: 1=Square, 2=Circle, 3=UpTri, 4=DownTri, 5=Diamond; `symbol.interior`: 0=Solid(●), 1=Open(○)
-            p_mk.symbol_kind = int(k_code)
-            p_mk.symbol_interior = 1 if int(int_code) == 2 else 0
-        c_ptr += 2
-
-    for xp, yb, r_str, fs, col_i, rot, pos_sc in final_texts:
-        wks_ov.from_list(c_ptr, [float(xp)], axis="X")
-        wks_ov.from_list(c_ptr + 1, [float(yb)], lname=r_str, axis="Y")
-        p_tx = gl_ov.add_plot(wks_ov, coly=c_ptr + 1, colx=c_ptr, type="s")
-        p_tx.symbol_size = 0
-        # Two-step commit for Form=4 (PLOTLABEL_UI_FORM_CUSTOM -> "%(?,@LL)")
-        tr = p_tx.obj.Theme
-        tr.Label.SetIntValue(1, "Enable")
-        tr.Label.SetIntValue(4, "Form")
-        p_tx.obj.Theme = tr
-
-        tr = p_tx.obj.Theme
-        lb = tr.Label
-        lb.SetIntValue(1, "Enable")
-        lb.SetIntValue(4, "Form")
-        lb.SetStrValue("%(?,@LL)", "FormatString")
-        lb.SetIntValue(int(face_dword), "Face")
-        lb.SetDoubleValue(float(fs), "Size")
-        lb.SetIntValue(int(bold_flag), "Bold")
-        lb.SetIntValue(int(col_i), "Color")
-        lb.SetIntValue(int(rot), "Rotate")
-        lb.SetIntValue(int(pos_sc), "PosScatter")
-        lb.SetIntValue(0, "FrameType")
-        lb.SetIntValue(0, "WhiteOut")
-        p_tx.obj.Theme = tr
-        c_ptr += 2
-
-    activate_layer(op, gp, ov_lay_num)
-    gl_ov.lt_exec(
-        "layer.unit=1; layer.left=0; layer.top=0; layer.width=100; layer.height=100; "
-        "layer.x.showAxes=0; layer.y.showAxes=0; layer.x.showLabels=0; layer.y.showLabels=0; "
-        "layer.x.ticks=0; layer.y.ticks=0; layer.x2.ticks=0; layer.y2.ticks=0; "
-        "layer.x.grid.show=0; layer.y.grid.show=0; layer.clip=0; "
-        "XB.show=0; YL.show=0; YR.show=0; XT.show=0; label -r Legend;"
-    )
-    gl_ov.set_xlim(0.0, 100.0)
-    gl_ov.set_ylim(0.0, 100.0)
-    gl_ov.lt_exec("XB.show=0; YL.show=0; YR.show=0; XT.show=0; label -r Legend;")
-    n_tot_layers = int(gp.obj.Layers.Count)
-    for l_idx in range(n_tot_layers):
-        try:
-            activate_layer(op, gp, l_idx + 1)
-            op.lt_exec("label -r Legend;")
-            lay_obj = gp[l_idx].obj
-            for go in list(lay_obj.GraphObjects):
-                if getattr(go, "Name", "").lower() == "legend":
-                    go.Destroy()
-        except Exception:
-            pass
     activate_layer(op, gp, 1)
     _FLUSHED_PAGES.add(gname)
-
-
-def _append_swatch_primitives(
-    x0: float,
-    yb: float,
-    sw_w: float,
-    c_hex: str,
-    sw_kind: str,
-    fontsize: float,
-    final_lines: List[Tuple[List[float], List[float], str, int, int]],
-    final_markers: List[Tuple[float, float, str, int, int, float]],
-) -> None:
-    spec = get_active_spec()
-    cw_u = int(spec["curve_w_units"])
-    bdr_u = int(round(float(spec["bar_border_lw_pt"]) * 450.0))
-    sk = sw_kind.lower()
-    is_compact_fs = fontsize < 12.0
-    sym_sz = max(2.5 if is_compact_fs else 5.0, min(7.2, fontsize * 0.34))
-    if sk == "bar":
-        pb = ot.compute_pastel_fill_and_border(c_hex)
-        fill_hex, bdr_hex = pb["fill_hex"], pb["border_hex"]
-        rx0, rx1 = x0 + 0.10 * sw_w, x0 + 0.90 * sw_w
-        ry_h = max(0.50 if is_compact_fs else 0.86, min(1.32, fontsize * 0.056))
-        bar_w_u = int(round(max(700 if is_compact_fs else 1900, min(3200, fontsize * 145.0))))
-        final_lines.append(([rx0 + 0.08 * sw_w, rx1 - 0.08 * sw_w], [yb, yb], fill_hex, bar_w_u, 0))
-        final_lines.append(([rx0, rx1, rx1, rx0, rx0], [yb - ry_h, yb - ry_h, yb + ry_h, yb + ry_h, yb - ry_h], bdr_hex, bdr_u, 0))
-    elif sk == "scatter":
-        final_markers.append((x0 + 0.5 * sw_w, yb, c_hex, 2, 1, sym_sz))
-    elif sk == "scatter_open":
-        final_markers.append((x0 + 0.5 * sw_w, yb, c_hex, 2, 2, sym_sz))
-    elif sk == "open_circle":
-        final_lines.append(([x0, x0 + sw_w], [yb, yb], c_hex, cw_u, 0))
-        final_markers.append((x0 + 0.5 * sw_w, yb, c_hex, 2, 2, sym_sz))
-    elif sk == "line_dashed":
-        final_lines.append(([x0, x0 + sw_w], [yb, yb], c_hex, cw_u, 1))
-    elif sk == "line":
-        final_lines.append(([x0, x0 + sw_w], [yb, yb], c_hex, cw_u, 0))
-    else:
-        final_lines.append(([x0, x0 + sw_w], [yb, yb], c_hex, cw_u, 0))
-        final_markers.append((x0 + 0.5 * sw_w, yb, c_hex, 2, 1, sym_sz))
 
 
 def apply_clamped_0_100_y_ticks(
@@ -1731,69 +1895,42 @@ def apply_clamped_0_100_y_ticks(
     side: str = "left",
     color_hex: str = "#111111",
     tick_pt: Optional[float] = None,
-) -> None:
+) -> float:
     """
-    Set `ylim = (0.0, ylim_top)` (reserving `[max_tick_val .. ylim_top]` as clean interior white sky
-    for in-box legends) while rendering inward ticks & `tick_pt` labels ONLY up to `max_tick_val`
-    (so no spurious `120%` tick ever appears!).
+    Configure a 100% NATIVE Origin Y / Y2 axis with interior top headroom (`eff_top = min(ylim_top, max_tick_val + 0.96 * step_val)`)
+    so ticks & labels render natively at `0 .. max_tick_val` with ZERO spurious `120%` tick and ZERO fake line/text plots.
+    Returns `eff_top` so callers can synchronize `y_bounds`.
     """
+    _ = (wb, used_sheets, xlim_lo, xlim_hi)
     spec = get_active_spec()
     pt_use = float(spec["tick_label_pt"] if tick_pt is None else tick_pt)
-    tk_w_u = int(round(max(550.0, float(spec["box_lw_pt"]) * 360.0)))
-
-    activate_layer(op, gp, layer_num_1based)
-    gl.set_ylim(0.0, float(ylim_top))
-    if side == "right":
-        gl.lt_exec("layer.y.ticks=0; layer.y2.ticks=0; layer.y.showLabels=0; layer.y2.showLabels=0;")
-    else:
-        gl.lt_exec("layer.y.ticks=0; layer.y2.ticks=0; layer.y.showLabels=0;")
-        register_custom_y_label_layer(gp, layer_num_1based)
-
-    tgt_wh = _PAGE_TARGET_INCHES.get(gp.name, (float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])))
-    pw_in, _ph_in = tgt_wh
-    cache_tmp: Dict[int, Tuple[float, float, float, float, int, int]] = {}
-    l_p, t_p, w_p, h_p, _u, _ysl = _query_layer_rect_page_pct(op, gp, layer_num_1based, cache_tmp)
-
-    x_span = float(xlim_hi) - float(xlim_lo)
-    layer_w_in = max(1.0, pw_in * (w_p / 100.0))
-    tick_len_x = (6.2 / (layer_w_in * 72.0)) * x_span
-
-    n_steps = int(round(max_tick_val / max(step_val, 1e-6)))
-    tick_vals = [round(i * step_val, 4) for i in range(n_steps + 1)]
-
-    t_sh = unique_origin_short_name(f"YTicks{layer_num_1based}{side[0].upper()}", used_sheets, default="YTks")
-    wks_t = wb.add_sheet(t_sh)
-    wks_t.cols = 2 * len(tick_vals)
-    c_oc = _hex_to_origin_color(op, color_hex)
+    bold_i = int(spec["bold_int"])
     c_int = ot.hex_to_origin_rgb_int(color_hex)
+    f_id = get_font_id(op) if op is not None else 0
+    eff_top = min(float(ylim_top), float(max_tick_val) + 0.96 * float(step_val))
+    comp_pt = _compute_compensated_layer_pt(op, gp, layer_num_1based, pt_use)
 
     activate_layer(op, gp, layer_num_1based)
-    for idx_t, tv in enumerate(tick_vals):
-        if side == "right":
-            xs_seg = [float(xlim_hi) - tick_len_x, float(xlim_hi)]
-        else:
-            xs_seg = [float(xlim_lo), float(xlim_lo) + tick_len_x]
-        wks_t.from_list(2 * idx_t, xs_seg, axis="X")
-        wks_t.from_list(2 * idx_t + 1, [tv, tv], axis="Y")
-        p_tk = gl.add_plot(wks_t, coly=2 * idx_t + 1, colx=2 * idx_t, type="l")
-        p_tk.color = c_oc
-        tk_idx = len(gl.plot_list())
-        gl.lt_exec(f"range rtk = !{tk_idx}; set rtk -w {tk_w_u};")
-
-        yf = tv / max(float(ylim_top), 1e-6)
-        y_page_pct = t_p + (1.0 - yf) * h_p
-        lbl_str = f"{int(round(tv))}" if abs(tv - round(tv)) < 1e-4 else f"{tv:g}"
-        if side == "right":
-            x_page_pct = l_p + w_p + (0.11 / pw_in) * 100.0
-            pos_sc = 2
-        else:
-            x_page_pct = l_p - (0.11 / pw_in) * 100.0
-            pos_sc = 1
-        add_page_text_label(
-            op, gp, gl, layer_num_1based, f"YTkLbl_{side}_{idx_t}", lbl_str,
-            x_page_pct, y_page_pct, fontsize=pt_use, color_int=c_int, pos_scatter=pos_sc, format_math=False
+    gl.set_ylim(0.0, eff_top)
+    if side == "right":
+        f_cl = f"layer.y.label.font={f_id}; layer.y2.label.font={f_id}; " if f_id > 0 else ""
+        gl.lt_exec(
+            f"layer.y.from=0; layer.y.to={eff_top}; layer.y.inc={step_val}; layer.y2.inc={step_val}; "
+            f"layer.y.ticks=0; layer.y2.ticks=1; layer.y.showLabels=2; "
+            f"layer.y.minorTicks=0; layer.y.showMinorTicks=0; layer.y2.minorTicks=0; layer.y2.showMinorTicks=0; "
+            f"{f_cl}layer.y.label.pt={comp_pt:.4f}; layer.y2.label.pt={comp_pt:.4f}; "
+            f"layer.y.label.bold={bold_i}; layer.y2.label.bold={bold_i}; "
+            f"layer.y.label.color={c_int}; layer.y2.label.color={c_int};"
         )
-    gl.lt_exec("label -r Legend;")
+    else:
+        f_cl = f"layer.y.label.font={f_id}; " if f_id > 0 else ""
+        gl.lt_exec(
+            f"layer.y.from=0; layer.y.to={eff_top}; layer.y.inc={step_val}; "
+            f"layer.y.ticks=1; layer.y2.ticks=0; layer.y.showLabels=1; "
+            f"layer.y.minorTicks=0; layer.y.showMinorTicks=0; "
+            f"{f_cl}layer.y.label.pt={comp_pt:.4f}; layer.y.label.bold={bold_i}; layer.y.label.color={c_int};"
+        )
+    return eff_top
 
 
 def _flush_all_pending_pages(op: Any) -> None:
@@ -1961,18 +2098,390 @@ def apply_origin_bar_gradient_and_label(
 
 def _strip_hidden_offcanvas_axis_titles(gp: Any) -> None:
     """
-    Delete unused hidden axis titles (`XT`, `YR`, etc.) with `label -r` BEFORE `expGraph`
+    Delete unused hidden axis titles (`XT`, `YR`) with `label -r` BEFORE `expGraph`
     so Tight / Tight-in-Page cropping (`tr.Margin:=1` or `3`) never expands to off-canvas coordinates.
     """
     try:
         for ly in gp:
             ly.activate()
             ly.lt_exec(
-                "if (exist(XT) && XT.show==0) { label -r XT; }; "
-                "if (exist(YR) && YR.show==0) { label -r YR; };"
+                "if (exist(XT, 16) && XT.show==0) { label -r XT; }; "
+                "if (exist(YR, 16) && YR.show==0) { label -r YR; };"
             )
     except Exception:
         pass
+
+
+def _resolve_placeholder_axis_text(op: Any, gp: Any, lay_num: int, gnm: str, raw_txt: str) -> str:
+    """Resolve `%(?X)` / `%(?Y)` placeholders from the layer's primary plot worksheet column labels if present."""
+    if "%(?" not in raw_txt:
+        return raw_txt
+    try:
+        snap_g = pio.snapshot_graph_bindings(op, gp)
+        layers_s = snap_g.get("layers") or []
+        if lay_num - 1 < len(layers_s):
+            ly_s = layers_s[lay_num - 1]
+            plots_s = ly_s.get("plots") or []
+            if plots_s:
+                pt0 = plots_s[0]
+                wks = pio._find_exact_sheet(op, str(pt0.get("book") or ""), str(pt0.get("sheet") or ""))
+                col_tok = pt0.get("x_col") if "X" in gnm.upper() else pt0.get("y_col")
+                if wks is not None and col_tok:
+                    _sn, ci = pio._resolve_col_short_name_and_idx(wks, str(col_tok))
+                    if ci >= 0:
+                        ln_v = str(wks.get_label(ci, "L") or _sn or "").strip()
+                        un_v = str(wks.get_label(ci, "U") or "").strip()
+                        lbl = f"{ln_v} ({un_v})" if (ln_v and un_v and un_v not in ln_v) else (ln_v or un_v)
+                        if lbl:
+                            return prepare_plot_label_rich_text(lbl, format_math=True)
+    except Exception:
+        pass
+    return ""
+
+
+@contextmanager
+def _shield_native_grobj_texts_for_com_export(
+    op: Any,
+    primary_gp: Any,
+    linked_graphs: Optional[Sequence[Tuple[str, str]]] = None,
+) -> Iterator[None]:
+    """
+    Transiently shield visible `GROBJ_TN_TEXT` objects (`XB`, `YL`, `YR`, `XT`, `ZF`, `Legend`, text notes)
+    during external COM `expGraph` (which draws spurious overlines on `GROBJ_TN_TEXT` in OriginPro 2024 COM),
+    substituting crisp zero-overline `tr.Label` items on a temporary layer and unconditionally restoring
+    100% of native `GraphObject`s and layer/workbook state in `finally`.
+    """
+    skip_names_upper = {
+        "SPECTRUM1",
+        "COLORSCALE",
+        "3D",
+        "__BCO2",
+        "__FRAMESRCDATAINFOS",
+        "BBUTN1",
+        "RANGE",
+    }
+    target_records: List[Tuple[str, Any]] = []
+    prev_pe = "/"
+    try:
+        prev_pe = str(op.pe.cd() or "/")
+    except Exception:
+        prev_pe = "/"
+
+    if linked_graphs:
+        seen_ci: set[Tuple[str, str]] = set()
+        for pe_fld, gn_link in linked_graphs:
+            key_ci = (str(pe_fld or "/").lower(), str(gn_link or "").lower())
+            if not gn_link or key_ci in seen_ci:
+                continue
+            seen_ci.add(key_ci)
+            try:
+                oc.set_lt_str_safe(op, "__so_sh_cd$", str(pe_fld or "/"))
+                op.lt_exec('pe_cd "%(__so_sh_cd$)";')
+                gp_found = op.find_graph(str(gn_link))
+                if gp_found is not None and hasattr(gp_found, "obj") and hasattr(gp_found.obj, "Layers"):
+                    target_records.append((str(pe_fld or "/"), gp_found))
+            except Exception:
+                pass
+        try:
+            op.lt_exec("del -vs __so_sh_cd$;")
+        except Exception:
+            pass
+    elif primary_gp is not None and hasattr(primary_gp, "obj") and hasattr(primary_gp.obj, "Layers"):
+        target_records.append((prev_pe, primary_gp))
+
+    if not target_records:
+        yield
+        return
+
+    created_tmp_layers: List[Tuple[str, Any, Any, int]] = []
+    created_tmp_books: List[Any] = []
+    hidden_grobjs: List[Tuple[str, Any, int, str, Any]] = []
+
+    try:
+        active_spec = get_active_spec()
+        default_face_dw = get_font_face_dword(op)
+        default_bold = int(active_spec.get("bold_int", 1))
+        upi = _origin_units_per_inch(active_spec)
+
+        for pe_fld, g_item in target_records:
+            try:
+                oc.set_lt_str_safe(op, "__so_sh_cd$", pe_fld)
+                op.lt_exec('pe_cd "%(__so_sh_cd$)";')
+            except Exception:
+                pass
+
+            orig_layer_cnt = int(g_item.obj.Layers.Count)
+            tgt_wh = _PAGE_TARGET_INCHES.get(g_item.name)
+            pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(g_item.obj, "Width", 8.0)))
+            ph_in = tgt_wh[1] if tgt_wh else max(1.2, float(getattr(g_item.obj, "Height", 6.0)))
+            unit_to_pct_w = 100.0 / (pw_in * upi)
+            cap_to_pct_h = 100.0 / (ph_in * 78.0)
+            rect_cache: Dict[int, Tuple[float, float, float, float, int, int]] = {}
+
+            # Tuple: (xp_pct, yb_pct, rich_str, fs_pt, col_i, rot_deg, pos_sc, face_dw, bold_i)
+            shield_primitives: List[Tuple[float, float, str, float, int, int, int, int, int]] = []
+            to_hide_on_graph: List[Tuple[int, str, Any]] = []
+
+            for l_idx in range(orig_layer_cnt):
+                lay_num = l_idx + 1
+                gl_cur = g_item[l_idx]
+                # Skip legacy `_Typography_Overlay` `Anchors` layers (already `tr.Label`, zero `GROBJ_TN_TEXT`)
+                try:
+                    plist_cur = gl_cur.plot_list()
+                    if plist_cur and all("anchors" in str(dp.obj.GetDatasetName() or "").lower() for dp in plist_cur):
+                        continue
+                except Exception:
+                    pass
+
+                l_p, t_p, w_p, h_p, _uc, _ysl = _query_layer_rect_page_pct(op, g_item, lay_num, rect_cache)
+                activate_layer(op, g_item, lay_num)
+
+                for go in list(gl_cur.obj.GraphObjects):
+                    gnm = str(getattr(go, "Name", "") or "").strip()
+                    if not gnm or gnm.startswith("_") or gnm.upper() in skip_names_upper or "BUTN" in gnm.upper():
+                        continue
+                    try:
+                        tr_go = go.Theme
+                        if int(tr_go.GetIntValue("Show")) == 0:
+                            continue
+                    except Exception:
+                        sh_lt = oc.lt_float_safe(op, f"{gnm}.show")
+                        if sh_lt is None or int(round(sh_lt)) == 0:
+                            continue
+
+                    try:
+                        raw_txt = str(go.Text or "").strip()
+                    except Exception:
+                        continue
+                    if not raw_txt:
+                        continue
+                    if "%(?" in raw_txt:
+                        raw_txt = _resolve_placeholder_axis_text(op, g_item, lay_num, gnm, raw_txt)
+                        if not raw_txt:
+                            continue
+
+                    # Upgrade bare `\l(k)` swatch refs to `\l(lay_num.k)` so `tr.Label` on `gl_tmp` binds the exact plot!
+                    txt_upgraded = re.sub(r"\\l\((\d+)\)", rf"\\l({lay_num}.\1)", raw_txt)
+
+                    raw_fs = oc.lt_float_safe(op, f"{gnm}.fsize")
+                    if raw_fs is None or not math.isfinite(raw_fs) or raw_fs <= 0:
+                        try:
+                            raw_fs = float(go.Theme.Font.GetDoubleValue("Size"))
+                        except Exception:
+                            raw_fs = 20.0
+                    phys_fs = max(4.5, _read_physical_layer_pt(op, g_item, lay_num, float(raw_fs), rect_cache))
+
+                    col_lt = oc.lt_float_safe(op, f"{gnm}.color")
+                    col_i = int(round(col_lt)) if (col_lt is not None and math.isfinite(col_lt)) else 16843009
+                    if col_i in (0, 1):
+                        col_i = 16843009
+                    rot_lt = oc.lt_float_safe(op, f"{gnm}.rotate")
+                    rot_deg = int(round(rot_lt)) if (rot_lt is not None and math.isfinite(rot_lt)) else 0
+
+                    face_dw = default_face_dw
+                    h_al, v_al = 1, 1
+                    try:
+                        tr_go = go.Theme
+                        if getattr(tr_go, "Font", None) is not None:
+                            fd_v = int(tr_go.Font.GetIntValue("Face"))
+                            if fd_v != 0:
+                                face_dw = fd_v
+                        if getattr(tr_go, "Alignment", None) is not None:
+                            h_al = int(tr_go.Alignment.GetIntValue("Horizontal"))
+                            v_al = int(tr_go.Alignment.GetIntValue("Vertical"))
+                    except Exception:
+                        pass
+
+                    orig_att = int(round(oc.lt_float_safe(op, f"{gnm}.attach") or 0))
+                    if orig_att != 0:
+                        try:
+                            gl_cur.lt_exec(f"{gnm}.attach=0;")
+                            x_lf = float(oc.lt_float_safe(op, f"{gnm}.x") or 0.5)
+                            y_lf = float(oc.lt_float_safe(op, f"{gnm}.y") or 0.5)
+                        finally:
+                            try:
+                                gl_cur.lt_exec(f"{gnm}.attach={orig_att};")
+                            except Exception:
+                                pass
+                    else:
+                        x_lf = float(oc.lt_float_safe(op, f"{gnm}.x") or 0.5)
+                        y_lf = float(oc.lt_float_safe(op, f"{gnm}.y") or 0.5)
+
+                    xp_pct = l_p + x_lf * w_p
+                    y_top_pct = t_p + y_lf * h_p
+                    bold_i = 1 if ("\\b(" in txt_upgraded) else default_bold
+                    pos_sc = 0 if h_al == 1 else (1 if h_al == 2 else 2)
+
+                    lines_split = [ln_s.strip() for ln_s in txt_upgraded.splitlines() if ln_s.strip()]
+                    row_step_pct = max(2.2, phys_fs * 1.90 * cap_to_pct_h)
+                    n_lns = len(lines_split)
+                    for idx_ln, ln_str in enumerate(lines_split):
+                        if v_al == 0:
+                            y_ln_top = y_top_pct + (idx_ln + 0.45) * row_step_pct
+                        elif v_al == 2:
+                            y_ln_top = y_top_pct - (n_lns - 1 - idx_ln + 0.45) * row_step_pct
+                        else:
+                            y_ln_top = y_top_pct + (idx_ln - 0.5 * (n_lns - 1)) * row_step_pct
+                        yb_ln = 100.0 - y_ln_top
+
+                        # Split multi-swatch horizontal legend rows into individual `\l(lay.p)` items for crisp spacing
+                        sw_parts = [sp.strip() for sp in re.split(r"(?=\\l\(\d+(?:\.\d+)?\))", ln_str) if sp.strip()]
+                        if len(sw_parts) >= 2:
+                            seg_widths: List[float] = []
+                            inter_g = 2.0
+                            sw_sym_w = 2.8 if w_p >= 40.0 else 2.2
+                            for sp_s in sw_parts:
+                                vis_s = ot.strip_origin_rich_text(sp_s).strip()
+                                em_s = sum(
+                                    0.30
+                                    if ch in " .,'|!"
+                                    else (0.36 if ch in "iltf()-/" else (0.64 if (ch.isupper() or ch.isdigit() or ch in "%+*=#") else 0.50))
+                                    for ch in vis_s
+                                )
+                                seg_widths.append(sw_sym_w + 0.65 + max(2.0, (em_s + 0.15) * phys_fs * unit_to_pct_w) + inter_g)
+                            tot_row_w = sum(seg_widths) - inter_g
+                            cur_xp = (
+                                xp_pct - 0.5 * tot_row_w
+                                if h_al == 1
+                                else (xp_pct - tot_row_w if h_al == 2 else xp_pct)
+                            )
+                            cur_xp = max(1.2, min(98.8 - tot_row_w, cur_xp))
+                            for sp_s, sw_seg_w in zip(sw_parts, seg_widths):
+                                shield_primitives.append((cur_xp, yb_ln, sp_s, phys_fs, col_i, rot_deg, 2, face_dw, bold_i))
+                                cur_xp += sw_seg_w
+                        else:
+                            shield_primitives.append((xp_pct, yb_ln, ln_str, phys_fs, col_i, rot_deg, pos_sc, face_dw, bold_i))
+
+                    to_hide_on_graph.append((lay_num, gnm, go))
+
+            if not shield_primitives:
+                continue
+
+            wb_tmp = op.new_book("w", lname="__SciOrigin_TmpShield")
+            created_tmp_books.append(wb_tmp)
+            wks_tmp = wb_tmp[0]
+            wks_tmp.name = "TmpSh"
+            wks_tmp.cols = 2 * len(shield_primitives)
+
+            op.lt_exec(f'win -a "{g_item.name}";')
+            gl_tmp = g_item.add_layer(0)
+            tmp_lay_num = int(g_item.obj.Layers.Count)
+            created_tmp_layers.append((pe_fld, g_item, gl_tmp, orig_layer_cnt))
+            activate_layer(op, g_item, tmp_lay_num)
+            try:
+                tr_ltmp = gl_tmp.obj.Theme
+                if tr_ltmp.Misc is not None and tr_ltmp.Misc.Legend is not None:
+                    tr_ltmp.Misc.Legend.SetIntValue(0, "AutoUpdateLegend")
+                    tr_ltmp.Misc.Legend.SetIntValue(0, "Type")
+                gl_tmp.obj.Theme = tr_ltmp
+            except Exception:
+                pass
+
+            for idx_p, (xp_p, yb_p, r_str_p, fs_p, col_p, rot_p, psc_p, fdw_p, bld_p) in enumerate(shield_primitives):
+                c0 = 2 * idx_p
+                wks_tmp.from_list(c0, [float(xp_p)], axis="X")
+                wks_tmp.from_list(c0 + 1, [float(yb_p)], lname=r_str_p, axis="Y")
+                p_tx = gl_tmp.add_plot(wks_tmp, coly=c0 + 1, colx=c0, type="s")
+                p_tx.symbol_size = 0
+                tr = p_tx.obj.Theme
+                tr.Label.SetIntValue(1, "Enable")
+                tr.Label.SetIntValue(4, "Form")
+                p_tx.obj.Theme = tr
+                tr = p_tx.obj.Theme
+                lb = tr.Label
+                lb.SetIntValue(1, "Enable")
+                lb.SetIntValue(4, "Form")
+                lb.SetStrValue("%(?,@LL)", "FormatString")
+                lb.SetIntValue(int(fdw_p), "Face")
+                lb.SetDoubleValue(float(fs_p), "Size")
+                lb.SetIntValue(int(bld_p), "Bold")
+                lb.SetIntValue(int(col_p), "Color")
+                lb.SetIntValue(int(rot_p), "Rotate")
+                lb.SetIntValue(int(psc_p), "PosScatter")
+                lb.SetIntValue(0, "FrameType")
+                lb.SetIntValue(0, "WhiteOut")
+                p_tx.obj.Theme = tr
+
+            activate_layer(op, g_item, tmp_lay_num)
+            gl_tmp.lt_exec(
+                "layer.unit=1; layer.left=0; layer.top=0; layer.width=100; layer.height=100; "
+                "layer.x.showAxes=0; layer.y.showAxes=0; layer.x.showLabels=0; layer.y.showLabels=0; "
+                "layer.x.ticks=0; layer.y.ticks=0; layer.x2.ticks=0; layer.y2.ticks=0; "
+                "layer.x.grid.show=0; layer.y.grid.show=0; layer.clip=0; "
+                "XB.show=0; YL.show=0; YR.show=0; XT.show=0; label -r Legend;"
+            )
+            gl_tmp.set_xlim(0.0, 100.0)
+            gl_tmp.set_ylim(0.0, 100.0)
+            for go_t in list(gl_tmp.obj.GraphObjects):
+                if getattr(go_t, "Name", "").lower() == "legend":
+                    try:
+                        go_t.Destroy()
+                    except Exception:
+                        pass
+
+            for lay_h, gnm_h, go_h in to_hide_on_graph:
+                activate_layer(op, g_item, lay_h)
+                g_item[lay_h - 1].lt_exec(f"{gnm_h}.show=0;")
+                hidden_grobjs.append((pe_fld, g_item, lay_h, gnm_h, go_h))
+
+            activate_layer(op, g_item, 1)
+
+        try:
+            oc.set_lt_str_safe(op, "__so_sh_cd$", prev_pe)
+            op.lt_exec('pe_cd "%(__so_sh_cd$)"; del -vs __so_sh_cd$;')
+        except Exception:
+            pass
+
+        yield
+    finally:
+        restore_errors: List[str] = []
+        for pe_fld, g_item, gl_tmp, orig_cnt in reversed(created_tmp_layers):
+            try:
+                oc.set_lt_str_safe(op, "__so_sh_cd$", pe_fld)
+                op.lt_exec('pe_cd "%(__so_sh_cd$)";')
+                gl_tmp.destroy()
+            except Exception as exc_l:
+                restore_errors.append(f"Failed to destroy temp shield layer on '{g_item.name}': {exc_l}")
+            try:
+                if int(g_item.obj.Layers.Count) != orig_cnt:
+                    restore_errors.append(
+                        f"Layer count mismatch after shield cleanup on '{g_item.name}': "
+                        f"expected {orig_cnt}, got {int(g_item.obj.Layers.Count)}."
+                    )
+            except Exception as exc_c:
+                restore_errors.append(f"Failed to verify layer count on '{g_item.name}': {exc_c}")
+
+        for wb_tmp in reversed(created_tmp_books):
+            try:
+                wb_tmp.destroy()
+            except Exception as exc_b:
+                restore_errors.append(f"Failed to destroy temp shield workbook: {exc_b}")
+
+        for pe_fld, g_item, lay_h, gnm_h, go_h in hidden_grobjs:
+            try:
+                oc.set_lt_str_safe(op, "__so_sh_cd$", pe_fld)
+                op.lt_exec('pe_cd "%(__so_sh_cd$)";')
+                activate_layer(op, g_item, lay_h)
+                g_item[lay_h - 1].lt_exec(f"{gnm_h}.show=1;")
+                if go_h is not None:
+                    try:
+                        if int(go_h.Theme.GetIntValue("Show")) == 0:
+                            tr_r = go_h.Theme
+                            tr_r.SetIntValue(1, "Show")
+                            go_h.Theme = tr_r
+                    except Exception:
+                        pass
+            except Exception as exc_g:
+                restore_errors.append(f"Failed to restore native '{gnm_h}' on '{g_item.name}' L{lay_h}: {exc_g}")
+
+        try:
+            oc.set_lt_str_safe(op, "__so_sh_cd$", prev_pe)
+            op.lt_exec('pe_cd "%(__so_sh_cd$)"; del -vs __so_sh_cd$;')
+        except Exception:
+            pass
+
+        if restore_errors:
+            raise RuntimeError("ERR_EXPORT_RESTORE_FAILED: " + "; ".join(restore_errors))
 
 
 def _save_qa_preview_jpeg_locksafe(
@@ -2029,6 +2538,7 @@ def export_origin_publication_figures(
     prepare_page: str = "generated",
     activate_cmd: Optional[str] = None,
     qa_jpeg_quality: int = 80,
+    linked_graphs: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> Dict[str, str]:
     """
     Canonical publication figure exporter across procedural domain builders, declarative `FigureSpec`
@@ -2087,71 +2597,79 @@ def export_origin_publication_figures(
     op.lt_exec(win_cmd)
     caps_cur = oc.get_session_capabilities()
     res: Dict[str, str] = {}
-    if eff_export_tif or eff_export_png:
-        res = oc.safe_expgraph_tif_and_png(
-            op,
-            gp,
-            out_p,
-            stem,
-            width_in=eff_width_in,
-            tif_dpi=eff_tif_dpi,
-            margin_mode=eff_margin_mode,
-            export_tif=eff_export_tif,
-            tif_compression=eff_tif_compression,
-            export_png=eff_export_png,
-            caps=caps_cur,
-        )
-    if eff_export_pdf:
+    need_any_export = bool(eff_export_tif or eff_export_png or eff_export_pdf)
+    if not need_any_export:
+        return res
+
+    with _shield_native_grobj_texts_for_com_export(op, gp, linked_graphs=linked_graphs):
         if prep_mode == "generated" and tgt_wh is not None:
             oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
         op.lt_exec(win_cmd)
-        res["pdf"] = oc.safe_expgraph_pdf(
-            op,
-            gp,
-            out_p,
-            stem,
-            width_in=eff_width_in,
-            margin_mode=eff_margin_mode,
-            caps=caps_cur,
-        )
-
-    qa_src_raw = res.get("png") or res.get("tif")
-    if eff_make_qa_preview:
-        if qa_src_raw:
-            res["qa_preview_jpg"] = _save_qa_preview_jpeg_locksafe(
-                Path(qa_src_raw),
+        if eff_export_tif or eff_export_png:
+            res = oc.safe_expgraph_tif_and_png(
+                op,
+                gp,
                 out_p,
                 stem,
-                graph_name=gp_name,
+                width_in=eff_width_in,
+                tif_dpi=eff_tif_dpi,
                 margin_mode=eff_margin_mode,
-                quality=qa_jpeg_quality,
+                export_tif=eff_export_tif,
+                tif_compression=eff_tif_compression,
+                export_png=eff_export_png,
+                caps=caps_cur,
             )
-        elif "pdf" in res:
-            with tempfile.TemporaryDirectory(prefix="sciorigin_pdfqa_") as qa_tmp_str:
-                op.lt_exec(win_cmd)
-                tmp_png_res = oc.safe_expgraph_tif_and_png(
-                    op,
-                    gp,
-                    Path(qa_tmp_str),
+        if eff_export_pdf:
+            if prep_mode == "generated" and tgt_wh is not None:
+                oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
+            op.lt_exec(win_cmd)
+            res["pdf"] = oc.safe_expgraph_pdf(
+                op,
+                gp,
+                out_p,
+                stem,
+                width_in=eff_width_in,
+                margin_mode=eff_margin_mode,
+                caps=caps_cur,
+            )
+
+        qa_src_raw = res.get("png") or res.get("tif")
+        if eff_make_qa_preview:
+            if qa_src_raw:
+                res["qa_preview_jpg"] = _save_qa_preview_jpeg_locksafe(
+                    Path(qa_src_raw),
+                    out_p,
                     stem,
-                    width_in=eff_width_in,
-                    tif_dpi=min(int(eff_tif_dpi), 300),
+                    graph_name=gp_name,
                     margin_mode=eff_margin_mode,
-                    export_tif=False,
-                    export_png=True,
-                    caps=caps_cur,
-                    record_receipt=False,
+                    quality=qa_jpeg_quality,
                 )
-                tmp_png_raw = tmp_png_res.get("png")
-                if tmp_png_raw and Path(tmp_png_raw).exists():
-                    res["qa_preview_jpg"] = _save_qa_preview_jpeg_locksafe(
-                        Path(tmp_png_raw),
-                        out_p,
+            elif "pdf" in res:
+                with tempfile.TemporaryDirectory(prefix="sciorigin_pdfqa_") as qa_tmp_str:
+                    op.lt_exec(win_cmd)
+                    tmp_png_res = oc.safe_expgraph_tif_and_png(
+                        op,
+                        gp,
+                        Path(qa_tmp_str),
                         stem,
-                        graph_name=gp_name,
+                        width_in=eff_width_in,
+                        tif_dpi=min(int(eff_tif_dpi), 300),
                         margin_mode=eff_margin_mode,
-                        quality=qa_jpeg_quality,
+                        export_tif=False,
+                        export_png=True,
+                        caps=caps_cur,
+                        record_receipt=False,
                     )
+                    tmp_png_raw = tmp_png_res.get("png")
+                    if tmp_png_raw and Path(tmp_png_raw).exists():
+                        res["qa_preview_jpg"] = _save_qa_preview_jpeg_locksafe(
+                            Path(tmp_png_raw),
+                            out_p,
+                            stem,
+                            graph_name=gp_name,
+                            margin_mode=eff_margin_mode,
+                            quality=qa_jpeg_quality,
+                        )
 
     return res
 
@@ -2624,6 +3142,7 @@ def build_deconv_grid_opju(
         cell_w = 88.0 / ncols_eff
         cell_h = 84.0 / nrows_eff
 
+        first_cell_leg: List[Tuple[Any, ...]] = []
         for idx, item in enumerate(panel_items):
             r_i = idx // ncols_eff
             c_i = idx % ncols_eff
@@ -2663,6 +3182,8 @@ def build_deconv_grid_opju(
                 tick_label_pt=12.0,
                 panel_title=("Component Fraction (%)" if item["name"].lower().replace(" ", "_") in ("firstorder", "first_order") else item["name"]),
             )
+            if idx == 0:
+                first_cell_leg = list(leg)
             # No per-cell legend: shared legend added after all cells
             gl.lt_exec("label -r Legend;")
             # Bold no-paren corner label (a, b, c...)
@@ -2678,8 +3199,8 @@ def build_deconv_grid_opju(
                 format_math=False,
             )
 
-        # Shared legend above the grid top frame, using entries from first panel
-        if panel_items:
+        # Shared legend above the grid top frame, live-linked to Layer 1 plots (`\l(1.k)`)
+        if panel_items and first_cell_leg:
             gl_first = gp[0]
             first_rect = (
                 7.5 + 0 * (88.0 / ncols_eff) + (88.0 / ncols_eff) * 0.08,
@@ -2687,19 +3208,9 @@ def build_deconv_grid_opju(
                 (88.0 / ncols_eff) * 0.83,
                 (84.0 / nrows_eff) * 0.66,
             )
-            # Collect full entry list from first panel's _populate result (re-run to get entries)
-            # Use a simplified entry set: Experimental + Fitted Envelope + components
-            first_fit = panel_items[0]["fit"]
-            comp_pal = ot.load_theme().get("deconv_colors", {}).get(
-                "components", ["#3E86DE", "#D84B5C", "#6579BE", "#E8A3AF", "#A02333", "#C5DBF5"]
-            )
-            shared_leg = [(None, "Experimental", "#111111", "scatter"), (None, "Fitted", "#A02333", "line")]
-            for ci, m in enumerate(first_fit.get("components", [])):
-                c_hex = ot.normalize_hex(m.get("color") or comp_pal[ci % len(comp_pal)])
-                shared_leg.append((None, m.get("label") or m["name"], c_hex, "line"))
             configure_custom_legend(
                 gl_first,
-                shared_leg,
+                first_cell_leg,
                 fontsize=14.0,
                 horizontal=True,
                 pos_mode="above_frame",
@@ -2871,6 +3382,7 @@ def build_batch_deconv_opju(
             used_gsh: set[str] = set()
             cell_bt = round(max(1.2, float(spec["box_lw_pt"]) * 0.80), 2)
 
+            first_grid_leg: List[Tuple[Any, ...]] = []
             for s_i, entry in enumerate(cohort_aggregates):
                 r_i, c_i = s_i // nc, s_i % nc
                 c_left_in = 1.25 + c_i * 4.55
@@ -2890,7 +3402,7 @@ def build_batch_deconv_opju(
                 )
                 gl_g = gp_grid[0] if s_i == 0 else gp_grid.add_layer(0)
                 lay_num = s_i + 1
-                _populate_deconv_layer(
+                leg_g_cell = _populate_deconv_layer(
                     op,
                     gp_grid,
                     wks_g,
@@ -2905,6 +3417,8 @@ def build_batch_deconv_opju(
                     tick_label_pt=16.5,
                     panel_title=entry.get("name", entry["id"]),
                 )
+                if s_i == 0:
+                    first_grid_leg = list(leg_g_cell)
                 activate_layer(op, gp_grid, lay_num)
                 gl_g.lt_exec("layer.x.maxTicks=4; label -r Legend;")
                 cell_letter_g = chr(ord("a") + s_i)
@@ -2919,23 +3433,13 @@ def build_batch_deconv_opju(
                     format_math=False,
                 )
 
-            if cohort_aggregates:
+            if cohort_aggregates and first_grid_leg:
                 gl_grid0 = gp_grid[0]
-                first_fit_g = cohort_aggregates[0]["agg"]["representative_fit"]
-                theme_dec_g = ot.load_theme().get("deconv_colors", {})
-                comp_pal_g = theme_dec_g.get(
-                    "components", ["#3E86DE", "#D84B5C", "#6579BE", "#E88B9C", "#A8C4E8", "#2B6CB0"]
-                )
-                fit_hex_g = ot.normalize_hex(theme_dec_g.get("envelope_fit", "#A02333"))
-                shared_leg_g = [(None, "Experimental", "#111111", "scatter"), (None, "Fitted", fit_hex_g, "line")]
-                for ci, m in enumerate(first_fit_g.get("components", [])):
-                    c_hex_g = ot.normalize_hex(m.get("color") or comp_pal_g[ci % len(comp_pal_g)])
-                    shared_leg_g.append((None, m.get("label") or m["name"], c_hex_g, "bar"))
                 top_row_pct = (1.68 / grid_ph) * 100.0
                 full_grid_span = (8.0, top_row_pct, 84.0, (2.70 / grid_ph) * 100.0)
                 configure_custom_legend(
                     gl_grid0,
-                    shared_leg_g,
+                    first_grid_leg,
                     fontsize=20.0,
                     horizontal=True,
                     pos_mode="above_frame_grid",
@@ -3854,29 +4358,22 @@ def build_particle_size_opju(
             f"XB.show=0; YL.show=0; YR.show=0; label -r Legend;"
         )
         gl2.set_xlim(x_lo, x_hi)
-        # Render linear X-linked right ticks at 0..100 ONLY inside [0..128%] using log10-aware inward segments!
-        gl2.set_ylim(0.0, 128.0)
-        log_span = math.log10(max(x_hi, 1e-6)) - math.log10(max(x_lo, 1e-9))
-        tk_frac = 6.2 / (wi * 72.0)
-        x_tk_in = 10.0 ** (math.log10(x_hi) - tk_frac * log_span)
-        t_sh = unique_origin_short_name("RightTicks0to100", used_ps_sh, default="RTks")
-        wks_rt = wb.add_sheet(t_sh)
-        wks_rt.cols = 12
-        c_r_oc = _hex_to_origin_color(op, c_right_hex)
-        tk_w_u = int(round(max(550.0, bt * 360.0)))
-        for idx_rt, tv_r in enumerate((0, 20, 40, 60, 80, 100)):
-            wks_rt.from_list(2 * idx_rt, [x_tk_in, x_hi], axis="X")
-            wks_rt.from_list(2 * idx_rt + 1, [float(tv_r), float(tv_r)], axis="Y")
-            p_rtk = gl2.add_plot(wks_rt, coly=2 * idx_rt + 1, colx=2 * idx_rt, type="l")
-            p_rtk.color = c_r_oc
-            rtk_idx = len(gl2.plot_list())
-            gl2.lt_exec(f"range rrtk = !{rtk_idx}; set rrtk -w {tk_w_u};")
-            y_pg_pct = rect[1] + (1.0 - float(tv_r) / 128.0) * rect[3]
-            x_pg_pct = rect[0] + rect[2] + (0.11 / pw) * 100.0
-            add_page_text_label(
-                op, gp, gl2, 2, f"RTkLbl_{idx_rt}", str(tv_r), x_pg_pct, y_pg_pct,
-                fontsize=float(spec["tick_label_pt"]), color_int=c_right_int, pos_scatter=2, format_math=False
-            )
+        apply_clamped_0_100_y_ticks(
+            op,
+            gp,
+            gl2,
+            2,
+            wb,
+            used_ps_sh,
+            x_lo,
+            x_hi,
+            ylim_top=128.0,
+            max_tick_val=100.0,
+            step_val=20.0,
+            side="right",
+            color_hex=c_right_hex,
+            tick_pt=float(spec["tick_label_pt"]),
+        )
         gl2.lt_exec("label -r Legend;")
 
         style_origin_native_axis_title(
@@ -3885,7 +4382,7 @@ def build_particle_size_opju(
 
         configure_custom_legend(
             gl1,
-            [(1, "Differential Vol.", c_left_hex, "bar"), (2, "Cumulative Vol.", c_right_hex, "line_dashed")],
+            [("1.1", "Differential Vol.", c_left_hex, "bar"), ("2.1", "Cumulative Vol.", c_right_hex, "line_dashed")],
             fontsize=float(spec["legend_pt"]),
             horizontal=True,
             pos_mode="interior_top",
@@ -4178,7 +4675,7 @@ def build_conductivity_opju(
 
             configure_custom_legend(
                 gl1,
-                [(1, "Conductivity", "#3E86DE", "line_sphere"), (2, "Compact Density", "#A02333", "open_circle")],
+                [("1.1", "Conductivity", "#3E86DE", "line_sphere"), ("2.1", "Compact Density", "#A02333", "open_circle")],
                 fontsize=float(spec["legend_pt"]),
                 pos_mode="corner_lower_right",
                 layer_rect_pct=rect,

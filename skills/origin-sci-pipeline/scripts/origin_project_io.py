@@ -28,6 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import origin_compat as oc
+import origin_theme as ot
 import tabular_core as tc
 
 
@@ -858,6 +859,77 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
         except Exception:
             obj_count = -1
 
+        def _grobj_is_shown(go_obj: Any, fallback: bool = True) -> bool:
+            sh_attr = getattr(go_obj, "Show", None)
+            if sh_attr is not None:
+                try:
+                    return bool(int(sh_attr) != 0)
+                except Exception:
+                    pass
+            try:
+                return bool(int(go_obj.Theme.GetIntValue("Show")) != 0)
+            except Exception:
+                return fallback
+
+        axis_titles_map: Dict[str, Dict[str, Any]] = {}
+        legend_snap: Optional[Dict[str, Any]] = None
+        has_color_scale = False
+        try:
+            for go in gl.obj.GraphObjects:
+                gnm = str(getattr(go, "Name", "") or "")
+                if gnm.upper() in ("SPECTRUM1", "COLORSCALE"):
+                    has_color_scale = _grobj_is_shown(go, fallback=True)
+                    continue
+                if gnm == "Legend":
+                    try:
+                        leg_raw = str(go.Text or "")
+                    except Exception:
+                        leg_raw = ""
+                    leg_show = _grobj_is_shown(go, fallback=bool(leg_raw.strip()))
+                    leg_fs: Optional[float] = None
+                    try:
+                        if getattr(go.Theme, "Font", None) is not None:
+                            leg_fs = float(go.Theme.Font.GetDoubleValue("Size"))
+                    except Exception:
+                        pass
+                    legend_snap = {
+                        "show": leg_show,
+                        "raw_text": leg_raw,
+                        "plain_text": ot.strip_origin_rich_text(leg_raw).strip(),
+                        "fsize": leg_fs,
+                        "has_live_swatch": bool("\\l(" in leg_raw),
+                    }
+                    continue
+                if gnm not in ("XB", "YL", "YR", "XT", "ZF", "ZB"):
+                    continue
+                try:
+                    raw_txt = str(go.Text or "")
+                except Exception:
+                    raw_txt = ""
+                sh_flag = _grobj_is_shown(go, fallback=bool(raw_txt.strip()))
+                fsize_v: Optional[float] = None
+                angle_v: Optional[int] = None
+                color_v: Optional[int] = None
+                try:
+                    tr_go = go.Theme
+                    angle_v = int(tr_go.GetIntValue("Angle"))
+                    color_v = int(tr_go.GetIntValue("Color"))
+                    if getattr(tr_go, "Font", None) is not None:
+                        fsize_v = float(tr_go.Font.GetDoubleValue("Size"))
+                except Exception:
+                    pass
+                plain_txt = ot.strip_origin_rich_text(raw_txt).strip()
+                axis_titles_map[gnm] = {
+                    "show": sh_flag,
+                    "raw_text": raw_txt,
+                    "plain_text": plain_txt,
+                    "fsize": fsize_v,
+                    "angle": angle_v,
+                    "color": color_v,
+                }
+        except Exception:
+            pass
+
         axes_map = {
             "x": _read_single_axis_snapshot(gl, "x"),
             "x2": _read_single_axis_snapshot(gl, "x2"),
@@ -954,8 +1026,8 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
                     if esn:
                         err_sns.append(esn)
 
-                is_err_plot = False
-                if wks is not None and y_ci >= 0:
+                is_err_plot = bool(err_sns)
+                if not is_err_plot and parsed["x_col"] is None and wks is not None and y_ci >= 0:
                     try:
                         y_desig_code = int(wks.obj[y_ci].GetType())
                         if y_desig_code in (2, 6):
@@ -1088,6 +1160,9 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
                 "plot_count": len(plots_out),
                 "primary_plot_count": sum(1 for pt in plots_out if not pt["is_error_bar"]),
                 "object_count": obj_count,
+                "axis_titles": axis_titles_map,
+                "legend": legend_snap,
+                "has_color_scale": has_color_scale,
                 "axes": axes_map,
                 "xlim": xlim,
                 "ylim": ylim,
@@ -2510,7 +2585,43 @@ def verify_graph_layers_unbroken(
                 )
                 if sig_a != sig_r:
                     return False, f"ERR_REOPEN_VERIFY_FAILED: Plot binding drifted on reopen ({sig_a} -> {sig_r})."
-            if not ly_exp.get("is_typography_overlay"):
+            if bool(ly_exp.get("is_typography_overlay")) != bool(ly_re.get("is_typography_overlay")):
+                return (
+                    False,
+                    f"ERR_REOPEN_VERIFY_FAILED: Layer {ly_exp.get('layer_num')} is_typography_overlay flag changed on reopen.",
+                )
+            if ly_exp.get("is_typography_overlay"):
+                for lim_k in ("xlim", "ylim"):
+                    la = ly_exp.get(lim_k)
+                    lr = ly_re.get(lim_k)
+                    if (
+                        not isinstance(la, (list, tuple))
+                        or not isinstance(lr, (list, tuple))
+                        or len(la) != 2
+                        or len(lr) != 2
+                        or abs(float(la[0]) - float(lr[0])) > 1e-6
+                        or abs(float(la[1]) - float(lr[1])) > 1e-6
+                    ):
+                        return (
+                            False,
+                            f"ERR_REOPEN_VERIFY_FAILED: Overlay layer {ly_exp.get('layer_num')} {lim_k} drifted on reopen ({la} -> {lr}).",
+                        )
+                ra_in = ly_exp.get("rect_in")
+                rr_in = ly_re.get("rect_in")
+                if (
+                    isinstance(ra_in, (list, tuple))
+                    and len(ra_in) == 4
+                    and (
+                        not isinstance(rr_in, (list, tuple))
+                        or len(rr_in) != 4
+                        or max(abs(float(x) - float(y)) for x, y in zip(ra_in, rr_in)) > 1e-3
+                    )
+                ):
+                    return (
+                        False,
+                        f"ERR_REOPEN_VERIFY_FAILED: Overlay layer {ly_exp.get('layer_num')} rect_in drifted on reopen ({ra_in} -> {rr_in}).",
+                    )
+            else:
                 axes_a = ly_exp.get("axes") if isinstance(ly_exp.get("axes"), dict) else {}
                 axes_r = ly_re.get("axes") if isinstance(ly_re.get("axes"), dict) else {}
                 for ax_nm in ("x", "y"):

@@ -2656,18 +2656,25 @@ def _compile_universal_chart_grammar(
             if explicit_y2_col
             else (ot.normalize_hex(y2_first_col) if y2_first_col else "#A02333")
         )
+        y1_cats = y1_cfg.get("categories")
         y1_ax = AxisSpec(
             which="y1",
             label=y1_cfg.get("label", p_cfg.get("y_label", "Y")),
             unit=y1_cfg.get("unit") or p_cfg.get("y_unit", p_cfg.get("y1_unit")),
-            axis_kind=y1_cfg.get("axis_kind", "dual_y_left" if has_y2 else "quantitative"),
+            axis_kind=y1_cfg.get(
+                "axis_kind",
+                "dual_y_left" if has_y2 else ("categorical" if y1_cats else "quantitative"),
+            ),
             scale=y1_cfg.get("scale", "linear"),
             limits=tuple(y1_cfg["limits"]) if y1_cfg.get("limits") is not None else None,
             invert=bool(y1_cfg.get("invert", False)),
+            categories=y1_cats,
             color=y1_cfg.get("color", "#111111"),
             major_step=float(y1_cfg["major_step"]) if y1_cfg.get("major_step") is not None else None,
             breaks=y1_cfg.get("breaks", p_cfg.get("y_breaks", [])),
         )
+        z_cfg = p_cfg.get("z_axis")
+        z_ax = AxisSpec.from_dict({**z_cfg, "which": "z"}) if isinstance(z_cfg, dict) else None
         y2_ax = None
         if has_y2 or y2_cfg is not None:
             y2_d = y2_cfg or {}
@@ -2698,6 +2705,7 @@ def _compile_universal_chart_grammar(
                 x_axis=x_ax,
                 y1_axis=y1_ax,
                 y2_axis=y2_ax,
+                z_axis=z_ax,
                 layers=p_layers,
                 insets=insets,
                 guides=guides,

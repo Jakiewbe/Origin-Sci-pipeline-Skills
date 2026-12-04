@@ -2224,6 +2224,193 @@ int sciorigin_hide_axis_end_ticks(string strGraph, int nLayer0, int nAxisSide, i
     gp.Refresh(TRUE);
     return ok ? 1 : 0;
 }
+
+static void _so_set_int_child(TreeNode& parent, LPCSTR name, int val)
+{
+    if (!parent.IsValid()) return;
+    TreeNode ch = parent.GetNode(name);
+    if (ch.IsValid()) ch.nVal = val;
+}
+
+static void _so_set_dbl_child(TreeNode& parent, LPCSTR name, double val)
+{
+    if (!parent.IsValid()) return;
+    TreeNode ch = parent.GetNode(name);
+    if (ch.IsValid()) ch.dVal = val;
+}
+
+static void _so_set_str_child(TreeNode& parent, LPCSTR name, LPCSTR val)
+{
+    if (!parent.IsValid()) return;
+    TreeNode ch = parent.GetNode(name);
+    if (ch.IsValid()) ch.strVal = val;
+}
+
+int sciorigin_style_colorscale(string strGraph, int nLayer0)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+    GraphObject go = gl.GraphObjects("SPECTRUM1");
+    if (!go.IsValid()) go = gl.GraphObjects("ColorScale");
+    if (!go.IsValid()) return -3;
+
+    double dFace = 0, dFontId = 0, dTkPt = 20, dTitPt = 25, dBold = 1, dInk = 16843009, dBdrW = 1.6;
+    double dLeft = 105.0, dTop = 0.0, dH = 100.0, dThick = 130.0, dShowTit = 0, dDec = -1;
+    LT_get_var("__so_cs_face", &dFace);
+    LT_get_var("__so_cs_fid", &dFontId);
+    LT_get_var("__so_cs_tkpt", &dTkPt);
+    LT_get_var("__so_cs_titpt", &dTitPt);
+    LT_get_var("__so_cs_bold", &dBold);
+    LT_get_var("__so_cs_ink", &dInk);
+    LT_get_var("__so_cs_bdrw", &dBdrW);
+    LT_get_var("__so_cs_left", &dLeft);
+    LT_get_var("__so_cs_top", &dTop);
+    LT_get_var("__so_cs_h", &dH);
+    LT_get_var("__so_cs_thick", &dThick);
+    LT_get_var("__so_cs_showtit", &dShowTit);
+    LT_get_var("__so_cs_dec", &dDec);
+    char szTit[512];
+    szTit[0] = '\0';
+    LT_get_str("__so_cs_tit$", szTit, 510);
+
+    int nFaceUse = (dFace < 0) ? (int)dFace : (int)(DWORD)dFace;
+    if ((int)dFontId > 0)
+    {
+        int nFromIdx = (int)FontFaceIndex_to_DWORD((int)dFontId);
+        if (nFromIdx != 0) nFaceUse = nFromIdx;
+    }
+    Tree trGl;
+    trGl = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    if (trGl.Root.IsValid())
+    {
+        TreeNode tnYFace = trGl.Root.GetNode("Axes").GetNode("Y").GetNode("Labels").GetNode("LeftLabels").GetNode("Font").GetNode("Face");
+        if (!tnYFace.IsValid())
+            tnYFace = trGl.Root.GetNode("Axes").GetNode("X").GetNode("Labels").GetNode("BottomLabels").GetNode("Font").GetNode("Face");
+        if (tnYFace.IsValid() && tnYFace.nVal != 0) nFaceUse = tnYFace.nVal;
+    }
+
+    Tree tr;
+    tr = go.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode rt = tr.Root;
+    if (!rt.IsValid()) return -4;
+
+    TreeNode tnLay = rt.GetNode("Layout");
+    _so_set_int_child(tnLay, "Background", 0);
+    _so_set_dbl_child(tnLay, "Thickness", dThick);
+
+    TreeNode tnExt = rt.GetNode("Extends");
+    _so_set_int_child(tnExt, "ShowBorder", 1);
+    _so_set_int_child(tnExt, "BorderColor", (int)dInk);
+    _so_set_dbl_child(tnExt, "BorderWidth", dBdrW);
+    _so_set_int_child(tnExt, "HideHeadLevel", 1);
+    _so_set_int_child(tnExt, "HideTailLevel", 1);
+    _so_set_int_child(tnExt, "LabelsDisplayAuto", ((int)dDec >= 0) ? 0 : 1);
+    _so_set_int_child(tnExt, "FollowPgTxtCorrection", 1);
+    _so_set_int_child(tnExt, "Position", 3); // 3 = Right ("Top|Bottom|Left|Right")
+
+    TreeNode tnDim = rt.GetNode("Dimension");
+    _so_set_int_child(tnDim, "Units", 6); // 6 = % of Linked Layer
+    _so_set_dbl_child(tnDim, "Left", dLeft);
+    _so_set_dbl_child(tnDim, "Top", dTop);
+    _so_set_dbl_child(tnDim, "Height", dH);
+    _so_set_dbl_child(tnDim, "PosX", dLeft);
+    _so_set_dbl_child(tnDim, "PosY", dTop);
+
+    TreeNode tnNewAxes = rt.GetNode("DimAxes").GetNode("DimAxis2").GetNode("NewAxes");
+    if (tnNewAxes.IsValid())
+    {
+        TreeNode ax1 = tnNewAxes.GetNode("NewAxis1");
+        if (ax1.IsValid())
+        {
+            TreeNode ln1 = ax1.GetNode("Line");
+            _so_set_int_child(ln1, "Show", 1);
+            _so_set_int_child(ln1, "Color", (int)dInk);
+            _so_set_dbl_child(ln1, "Width", dBdrW);
+            TreeNode tk1 = ax1.GetNode("Ticks");
+            if (tk1.IsValid())
+            {
+                _so_set_int_child(tk1.GetNode("MajorTicks"), "Type", 2);
+                _so_set_int_child(tk1.GetNode("MinorTicks"), "Type", 0);
+            }
+            TreeNode ml = ax1.GetNode("Labels").GetNode("MajorLabels");
+            if (ml.IsValid())
+            {
+                TreeNode mf = ml.GetNode("Font");
+                if (nFaceUse != 0) _so_set_int_child(mf, "Face", nFaceUse);
+                _so_set_dbl_child(mf, "Size", dTkPt);
+                _so_set_int_child(mf, "Bold", (int)dBold);
+                _so_set_int_child(ml, "Color", (int)dInk);
+                if ((int)dDec >= 0)
+                {
+                    _so_set_int_child(ml, "NumericFormat", 0);
+                    _so_set_str_child(ml, "CustomFormat", "");
+                    TreeNode tnMan = ml.GetNode("ManualDec");
+                    if (!tnMan.IsValid()) tnMan = ml.AddNode("ManualDec", 0x05af);
+                    tnMan.nVal = 1;
+                    TreeNode tnDig = ml.GetNode("DecimalPlaces");
+                    if (!tnDig.IsValid()) tnDig = ml.AddNode("DecimalPlaces", 0x05b0);
+                    tnDig.nVal = (int)dDec;
+                }
+            }
+            TreeNode tit = ax1.GetNode("Title");
+            if (tit.IsValid())
+            {
+                _so_set_int_child(tit, "Show", (int)dShowTit);
+                if ((int)dShowTit && szTit[0] != '\0') _so_set_str_child(tit, "Text", szTit);
+                else if (!(int)dShowTit) _so_set_str_child(tit, "Text", "");
+                TreeNode tf = tit.GetNode("Font");
+                if (nFaceUse != 0) _so_set_int_child(tf, "Face", nFaceUse);
+                _so_set_dbl_child(tf, "Size", dTitPt);
+                _so_set_int_child(tf, "Bold", (int)dBold);
+                _so_set_int_child(tit, "Color", (int)dInk);
+                _so_set_dbl_child(tit, "Angle", 90.0);
+            }
+        }
+        TreeNode ax2 = tnNewAxes.GetNode("NewAxis2");
+        if (ax2.IsValid())
+        {
+            TreeNode ln2 = ax2.GetNode("Line");
+            _so_set_int_child(ln2, "Show", 1);
+            _so_set_int_child(ln2, "Color", (int)dInk);
+            _so_set_dbl_child(ln2, "Width", dBdrW);
+            TreeNode tk2 = ax2.GetNode("Ticks");
+            if (tk2.IsValid())
+            {
+                _so_set_int_child(tk2.GetNode("MajorTicks"), "Type", 0);
+                _so_set_int_child(tk2.GetNode("MinorTicks"), "Type", 0);
+            }
+            TreeNode ml2 = ax2.GetNode("Labels").GetNode("MajorLabels");
+            if (ml2.IsValid())
+            {
+                TreeNode mf2 = ml2.GetNode("Font");
+                if (nFaceUse != 0) _so_set_int_child(mf2, "Face", nFaceUse);
+                _so_set_dbl_child(mf2, "Size", dTkPt);
+                _so_set_int_child(mf2, "Bold", (int)dBold);
+                _so_set_int_child(ml2, "Show", 0);
+                _so_set_int_child(ml2, "ShowEx", 0);
+            }
+            TreeNode tit2 = ax2.GetNode("Title");
+            if (tit2.IsValid())
+            {
+                _so_set_int_child(tit2, "Show", (int)dShowTit);
+                if ((int)dShowTit && szTit[0] != '\0') _so_set_str_child(tit2, "Text", szTit);
+                else if (!(int)dShowTit) _so_set_str_child(tit2, "Text", "");
+                TreeNode tf2 = tit2.GetNode("Font");
+                if (nFaceUse != 0) _so_set_int_child(tf2, "Face", nFaceUse);
+                _so_set_dbl_child(tf2, "Size", dTitPt);
+                _so_set_int_child(tf2, "Bold", (int)dBold);
+                _so_set_int_child(tit2, "Color", (int)dInk);
+                _so_set_dbl_child(tit2, "Angle", 90.0);
+            }
+        }
+    }
+    gl.UpdateThemeIDs(rt);
+    BOOL ok = go.ApplyFormat(tr, FALSE, TRUE);
+    gp.Refresh(TRUE);
+    return ok ? 1 : 0;
+}
 """
 
 
@@ -2457,6 +2644,86 @@ def hide_axis_end_tick_labels(
         return math.isfinite(rc) and int(round(rc)) == 1
     except Exception:
         return False
+
+
+def style_native_colorscale(
+    op: Any,
+    graph_name: str,
+    layer_idx_0based: int = 0,
+    *,
+    left_pct_of_layer: float = 105.0,
+    top_pct_of_layer: float = 0.0,
+    height_pct_of_layer: float = 100.0,
+    bar_thickness_pct: float = 130.0,
+    tick_pt: float = 20.0,
+    title_pt: float = 25.0,
+    face_dword: int = 0,
+    font_id: int = 0,
+    bold_int: int = 1,
+    ink_int: int = 16843009,
+    border_width: float = 1.6,
+    title_rich: str = "",
+    dec_places: int = -1,
+    gl_fallback: Optional[Any] = None,
+) -> bool:
+    """
+    Style Origin's genuine native `SPECTRUM1` (`ColorScale`) object directly via `GetFormat`/`ApplyFormat`
+    (with SWIG `sp.Theme` fallback if Origin C is unavailable), preserving full double-click GUI editability.
+    """
+    clean_title = (title_rich or "").strip()
+    show_tit = 1 if clean_title else 0
+    if ensure_origin_c_bridge(op):
+        try:
+            op.lt_exec(
+                f"__so_cs_face={int(face_dword)}; __so_cs_fid={int(font_id)}; __so_cs_tkpt={float(tick_pt):.4f}; "
+                f"__so_cs_titpt={float(title_pt):.4f}; __so_cs_bold={int(bold_int)}; "
+                f"__so_cs_ink={int(ink_int)}; __so_cs_bdrw={float(border_width):.4f}; "
+                f"__so_cs_left={float(left_pct_of_layer):.4f}; __so_cs_top={float(top_pct_of_layer):.4f}; "
+                f"__so_cs_h={float(height_pct_of_layer):.4f}; __so_cs_thick={float(bar_thickness_pct):.4f}; "
+                f"__so_cs_showtit={show_tit}; __so_cs_dec={int(dec_places)};"
+            )
+            set_lt_str_safe(op, "__so_cs_tit$", clean_title)
+            safe_gn = str(graph_name).replace('"', "")
+            rc = lt_float_safe(op, f'sciorigin_style_colorscale("{safe_gn}", {int(layer_idx_0based)})')
+            try:
+                op.lt_exec(
+                    "del -v __so_cs_face; del -v __so_cs_fid; del -v __so_cs_tkpt; del -v __so_cs_titpt; del -v __so_cs_bold; "
+                    "del -v __so_cs_ink; del -v __so_cs_bdrw; del -v __so_cs_left; del -v __so_cs_top; "
+                    "del -v __so_cs_h; del -v __so_cs_thick; del -v __so_cs_showtit; del -v __so_cs_dec; "
+                    "del -vs __so_cs_tit$;"
+                )
+            except Exception:
+                pass
+            if math.isfinite(rc) and int(round(rc)) == 1:
+                return True
+        except Exception:
+            pass
+
+    if gl_fallback is not None:
+        try:
+            sp = gl_fallback.obj.GraphObjects["SPECTRUM1"]
+            if sp is not None:
+                tr = sp.Theme
+                if getattr(tr, "Layout", None) is not None:
+                    tr.Layout.SetIntValue(0, "Background")
+                    tr.Layout.SetDoubleValue(float(bar_thickness_pct), "Thickness")
+                if getattr(tr, "Extends", None) is not None:
+                    tr.Extends.SetIntValue(1, "ShowBorder")
+                    tr.Extends.SetIntValue(int(ink_int), "BorderColor")
+                    tr.Extends.SetDoubleValue(float(border_width), "BorderWidth")
+                    tr.Extends.SetIntValue(1, "HideHeadLevel")
+                    tr.Extends.SetIntValue(1, "HideTailLevel")
+                    tr.Extends.SetIntValue(3, "Position")
+                if getattr(tr, "Dimension", None) is not None:
+                    tr.Dimension.SetIntValue(6, "Units")
+                    tr.Dimension.SetDoubleValue(float(left_pct_of_layer), "Left")
+                    tr.Dimension.SetDoubleValue(float(top_pct_of_layer), "Top")
+                    tr.Dimension.SetDoubleValue(float(height_pct_of_layer), "Height")
+                sp.Theme = tr
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _resolve_template_path_strict(

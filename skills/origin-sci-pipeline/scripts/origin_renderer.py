@@ -1011,6 +1011,18 @@ def _infer_panel_xy_bounds(
                 top_legend_headroom=bool(reserve_top_legend_space or has_lbl),
             )
             y_bounds = (float(ry["from"]), float(ry["to"]))
+            if reserve_top_legend_space and has_bar_mark and has_lbl and target_ax.limits is None and target_ax.scale != "log10":
+                req_bl_top = y_hi + 0.24 * max(y_hi - y_bounds[0], 1e-6)
+                if y_bounds[1] < req_bl_top:
+                    ry_bl = ot.compute_nice_axis_range(
+                        y_bounds[0],
+                        req_bl_top,
+                        axis_kind="quantitative",
+                        zero_anchor=(y_bounds[0] == 0.0),
+                        zero_breath_frac=0.0,
+                        top_legend_headroom=False,
+                    )
+                    y_bounds = (y_bounds[0], max(float(ry_bl["to"]), req_bl_top))
     else:
         y_bounds = (0.0, 1.0)
 
@@ -1205,96 +1217,158 @@ def _plot_layer_into_glayer(
                     plot_idx_1based=bar_p_idx,
                     tnr_face_dword=tnr_dword,
                 )
+            if panel.y2_axis is not None and s0.name and N >= 1:
+                return [(1, str(s0.name), bar_cols[0], "box")]
             return []
 
         s_first = layer.series[0]
         n_rows = len(s_first.y or [])
         cats = list(layer.categories or [str(v) for v in (s_first.x or [f"S{i+1}" for i in range(n_rows)])])
-        grp_cols: Dict[str, Any] = {"Category": cats}
         axis_pattern = ["X"]
-        col_labels: List[Tuple[int, str, Optional[str]]] = []
+        series_col_plan: List[Tuple[int, int, cg.SeriesSpec]] = []
+        col_payloads: List[Tuple[int, List[Any], str, Optional[str], str]] = [
+            (0, cats, str(panel.x_axis.label or "Category"), None, "X")
+        ]
         cur_col = 1
         any_err = False
-        for s in layer.series:
-            grp_cols[s.name] = list(s.y or [])
+        for s_idx, s in enumerate(layer.series):
+            s_disp = str(s.name or f"Series {s_idx + 1}")
+            y_vals_s = [float(v) for v in (s.y or [])]
+            y_col_idx = cur_col
+            col_payloads.append((y_col_idx, y_vals_s, s_disp, s.y_unit, "Y"))
             axis_pattern.append("Y")
-            col_labels.append((cur_col, s.name, s.y_unit))
             cur_col += 1
-            if s.y_err is not None and any(abs(v) > 0 for v in s.y_err):
-                grp_cols[f"{s.name}_Err"] = list(s.y_err)
+
+            has_s_err = bool(
+                s.y_err is not None
+                and any(v is not None and math.isfinite(float(v)) and abs(float(v)) > 0.0 for v in s.y_err)
+            )
+            if has_s_err and s.y_err is not None:
+                err_col_idx = cur_col
+                err_vals_s = [
+                    float(v) if (v is not None and math.isfinite(float(v))) else np.nan
+                    for v in s.y_err
+                ]
+                col_payloads.append((err_col_idx, err_vals_s, f"{s_disp}_Err", s.y_unit, "E"))
                 axis_pattern.append("E")
                 any_err = True
                 cur_col += 1
-
-        wks.from_df(pd.DataFrame(grp_cols))
-        for c_idx, l_nm, u_nm in col_labels:
-            wks.set_label(c_idx, l_nm, "L")
-            if u_nm:
-                wks.set_label(c_idx, u_nm, "U")
-        wks.cols_axis("".join(axis_pattern))
+            else:
+                err_col_idx = -1
+            series_col_plan.append((y_col_idx, err_col_idx, s))
 
         total_cols = len(axis_pattern)
-        op.lt_exec(
-            f"plotxy iy:={wks.lt_range(False)}!(1,2:{total_cols}) plot:=203 ogl:=[{gp.name}]{layer_num_1based}!;"
-        )
-        ob.activate_layer(op, gp, layer_num_1based)
-        if not any_err:
-            gl.group()
+        wks.cols = total_cols
+        for c_idx, c_vals, l_nm, u_nm, ax_role in col_payloads:
+            wks.from_list(c_idx, c_vals, lname=l_nm, units=(str(u_nm) if u_nm else ""), axis=ax_role)
+        wks.cols_axis("".join(axis_pattern))
 
         s_colors = [ot.normalize_hex(s.color or "#3E86DE") for s in layer.series]
         pastel_fills = [ot.compute_pastel_fill_and_border(c)["fill_hex"] for c in s_colors]
         pal_file = pal_tmp_dir / f"{gp.name}_L{layer_num_1based}_grp.pal"
         ot.write_discrete_riff_pal(pal_file, pastel_fills)
-        gl.set_str("plot1.colorlist", str(pal_file))
-        gl.set_int("plot1.cmap.stretchpal", 0)
-        gl.set_int("plot1.colorinc", 1)
 
         show_lbl = bool(layer.show_value_labels or any(s.show_value_labels for s in layer.series))
         lbl_fmt = _python_fmt_to_origin_fmt(s_first.value_format)
         lbl_col_int = ot.hex_to_origin_rgb_int("#222222") if show_lbl else None
         bdr_grp_int = ot.hex_to_origin_rgb_int("#2B3440")
-        dp0 = gl.obj.DataPlots[0]
-
         K_grp = len(layer.series)
         grp_gap = 20 if K_grp >= 5 else (28 if K_grp == 4 else (38 if K_grp == 3 else 50))
-        ob.apply_origin_bar_gradient_and_label(
-            dp0,
-            ot.hex_to_origin_rgb_int(pastel_fills[0]),
-            shading_mode=0,
-            gap=grp_gap,
-            border_color=bdr_grp_int,
-            border_width=bdr_lw,
-            label_color=lbl_col_int,
-            label_size=comp_val_pt * 0.85,
-            label_fmt=lbl_fmt,
-            has_yerr=any_err,
-            tnr_face_dword=tnr_dword,
-        )
-        if K_grp >= 2:
-            try:
-                tr_dp0 = dp0.Theme
-                if tr_dp0.Spacing is not None:
-                    tr_dp0.Spacing.SetIntValue(-18, "Overlap")
-                dp0.Theme = tr_dp0
-            except Exception:
-                pass
-
-        n_plts = len(gl.plot_list())
         err_ink = ot.hex_to_origin_rgb_int("#111111")
-        if any_err:
-            p_cursor = 1
-            for s_idx, s in enumerate(layer.series):
-                b_col = ot.hex_to_origin_rgb_int(ot.compute_pastel_fill_and_border(s_colors[s_idx])["border_hex"])
-                gl.lt_exec(f"range rb = !{p_cursor}; set rb -pbc {b_col}; set rb -pbw {bdr_lw};")
-                leg_entries.append((p_cursor, s.name, s_colors[s_idx], "bar"))
-                p_cursor += 1
-                if s.y_err is not None and any(abs(v) > 0 for v in s.y_err) and p_cursor <= n_plts:
-                    gl.lt_exec(f"range re = !{p_cursor}; set re -w {sub_w_u}; set re -c {err_ink};")
-                    p_cursor += 1
+
+        ob.activate_layer(op, gp, layer_num_1based)
+        pre_cnt = len(gl.plot_list())
+        first_bar_num = pre_cnt + 1
+
+        if any_err or show_lbl or pre_cnt > 0:
+            added_bar_plots: List[Any] = []
+            expected_err_cnt = 0
+            for s_idx, (y_c, err_c, s_spec) in enumerate(series_col_plan):
+                if err_c >= 0:
+                    expected_err_cnt += 1
+                p_s = gl.add_plot(wks, coly=y_c, colx=0, colyerr=err_c, type="c")
+                added_bar_plots.append(p_s)
+                s_lbl_col = (
+                    lbl_col_int
+                    if (layer.show_value_labels or s_spec.show_value_labels)
+                    else None
+                )
+                ob.apply_origin_bar_gradient_and_label(
+                    p_s,
+                    ot.hex_to_origin_rgb_int(pastel_fills[s_idx]),
+                    shading_mode=0,
+                    gap=grp_gap,
+                    border_color=bdr_grp_int,
+                    border_width=bdr_lw,
+                    label_color=s_lbl_col,
+                    label_size=comp_val_pt * 0.85,
+                    label_fmt=_python_fmt_to_origin_fmt(s_spec.value_format or s_first.value_format),
+                    has_yerr=(err_c >= 0),
+                    tnr_face_dword=tnr_dword,
+                )
+            if K_grp >= 2 and added_bar_plots:
+                try:
+                    tr_p0 = added_bar_plots[0].obj.Theme
+                    if tr_p0.Spacing is not None:
+                        tr_p0.Spacing.SetIntValue(-18, "Overlap")
+                    added_bar_plots[0].obj.Theme = tr_p0
+                except Exception:
+                    pass
+            ob.activate_layer(op, gp, layer_num_1based)
+            if pre_cnt == 0:
+                gl.group()
+            else:
+                gl.lt_exec(f"layer -g {first_bar_num};")
+
+            post_cnt = len(gl.plot_list())
+            expected_post = pre_cnt + K_grp + expected_err_cnt
+            if post_cnt != expected_post:
+                raise RuntimeError(
+                    f"Grouped bar plot count mismatch on [{gp.name}]{layer_num_1based}: "
+                    f"expected {expected_post} ({K_grp} bars + {expected_err_cnt} error bars), got {post_cnt}."
+                )
         else:
-            for k_i in range(1, K + 1):
-                gl.lt_exec(f"range rb = !{k_i}; set rb -pbc {bdr_grp_int}; set rb -pbw {bdr_lw};")
-                leg_entries.append((k_i, layer.series[k_i - 1].name, s_colors[k_i - 1], "bar"))
+            op.lt_exec(
+                f"plotxy iy:={wks.lt_range(False)}!(1,2:{total_cols}) plot:=203 ogl:=[{gp.name}]{layer_num_1based}!;"
+            )
+            ob.activate_layer(op, gp, layer_num_1based)
+            gl.group()
+            dp0 = gl.obj.DataPlots[0]
+            ob.apply_origin_bar_gradient_and_label(
+                dp0,
+                ot.hex_to_origin_rgb_int(pastel_fills[0]),
+                shading_mode=0,
+                gap=grp_gap,
+                border_color=bdr_grp_int,
+                border_width=bdr_lw,
+                label_color=None,
+                label_size=comp_val_pt * 0.85,
+                label_fmt=lbl_fmt,
+                has_yerr=False,
+                tnr_face_dword=tnr_dword,
+            )
+            if K_grp >= 2:
+                try:
+                    tr_dp0 = dp0.Theme
+                    if tr_dp0.Spacing is not None:
+                        tr_dp0.Spacing.SetIntValue(-18, "Overlap")
+                    dp0.Theme = tr_dp0
+                except Exception:
+                    pass
+            post_cnt = len(gl.plot_list())
+
+        gl.set_str(f"plot{first_bar_num}.colorlist", str(pal_file))
+        gl.set_int(f"plot{first_bar_num}.cmap.stretchpal", 0)
+        gl.set_int(f"plot{first_bar_num}.colorinc", 1)
+
+        for s_idx in range(K_grp):
+            bar_num = first_bar_num + s_idx
+            gl.lt_exec(f"range rb = !{bar_num}; set rb -pbc {bdr_grp_int}; set rb -pbw {bdr_lw};")
+            leg_entries.append((bar_num, layer.series[s_idx].name, s_colors[s_idx], "bar"))
+
+        if any_err:
+            for err_num in range(first_bar_num + K_grp, post_cnt + 1):
+                gl.lt_exec(f"range re = !{err_num}; set re -w {sub_w_u}; set re -c {err_ink};")
         return leg_entries
 
     # 2. Stacked Bars (`bar_stacked` / `bar_stacked_100pct` — Unified Pastel Fill + Crisp Solid Border)
@@ -3020,6 +3094,8 @@ def _apply_single_axis_layer_style(
     yl_offset_in: Optional[float] = None,
     use_fixed_layer_scale: bool = False,
     compose_unit_in_title: bool = False,
+    wb: Optional[Any] = None,
+    used_sheets: Optional[set[str]] = None,
 ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
     spec = ob.get_active_spec()
     ob.activate_layer(op, gp, layer_num_1based)
@@ -3184,9 +3260,10 @@ def _apply_single_axis_layer_style(
             x_bounds = (x0, x1)
             x_from, x_to = (x1, x0) if x_invert else (x0, x1)
             gl.set_xlim(x_from, x_to)
-            gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to};")
             if is_cat_x and cats:
                 gl.lt_exec("layer.x.inc=1;")
+            else:
+                gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to};")
         elif x_ax.limits is not None:
             x0, x1 = float(x_ax.limits[0]), float(x_ax.limits[1])
             if x_invert and x0 < x1:
@@ -3195,12 +3272,12 @@ def _apply_single_axis_layer_style(
                 gl.set_xlim(x0, x1)
             x_bounds = (min(x0, x1), max(x0, x1))
             if is_cat_x and cats:
-                gl.lt_exec(f"layer.x.from={x_bounds[0]}; layer.x.to={x_bounds[1]}; layer.x.inc=1;")
+                gl.lt_exec("layer.x.inc=1;")
         elif is_cat_x and cats:
             rc_x = ot.compute_nice_axis_range(1.0, float(len(cats)), axis_kind="categorical", n_categories=len(cats))
             x_bounds = (float(rc_x["from"]), float(rc_x["to"]))
             gl.set_xlim(x_bounds[0], x_bounds[1])
-            gl.lt_exec(f"layer.x.from={x_bounds[0]}; layer.x.to={x_bounds[1]}; layer.x.inc=1;")
+            gl.lt_exec("layer.x.inc=1;")
         elif x_invert:
             gl.set_xlim(x_bounds[1], x_bounds[0])
         else:
@@ -3212,7 +3289,8 @@ def _apply_single_axis_layer_style(
             y_bounds = (float(min(y_ax.limits)), float(max(y_ax.limits)))
         y_from, y_to = (y_bounds[1], y_bounds[0]) if y_invert else (y_bounds[0], y_bounds[1])
         gl.set_ylim(y_from, y_to)
-        gl.lt_exec(f"layer.y.from={y_from}; layer.y.to={y_to};")
+        if not is_cat_y:
+            gl.lt_exec(f"layer.y.from={y_from}; layer.y.to={y_to};")
 
         max_auto_tks = (
             4
@@ -3248,86 +3326,34 @@ def _apply_single_axis_layer_style(
 
     _apply_axis_breaks_if_any(gl, panel, x_bounds, y_bounds)
 
+    def _alloc_cat_label_col(col_lname: str, labels_seq: Sequence[str]) -> str:
+        nonlocal wb, used_sheets
+        if wb is None:
+            wb = op.new_book("w", lname=f"{gp.name}_AxisCats")
+        if used_sheets is None:
+            used_sheets = set()
+        sh_nm = ob.unique_origin_short_name(f"AxCatL{layer_num_1based}", used_sheets, default="AxCat")
+        wks_c = wb[0] if (len(used_sheets) == 1 and int(wb.obj.Layers.Count) == 1 and int(wb[0].cols) == 0) else wb.add_sheet(sh_nm)
+        wks_c.name = sh_nm
+        wks_c.cols = 1
+        wks_c.from_list(0, [str(v) for v in labels_seq], lname=col_lname, axis="N")
+        return f"[{wb.name}]{wks_c.name}!A"
+
     if is_cat_x and cats and x_mode == "show":
-        # Compute true glyph visual width (stripping Origin `\-(...)` / `\g(...)` escapes) so 2-to-6 group
-        # labels like `Low Dose`, `High Dose`, `Cluster 1..5`, `*OH`, `O\-(2)` stay crisp and horizontal
-        # without unnecessary 30° tilting into the X-axis title!
-        upi_cat = ob._origin_units_per_inch(spec)
-        slot_w_in = lw_in / max(float(len(cats)), 1.0)
-        vis_lens: List[int] = []
-        vis_ems: List[float] = []
-        for raw_cat in cats:
-            vis_s = re.sub(r"\\[A-Za-z+-]+\(([^()]*)\)", r"\1", str(raw_cat))
-            vis_lens.append(len(vis_s))
-            em_v = sum(
-                0.24
-                if ch in " .,'|!"
-                else (0.31 if ch in "iltfr1()-/" else (0.56 if (ch.isupper() or ch in "%+*=#") else 0.42))
-                for ch in vis_s
-            )
-            vis_ems.append(em_v)
-        max_vis_len = max(vis_lens, default=4)
-        max_em_cat = max(vis_ems, default=2.5)
-        horiz_pt = tk_pt_use
-        # True glyph advance in Origin overlay is ~1.35x `em_v`; keep <=6-char tokens (`*OH`, `O\-(2)`, `S1..S5`)
-        # crisp & horizontal, and render longer labels (`Low Dose`, `Cluster 1`) with tucked 28° tilt clear of `XB`!
-        if max_vis_len <= 6 or (len(cats) <= 4 and max_vis_len <= 7) or (
-            len(cats) <= 6 and ((1.38 * max_em_cat * tk_pt_use) / upi_cat) <= 0.84 * slot_w_in
-        ):
-            ob.activate_layer(op, gp, layer_num_1based)
-            gl.lt_exec("layer.x.showLabels=0; layer.x.ticks=0; layer.x.showMinorTicks=0;")
-            dy_h_pct = ((0.20 + 0.56 * (horiz_pt / upi_cat)) / ph_in) * 100.0
-            x_span_cat = max(x_bounds[1] - x_bounds[0], 1e-6)
-            for idx_c, c_str in enumerate(cats, start=1):
-                xf_c = (float(idx_c) - x_bounds[0]) / x_span_cat
-                ob._PENDING_DATA_TEXT_ITEMS.setdefault(gp.name, []).append(
-                    {
-                        "layer_num": int(layer_num_1based),
-                        "mode": "cat_x_horiz",
-                        "x_frac": xf_c,
-                        "dy_below_pct": dy_h_pct,
-                        "text": str(c_str),
-                        "format_math": False,
-                        "fontsize": horiz_pt,
-                        "color_int": ink_int,
-                        "rotate": 0,
-                        "pos_scatter": 0,
-                    }
-                )
-        else:
-            ob.activate_layer(op, gp, layer_num_1based)
-            gl.lt_exec("layer.x.showLabels=0; layer.x.ticks=0; layer.x.showMinorTicks=0;")
-            tilt_pt = min(tk_pt_use, 20.5 if max_vis_len <= 11 else 19.0)
-            rot_deg = 28
-            rot_rad = math.radians(rot_deg)
-            char_h_in = tilt_pt / upi_cat
-            x_span_cat = max(x_bounds[1] - x_bounds[0], 1e-6)
-            for idx_c, (c_str, v_len) in enumerate(zip(cats, vis_lens), start=1):
-                xf_c = (float(idx_c) - x_bounds[0]) / x_span_cat
-                lbl_len_in = (0.50 * max(v_len, 2) * tilt_pt) / upi_cat
-                dx_tip_pct = ((0.44 * lbl_len_in * math.cos(rot_rad)) / pw_in) * 100.0
-                # Keep >= 5.35% so `flush_page_overlays` classifies layer into `layers_with_cat2` (`bot_in + 1.44 in`),
-                # while tucking top-right tip 0.08 in below bottom spine so bottom-left never touches `XB`!
-                dy_tip_pct = max(
-                    5.35,
-                    ((0.08 + 0.46 * lbl_len_in * math.sin(rot_rad) + 0.46 * char_h_in * math.cos(rot_rad)) / ph_in)
-                    * 100.0,
-                )
-                ob._PENDING_DATA_TEXT_ITEMS.setdefault(gp.name, []).append(
-                    {
-                        "layer_num": int(layer_num_1based),
-                        "mode": "cat_x_tilt",
-                        "x_frac": xf_c,
-                        "dx_shift_pct": -dx_tip_pct + 0.16,
-                        "dy_below_pct": dy_tip_pct,
-                        "text": str(c_str),
-                        "format_math": False,
-                        "fontsize": tilt_pt,
-                        "color_int": ink_int,
-                        "rotate": rot_deg,
-                        "pos_scatter": 0,
-                    }
-                )
+        rng_cat_x = _alloc_cat_label_col(x_ax.label or "CategoryX", cats)
+        ob.render_categorical_x_labels_clean(
+            op,
+            gp,
+            gl,
+            layer_num_1based,
+            cats,
+            xlim_lo=x_bounds[0],
+            xlim_hi=x_bounds[1],
+            tick_label_pt=tk_pt_use,
+            color_int=ink_int,
+            show_outward_ticks=False,
+            dataset_range=rng_cat_x,
+        )
     elif is_cat_x and cats:
         # Suppressed inner categorical X axis: ensure native tick labels & ticks stay hidden
         ob.activate_layer(op, gp, layer_num_1based)
@@ -3360,26 +3386,18 @@ def _apply_single_axis_layer_style(
             avail_left_in = max(1.0, left_edge_in - (0.85 if y_ax.label else 0.52))
             fit_yc_pt = (avail_left_in * upi_yc) / max(max_yc_em * 1.16 + 0.35, 1.0)
             yc_fs = min(19.5 if len(y_cats) >= 9 else tk_pt_use, max(15.0 if tk_pt_use >= 15.0 else 5.5, fit_yc_pt))
+            comp_yc_pt = yc_fs if use_fixed_layer_scale else ot.compensate_origin_layer_pt(yc_fs, lw_in, lh_in, pw_in, ph_in)
+            rng_cat_y = _alloc_cat_label_col(y_ax.label or "CategoryY", y_cats)
+            eff_yc_inc = -1 if y_invert else 1
+            f_yc_clause = f"layer.y.label.font={f_id}; " if f_id > 0 else ""
+            ob.activate_layer(op, gp, layer_num_1based)
+            gl.lt_exec(
+                f"layer.y.showLabels=1; layer.y.ticks=0; layer.y2.ticks=0; "
+                f"layer.y.minorTicks=0; layer.y.showMinorTicks=0; layer.y.inc={eff_yc_inc}; "
+                f'layer.y.label.type=2; layer.y.label.dataset$="{rng_cat_y}"; '
+                f"{f_yc_clause}layer.y.label.pt={comp_yc_pt:.4f}; layer.y.label.bold={bold_i}; layer.y.label.color={ink_int};"
+            )
             y_span_c = max(y_bounds[1] - y_bounds[0], 1e-6)
-            lx_cat_pct = eff_rect_pct[0] - (0.12 / pw_in) * 100.0
-            for i_y, yc_lbl in enumerate(y_cats):
-                yv_pos = float(i_y + 1)
-                frac_top = (yv_pos - y_bounds[0]) / y_span_c if y_invert else (y_bounds[1] - yv_pos) / y_span_c
-                ry_cat_pct = eff_rect_pct[1] + frac_top * eff_rect_pct[3]
-                ob.add_page_text_label(
-                    op,
-                    gp,
-                    gl,
-                    layer_num_1based,
-                    f"ForestY_{i_y+1}",
-                    str(yc_lbl),
-                    lx_cat_pct,
-                    ry_cat_pct,
-                    fontsize=yc_fs,
-                    color_int=ink_int,
-                    pos_scatter=1,
-                    format_math=False,
-                )
 
             # Right-side formatted `est [low, high]` column inside reserved headroom for `forest_ci`
             for ly in panel.layers:
@@ -3767,26 +3785,26 @@ def _render_dual_y_panel_page(
     gl_bot = gp[0]
     bot_leg: List[Tuple[Any, ...]] = []
     for ly in bot_layers:
-        bot_leg.extend(_plot_layer_into_glayer(op, gp, gl_bot, 1, ly, panel, wb, used_sheets, pal_tmp_dir))
+        for e_b in _plot_layer_into_glayer(op, gp, gl_bot, 1, ly, panel, wb, used_sheets, pal_tmp_dir):
+            bot_leg.append((f"1.{e_b[0]}", *e_b[1:]))
 
     gl_top = gp.add_layer(2)
     is_cat_x = panel.x_axis.axis_kind == "categorical" or y1_has_bar or y2_has_bar
     top_leg: List[Tuple[Any, ...]] = []
     for ly in top_layers:
-        top_leg.extend(
-            _plot_layer_into_glayer(
-                op,
-                gp,
-                gl_top,
-                2,
-                ly,
-                panel,
-                wb,
-                used_sheets,
-                pal_tmp_dir,
-                categorical_linked_x=(is_cat_x and "bar" not in ly.mark),
-            )
-        )
+        for e_t in _plot_layer_into_glayer(
+            op,
+            gp,
+            gl_top,
+            2,
+            ly,
+            panel,
+            wb,
+            used_sheets,
+            pal_tmp_dir,
+            categorical_linked_x=(is_cat_x and "bar" not in ly.mark),
+        ):
+            top_leg.append((f"2.{e_t[0]}", *e_t[1:]))
 
     raw_bt = float(panel.box_linewidth_pt or spec["box_lw_pt"])
     bt = float(spec["box_lw_pt"]) if abs(raw_bt - 3.0) < 0.05 else raw_bt
@@ -3866,10 +3884,10 @@ def _render_dual_y_panel_page(
 
         gl_target.set_xlim(x_lo_use, x_hi_use)
         if is_cat_x and n_cats > 0:
-            gl_target.lt_exec(f"layer.x.from={x_lo_use}; layer.x.to={x_hi_use}; layer.x.inc=1;")
+            gl_target.lt_exec("layer.x.inc=1;")
 
         if any(ly.mark == "bar_stacked_100pct" for ly in side_layers):
-            ob.apply_clamped_0_100_y_ticks(
+            eff_t100 = ob.apply_clamped_0_100_y_ticks(
                 op,
                 gp,
                 gl_target,
@@ -3886,16 +3904,16 @@ def _render_dual_y_panel_page(
                 tick_pt=float(spec["tick_label_pt"]),
             )
             if side == "y1":
-                y1_bounds = (0.0, top_100_pad_panel)
+                y1_bounds = (0.0, eff_t100)
             else:
-                y2_bounds = (0.0, top_100_pad_panel)
+                y2_bounds = (0.0, eff_t100)
         elif has_100_any_panel and has_leg_any and not y_log and float(y_lim_use[0]) >= 0.0:
             raw_data_ys = [float(v) for ly in side_layers for s in ly.series for v in (s.y or [])]
             raw_max_v = max(raw_data_ys) if raw_data_ys else float(y_lim_use[1])
             step_c2 = ob.compute_nice_linear_step(0.0, max(raw_max_v * 1.06, 1.0), max_ticks=6) or 10.0
             nice_max_c2 = max(step_c2, math.ceil((raw_max_v * 1.04) / step_c2) * step_c2)
             scaled_top_c2 = nice_max_c2 * (top_100_pad_panel / 100.0)
-            ob.apply_clamped_0_100_y_ticks(
+            eff_tc2 = ob.apply_clamped_0_100_y_ticks(
                 op,
                 gp,
                 gl_target,
@@ -3912,14 +3930,19 @@ def _render_dual_y_panel_page(
                 tick_pt=float(spec["tick_label_pt"]),
             )
             if side == "y1":
-                y1_bounds = (0.0, scaled_top_c2)
+                y1_bounds = (0.0, eff_tc2)
             else:
-                y2_bounds = (0.0, scaled_top_c2)
+                y2_bounds = (0.0, eff_tc2)
         else:
             gl_target.set_ylim(float(y_lim_use[0]), float(y_lim_use[1]))
 
         if is_bottom_layer:
             if is_cat_x and cats:
+                dx_sh = ob.unique_origin_short_name(f"DualCatL{lay_num}", used_sheets, default="DualCat")
+                wks_dcat = wb.add_sheet(dx_sh)
+                wks_dcat.cols = 1
+                wks_dcat.from_list(0, [str(c) for c in cats], lname=(panel.x_axis.label or "Category"), axis="N")
+                rng_dcat = f"[{wb.name}]{wks_dcat.name}!A"
                 ob.render_categorical_x_labels_clean(
                     op,
                     gp,
@@ -3931,6 +3954,7 @@ def _render_dual_y_panel_page(
                     tick_label_pt=float(spec["tick_label_pt"]),
                     color_int=ink_int,
                     show_outward_ticks=False,
+                    dataset_range=rng_dcat,
                 )
             ob.style_origin_native_axis_title(
                 gl_target,
@@ -3967,10 +3991,6 @@ def _render_dual_y_panel_page(
             gl_for_y2, lnum_y2 = (gl_bot, 1) if bot_side == "y2" else (gl_top, 2)
             _render_guides_into_glayer(op, gp, gl_for_y2, lnum_y2, g_y2, wb, used_sheets, x_b2, y2_bounds)
 
-    ob.activate_layer(op, gp, 1)
-    gl_bot.lt_exec("label -r Legend;")
-    ob.activate_layer(op, gp, 2)
-    gl_top.lt_exec("label -r Legend;")
     if has_leg_any:
         leg_fs = 19.5 if max(len(bot_leg), len(top_leg)) >= 4 else float(spec["legend_pt"])
         if bot_leg and top_leg:
@@ -3983,11 +4003,18 @@ def _render_dual_y_panel_page(
                 layer_rect_pct=rect_pct, op=op, gp=gp, layer_num_1based=2
             )
         else:
+            ob.activate_layer(op, gp, 2)
+            gl_top.lt_exec("label -r Legend;")
             comb_leg = list(bot_leg) + list(top_leg)
             ob.configure_custom_legend(
                 gl_bot, comb_leg, fontsize=leg_fs, horizontal=True, pos_mode="interior_top",
                 layer_rect_pct=rect_pct, op=op, gp=gp, layer_num_1based=1
             )
+    else:
+        ob.activate_layer(op, gp, 1)
+        gl_bot.lt_exec("label -r Legend;")
+        ob.activate_layer(op, gp, 2)
+        gl_top.lt_exec("label -r Legend;")
 
     y1_lay_meta = 1 if bot_side == "y1" else 2
     y2_lay_meta = 2 if bot_side == "y1" else 1
@@ -4022,32 +4049,6 @@ def _render_dual_y_panel_page(
         _dy_targets,
     )
     return gp
-
-
-def _hide_spectrum_native_titles_in_tree(node: Any, depth: int = 0) -> None:
-    """Walk `SPECTRUM1.Theme` safely via `firstChild`/`nextSibling` to hide built-in `颜色刻度标题`."""
-    if node is None or depth > 5:
-        return
-    ch = getattr(node, "firstChild", None)
-    while ch is not None:
-        nm = getattr(ch, "Name", "")
-        if nm == "Titles":
-            sub = getattr(ch, "firstChild", None)
-            while sub is not None:
-                snm = getattr(sub, "Name", "")
-                try:
-                    sub.SetIntValue(0, "Show")
-                except Exception:
-                    pass
-                if snm == "All":
-                    try:
-                        sub.SetStrValue("", "Text")
-                    except Exception:
-                        pass
-                sub = getattr(sub, "nextSibling", None)
-        elif nm not in ("ColorListValues", "BorderColorListValues", "FillColorListValues", "FillColor2ListValues"):
-            _hide_spectrum_native_titles_in_tree(ch, depth + 1)
-        ch = getattr(ch, "nextSibling", None)
 
 
 def _upsample_2d_linear(z_np: np.ndarray, target_min_ny: int = 240, target_min_nx: int = 240) -> np.ndarray:
@@ -4173,9 +4174,15 @@ def _render_contour_2d_page(
         tpl_name = "Heat_Map_With_Labels"
         plot_code = 105
 
-    # Suppress default Chinese placeholder "颜色刻度标题" on SPECTRUM1 via non-breaking space LongName on MatrixObject(0)
+    if z_ax and z_ax.label:
+        z_raw = z_ax.label
+    elif is_heatmap:
+        z_raw = "Pearson \\i(r)" if z_lo < 0 else ""
+    else:
+        z_raw = "Intensity (a.u.)"
+    z_rich = _format_origin_guide_text(z_raw).replace("Pearson r", "Pearson \\i(r)") if z_raw else ""
     try:
-        ms.obj.MatrixObjects(0).SetLongName("\xa0")
+        ms.obj.MatrixObjects(0).SetLongName(z_rich if z_raw else "\xa0")
     except Exception:
         pass
 
@@ -4184,39 +4191,31 @@ def _render_contour_2d_page(
     gl_c = gp[0]
     p_c = gl_c.add_mplot(ms, 0, type=plot_code)
 
-    # matrix_heatmap: white cell dividers (0.8 pt) + disable built-in SimSun cell labels (`set rhm -Z 0`)
+    want_hm_labels = bool(is_heatmap and (contour_layer.show_value_labels or mat_s.show_value_labels))
     if is_heatmap:
         white_int = ot.hex_to_origin_rgb_int("#FFFFFF")
         try:
             tr_hm = p_c.obj.Theme
             if tr_hm is not None:
+                tr_hm.SetIntValue(white_int, "SeparatorColor")
+                tr_hm.SetDoubleValue(0.8, "SeparatorWidth")
                 if tr_hm.DataPlot is not None:
                     tr_hm.DataPlot.SetDoubleValue(0.8, "MeshLineWidth")
                     tr_hm.DataPlot.SetIntValue(white_int, "MeshLineColor")
                 if getattr(tr_hm, "Pattern", None) is not None and tr_hm.Pattern.Border is not None:
                     tr_hm.Pattern.Border.SetDoubleValue(0.8, "Width")
                     tr_hm.Pattern.Border.SetIntValue(white_int, "Color")
-                if getattr(tr_hm, "Label", None) is not None:
+                if not want_hm_labels and getattr(tr_hm, "Label", None) is not None:
                     tr_hm.Label.SetIntValue(0, "Enable")
                 p_c.obj.Theme = tr_hm
         except Exception:
             pass
-        gl_c.lt_exec("range rhm = !1; set rhm -Z 0;")
+        if not want_hm_labels:
+            gl_c.lt_exec("range rhm = !1; set rhm -Z 0;")
 
-    # Set clean major tick levels * 16 minors BEFORE assigning RIFF .pal
     z_span = z_hi - z_lo
     n_maj_lvls = 5 if (is_heatmap and abs(z_lo + z_hi) < 1e-6) else 6
     maj_levels = [0.0 if abs(float(v)) < 1e-6 else float(v) for v in np.linspace(z_lo, z_hi, n_maj_lvls)]
-    try:
-        zd = p_c.zlevels
-        zd["minors"] = 16
-        lvls_adj = list(maj_levels)
-        lvls_adj[0] = z_lo - 1e-5 * z_span
-        lvls_adj[-1] = z_hi + 1e-5 * z_span
-        zd["levels"] = lvls_adj
-        p_c.zlevels = zd
-    except Exception:
-        pass
 
     if contour_layer.palette_colors:
         stops = list(contour_layer.palette_colors)
@@ -4240,6 +4239,16 @@ def _render_contour_2d_page(
                 tr_cm.ColorMap.Details.SetIntValue(ot.hex_to_origin_rgb_int(stops[0]), "BelowColor")
                 tr_cm.ColorMap.Details.SetIntValue(ot.hex_to_origin_rgb_int(stops[-1]), "AboveColor")
         p_c.obj.Theme = tr_cm
+    except Exception:
+        pass
+    try:
+        zd = p_c.zlevels
+        zd["minors"] = 16
+        lvls_adj = list(maj_levels)
+        lvls_adj[0] = z_lo - 1e-5 * z_span
+        lvls_adj[-1] = z_hi + 1e-5 * z_span
+        zd["levels"] = lvls_adj
+        p_c.zlevels = zd
     except Exception:
         pass
 
@@ -4284,6 +4293,8 @@ def _render_contour_2d_page(
             y1_plan=pl_c.y1_plan,
             yl_align_group=pl_c.yl_align_group,
             use_fixed_layer_scale=True,
+            wb=wb_aux,
+            used_sheets=used_sheets,
         )
         ob.activate_layer(op, gp, 1)
         gl_c.lt_exec(
@@ -4294,13 +4305,13 @@ def _render_contour_2d_page(
             gl_c.set_xlim(x1 - 0.5, x2 + 0.5)
             gl_c.set_ylim(y2 + 0.5, y1 - 0.5)
             gl_c.lt_exec(
-                f"layer.x.from={x1 - 0.5}; layer.x.to={x2 + 0.5}; layer.x.inc=1; layer.x.ticks=0; "
-                f"layer.y.from={y2 + 0.5}; layer.y.to={y1 - 0.5}; layer.y.inc=1; layer.y.ticks=0;"
+                "layer.x.inc=1; layer.x.ticks=0; layer.x2.ticks=0; layer.x.minorTicks=0; layer.x.showMinorTicks=0; layer.x.label.rotate=0; "
+                "layer.y.inc=-1; layer.y.ticks=0; layer.y2.ticks=0; layer.y.minorTicks=0; layer.y.showMinorTicks=0;"
             )
         elif has_y_lbls:
             gl_c.set_xlim(x2 if contour_panel.x_axis.invert else x1, x1 if contour_panel.x_axis.invert else x2)
             gl_c.set_ylim(y_map_hi, y_map_lo)
-            gl_c.lt_exec(f"layer.y.from={y_map_hi}; layer.y.to={y_map_lo}; layer.y.inc=1;")
+            gl_c.lt_exec("layer.y.inc=-1;")
         else:
             xf_c0, xf_c1 = (x2, x1) if contour_panel.x_axis.invert else (x1, x2)
             yf_c0, yf_c1 = (y2, y1) if contour_panel.y1_axis.invert else (y1, y2)
@@ -4330,10 +4341,12 @@ def _render_contour_2d_page(
                 y1_plan=pl_s.y1_plan,
                 yl_align_group=pl_s.yl_align_group,
                 use_fixed_layer_scale=True,
+                wb=wb_aux,
+                used_sheets=used_sheets,
             )
             if has_y_lbls:
                 gl_side.set_ylim(y_map_hi, y_map_lo)
-                gl_side.lt_exec(f"layer.y.from={y_map_hi}; layer.y.to={y_map_lo}; layer.y.inc=1;")
+                gl_side.lt_exec("layer.y.inc=-1;")
             else:
                 yf_s0, yf_s1 = (y2, y1) if side_panel.y1_axis.invert else (y1, y2)
                 gl_side.set_ylim(yf_s0, yf_s1)
@@ -4384,6 +4397,8 @@ def _render_contour_2d_page(
             rect_in=sq_box_in,
             axis_title_pt=float(spec["axis_title_pt"]),
             tick_label_pt=float(spec["tick_label_pt"]),
+            wb=wb_aux,
+            used_sheets=used_sheets,
         )
         ob.activate_layer(op, gp, 1)
         gl_c.lt_exec(f"layer.unit=2; layer.left={sq_left}; layer.top={sq_top}; layer.width={sq_side}; layer.height={sq_side};")
@@ -4391,13 +4406,13 @@ def _render_contour_2d_page(
             gl_c.set_xlim(x1 - 0.5, x2 + 0.5)
             gl_c.set_ylim(y2 + 0.5, y1 - 0.5)
             gl_c.lt_exec(
-                f"layer.x.from={x1 - 0.5}; layer.x.to={x2 + 0.5}; layer.x.inc=1; layer.x.ticks=0; "
-                f"layer.y.from={y2 + 0.5}; layer.y.to={y1 - 0.5}; layer.y.inc=1; layer.y.ticks=0;"
+                "layer.x.inc=1; layer.x.ticks=0; layer.x2.ticks=0; layer.x.minorTicks=0; layer.x.showMinorTicks=0; layer.x.label.rotate=0; "
+                "layer.y.inc=-1; layer.y.ticks=0; layer.y2.ticks=0; layer.y.minorTicks=0; layer.y.showMinorTicks=0;"
             )
         elif has_y_lbls:
             gl_c.set_xlim(x2 if contour_panel.x_axis.invert else x1, x1 if contour_panel.x_axis.invert else x2)
             gl_c.set_ylim(y_map_hi, y_map_lo)
-            gl_c.lt_exec(f"layer.y.from={y_map_hi}; layer.y.to={y_map_lo}; layer.y.inc=1; layer.y.ticks=1;")
+            gl_c.lt_exec("layer.y.inc=-1; layer.y.ticks=1;")
         else:
             gl_c.set_xlim(x2 if contour_panel.x_axis.invert else x1, x1 if contour_panel.x_axis.invert else x2)
             gl_c.set_ylim(y1, y2)
@@ -4433,18 +4448,17 @@ def _render_contour_2d_page(
             axis_title_pt=22.0,
             tick_label_pt=18.0,
             hide_y_override=side_on_left,
+            wb=wb_aux,
+            used_sheets=used_sheets,
         )
         if is_heatmap:
             gl_c.set_xlim(x1 - 0.5, x2 + 0.5)
             gl_c.set_ylim(y2 + 0.5, y1 - 0.5)
-            gl_c.lt_exec(
-                f"layer.x.from={x1 - 0.5}; layer.x.to={x2 + 0.5}; layer.x.inc=1; "
-                f"layer.y.from={y2 + 0.5}; layer.y.to={y1 - 0.5}; layer.y.inc=1;"
-            )
+            gl_c.lt_exec("layer.x.inc=1; layer.x.label.rotate=0; layer.y.inc=-1;")
         elif has_y_lbls:
             gl_c.set_xlim(x2 if contour_panel.x_axis.invert else x1, x1 if contour_panel.x_axis.invert else x2)
             gl_c.set_ylim(y_map_hi, y_map_lo)
-            gl_c.lt_exec(f"layer.y.from={y_map_hi}; layer.y.to={y_map_lo}; layer.y.inc=1;")
+            gl_c.lt_exec("layer.y.inc=-1;")
         else:
             gl_c.set_xlim(x2 if contour_panel.x_axis.invert else x1, x1 if contour_panel.x_axis.invert else x2)
             gl_c.set_ylim(y1, y2)
@@ -4463,10 +4477,12 @@ def _render_contour_2d_page(
             axis_title_pt=22.0,
             tick_label_pt=18.0,
             hide_y_override=(not side_on_left),
+            wb=wb_aux,
+            used_sheets=used_sheets,
         )
         if has_y_lbls:
             gl_side.set_ylim(y_map_hi, y_map_lo)
-            gl_side.lt_exec(f"layer.y.from={y_map_hi}; layer.y.to={y_map_lo}; layer.y.inc=1;")
+            gl_side.lt_exec("layer.y.inc=-1;")
         else:
             gl_side.set_ylim(y1, y2)
         ob.activate_layer(op, gp, 2)
@@ -4482,252 +4498,129 @@ def _render_contour_2d_page(
             op, gp, gl_c, 1, "TagB", "b", max(2.0, right_r[0] - 2.8), max(2.5, right_r[1] - 4.8), fontsize=23.0, pos_scatter=0, format_math=False
         )
 
-    # Render categorical Y/X labels in active preset font (`Times New Roman Bold` or `Arial Regular`)
-    if has_y_lbls and state_labels:
+    # Bind genuine native Origin categorical Y/X tick labels (`layer.*.label.type=2; dataset$=...`)
+    f_id_2d = ob.get_font_id(op)
+    bold_2d = int(spec["bold_int"])
+    face_dw_2d = int(ob.get_font_face_dword(op, str(spec.get("font_family") or "Times New Roman")))
+    wks_st: Optional[Any] = None
+    if (has_y_lbls and state_labels) or (has_x_lbls and x_mat_labels):
         st_sh = ob.unique_origin_short_name("StateTicks", used_sheets, default="States")
-        wks_st = wb_aux[0] if len(used_sheets) == 1 else wb_aux.add_sheet(st_sh)
-        if len(used_sheets) == 1:
-            wks_st.name = st_sh
-        wks_st.cols = 2 if has_x_lbls else 1
-        wks_st.from_list(0, [str(s) for s in state_labels], lname="StateY")
+        wks_st = wb_aux[0] if (len(used_sheets) == 1 and int(wb_aux.obj.Layers.Count) == 1 and int(wb_aux[0].cols) == 0) else wb_aux.add_sheet(st_sh)
+        wks_st.name = st_sh
+        wks_st.cols = 2
+
+    if has_y_lbls and state_labels and wks_st is not None:
+        wks_st.from_list(0, [str(s) for s in state_labels], lname="StateY", axis="N")
+        rng_st_y = f"[{wb_aux.name}]{wks_st.name}!A"
+        yl_fs = 19.5 if ny >= 11 else (20.5 if ny >= 8 else float(cbar_tick_fs if layout_plan is not None else spec["tick_label_pt"]))
         if side_panel is not None and side_panel.col <= contour_panel.col:
-            ob.activate_layer(op, gp, 2)
-            gl_side.lt_exec("layer.y.showLabels=0;")
-            ob.register_custom_y_label_layer(gp, 2, extra_gap=(3.2 if has_long_state_y else 1.2))
-        else:
+            y_lay_2d = 2
+            gl_y_2d = gl_side
             ob.activate_layer(op, gp, 1)
             gl_c.lt_exec("layer.y.showLabels=0;")
-            ob.register_custom_y_label_layer(gp, 1, extra_gap=(3.2 if has_long_state_y else 1.2))
-        yl_fs = 19.5 if ny >= 11 else (20.5 if ny >= 8 else float(spec["tick_label_pt"]))
-        for i_r, s_lbl in enumerate(state_labels):
-            ry_pct = y_lbl_rect_pct[1] + ((i_r + 0.5) / float(ny)) * y_lbl_rect_pct[3]
-            ob.add_page_text_label(
-                op,
-                gp,
-                gl_c,
-                1,
-                f"CatY_{i_r+1}",
-                str(s_lbl),
-                y_lbl_rect_pct[0] - (0.11 / page_w) * 100.0,
-                ry_pct,
-                fontsize=yl_fs,
-                color_int=ink_int,
-                pos_scatter=1,
-                format_math=False,
-            )
-
-    if has_x_lbls and x_mat_labels:
-        ob.activate_layer(op, gp, 1)
-        gl_c.lt_exec("layer.x.showLabels=0; layer.x.ticks=0;")
-        upi_hm = ob._origin_units_per_inch(spec)
-        rot_deg = 45 if max((len(str(s)) for s in x_mat_labels), default=0) >= 4 else 0
-        rot_rad = math.radians(rot_deg)
-        xl_fs = 18.0 if nx >= 9 else (19.5 if nx >= 8 else float(spec["tick_label_pt"]))
-        char_h_hm = xl_fs / 78.0
-        bot_edge_pct = c_rect_pct[1] + c_rect_pct[3]
-        for j_c, x_lbl in enumerate(x_mat_labels):
-            s_txt = str(x_lbl)
-            col_cx_pct = c_rect_pct[0] + ((j_c + 0.5) / float(nx)) * c_rect_pct[2]
-            if rot_deg > 0:
-                em_hm = sum(
-                    0.28
-                    if ch in " .,'|!"
-                    else (
-                        0.34
-                        if ch in "iltf()-/"
-                        else (0.65 if (ch.isupper() or ch.isdigit() or ch in "%+*=#") else 0.50)
-                    )
-                    for ch in s_txt
-                )
-                lbl_len_in = max(0.28, (em_hm + 0.08) * xl_fs / upi_hm)
-                dx_tip_pct = ((0.50 * lbl_len_in * math.cos(rot_rad)) / page_w) * 100.0
-                dy_tip_pct = ((0.18 + 0.50 * lbl_len_in * math.sin(rot_rad) + 0.45 * char_h_hm * math.cos(rot_rad)) / page_h) * 100.0
-                cx_pct = col_cx_pct - dx_tip_pct + 0.32
-                cy_pct = bot_edge_pct + dy_tip_pct
-            else:
-                cx_pct = col_cx_pct
-                cy_pct = bot_edge_pct + 3.8
-            ob.add_page_text_label(
-                op,
-                gp,
-                gl_c,
-                1,
-                f"CatX_{j_c+1}",
-                s_txt,
-                cx_pct,
-                cy_pct,
-                fontsize=xl_fs,
-                color_int=ink_int,
-                rotate=rot_deg,
-                pos_scatter=0,
-                format_math=False,
-            )
-
-    # Render heatmap cell values cleanly fitted inside each square cell
-    if is_heatmap and (contour_layer.show_value_labels or mat_s.show_value_labels):
-        cell_fs = 12.5 if max(nx, ny) >= 9 else (15.0 if max(nx, ny) >= 7 else float(spec["callout_pt"]))
-        v_fmt = mat_s.value_format or "{:.2f}"
-        for i_r in range(ny):
-            ry_pct = c_rect_pct[1] + ((i_r + 0.5) / float(ny)) * c_rect_pct[3]
-            for j_c in range(nx):
-                val = float(z_np[i_r, j_c])
-                if not np.isfinite(val):
-                    continue
-                cx_pct = c_rect_pct[0] + ((j_c + 0.5) / float(nx)) * c_rect_pct[2]
-                try:
-                    v_str = v_fmt.format(val)
-                except Exception:
-                    v_str = f"{val:.2f}"
-                norm_mag = abs(val) / max(abs(z_lo), abs(z_hi), 1e-6) if z_lo < 0 else (val - z_lo) / max(z_span, 1e-6)
-                c_cell_txt = white_txt_int if norm_mag >= 0.62 else ink_int
-                ob.add_page_text_label(
-                    op,
-                    gp,
-                    gl_c,
-                    1,
-                    f"HM_{i_r}_{j_c}",
-                    v_str,
-                    cx_pct,
-                    ry_pct,
-                    fontsize=cell_fs,
-                    color_int=c_cell_txt,
-                    pos_scatter=0,
-                    format_math=False,
-                )
-
-    # Destroy legacy SPECTRUM1 and build flush 64-band RGB-interpolated GLayer ColorBar!
-    ob.activate_layer(op, gp, 1)
-    gl_c.lt_exec("label -r SPECTRUM1; label -r ColorScale;")
-    for go in list(gl_c.obj.GraphObjects):
-        if getattr(go, "Name", "").upper() in ("SPECTRUM1", "COLORSCALE"):
-            try:
-                go.Destroy()
-            except Exception:
-                pass
-
-    n_bands = 64
-    stop_hexes = [ot.normalize_hex(c) for c in stops]
-    stop_pos = np.linspace(0.0, 1.0, len(stop_hexes))
-    stop_r = np.array([int(h[1:3], 16) for h in stop_hexes], dtype=float)
-    stop_g = np.array([int(h[3:5], 16) for h in stop_hexes], dtype=float)
-    stop_b = np.array([int(h[5:7], 16) for h in stop_hexes], dtype=float)
-    band_mids = (np.arange(n_bands, dtype=float) + 0.5) / float(n_bands)
-    band_hexes = [
-        f"#{int(round(rv)):02X}{int(round(gv)):02X}{int(round(bv)):02X}"
-        for rv, gv, bv in zip(
-            np.interp(band_mids, stop_pos, stop_r),
-            np.interp(band_mids, stop_pos, stop_g),
-            np.interp(band_mids, stop_pos, stop_b),
-        )
-    ]
-
-    cb_sh = ob.unique_origin_short_name("ColorBar64", used_sheets, default="CBar")
-    wks_cb = wb_aux.add_sheet(cb_sh)
-    wks_cb.cols = 1 + 2 * n_bands
-    wks_cb.from_list(0, [0.0, 1.0], lname="CB_X", axis="X")
-    z_edges = np.linspace(z_lo, z_hi, n_bands + 1, dtype=float)
-    dz_overlap = 0.004 * z_span
-    for b_i in range(n_bands):
-        y_bot_b = float(z_edges[b_i])
-        y_top_b = float(min(z_hi, z_edges[b_i + 1] + (dz_overlap if b_i < n_bands - 1 else 0.0)))
-        wks_cb.from_list(1 + 2 * b_i, [y_top_b, y_top_b], axis="Y")
-        wks_cb.from_list(2 + 2 * b_i, [y_bot_b, y_bot_b], axis="Y")
-
-    gl_cbar = gp.add_layer(0)
-    cbar_lay_num = int(gp.obj.Layers.Count)
-    ob.activate_layer(op, gp, cbar_lay_num)
-    for b_i, b_hex in enumerate(band_hexes):
-        b_oc = ob._hex_to_origin_color(op, b_hex)
-        p_bu = gl_cbar.add_plot(wks_cb, coly=1 + 2 * b_i, colx=0, type="l")
-        p_bl = gl_cbar.add_plot(wks_cb, coly=2 + 2 * b_i, colx=0, type="l")
-        p_bu.color = b_oc
-        p_bl.color = b_oc
-        p_bu.set_fill_area(above=b_oc, type=9, below=b_oc)
-        p_bu.transparency = 0
-        p_bl.transparency = 100
-        u_idx = 2 * b_i + 1
-        l_idx = 2 * b_i + 2
-        gl_cbar.lt_exec(f"range rbu = !{u_idx}; set rbu -w 40; range rbl = !{l_idx}; set rbl -w 0;")
-
-    cb_bt = float(spec["inset_box_lw_pt"])
-    z_inc_cb = z_span / max(1, len(maj_levels) - 1)
-    cb_pos_cmd = (
-        f"layer.unit=2; layer.left={cb_box_in[0]}; layer.top={cb_box_in[1]}; layer.width={cb_box_in[2]}; layer.height={cb_box_in[3]}; "
-        if cb_box_in is not None
-        else f"layer.unit=1; layer.left={spec_x_pct}; layer.top={spec_top_pct}; layer.width={bar_w_pct}; layer.height={spec_h_pct}; "
-    )
-    gl_cbar.lt_exec(
-        f"{cb_pos_cmd}"
-        f"layer.x.grid.show=0; layer.y.grid.show=0; "
-        f"layer.x.showAxes=3; layer.y.showAxes=3; "
-        f"layer.x.thickness={cb_bt}; layer.y.thickness={cb_bt}; layer.x2.thickness={cb_bt}; layer.y2.thickness={cb_bt}; "
-        f"layer.x.color={ink_int}; layer.y.color={ink_int}; layer.x2.color={ink_int}; layer.y2.color={ink_int}; "
-        f"layer.x.ticks=0; layer.x2.ticks=0; layer.x.showLabels=0; "
-        f"layer.y.ticks=0; layer.y2.ticks=1; layer.y.showLabels=0; layer.y2.showLabels=0; "
-        f"XB.show=0; YL.show=0; YR.show=0; XT.show=0; label -r Legend; label -r SPECTRUM1; label -r ColorScale;"
-    )
-    gl_cbar.set_xlim(0.0, 1.0)
-    gl_cbar.set_ylim(z_lo, z_hi)
-    gl_cbar.lt_exec(
-        f"layer.x.from=0; layer.x.to=1; layer.y.from={z_lo}; layer.y.to={z_hi}; layer.y.inc={z_inc_cb}; "
-        f"label -r SPECTRUM1; label -r ColorScale; label -r Legend;"
-    )
-    for go_cb in list(gl_cbar.obj.GraphObjects):
-        if getattr(go_cb, "Name", "").upper() in ("SPECTRUM1", "COLORSCALE", "LEGEND"):
-            try:
-                go_cb.Destroy()
-            except Exception:
-                pass
-
-    # Render clean major tick labels alongside gl_cbar
-    for idx_lv, lv in enumerate(maj_levels):
-        frac_top = (z_hi - lv) / max(z_span, 1e-9)
-        ly_pct = spec_top_pct + frac_top * spec_h_pct
-        if abs(lv - round(lv)) < 1e-4 and z_span >= 10.0:
-            lv_str = f"{int(round(lv))}"
-        elif abs(lv * 10.0 - round(lv * 10.0)) < 1e-3:
-            lv_str = f"{lv:.1f}"
         else:
-            lv_str = f"{lv:.2f}"
-        ob.add_page_text_label(
-            op,
-            gp,
-            gl_c,
-            1,
-            f"ZBarTick_{idx_lv}",
-            lv_str,
-            spec_x_pct + bar_w_pct + ((0.05 if layout_plan is not None else 0.09) / page_w) * 100.0,
-            ly_pct,
-            fontsize=cbar_tick_fs,
-            color_int=ink_int,
-            pos_scatter=2,
-            format_math=False,
+            y_lay_2d = 1
+            gl_y_2d = gl_c
+        ob.register_custom_y_label_layer(gp, y_lay_2d, extra_gap=(3.2 if has_long_state_y else 1.2))
+        comp_yl_2d = ob._compute_compensated_layer_pt(op, gp, y_lay_2d, yl_fs)
+        f_yl_cl = f"layer.y.label.font={f_id_2d}; " if f_id_2d > 0 else ""
+        ob.activate_layer(op, gp, y_lay_2d)
+        gl_y_2d.lt_exec(
+            f"layer.y.showLabels=1; layer.y.ticks={0 if is_heatmap else 1}; layer.y2.ticks=0; "
+            f"layer.y.minorTicks=0; layer.y.showMinorTicks=0; layer.y.inc=-1; "
+            f'layer.y.label.type=2; layer.y.label.dataset$="{rng_st_y}"; '
+            f"{f_yl_cl}layer.y.label.pt={comp_yl_2d:.4f}; layer.y.label.bold={bold_2d}; layer.y.label.color={ink_int};"
         )
 
-    if z_ax and z_ax.label:
-        z_raw = z_ax.label
-    elif is_heatmap:
-        z_raw = "Pearson \\i(r)" if z_lo < 0 else ""
-    else:
-        z_raw = "Intensity (a.u.)"
-    if z_raw:
-        z_rich = _format_origin_guide_text(z_raw).replace("Pearson r", "Pearson \\i(r)")
-        z_off_in = (1.06 * s_font_2d) if layout_plan is not None else 1.06
-        z_title_x_pct = min(96.5 if layout_plan is not None else 95.5, spec_x_pct + bar_w_pct + (z_off_in / page_w) * 100.0)
-        ob.add_page_text_label(
-            op,
-            gp,
-            gl_c,
-            1,
-            "ZBarTitle",
-            z_rich,
-            z_title_x_pct,
-            spec_top_pct + 0.5 * spec_h_pct,
-            fontsize=cbar_title_fs,
-            rotate=90,
-            pos_scatter=0,
-            format_math=True,
+    if has_x_lbls and x_mat_labels and wks_st is not None:
+        wks_st.from_list(1, [str(s) for s in x_mat_labels], lname="StateX", axis="N")
+        rng_st_x = f"[{wb_aux.name}]{wks_st.name}!B"
+        rot_deg = 45 if max((len(str(s)) for s in x_mat_labels), default=0) >= 4 else 0
+        xl_fs = 18.0 if nx >= 9 else (19.5 if nx >= 8 else float(cbar_tick_fs if layout_plan is not None else spec["tick_label_pt"]))
+        comp_xl_2d = ob._compute_compensated_layer_pt(op, gp, 1, xl_fs)
+        f_xl_cl = f"layer.x.label.font={f_id_2d}; " if f_id_2d > 0 else ""
+        ob.activate_layer(op, gp, 1)
+        gl_c.lt_exec(
+            f"layer.x.showLabels=1; layer.x.ticks=0; layer.x2.ticks=0; "
+            f"layer.x.minorTicks=0; layer.x.showMinorTicks=0; layer.x.inc=1; "
+            f'layer.x.label.type=2; layer.x.label.dataset$="{rng_st_x}"; '
+            f"{f_xl_cl}layer.x.label.pt={comp_xl_2d:.4f}; layer.x.label.bold={bold_2d}; "
+            f"layer.x.label.color={ink_int}; layer.x.label.rotate={rot_deg};"
         )
+        ob.register_categorical_x_layer(gp, 1, tilted=(rot_deg > 0))
+
+    # Native `Heat_Map_With_Labels` (`type=105`) cell labels via `p_c.obj.Theme.Label` (`Color=-9` auto-contrast!)
+    if want_hm_labels:
+        cell_fs = 12.5 if max(nx, ny) >= 9 else (15.0 if max(nx, ny) >= 7 else float(spec["callout_pt"]))
+        comp_cell_fs = ob._compute_compensated_layer_pt(op, gp, 1, cell_fs)
+        v_fmt = mat_s.value_format or "{:.2f}"
+        ob.activate_layer(op, gp, 1)
+        try:
+            tr_lbl_hm = p_c.obj.Theme
+            if tr_lbl_hm is not None and getattr(tr_lbl_hm, "Label", None) is not None:
+                tr_lbl_hm.Label.SetIntValue(1, "Enable")
+                if face_dw_2d != 0:
+                    tr_lbl_hm.Label.SetIntValue(face_dw_2d, "Face")
+                tr_lbl_hm.Label.SetDoubleValue(float(comp_cell_fs), "Size")
+                tr_lbl_hm.Label.SetIntValue(bold_2d, "Bold")
+                tr_lbl_hm.Label.SetIntValue(-9, "Color")
+                tr_lbl_hm.Label.SetIntValue(0, "FrameType")
+                tr_lbl_hm.Label.SetStrValue(_python_fmt_to_origin_fmt(v_fmt), "FormatString")
+                p_c.obj.Theme = tr_lbl_hm
+        except Exception:
+            pass
+
+    # Re-apply exact `zlevels` + `colormap` AFTER `gl_c.rescale()` inside `_apply_single_axis_layer_style`
+    # so `gl_c.rescale()` never resets `SPECTRUM1` levels back to raw `[matrix_min .. matrix_max]`.
+    ob.activate_layer(op, gp, 1)
+    try:
+        zd2 = p_c.zlevels
+        zd2["minors"] = 16
+        lvls_adj2 = list(maj_levels)
+        if not is_heatmap:
+            lvls_adj2[0] = z_lo - 1e-5 * z_span
+            lvls_adj2[-1] = z_hi + 1e-5 * z_span
+        zd2["levels"] = lvls_adj2
+        p_c.zlevels = zd2
+        p_c.colormap = str(pal_file)
+    except Exception:
+        pass
+
+    # Style genuine native `SPECTRUM1` (`ColorScale`) on Layer 1 (`Units=6` % of Linked Layer)
+    cb_bt = float(spec["inset_box_lw_pt"])
+    c_w_pct_use = max(float(c_rect_pct[2]), 1e-6)
+    c_h_pct_use = max(float(c_rect_pct[3]), 1e-6)
+    cs_left_pct = max(103.5, ((float(spec_x_pct) - float(c_rect_pct[0])) / c_w_pct_use) * 100.0)
+    cs_top_pct = ((float(spec_top_pct) - float(c_rect_pct[1])) / c_h_pct_use) * 100.0
+    cs_h_pct = (float(spec_h_pct) / c_h_pct_use) * 100.0
+    if abs(z_span) >= 10.0 and all(abs(lv - round(lv)) < 1e-4 for lv in maj_levels):
+        cs_dec = 0
+    elif all(abs(lv * 10.0 - round(lv * 10.0)) < 1e-3 for lv in maj_levels):
+        cs_dec = 1
+    else:
+        cs_dec = 2
+    comp_cb_tk = ob._compute_compensated_layer_pt(op, gp, 1, cbar_tick_fs)
+    comp_cb_tit = ob._compute_compensated_layer_pt(op, gp, 1, cbar_title_fs)
+    cs_thick_pct = max(42.0, min(115.0, 92.0 * (float(cbar_tick_fs) / max(comp_cb_tk, 1.0))))
+    oc.style_native_colorscale(
+        op,
+        gp.name,
+        0,
+        left_pct_of_layer=cs_left_pct,
+        top_pct_of_layer=cs_top_pct,
+        height_pct_of_layer=cs_h_pct,
+        bar_thickness_pct=cs_thick_pct,
+        tick_pt=comp_cb_tk,
+        title_pt=comp_cb_tit,
+        face_dword=face_dw_2d,
+        font_id=f_id_2d,
+        bold_int=bold_2d,
+        ink_int=ink_int,
+        border_width=cb_bt,
+        title_rich=(ob.prepare_plot_label_rich_text(z_rich, format_math=True) if z_rich else ""),
+        dec_places=cs_dec,
+        gl_fallback=gl_c,
+    )
 
     # Render any non-contour overlay layers on `contour_panel` (e.g. `vector_quiver` velocity arrows or streamlines)
     ov_layers_2d = [ly for ly in contour_panel.layers if ly.mark not in ("contour_pseudocolor", "matrix_heatmap")]
@@ -4746,6 +4639,7 @@ def _render_contour_2d_page(
         elif has_y_lbls:
             gl_c.set_xlim(x2 if contour_panel.x_axis.invert else x1, x1 if contour_panel.x_axis.invert else x2)
             gl_c.set_ylim(y_map_hi, y_map_lo)
+            gl_c.lt_exec("layer.y.inc=-1;")
         else:
             xf_c0, xf_c1 = (x2, x1) if contour_panel.x_axis.invert else (x1, x2)
             yf_c0, yf_c1 = (y2, y1) if contour_panel.y1_axis.invert else (y1, y2)
@@ -4950,10 +4844,13 @@ def _render_ternary_page(
         if f_id > 0:
             sub_ax_cmds.append(f"layer.{sax}.label.font={f_id};")
     sub_ax_cmds.append(f"layer.x.inc={tern_inc}; layer.y.inc={tern_inc}; layer.z.inc={tern_inc};")
-    sub_ax_cmds.append("XB.show=0; YL.show=0; ZB.show=0; ZF.show=0; XT.show=0; YR.show=0; label -r Legend;")
+    sub_ax_cmds.append(
+        "if (exist(YL, 16)) { label -r YL; }; if (exist(ZB, 16)) { label -r ZB; }; "
+        "if (exist(XT, 16)) { label -r XT; }; label -r Legend;"
+    )
     gl.lt_exec(" ".join(sub_ax_cmds))
     for go in list(gl.obj.GraphObjects):
-        if getattr(go, "Name", "") in ("Legend", "BBUTN1", "XB", "YL", "ZB", "ZF", "XT", "YR"):
+        if getattr(go, "Name", "") in ("Legend", "BBUTN1", "YL", "ZB", "XT"):
             try:
                 go.Destroy()
             except Exception:
@@ -4975,7 +4872,7 @@ def _render_ternary_page(
     ax_fs = min(float(spec["axis_title_pt"]), 24.5 * (ph / 7.8))
     d_edge = 0.84 * (ph / 7.8)
     d_bot = 0.86 * (ph / 7.8)
-    # Left slanted edge (`X` = comp_labels[0]), Right slanted edge (`Y` = comp_labels[1]), Bottom edge (`Z` = comp_labels[2])
+    # Native TERNARY (`XYZ`) axes: Bottom (`XB` = X = comp_labels[0]), Right (`YR` = Y = comp_labels[1]), Left (`ZF` = Z = comp_labels[2])
     lx_in = ll_in + 0.25 * lw_in - 0.866025 * d_edge
     ly_in = lt_in + 0.50 * lh_in - 0.500000 * d_edge
     rx_in = ll_in + 0.75 * lw_in + 0.866025 * d_edge
@@ -4983,17 +4880,17 @@ def _render_ternary_page(
     bx_in = ll_in + 0.50 * lw_in
     by_in = min(ph - 0.34 * (ph / 7.8), lt_in + lh_in + d_bot)
 
-    ob.add_page_text_label(
-        op, gp, gl, 1, "TernLeft", comp_labels[0], (lx_in / pw) * 100.0, (ly_in / ph) * 100.0,
-        fontsize=ax_fs, color_int=ink_int, rotate=60, pos_scatter=0, format_math=True,
+    ob.style_origin_native_axis_title(
+        gl, "XB", comp_labels[0], fontsize=ax_fs, color_int=ink_int, rotate=0,
+        pos_page_pct=((bx_in / pw) * 100.0, (by_in / ph) * 100.0), op=op, gp=gp, layer_num_1based=1,
     )
-    ob.add_page_text_label(
-        op, gp, gl, 1, "TernRight", comp_labels[1], (rx_in / pw) * 100.0, (ry_in / ph) * 100.0,
-        fontsize=ax_fs, color_int=ink_int, rotate=300, pos_scatter=0, format_math=True,
+    ob.style_origin_native_axis_title(
+        gl, "YR", comp_labels[1], fontsize=ax_fs, color_int=ink_int, rotate=300,
+        pos_page_pct=((rx_in / pw) * 100.0, (ry_in / ph) * 100.0), op=op, gp=gp, layer_num_1based=1,
     )
-    ob.add_page_text_label(
-        op, gp, gl, 1, "TernBottom", comp_labels[2], (bx_in / pw) * 100.0, (by_in / ph) * 100.0,
-        fontsize=ax_fs, color_int=ink_int, rotate=0, pos_scatter=0, format_math=True,
+    ob.style_origin_native_axis_title(
+        gl, "ZF", comp_labels[2], fontsize=ax_fs, color_int=ink_int, rotate=60,
+        pos_page_pct=((lx_in / pw) * 100.0, (ly_in / ph) * 100.0), op=op, gp=gp, layer_num_1based=1,
     )
 
     if panel.legend_style != "none" and leg_entries:
@@ -5080,7 +4977,7 @@ def _render_polar_radar_page(
         ob.activate_layer(op, gp, 1)
         for go in list(gl.obj.GraphObjects):
             gnm = getattr(go, "Name", "")
-            if gnm in ("BBUTN1", "Legend", "YL", "XB", "XT", "YR", "label") or "BUTN" in gnm.upper():
+            if gnm in ("BBUTN1", "Legend", "XB", "XT", "YR", "label") or "BUTN" in gnm.upper():
                 try:
                     go.Destroy()
                 except Exception:
@@ -5185,23 +5082,29 @@ def _render_polar_radar_page(
             f"layer.y2.showAxes=0; layer.y2.ticks=0; layer.y2.showLabels=0; "
             f"layer.y.grid.show=1; layer.x.grid.show=1; "
             f"{f_cmd}"
-            f"XB.show=0; YL.show=0; XT.show=0; YR.show=0; label -r Legend;"
+            f"if (exist(XB, 16)) {{ label -r XB; }}; if (exist(XT, 16)) {{ label -r XT; }}; "
+            f"if (exist(YR, 16)) {{ label -r YR; }}; label -r Legend;"
         )
         for go in list(gl.obj.GraphObjects):
             gnm = getattr(go, "Name", "")
-            if gnm in ("BBUTN1", "Legend", "YL", "XB", "XT", "YR", "label") or "BUTN" in gnm.upper():
+            if gnm in ("BBUTN1", "Legend", "XB", "XT", "YR", "label") or "BUTN" in gnm.upper():
                 try:
                     go.Destroy()
                 except Exception:
                     pass
 
-        if panel.y1_axis.label:
-            ob.add_page_text_label(
-                op, gp, gl, 1, "PolarRadialTitle", panel.y1_axis.label,
-                50.0, 91.5,
-                fontsize=min(float(spec["axis_title_pt"]), 24.0 * (ph / 7.8)),
-                color_int=ink_int, pos_scatter=0, format_math=True,
-            )
+        ob.style_origin_native_axis_title(
+            gl,
+            "YL",
+            panel.y1_axis.label or "",
+            fontsize=min(float(spec["axis_title_pt"]), 24.0 * (ph / 7.8)),
+            color_int=ink_int,
+            rotate=0,
+            pos_page_pct=(50.0, 91.5),
+            op=op,
+            gp=gp,
+            layer_num_1based=1,
+        )
 
         if panel.legend_style != "none" and leg_entries:
             ob.configure_custom_legend(
@@ -5566,6 +5469,8 @@ def _render_multi_track_page(
                 yl_align_group=pl_t.yl_align_group,
                 max_x_ticks_override=3,
                 use_fixed_layer_scale=True,
+                wb=wb,
+                used_sheets=used_sheets,
             )
             if idx_t == 0 and xb_pt_track < yl_pt_mt and pl_t.x_plan.show_title and pl_t.x_plan.label_mode == "show":
                 ob.style_origin_native_axis_title(
@@ -5589,6 +5494,8 @@ def _render_multi_track_page(
                 tick_label_pt=tk_pt_mt,
                 hide_y_override=(idx_t > 0),
                 max_x_ticks_override=3,
+                wb=wb,
+                used_sheets=used_sheets,
             )
             if idx_t == 0 and xb_pt_track < yl_pt_mt:
                 ob.style_origin_native_axis_title(
@@ -5832,11 +5739,13 @@ def _render_single_panel_page(
         tick_label_pt=float(spec["tick_label_pt"]),
         reserve_top_legend_space=(use_interior_top_leg and not panel.equal_aspect),
         compose_unit_in_title=(panel.y2_axis is None and panel.x_axis.linked_top is None),
+        wb=wb,
+        used_sheets=used_sheets,
     )
 
     if has_stacked_100:
         top_100 = 130.0 if want_leg else 100.0
-        ob.apply_clamped_0_100_y_ticks(
+        eff_100 = ob.apply_clamped_0_100_y_ticks(
             op,
             gp,
             gl,
@@ -5850,7 +5759,7 @@ def _render_single_panel_page(
             step_val=20.0,
             tick_pt=float(spec["tick_label_pt"]),
         )
-        y_bounds = (0.0, top_100)
+        y_bounds = (0.0, eff_100)
 
     if panel.guides:
         _render_guides_into_glayer(
@@ -5896,7 +5805,19 @@ def _render_single_panel_page(
         yf0, yf1 = (y_bounds[1], y_bounds[0]) if panel.y1_axis.invert else (y_bounds[0], y_bounds[1])
         gl.set_xlim(xf0, xf1)
         gl.set_ylim(yf0, yf1)
-        gl.lt_exec(f"layer.x.from={xf0}; layer.x.to={xf1}; layer.y.from={yf0}; layer.y.to={yf1};")
+        has_forest_sp = any(ly.mark == "forest_ci" for ly in panel.layers)
+        is_cat_x_sp = ((panel.x_axis.axis_kind == "categorical") or has_stat or any(ly.mark == "bar_dot_error" for ly in panel.layers)) and not has_forest_sp
+        is_cat_y_sp = (panel.y1_axis.axis_kind == "categorical") or has_forest_sp
+        lt_relock: List[str] = []
+        if is_cat_x_sp:
+            lt_relock.append("layer.x.inc=1;")
+        else:
+            lt_relock.append(f"layer.x.from={xf0}; layer.x.to={xf1};")
+        if is_cat_y_sp:
+            lt_relock.append(f"layer.y.inc={-1 if panel.y1_axis.invert else 1};")
+        else:
+            lt_relock.append(f"layer.y.from={yf0}; layer.y.to={yf1};")
+        gl.lt_exec(" ".join(lt_relock))
         _apply_axis_breaks_if_any(gl, panel, x_bounds, y_bounds)
 
     # Nonlinear Formula-Linked Top X Axis (`panel.x_axis.linked_top`)
@@ -6229,7 +6150,8 @@ def _render_multi_panel_composite_page(
                 ot.write_continuous_riff_pal(pal_f, ly.palette_colors or ot.PSEUDOCOLOR_ZERO_WHITE_STOPS)
                 pc.colormap = str(pal_f)
             else:
-                leg_p.extend(_plot_layer_into_glayer(op, gp, gl_p, cur_lay_num, ly, panel, wb, used_sheets, pal_tmp_dir))
+                for e_y1 in _plot_layer_into_glayer(op, gp, gl_p, cur_lay_num, ly, panel, wb, used_sheets, pal_tmp_dir):
+                    leg_p.append((f"{cur_lay_num}.{e_y1[0]}", *e_y1[1:]))
 
         x_b, y_b = _apply_single_axis_layer_style(
             op,
@@ -6252,6 +6174,8 @@ def _render_multi_panel_composite_page(
                 and panel.x_axis.linked_top is None
                 and fig_spec.mode not in ("multi_track_profile", "bode_dual_panel")
             ),
+            wb=wb,
+            used_sheets=used_sheets,
         )
 
         # Dual-Y twin layer inside a LayoutPlan cell at identical physical `rect_in` (`layer.unit=2`)
@@ -6268,7 +6192,8 @@ def _render_multi_panel_composite_page(
             y2_inv_opt = bool(panel.y2_axis.invert)
             ob.activate_layer(op, gp, y2_lay_num)
             for ly2 in y2_layers:
-                leg_p.extend(_plot_layer_into_glayer(op, gp, gl_y2, y2_lay_num, ly2, panel, wb, used_sheets, pal_tmp_dir))
+                for e_y2 in _plot_layer_into_glayer(op, gp, gl_y2, y2_lay_num, ly2, panel, wb, used_sheets, pal_tmp_dir):
+                    leg_p.append((f"{y2_lay_num}.{e_y2[0]}", *e_y2[1:]))
 
             li2, ti2, wi2, hi2 = rect_in
             comp_tk_y2 = tk_pt_use
@@ -6530,20 +6455,17 @@ def _render_multi_panel_composite_page(
                     orig_fs=ax_pt_use,
                 )
                 y_sx_in = min(page_h - max(0.06, pad_xb), env_b + off_xb)
-                ob.add_page_text_label(
-                    op,
-                    gp,
+                ob.style_origin_native_axis_title(
                     gp[0],
-                    1,
-                    "SharedXB",
+                    "XB",
                     str(shared_x_title),
-                    ((0.5 * (env_l + env_r)) / page_w) * 100.0,
-                    (y_sx_in / page_h) * 100.0,
                     fontsize=ax_pt_use,
                     color_int=ink_shared,
                     rotate=0,
-                    pos_scatter=0,
-                    format_math=True,
+                    pos_page_pct=(((0.5 * (env_l + env_r)) / page_w) * 100.0, (y_sx_in / page_h) * 100.0),
+                    op=op,
+                    gp=gp,
+                    layer_num_1based=1,
                 )
             if shared_y_title:
                 off_yl, pad_yl = ob.compute_axis_title_offset_in(
@@ -6556,20 +6478,17 @@ def _render_multi_panel_composite_page(
                     orig_fs=ax_pt_use,
                 )
                 x_sy_in = max(max(0.06, pad_yl), env_l - off_yl)
-                ob.add_page_text_label(
-                    op,
-                    gp,
+                ob.style_origin_native_axis_title(
                     gp[0],
-                    1,
-                    "SharedYL",
+                    "YL",
                     str(shared_y_title),
-                    (x_sy_in / page_w) * 100.0,
-                    ((0.5 * (env_t + env_b)) / page_h) * 100.0,
                     fontsize=ax_pt_use,
                     color_int=ink_shared,
                     rotate=90,
-                    pos_scatter=0,
-                    format_math=True,
+                    pos_page_pct=((x_sy_in / page_w) * 100.0, ((0.5 * (env_t + env_b)) / page_h) * 100.0),
+                    op=op,
+                    gp=gp,
+                    layer_num_1based=1,
                 )
 
     _record_graph_render_meta(gp.name, comp_panel_layers, comp_axis_targets)
@@ -6726,6 +6645,8 @@ def _render_xy_fit_and_band_page(
         tick_label_pt=float(spec["tick_label_pt"]),
         reserve_top_legend_space=(not is_4pl),
         compose_unit_in_title=(panel.y2_axis is None and panel.x_axis.linked_top is None),
+        wb=wb,
+        used_sheets=used_sheets,
     )
     if is_4pl and panel.y1_axis.limits is None:
         # Clean 0..115% (or min..max*1.12) bounds for 4PL sigmoid curves so upper 100% plateau has neat room without jumping to 140%
@@ -7024,7 +6945,8 @@ def _render_bode_dual_panel_page(
     gl_top = gp[0]
     top_leg: List[Tuple[Any, ...]] = []
     for ly in p_top.layers:
-        top_leg.extend(_plot_layer_into_glayer(op, gp, gl_top, 1, ly, p_top, wb, used_sheets, pal_tmp_dir))
+        for e_bt in _plot_layer_into_glayer(op, gp, gl_top, 1, ly, p_top, wb, used_sheets, pal_tmp_dir):
+            top_leg.append((f"1.{e_bt[0]}", *e_bt[1:]))
 
     bt = float(spec["box_lw_pt"])
     y_is_log_top = p_top.y1_axis.scale == "log10"
@@ -7112,7 +7034,8 @@ def _render_bode_dual_panel_page(
     gl_bot = gp.add_layer(0)
     bot_leg: List[Tuple[Any, ...]] = []
     for ly in p_bot.layers:
-        bot_leg.extend(_plot_layer_into_glayer(op, gp, gl_bot, 2, ly, p_bot, wb, used_sheets, pal_tmp_dir))
+        for e_bb in _plot_layer_into_glayer(op, gp, gl_bot, 2, ly, p_bot, wb, used_sheets, pal_tmp_dir):
+            bot_leg.append((f"2.{e_bb[0]}", *e_bb[1:]))
 
     y_is_log_bot = p_bot.y1_axis.scale == "log10"
     bot_x_mode = _normalize_axis_label_mode(pl_bot.x_plan.label_mode) if pl_bot is not None else "show"
@@ -8445,13 +8368,29 @@ def update_existing_origin(
             update_report["recalc_policy"] = recalc_policy
             update_report["recalc_ran_uids"] = ran_uids
 
-            # Rescale policy (`preserve` leaves limits untouched; `fit_affected` fits affected layers preserving scale & invert)
+            # Rescale policy (`preserve` leaves limits untouched; `fit_affected` fits affected non-overlay layers preserving scale & invert)
             if rescale_mode == "fit_affected":
+                before_graphs_map = (before_state.get("graphs") or {}) if isinstance(before_state, dict) else {}
                 for gname in update_report.get("affected_graphs") or ():
                     gp_aff = op.find_graph(gname)
                     if gp_aff is None:
                         continue
+                    g_bef_snap = before_graphs_map.get(gname)
+                    if g_bef_snap is None and isinstance(before_graphs_map, dict):
+                        g_bef_snap = next(
+                            (v for k, v in before_graphs_map.items() if str(k).lower() == str(gname).lower()),
+                            None,
+                        )
+                    overlay_layer_nums = {
+                        int(ly_b.get("layer_num", idx_b + 1))
+                        for idx_b, ly_b in enumerate(
+                            (g_bef_snap.get("layers") or ()) if isinstance(g_bef_snap, dict) else ()
+                        )
+                        if isinstance(ly_b, dict) and bool(ly_b.get("is_typography_overlay"))
+                    }
                     for l_idx in range(len(gp_aff)):
+                        if (l_idx + 1) in overlay_layer_nums:
+                            continue
                         gl_a = gp_aff[l_idx]
                         if len(gl_a.plot_list()) == 0:
                             continue
@@ -9685,6 +9624,10 @@ def compose_figure_origin(
                     prepare_page="preserve",
                     activate_cmd=f'pe_cd /; win -a "{actual_layout_name}";',
                     qa_jpeg_quality=82,
+                    linked_graphs=[
+                        (str(r.get("pe_folder") or "/"), str(r["graph_name"]))
+                        for r in imported_graph_records
+                    ],
                 )
                 figures_out.update(exp_figs)
                 for fk in ("tif", "png", "pdf"):

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.2.0-1D4ED8?style=flat-square" alt="Version 9.2.0" />
+  <img src="https://img.shields.io/badge/version-9.2.1-1D4ED8?style=flat-square" alt="Version 9.2.1" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-44%20native%20%2B%20grammar-334155?style=flat-square" alt="44 Modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2028%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 28 Modules" />
@@ -65,7 +65,7 @@
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.2.0-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.2.1-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
 
 ### 常用命令（5 步防幻觉闭环）
 
@@ -146,9 +146,14 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="release-v92"></a>
 
-## v9.2.0 更新说明（Release Highlights）
+## v9.2.1 / v9.2.0 更新说明（Release Highlights）
 
-`v9.2.0` 在 **100% 兼容既有 44 种模式配置、CLI 参数、`.opju` 工作流与外部 Python 导入契约** 的前提下，完成了 4 层深模块架构重构及多轮原生/离线保真与防幻觉门禁硬化（完整独立技能树共 **48 个文件 / 28 个 Python 模块**）：
+`v9.2.1` 在 `v9.2.0` 的 4 层深模块架构基础上，全面升级 `.opju` 工程的 **100% 原生对象可编辑性** 并修复两项实测边界（完整独立技能树共 **48 个文件 / 28 个 Python 模块**）：
+
+0. **100% 原生 Origin 图形对象与 `v9.2.1` 实测硬化**
+   - **真原生可编辑对象（零伪覆盖层）**：所有新建 `.opju` 统一使用 Origin 原生坐标轴与刻度标签（含分类轴 `layer.*.label.type=2` 数据集绑定与 `0–100%` 顶净空原生态刻度）、原生坐标轴标题（`XB`、`YL`、`YR`、`XT`、`ZF`，`attach=0` 图层框比例锚定，双击或顶栏公式栏可直接编辑）、原生 `Legend`（`\l(lay.plot)` 实时联动图块）、原生 `SPECTRUM1` 色标尺与热力图/柱顶原生 `Theme.Label`，不再生成 `_Typography_Overlay` 或 `Anchors`/`ColorBar64` 辅助表；无头 COM `expGraph` 导出通过瞬态 `try...finally` 护盾消除文本假上划线并在导出后无条件还原全部原生对象。
+   - **多序列带误差棒簇状柱（`bar_grouped_gradient` `K >= 2`）修复**：改用按列索引写入与逐序列 `gl.add_plot(..., colyerr=...)` + 编组前 `Theme` 提交 + `gl.group()` + 1052B 离散 `.pal`，彻底消除 `plotxy` 将误差列误绘为独立矮柱的问题，并在 `snapshot_graph_bindings` 精确识别三元依赖误差棒。
+   - **`update_existing` 旧工程覆盖层保护**：`rescale="fit_affected"` 自动跳过历史 `.opju` 中的 `is_typography_overlay` 覆盖层，并在 `audit_project_update` 与 `verify_graph_layers_unbroken` 对覆盖层范围与几何漂移执行阻断校验。
 
 1. **4 层无环深模块架构与机械门禁（`L0–L3` DAG · 28 模块）**
    - 拆解并收敛出零学科表格底座 [`tabular_core.py`](./skills/origin-sci-pipeline/scripts/tabular_core.py)、统一版面与组图几何求解器 [`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py)、Origin 工程生命周期 [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py)、受控 L3 扩展沙箱 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py)，以及 [`native_workflows.py`](./skills/origin-sci-pipeline/scripts/native_workflows.py) / [`domain_workflows.py`](./skills/origin-sci-pipeline/scripts/domain_workflows.py) 工作流层（`run_pipeline.py` 由 `7,682` 行收敛至 `2,277` 行编排入口，退役冗余 `pubstyle.py`）。
@@ -320,7 +325,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # 插件清单 (v9.2.0)
+├── plugin.json                                     # 插件清单 (v9.2.1)
 ├── README.md
 ├── assets/
 │   ├── hero_banner.svg                             # README 顶部宽幅门头图

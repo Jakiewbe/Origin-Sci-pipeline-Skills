@@ -68,7 +68,7 @@
   ```
 - **`GLayer` 图层定位单位（`layer.unit`）**：
   - `layer.unit = 2`：`Inch`（全系单面板主图统一采用物理英寸精确定位：`4:3` 矩形内框 `(2.15, 0.95, 6.40, 4.80) in`，`1:1` 正方形内框 `(2.15, 0.95, 4.80, 4.80) in`，保证跨图高度与上下边沿像素零误差）；
-  - `layer.unit = 1`：`% of Page`（用于全页 `[0..100, 0..100]` 零上划线 `tr.Label` 透明排版覆盖层 `gl_ov`）；
+  - `layer.unit = 1`：`% of Page`（页面百分比定位；所有新建 `.opju` 均采用 100% 原生坐标轴、`XB`/`YL`/`YR`/`XT`/`ZF` 轴标题、`\l(lay.plot)` 原生 `Legend` 与原生 `SPECTRUM1`，零 `_Typography_Overlay`/`Anchors` 伪覆盖层）；
   - `layer.unit = 7`：`% of Linked Parent Layer`（专用于 `gp.add_layer(6)` 内插放大图，随主图框自动等比锚定）。
 
 ---
@@ -94,9 +94,9 @@
 
 - **删除默认图例与根除 `Light Grids` 顶部假横线**：
   - 删除或隐藏默认图例一律执行 **`label -r Legend;`** 或 **`Legend.show=0;`**（**严禁调用 `legend -r;`**，`legend -r` 是重建图例！）；
-  - 为防止本机 `Origin.ini` 的 `GraphNewGraph=Light Grids` 主题在普通文本对象上方画出多余顶边横线，所有建图页统一对原生轴标题执行 **`YL.frame=0; XB.frame=0; YR.frame=0;`**，自定义图例与标注统一设 **`background=0; frame=0;`**。
-  - 先清理无用隐藏反轴对象防 `Tight` 裁边爆框：`if (exist(XT) && XT.show==0) { label -r XT; }; if (exist(YR) && YR.show==0) { label -r YR; };`。
-  - **导出方式分工边界**：流水线新建 `.opju` 由同一无头 COM 会话末尾 `expGraph`（`tr.Margin:=3` + 全文本 `frame=0`）原生直出；**对纯手改精修 `.opju` 的批量重导**，优先在桌面 OriginPro GUI Script Window 运行 `.ogs`（`tr.Margin:=1`），避免外部 COM 触发文本上方细横线 Bug。
+  - 为防止默认主题给文本对象加框线，所有建图页统一对原生轴标题与图例执行 **`XB.box=0; XB.background=0; YL.box=0; YL.background=0; Legend.box=0; Legend.background=0;`**（注意 LabTalk 中 `.frame` 属性无效返回 `nan`，必须用 `.box=0; .background=0;`）。
+  - 先清理无用隐藏反轴对象防 `Tight` 裁边爆框：`if (exist(XT, 16) && XT.show==0) { label -r XT; }; if (exist(YR, 16) && YR.show==0) { label -r YR; };`（注意 `exist(obj, 16)` 必传类型码 `16` 检查 `GraphObject`）。
+  - **导出方式与瞬态护盾**：流水线新建或合成 `.opju` 在保存前保留 100% 原生 `XB`/`YL`/`YR`/`XT`/`ZF`/`Legend` 对象；无头 COM `export_origin_publication_figures` 在 `expGraph` 期间通过 `try...finally` 瞬态护盾消除 Origin 2024 外部 COM 的 `GROBJ_TN_TEXT` 假顶线，并在 `finally` 中无条件销毁临时层、恢复全部原生 `GraphObject` 的 `show=1`。
 - **标准无头 `expGraph` 导出命令（`export_origin_publication_figures`）**：
   ```python
   op.lt_exec(f'win -a "{gp.name}";')

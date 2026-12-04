@@ -1709,6 +1709,22 @@ def audit_project_update(
                 )
                 _add_diff(l_reg, "object_count", int(b_loc), int(a_loc), False, "ERR_UNEXPECTED_OBJECT_DELTA")
 
+            is_typo_ov = bool(b_ly.get("is_typography_overlay") or a_ly.get("is_typography_overlay"))
+            if bool(b_ly.get("is_typography_overlay", False)) != bool(a_ly.get("is_typography_overlay", False)):
+                _add_error(
+                    "ERR_UNEXPECTED_OBJECT_DELTA",
+                    f"{l_reg}.is_typography_overlay",
+                    f"Layer '{l_reg}' typography-overlay classification changed unexpectedly ({b_ly.get('is_typography_overlay')} -> {a_ly.get('is_typography_overlay')}).",
+                )
+                _add_diff(
+                    l_reg,
+                    "is_typography_overlay",
+                    bool(b_ly.get("is_typography_overlay", False)),
+                    bool(a_ly.get("is_typography_overlay", False)),
+                    False,
+                    "ERR_UNEXPECTED_OBJECT_DELTA",
+                )
+
             # Layer inch geometry stability
             b_rect = b_ly.get("rect_in")
             a_rect = a_ly.get("rect_in")
@@ -1726,6 +1742,20 @@ def audit_project_update(
                         f"Layer '{l_reg}' physical rect_in drifted by {max_delta:.4f} in (> 0.001 in).",
                     )
                     _add_diff(l_reg, "rect_in", list(b_rect), list(a_rect), False, "ERR_UNEXPECTED_OBJECT_DELTA")
+            elif is_typo_ov and isinstance(b_rect, (list, tuple)) and len(b_rect) == 4:
+                _add_error(
+                    "ERR_UNEXPECTED_OBJECT_DELTA",
+                    l_reg,
+                    f"Typography overlay layer '{l_reg}' rect_in could not be verified after update ({b_rect} -> {a_rect}).",
+                )
+                _add_diff(l_reg, "rect_in", list(b_rect), a_rect, False, "ERR_UNEXPECTED_OBJECT_DELTA")
+            if is_typo_ov and b_ly.get("rect_verified") is True and a_ly.get("rect_verified") is False:
+                _add_error(
+                    "ERR_UNEXPECTED_OBJECT_DELTA",
+                    f"{l_reg}.rect_verified",
+                    f"Typography overlay layer '{l_reg}' lost verified geometry readback after update.",
+                )
+                _add_diff(l_reg, "rect_verified", True, False, False, "ERR_UNEXPECTED_OBJECT_DELTA")
 
             # Axis scale/invert stability + limits drift under rescale='preserve'
             for ax_attr in ("x_scale", "y_scale", "x_invert", "y_invert"):
@@ -1744,7 +1774,20 @@ def audit_project_update(
             pre_ylim = _norm_limits_pair(b_ly.get("y_limits", b_ly.get("ylim")))
             post_ylim = _norm_limits_pair(a_ly.get("y_limits", a_ly.get("ylim")))
 
-            if rescale_mode == "preserve":
+            if is_typo_ov:
+                for lim_name, pre_l, post_l in (("x_limits", pre_xlim, post_xlim), ("y_limits", pre_ylim, post_ylim)):
+                    if pre_l is not None and (
+                        post_l is None
+                        or abs(pre_l[0] - post_l[0]) > 1e-6
+                        or abs(pre_l[1] - post_l[1]) > 1e-6
+                    ):
+                        _add_error(
+                            "ERR_UNEXPECTED_OBJECT_DELTA",
+                            f"{l_reg}.{lim_name}",
+                            f"Typography overlay layer '{l_reg}' {lim_name} drifted or became unverified ({pre_l} -> {post_l}) under rescale={rescale_mode!r}.",
+                        )
+                        _add_diff(l_reg, lim_name, pre_l, post_l, False, "ERR_UNEXPECTED_OBJECT_DELTA")
+            elif rescale_mode == "preserve":
                 for lim_name, pre_l, post_l in (("x_limits", pre_xlim, post_xlim), ("y_limits", pre_ylim, post_ylim)):
                     if pre_l and post_l and (abs(pre_l[0] - post_l[0]) > 1e-6 or abs(pre_l[1] - post_l[1]) > 1e-6):
                         _add_warn(
@@ -1891,7 +1934,7 @@ def audit_project_update(
                         y_max_v,
                     )
                 )
-                if has_clip_inputs and (post_xlim is not None or post_ylim is not None):
+                if not is_typo_ov and not bool(a_pl.get("is_error_bar", False)) and has_clip_inputs and (post_xlim is not None or post_ylim is not None):
                     cx = _count_clipped_values(
                         post_xlim,
                         explicit_count=a_pl.get("clipped_x_count"),

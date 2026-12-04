@@ -2929,7 +2929,7 @@ def strip_origin_rich_text(text: str) -> str:
     `\\i(...)`, `\\b(...)`, `\\-(...)`, `\\+(...)`, `\\l(1)`) into clean readable
     Unicode/plain text suitable for Matplotlib offline previews and plain-text reports.
     """
-    raw = str(text or "")
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     if not raw or "\\" not in raw:
         return raw
 
@@ -2939,10 +2939,17 @@ def strip_origin_rich_text(text: str) -> str:
         n = len(seg)
         while i < n:
             if seg[i] == "\\":
-                m_legend = re.match(r"^\\l\(\d+\)\s*", seg[i:])
+                m_legend = re.match(r"^\\l\(\d+(?:\.\d+)?\)[ \t]*", seg[i:])
                 if m_legend:
                     i += m_legend.end()
                     continue
+                m_ascii = re.match(r"^\\\((\d{2,3})\)", seg[i:])
+                if m_ascii:
+                    ch_code = int(m_ascii.group(1))
+                    if 32 <= ch_code <= 126:
+                        out.append(chr(ch_code))
+                        i += m_ascii.end()
+                        continue
                 m_cmd = _ORIGIN_FMT_CMD_RE.match(seg[i:])
                 if m_cmd:
                     open_pos = i + m_cmd.end() - 1
