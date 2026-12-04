@@ -1011,11 +1011,10 @@ def _apply_native_grobj_on_layer(
     comp_fs = _compute_compensated_layer_pt(op, gp, lay_n, float(physical_pt), rect_cache)
     f_id = get_font_id(op) if op is not None else 0
     font_cl = f"{obj_name}.font={f_id}; " if f_id > 0 else ""
-    pos_cl = (
-        f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};"
-        if (x_lf is not None and y_lf is not None)
-        else ""
-    )
+    if x_lf is not None and y_lf is not None:
+        pos_cl = f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};"
+    else:
+        pos_cl = ""
     gl.lt_exec(
         f"{obj_name}.show=1; {font_cl}{obj_name}.fsize={comp_fs:.4f}; {obj_name}.color={int(color_int)}; "
         f"{obj_name}.rotate={int(rotate_deg)}; {obj_name}.box=0; {obj_name}.background=0; {pos_cl}"
@@ -1519,8 +1518,8 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             xp = l_p + 0.5 * w_p
             y_top = t_p + 0.5 * h_p
 
-        x_lf = (xp - l_p) / max(w_p, 1e-6)
-        y_lf = (y_top - t_p) / max(h_p, 1e-6)
+        x_coord = (xp - l_p) / max(w_p, 1e-6)
+        y_coord = (y_top - t_p) / max(h_p, 1e-6)
         _apply_native_grobj_on_layer(
             op,
             gp,
@@ -1531,8 +1530,8 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             physical_pt=fs,
             color_int=col_i,
             rotate_deg=rot_use,
-            x_lf=x_lf,
-            y_lf=y_lf,
+            x_lf=x_coord,
+            y_lf=y_coord,
             h_align=1,
             v_align=1,
             rect_cache=rect_cache,
@@ -1576,20 +1575,24 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         if pmode in ("above_frame", "above_frame_right"):
             pmode = "interior_top"
 
-        sw_w = 2.2 if w_p < 40.0 else 3.0
-        txt_gap = 0.55 if w_p < 40.0 else 0.75
+        has_box_sw = any(str(e_it[3]).lower() in ("bar", "box") for e_it in ents) or any(
+            str(ex_it[3]).lower() in ("bar", "box") for ex_g in extra_row_groups for ex_it in ex_g
+        )
+        step_mult = 1.84 if has_box_sw else 1.48
         unit_to_pct_w = 100.0 / (pw_in * upi)
         cap_to_pct_h = 100.0 / (ph_in * 78.0)
-        base_step_floor = (3.5 if h_p < 45.0 else 5.1) if is_slide_scale else (2.4 if h_p < 45.0 else 3.4)
-        row_step = max(base_step_floor, fs * 1.92 * cap_to_pct_h)
+        sw_w = max(6.2 if w_p >= 40.0 else 3.8, 2.55 * fs * unit_to_pct_w)
+        txt_gap = 0.65 if w_p < 40.0 else 0.90
+        base_step_floor = (3.0 if h_p < 45.0 else 4.2) if is_slide_scale else (2.1 if h_p < 45.0 else 2.9)
+        row_step = max(base_step_floor, fs * step_mult * cap_to_pct_h)
 
         if horiz:
             if not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 6 and fs > 19.0:
                 fs = 19.0
-                row_step = max(4.8, fs * 1.88 * cap_to_pct_h)
+                row_step = max(3.9, fs * step_mult * cap_to_pct_h)
             elif not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 4 and fs > 20.0:
                 fs = 20.0
-                row_step = max(5.0, fs * 1.90 * cap_to_pct_h)
+                row_step = max(4.1, fs * step_mult * cap_to_pct_h)
 
             inter_gap = 3.0 if is_grid_hdr else (2.2 if is_shared_band else (1.6 if w_p < 40.0 else (1.9 if n_e >= 5 else 2.2)))
             txt_w_floor = 3.0 if is_slide_scale else 2.0
@@ -1599,7 +1602,10 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 else (max(16.0, w_p - 1.5) if is_shared_band else max(16.0, w_p - (2.4 if w_p < 40.0 else 3.6)))
             )
 
+            max_packed_row_w = 0.0
+
             def _pack_horiz_group(grp_ents: Sequence[Tuple[str, str, str, str]]) -> List[str]:
+                nonlocal max_packed_row_w
                 rows_str: List[str] = []
                 cur_tokens: List[str] = []
                 cur_w_acc = 0.0
@@ -1616,6 +1622,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                     eff_w = iw - inter_gap
                     tok_s = f"\\l({p_tok}) {rl}"
                     if cur_tokens and (cur_w_acc + eff_w > max_row_span):
+                        max_packed_row_w = max(max_packed_row_w, max(0.0, cur_w_acc - inter_gap))
                         rows_str.append("   ".join(cur_tokens))
                         cur_tokens = [tok_s]
                         cur_w_acc = iw
@@ -1623,6 +1630,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                         cur_tokens.append(tok_s)
                         cur_w_acc += iw
                 if cur_tokens:
+                    max_packed_row_w = max(max_packed_row_w, max(0.0, cur_w_acc - inter_gap))
                     rows_str.append("   ".join(cur_tokens))
                 return rows_str
 
@@ -1643,9 +1651,10 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 y_top_leg = max(1.4, t_p + 0.5 * max(0.0, h_p - tot_h_band) - 0.45 * row_step)
                 x_leg_pct = l_p + 0.5 * w_p
             else:
-                y_top_leg = t_p + (2.0 if h_p < 42.0 else 2.8)
+                y_top_leg = t_p + ((2.2 if n_rows_p == 1 else 1.8) if has_box_sw else (2.0 if h_p < 42.0 else 2.8))
                 x_leg_pct = l_p + 0.5 * w_p
             leg_text = "\r\n".join(packed_lines)
+            left_leg_pct = max(1.5, x_leg_pct - 0.5 * max_packed_row_w)
             h_al, v_al = 1, 0
         else:
             max_em_v = 3.4
@@ -1669,7 +1678,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 if block_w > max_allow_w:
                     avail_txt = max(8.0, max_allow_w - sw_w - txt_gap - pad_blk)
                     fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
-                    row_step = max(4.2 if is_slide_scale else 3.0, fs * 1.88 * cap_to_pct_h)
+                    row_step = max(3.4 if is_slide_scale else 2.5, fs * 1.46 * cap_to_pct_h)
                     block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
                 x_leg_pct = max(l_p, min(97.2 - block_w, l_p + w_p - block_w - 0.8))
                 y_top_leg = max(2.4, t_p - 0.35 * row_step)
@@ -1678,7 +1687,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 if block_w > max_inbox_w and w_p >= 35.0:
                     avail_txt = max(8.0, max_inbox_w - sw_w - txt_gap - pad_blk)
                     fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
-                    row_step = max((3.5 if h_p < 45.0 else 4.4) if is_slide_scale else 2.6, fs * 1.88 * cap_to_pct_h)
+                    row_step = max((2.9 if h_p < 45.0 else 3.7) if is_slide_scale else 2.2, fs * 1.46 * cap_to_pct_h)
                     block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
 
                 if pmode == "corner_upper_right":
@@ -1699,10 +1708,11 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 for p_tok, raw_l, _ce, _ske in ents
             ]
             leg_text = "\r\n".join(leg_lines)
+            left_leg_pct = x_leg_pct
             h_al, v_al = 0, 0
 
-        x_leg_lf = (x_leg_pct - lay_l_p) / max(lay_w_p, 1e-6)
-        y_leg_lf = (y_top_leg - lay_t_p) / max(lay_h_p, 1e-6)
+        x_leg_coord = (x_leg_pct - lay_l_p) / max(lay_w_p, 1e-6)
+        y_leg_coord = (y_top_leg - lay_t_p) / max(lay_h_p, 1e-6)
         _apply_native_grobj_on_layer(
             op,
             gp,
@@ -1713,12 +1723,14 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             physical_pt=fs,
             color_int=ink_int,
             rotate_deg=0,
-            x_lf=x_leg_lf,
-            y_lf=y_leg_lf,
+            x_lf=x_leg_coord,
+            y_lf=y_leg_coord,
             h_align=h_al,
             v_align=v_al,
             rect_cache=rect_cache,
         )
+        if op is not None:
+            oc.set_grobj_page_pct(op, gp.name, ln - 1, "Legend", x_leg_pct, y_top_leg, left_pct=left_leg_pct)
         layers_with_legend.add(ln)
 
     # Remove default `Legend` ONLY from layers that do NOT own a configured native Legend
@@ -1901,14 +1913,33 @@ def apply_clamped_0_100_y_ticks(
     so ticks & labels render natively at `0 .. max_tick_val` with ZERO spurious `120%` tick and ZERO fake line/text plots.
     Returns `eff_top` so callers can synchronize `y_bounds`.
     """
-    _ = (wb, used_sheets, xlim_lo, xlim_hi)
+    _ = (xlim_lo, xlim_hi)
     spec = get_active_spec()
     pt_use = float(spec["tick_label_pt"] if tick_pt is None else tick_pt)
     bold_i = int(spec["bold_int"])
     c_int = ot.hex_to_origin_rgb_int(color_hex)
     f_id = get_font_id(op) if op is not None else 0
-    eff_top = min(float(ylim_top), float(max_tick_val) + 0.96 * float(step_val))
+    clamped_fallback_top = min(float(ylim_top), float(max_tick_val) + 0.96 * float(step_val))
+    want_ds_headroom = (
+        wb is not None
+        and op is not None
+        and gp is not None
+        and float(step_val) > 0.0
+        and float(ylim_top) > float(max_tick_val) + 0.96 * float(step_val)
+    )
+    eff_top = float(ylim_top) if want_ds_headroom else clamped_fallback_top
     comp_pt = _compute_compensated_layer_pt(op, gp, layer_num_1based, pt_use)
+
+    tk_ds_rng = ""
+    if want_ds_headroom:
+        n_steps = max(1, int(math.floor((float(max_tick_val) + 1e-9) / float(step_val))))
+        raw_tks = [round(i * float(step_val), 8) for i in range(n_steps + 1)]
+        tk_vals = [int(round(v)) if abs(v - round(v)) < 1e-7 else v for v in raw_tks]
+        tk_sh = unique_origin_short_name(f"YTkL{layer_num_1based}", used_sheets, default="YTk")
+        wks_tk = wb.add_sheet(tk_sh)
+        wks_tk.cols = 1
+        wks_tk.from_list(0, tk_vals, lname="MajorTicks", axis="N")
+        tk_ds_rng = f"[{wb.name}]{wks_tk.name}!A"
 
     activate_layer(op, gp, layer_num_1based)
     gl.set_ylim(0.0, eff_top)
@@ -1930,6 +1961,13 @@ def apply_clamped_0_100_y_ticks(
             f"layer.y.minorTicks=0; layer.y.showMinorTicks=0; "
             f"{f_cl}layer.y.label.pt={comp_pt:.4f}; layer.y.label.bold={bold_i}; layer.y.label.color={c_int};"
         )
+    if tk_ds_rng:
+        ok_tk = oc.set_axis_ticks_dataset(op, gp.name, layer_num_1based - 1, axis="y", dataset_range=tk_ds_rng)
+        if not ok_tk:
+            eff_top = clamped_fallback_top
+            activate_layer(op, gp, layer_num_1based)
+            gl.set_ylim(0.0, eff_top)
+            gl.lt_exec(f"layer.y.from=0; layer.y.to={eff_top}; layer.y.inc={step_val};")
     return eff_top
 
 
@@ -2009,6 +2047,7 @@ def apply_origin_bar_gradient_and_label(
     label_fmt: str = ".2",
     has_yerr: bool = True,
     label_y_offset: Optional[int] = None,
+    label_angle: int = 0,
     gl: Optional[Any] = None,
     plot_idx_1based: Optional[int] = None,
     tnr_font_id: int = 0,
@@ -2067,6 +2106,8 @@ def apply_origin_bar_gradient_and_label(
                 lbl.SetIntValue(1, "Form")
                 lbl.SetStrValue(str(label_fmt), "FormatString")
                 lbl.SetIntValue(y_off, "YOffset")
+                if label_angle:
+                    lbl.SetIntValue(int(label_angle), "Angle")
                 if tnr_face_dword:
                     lbl.SetIntValue(int(tnr_face_dword), "Face")
 
@@ -2293,31 +2334,42 @@ def _shield_native_grobj_texts_for_com_export(
                         pass
 
                     orig_att = int(round(oc.lt_float_safe(op, f"{gnm}.attach") or 0))
-                    if orig_att != 0:
-                        try:
-                            gl_cur.lt_exec(f"{gnm}.attach=0;")
-                            x_lf = float(oc.lt_float_safe(op, f"{gnm}.x") or 0.5)
-                            y_lf = float(oc.lt_float_safe(op, f"{gnm}.y") or 0.5)
-                        finally:
-                            try:
-                                gl_cur.lt_exec(f"{gnm}.attach={orig_att};")
-                            except Exception:
-                                pass
+                    x_raw = oc.lt_float_safe(op, f"{gnm}.x")
+                    y_raw = oc.lt_float_safe(op, f"{gnm}.y")
+                    if (
+                        orig_att == 0
+                        and x_raw is not None
+                        and y_raw is not None
+                        and math.isfinite(x_raw)
+                        and math.isfinite(y_raw)
+                        and -3.5 <= float(x_raw) <= 4.5
+                        and -3.5 <= float(y_raw) <= 4.5
+                    ):
+                        xp_pct = l_p + float(x_raw) * w_p
+                        y_top_pct = t_p + float(y_raw) * h_p
                     else:
-                        x_lf = float(oc.lt_float_safe(op, f"{gnm}.x") or 0.5)
-                        y_lf = float(oc.lt_float_safe(op, f"{gnm}.y") or 0.5)
+                        try:
+                            g_item.obj.Refresh(True)
+                        except Exception:
+                            pass
+                        pg_xy = oc.query_grobj_page_pct(op, g_item.name, l_idx, gnm)
+                        if pg_xy is not None:
+                            xp_pct, y_top_pct = pg_xy
+                        else:
+                            xp_pct = l_p + 0.5 * w_p
+                            y_top_pct = t_p + 0.5 * h_p
 
-                    xp_pct = l_p + x_lf * w_p
-                    y_top_pct = t_p + y_lf * h_p
                     bold_i = 1 if ("\\b(" in txt_upgraded) else default_bold
                     pos_sc = 0 if h_al == 1 else (1 if h_al == 2 else 2)
 
                     lines_split = [ln_s.strip() for ln_s in txt_upgraded.splitlines() if ln_s.strip()]
-                    row_step_pct = max(2.2, phys_fs * 1.90 * cap_to_pct_h)
+                    sh_mult = 1.84 if ("\\l(" in txt_upgraded and gnm == "Legend") else 1.46
+                    row_step_pct = max(2.0, phys_fs * sh_mult * cap_to_pct_h)
                     n_lns = len(lines_split)
                     for idx_ln, ln_str in enumerate(lines_split):
                         if v_al == 0:
-                            y_ln_top = y_top_pct + (idx_ln + 0.45) * row_step_pct
+                            top_off_mult = 0.50 if gnm == "Legend" else 0.45
+                            y_ln_top = y_top_pct + (idx_ln + top_off_mult) * row_step_pct
                         elif v_al == 2:
                             y_ln_top = y_top_pct - (n_lns - 1 - idx_ln + 0.45) * row_step_pct
                         else:
@@ -2328,8 +2380,8 @@ def _shield_native_grobj_texts_for_com_export(
                         sw_parts = [sp.strip() for sp in re.split(r"(?=\\l\(\d+(?:\.\d+)?\))", ln_str) if sp.strip()]
                         if len(sw_parts) >= 2:
                             seg_widths: List[float] = []
-                            inter_g = 2.0
-                            sw_sym_w = 2.8 if w_p >= 40.0 else 2.2
+                            inter_g = 2.4
+                            sw_sym_w = max(6.2 if w_p >= 40.0 else 3.8, 2.55 * phys_fs * unit_to_pct_w)
                             for sp_s in sw_parts:
                                 vis_s = ot.strip_origin_rich_text(sp_s).strip()
                                 em_s = sum(
@@ -2340,17 +2392,21 @@ def _shield_native_grobj_texts_for_com_export(
                                 )
                                 seg_widths.append(sw_sym_w + 0.65 + max(2.0, (em_s + 0.15) * phys_fs * unit_to_pct_w) + inter_g)
                             tot_row_w = sum(seg_widths) - inter_g
-                            cur_xp = (
-                                xp_pct - 0.5 * tot_row_w
-                                if h_al == 1
-                                else (xp_pct - tot_row_w if h_al == 2 else xp_pct)
-                            )
+                            if gnm == "Legend" and orig_att != 0:
+                                cur_xp = xp_pct
+                            else:
+                                cur_xp = (
+                                    xp_pct - 0.5 * tot_row_w
+                                    if h_al == 1
+                                    else (xp_pct - tot_row_w if h_al == 2 else xp_pct)
+                                )
                             cur_xp = max(1.2, min(98.8 - tot_row_w, cur_xp))
                             for sp_s, sw_seg_w in zip(sw_parts, seg_widths):
                                 shield_primitives.append((cur_xp, yb_ln, sp_s, phys_fs, col_i, rot_deg, 2, face_dw, bold_i))
                                 cur_xp += sw_seg_w
                         else:
-                            shield_primitives.append((xp_pct, yb_ln, ln_str, phys_fs, col_i, rot_deg, pos_sc, face_dw, bold_i))
+                            eff_psc = 2 if (gnm == "Legend" and orig_att != 0) else pos_sc
+                            shield_primitives.append((xp_pct, yb_ln, ln_str, phys_fs, col_i, rot_deg, eff_psc, face_dw, bold_i))
 
                     to_hide_on_graph.append((lay_num, gnm, go))
 

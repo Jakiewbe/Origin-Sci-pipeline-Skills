@@ -2195,6 +2195,12 @@ int sciorigin_hide_axis_end_ticks(string strGraph, int nLayer0, int nAxisSide, i
     TreeNode tnSpec1;
     if (nAxisSide == 0) tnSpec1 = tr1.Root.Axes.X.Specials.BottomSpecials;
     else if (nAxisSide == 2) tnSpec1 = tr1.Root.Axes.Y.Specials.RightSpecials;
+    else if (nAxisSide == 3) {
+        TreeNode tnZS1 = tr1.Root.GetNode("Axes").GetNode("Z").GetNode("Specials");
+        tnSpec1 = tnZS1.GetNode("FrontSpecials");
+        if (!tnSpec1.IsValid()) tnSpec1 = tnZS1.GetNode("BottomSpecials");
+        if (!tnSpec1.IsValid()) tnSpec1 = tnZS1.FirstNode;
+    }
     else tnSpec1 = tr1.Root.Axes.Y.Specials.LeftSpecials;
     if (!tnSpec1) return -3;
     tnSpec1.SpecialCount.nVal = nNeed;
@@ -2209,6 +2215,12 @@ int sciorigin_hide_axis_end_ticks(string strGraph, int nLayer0, int nAxisSide, i
     TreeNode tnSpec2;
     if (nAxisSide == 0) tnSpec2 = tr2.Root.Axes.X.Specials.BottomSpecials;
     else if (nAxisSide == 2) tnSpec2 = tr2.Root.Axes.Y.Specials.RightSpecials;
+    else if (nAxisSide == 3) {
+        TreeNode tnZS2 = tr2.Root.GetNode("Axes").GetNode("Z").GetNode("Specials");
+        tnSpec2 = tnZS2.GetNode("FrontSpecials");
+        if (!tnSpec2.IsValid()) tnSpec2 = tnZS2.GetNode("BottomSpecials");
+        if (!tnSpec2.IsValid()) tnSpec2 = tnZS2.FirstNode;
+    }
     else tnSpec2 = tr2.Root.Axes.Y.Specials.LeftSpecials;
     if (!tnSpec2 || !tnSpec2.Specials) return -5;
     int idx = 0;
@@ -2406,6 +2418,153 @@ int sciorigin_style_colorscale(string strGraph, int nLayer0)
             }
         }
     }
+    gl.UpdateThemeIDs(rt);
+    BOOL ok = go.ApplyFormat(tr, FALSE, TRUE);
+    gp.Refresh(TRUE);
+    return ok ? 1 : 0;
+}
+
+int sciorigin_grobj_page_pct(string strGraph, int nLayer0, string strObj)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+    GraphObject go = gl.GraphObjects(strObj);
+    if (!go.IsValid()) return -3;
+
+    Tree tr;
+    tr = go.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode tnDim = tr.Root.GetNode("Dimension");
+    if (!tnDim.IsValid()) return -4;
+    TreeNode tnU = tnDim.GetNode("Units");
+    TreeNode tnX;
+    TreeNode tnY;
+    if (strObj.CompareNoCase("Legend") == 0 || strObj.CompareNoCase("SPECTRUM1") == 0 || strObj.CompareNoCase("ColorScale") == 0)
+    {
+        if (strObj.CompareNoCase("Legend") == 0 && tnU.IsValid() && tnU.nVal == 7 && tnDim.GetNode("PosX").IsValid())
+            tnX = tnDim.GetNode("PosX");
+        else
+            tnX = tnDim.GetNode("Left");
+        if (!tnX.IsValid()) tnX = tnDim.GetNode("PosX");
+        tnY = tnDim.GetNode("Top");
+        if (!tnY.IsValid()) tnY = tnDim.GetNode("PosY");
+    }
+    else
+    {
+        tnX = tnDim.GetNode("PosX");
+        if (!tnX.IsValid()) tnX = tnDim.GetNode("Left");
+        tnY = tnDim.GetNode("PosY");
+        if (!tnY.IsValid()) tnY = tnDim.GetNode("Top");
+    }
+    if (!tnU.IsValid() || !tnX.IsValid() || !tnY.IsValid()) return -5;
+
+    fpoint fptOld(tnX.dVal, tnY.dVal);
+    fpoint fptPage = go.UnitsConvert(fptOld, tnU.nVal, UNITS_PAGE);
+    LT_set_var("__so_go_xp", fptPage.x);
+    LT_set_var("__so_go_yp", fptPage.y);
+    return 1;
+}
+
+int sciorigin_style_polar_radial(string strGraph, int nLayer0)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+
+    double dFontId = 0, dTkPt = 20, dBold = 1, dInk = 16843009, dLw = 1.4;
+    LT_get_var("__so_pr_fid", &dFontId);
+    LT_get_var("__so_pr_tkpt", &dTkPt);
+    LT_get_var("__so_pr_bold", &dBold);
+    LT_get_var("__so_pr_ink", &dInk);
+    LT_get_var("__so_pr_lw", &dLw);
+
+    int nFaceUse = ((int)dFontId > 0) ? (int)FontFaceIndex_to_DWORD((int)dFontId) : 0;
+    Tree tr;
+    tr = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode rt = tr.Root;
+    if (!rt.IsValid()) return -3;
+
+    TreeNode ax1 = rt.GetNode("DimAxes").GetNode("DimAxis2").GetNode("NewAxes").GetNode("NewAxis1");
+    if (!ax1.IsValid()) return -4;
+    TreeNode pos1 = ax1.GetNode("Position");
+    if (pos1.IsValid())
+    {
+        TreeNode tnOff = pos1.GetNode("Offset");
+        if (tnOff.IsValid()) tnOff.dVal = 36.0;
+    }
+    TreeNode ln1 = ax1.GetNode("Line");
+    _so_set_int_child(ln1, "Show", 1);
+    _so_set_int_child(ln1, "Color", (int)dInk);
+    _so_set_dbl_child(ln1, "Width", dLw);
+    TreeNode tk1 = ax1.GetNode("Ticks");
+    if (tk1.IsValid())
+    {
+        _so_set_int_child(tk1.GetNode("MajorTicks"), "Type", 1);
+        _so_set_int_child(tk1.GetNode("MinorTicks"), "Type", 0);
+    }
+    TreeNode ml1 = ax1.GetNode("Labels").GetNode("MajorLabels");
+    if (ml1.IsValid())
+    {
+        _so_set_int_child(ml1, "Show", 1);
+        _so_set_int_child(ml1, "ShowEx", 1);
+        _so_set_int_child(ml1, "Color", (int)dInk);
+        TreeNode mf1 = ml1.GetNode("Font");
+        if (nFaceUse != 0) _so_set_int_child(mf1, "Face", nFaceUse);
+        _so_set_dbl_child(mf1, "Size", dTkPt);
+        _so_set_int_child(mf1, "Bold", (int)dBold);
+    }
+    gl.UpdateThemeIDs(rt);
+    BOOL ok = gl.ApplyFormat(tr, FALSE, TRUE);
+    gp.Refresh(TRUE);
+    return ok ? 1 : 0;
+}
+
+int sciorigin_set_axis_ticks_dataset(string strGraph, int nLayer0, int nAxisCode, string strDataset)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+
+    Tree tr;
+    tr = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode rt = tr.Root;
+    if (!rt.IsValid()) return -3;
+    TreeNode tnAx = (nAxisCode == 0) ? rt.GetNode("Axes").GetNode("X") : rt.GetNode("Axes").GetNode("Y");
+    if (!tnAx.IsValid()) return -4;
+    TreeNode tnSc = tnAx.GetNode("Scale");
+    if (!tnSc.IsValid()) return -5;
+    _so_set_int_child(tnSc, "IncrementBy", 2);
+    _so_set_str_child(tnSc, "MajorTicksFromDataset", strDataset);
+    gl.UpdateThemeIDs(rt);
+    BOOL ok = gl.ApplyFormat(tr, FALSE, TRUE);
+    gp.Refresh(TRUE);
+    return ok ? 1 : 0;
+}
+
+int sciorigin_set_grobj_page_pct(string strGraph, int nLayer0, string strObj, double dLeftPct, double dPosXPct, double dYPct)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+    GraphObject go = gl.GraphObjects(strObj);
+    if (!go.IsValid()) return -3;
+
+    go.Attach = 1;
+    Tree tr;
+    tr = go.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode rt = tr.Root;
+    if (!rt.IsValid()) return -4;
+    TreeNode dm = rt.GetNode("Dimension");
+    if (!dm.IsValid()) return -5;
+    _so_set_int_child(dm, "Units", 7);
+    _so_set_dbl_child(dm, "Left", dLeftPct);
+    _so_set_dbl_child(dm, "Top", dYPct);
+    _so_set_dbl_child(dm, "PosX", dPosXPct);
+    _so_set_dbl_child(dm, "PosY", dYPct);
     gl.UpdateThemeIDs(rt);
     BOOL ok = go.ApplyFormat(tr, FALSE, TRUE);
     gp.Refresh(TRUE);
@@ -2634,7 +2793,7 @@ def hide_axis_end_tick_labels(
     if not ensure_origin_c_bridge(op):
         return False
     ax_k = str(axis or "y").strip().lower()
-    side_code = 0 if ax_k == "x" else (2 if ax_k == "y2" else 1)
+    side_code = 0 if ax_k == "x" else (2 if ax_k == "y2" else (3 if ax_k == "z" else 1))
     try:
         safe_gn = str(graph_name).replace('"', "")
         rc = _lt_float_safe(
@@ -2724,6 +2883,121 @@ def style_native_colorscale(
         except Exception:
             pass
     return False
+
+
+def query_grobj_page_pct(
+    op: Any,
+    graph_name: str,
+    layer_idx_0based: int,
+    obj_name: str,
+) -> Optional[Tuple[float, float]]:
+    """
+    Convert any `GraphObject`'s anchor (`PosX`, `PosY`) into Page-% coordinates (`0..100`) via
+    Origin C `go.UnitsConvert(fpt, Units, UNITS_PAGE)` without mutating `.attach` or `Dimension.Units`.
+    """
+    if not ensure_origin_c_bridge(op):
+        return None
+    try:
+        safe_gn = str(graph_name).replace('"', "")
+        safe_on = str(obj_name).replace('"', "")
+        rc = lt_float_safe(op, f'sciorigin_grobj_page_pct("{safe_gn}", {int(layer_idx_0based)}, "{safe_on}")')
+        if not (math.isfinite(rc) and int(round(rc)) == 1):
+            return None
+        xp = lt_float_safe(op, "__so_go_xp")
+        yp = lt_float_safe(op, "__so_go_yp")
+        try:
+            op.lt_exec("del -v __so_go_xp; del -v __so_go_yp;")
+        except Exception:
+            pass
+        if xp is not None and yp is not None and math.isfinite(xp) and math.isfinite(yp):
+            return (float(xp), float(yp))
+    except Exception:
+        pass
+    return None
+
+
+def style_polar_radial_axis(
+    op: Any,
+    graph_name: str,
+    layer_idx_0based: int = 0,
+    *,
+    tick_pt: float = 20.0,
+    font_id: int = 0,
+    bold_int: int = 1,
+    ink_int: int = 16843009,
+    line_width: float = 1.4,
+) -> bool:
+    """Enable and style native Polar radial axis ticks & scale labels (`DimAxes.DimAxis2.NewAxes.NewAxis1`)."""
+    if not ensure_origin_c_bridge(op):
+        return False
+    try:
+        op.lt_exec(
+            f"__so_pr_fid={int(font_id)}; __so_pr_tkpt={float(tick_pt):.4f}; "
+            f"__so_pr_bold={int(bold_int)}; __so_pr_ink={int(ink_int)}; __so_pr_lw={float(line_width):.4f};"
+        )
+        safe_gn = str(graph_name).replace('"', "")
+        rc = lt_float_safe(op, f'sciorigin_style_polar_radial("{safe_gn}", {int(layer_idx_0based)})')
+        try:
+            op.lt_exec("del -v __so_pr_fid; del -v __so_pr_tkpt; del -v __so_pr_bold; del -v __so_pr_ink; del -v __so_pr_lw;")
+        except Exception:
+            pass
+        return bool(math.isfinite(rc) and int(round(rc)) == 1)
+    except Exception:
+        return False
+
+
+def set_axis_ticks_dataset(
+    op: Any,
+    graph_name: str,
+    layer_idx_0based: int,
+    *,
+    axis: str = "y",
+    dataset_range: str,
+) -> bool:
+    """Bind native `Scale.MajorTicksFromDataset` (`IncrementBy=2`) so major ticks stop at `dataset_range`."""
+    if not dataset_range or not ensure_origin_c_bridge(op):
+        return False
+    ax_code = 0 if str(axis).strip().lower() == "x" else 1
+    try:
+        safe_gn = str(graph_name).replace('"', "")
+        set_lt_str_safe(op, "__so_tk_ds$", str(dataset_range))
+        rc = lt_float_safe(
+            op,
+            f'sciorigin_set_axis_ticks_dataset("{safe_gn}", {int(layer_idx_0based)}, {ax_code}, "%(__so_tk_ds$)")',
+        )
+        try:
+            op.lt_exec("del -vs __so_tk_ds$;")
+        except Exception:
+            pass
+        return bool(math.isfinite(rc) and int(round(rc)) == 1)
+    except Exception:
+        return False
+
+
+def set_grobj_page_pct(
+    op: Any,
+    graph_name: str,
+    layer_idx_0based: int,
+    obj_name: str,
+    x_pct: float,
+    y_pct: float,
+    *,
+    left_pct: Optional[float] = None,
+) -> bool:
+    """Place a `GraphObject` (such as `Legend`) in exact `UNITS_PAGE` (`0..100%`) coordinates without grid quantization."""
+    if not ensure_origin_c_bridge(op):
+        return False
+    try:
+        safe_gn = str(graph_name).replace('"', "")
+        safe_on = str(obj_name).replace('"', "")
+        lf_use = float(x_pct if left_pct is None else left_pct)
+        rc = lt_float_safe(
+            op,
+            f'sciorigin_set_grobj_page_pct("{safe_gn}", {int(layer_idx_0based)}, "{safe_on}", {lf_use:.4f}, {float(x_pct):.4f}, {float(y_pct):.4f})',
+        )
+        return bool(math.isfinite(rc) and int(round(rc)) == 1)
+    except Exception:
+        return False
 
 
 def _resolve_template_path_strict(

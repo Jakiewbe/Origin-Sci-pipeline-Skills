@@ -1011,8 +1011,18 @@ def _infer_panel_xy_bounds(
                 top_legend_headroom=bool(reserve_top_legend_space or has_lbl),
             )
             y_bounds = (float(ry["from"]), float(ry["to"]))
-            if reserve_top_legend_space and has_bar_mark and has_lbl and target_ax.limits is None and target_ax.scale != "log10":
-                req_bl_top = y_hi + 0.24 * max(y_hi - y_bounds[0], 1e-6)
+            if reserve_top_legend_space and has_bar_mark and target_ax.limits is None and target_ax.scale != "log10":
+                tot_bar_s = sum(len(ly.series) for ly in panel.layers if ly.y_axis == y_axis_filter and "bar" in ly.mark)
+                has_other_y_curve = (
+                    panel.y2_axis is not None
+                    and any("bar" not in ly.mark for ly in panel.layers if ly.y_axis != y_axis_filter)
+                )
+                pad_f = (
+                    (0.62 if has_other_y_curve else (0.46 if tot_bar_s >= 4 else 0.30))
+                    if has_lbl
+                    else (0.38 if has_other_y_curve else 0.24)
+                )
+                req_bl_top = y_hi + pad_f * max(y_hi - y_bounds[0], 1e-6)
                 if y_bounds[1] < req_bl_top:
                     ry_bl = ot.compute_nice_axis_range(
                         y_bounds[0],
@@ -1075,15 +1085,31 @@ def _pick_cleanest_legend_corner(
         explicit_corner = "corner_lower_right"
     elif "right" in style:
         explicit_corner = "corner_upper_right"
-    elif "upper_left" in style or "top_left" in style:
+    elif bool(panel.meta.get("explicit_legend_style")) and ("upper_left" in style or "top_left" in style):
         explicit_corner = "corner_upper_left"
 
-    series_xy = [
-        {"x": s.x, "y": s.y}
-        for ly in panel.layers
-        for s in ly.series
-        if s.x and s.y
-    ]
+    series_xy: List[Dict[str, Any]] = []
+    for ly in panel.layers:
+        for s in ly.series:
+            if not s.y:
+                continue
+            y_num = [float(v) for v in s.y if isinstance(v, (int, float)) and math.isfinite(float(v))]
+            if not y_num:
+                continue
+            if s.x and len(s.x) == len(s.y) and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in s.x):
+                x_num = [float(v) for v in s.x]
+                if len(x_num) <= 16 and len(x_num) >= 2 and "bar" not in ly.mark:
+                    xd: List[float] = []
+                    yd: List[float] = []
+                    for i_seg in range(len(x_num) - 1):
+                        ts = np.linspace(0.0, 1.0, 16)
+                        xd.extend((x_num[i_seg] + ts * (x_num[i_seg + 1] - x_num[i_seg])).tolist())
+                        yd.extend((y_num[i_seg] + ts * (y_num[i_seg + 1] - y_num[i_seg])).tolist())
+                    series_xy.append({"x": np.asarray(xd, dtype=float), "y": np.asarray(yd, dtype=float)})
+                else:
+                    series_xy.append({"x": x_num, "y": y_num})
+            else:
+                series_xy.append({"x": [float(k + 1) for k in range(len(y_num))], "y": y_num})
     return ob.pick_cleanest_box_corner(
         series_xy,
         x_bounds,
@@ -1269,12 +1295,39 @@ def _plot_layer_into_glayer(
         ot.write_discrete_riff_pal(pal_file, pastel_fills)
 
         show_lbl = bool(layer.show_value_labels or any(s.show_value_labels for s in layer.series))
-        lbl_fmt = _python_fmt_to_origin_fmt(s_first.value_format)
+        all_y_grp = [float(v) for _, _, sp_item in series_col_plan for v in (sp_item.y or []) if v is not None and math.isfinite(float(v))]
+        all_err_grp = [abs(float(v)) for _, ec_i, sp_item in series_col_plan if ec_i >= 0 and sp_item.y_err for v in sp_item.y_err if v is not None and math.isfinite(float(v))]
+
+        def _resolve_bar_lbl_fmt(fmt_raw: str, vals_seq: Sequence[float]) -> str:
+            if fmt_raw and fmt_raw != "{:.2f}":
+                return _python_fmt_to_origin_fmt(fmt_raw)
+            if vals_seq and all(abs(v - round(v)) < 1e-6 for v in vals_seq):
+                return ".0"
+            if vals_seq and all(abs(v * 10.0 - round(v * 10.0)) < 1e-5 for v in vals_seq):
+                return ".1"
+            return ".2"
+
+        lbl_fmt = _resolve_bar_lbl_fmt(s_first.value_format, all_y_grp)
         lbl_col_int = ot.hex_to_origin_rgb_int("#222222") if show_lbl else None
         bdr_grp_int = ot.hex_to_origin_rgb_int("#2B3440")
         K_grp = len(layer.series)
         grp_gap = 20 if K_grp >= 5 else (28 if K_grp == 4 else (38 if K_grp == 3 else 50))
         err_ink = ot.hex_to_origin_rgb_int("#111111")
+
+        # Width-aware bar-top label sizing + error-cap clearance so clustered bars never collide horizontally or poke through numbers
+        upi_grp = ob._origin_units_per_inch(spec)
+        box_w_est = float(spec["box_rect_w_in"])
+        box_h_est = float(spec["box_rect_h_in"])
+        sub_pitch_in = (max(box_w_est, 1.8) / max(n_rows, 1)) * (1.0 - grp_gap / 100.0) / max(K_grp, 1) * 1.16
+        dec_n = 0 if lbl_fmt == ".0" else (1 if lbl_fmt == ".1" else 2)
+        max_int_ch = max((len(str(int(abs(round(v))))) for v in all_y_grp), default=2)
+        est_lbl_ch = max_int_ch + (1 + dec_n if dec_n > 0 else 0)
+        fit_phys_pt = (sub_pitch_in * 0.92 * upi_grp) / max(0.53 * est_lbl_ch, 1.2)
+        base_phys_pt = float(spec["callout_pt"]) * 0.85
+        lbl_angle_grp = 90 if (show_lbl and K_grp * n_rows >= 15 and fit_phys_pt < 10.5) else 0
+        eff_phys_pt = min(base_phys_pt, max(11.0, fit_phys_pt)) if lbl_angle_grp == 0 else min(base_phys_pt, 13.5)
+        grp_lbl_sz = eff_phys_pt * (comp_val_pt / max(float(spec["callout_pt"]), 1.0))
+        y_span_est = max((max(all_y_grp, default=1.0) + max(all_err_grp, default=0.0)) * 1.32, 1e-6)
 
         ob.activate_layer(op, gp, layer_num_1based)
         pre_cnt = len(gl.plot_list())
@@ -1293,6 +1346,12 @@ def _plot_layer_into_glayer(
                     if (layer.show_value_labels or s_spec.show_value_labels)
                     else None
                 )
+                s_fmt_use = _resolve_bar_lbl_fmt(s_spec.value_format, [float(v) for v in (s_spec.y or []) if v is not None])
+                y_off_s: Optional[int] = None
+                if err_c >= 0 and s_spec.y_err:
+                    max_es = max((abs(float(v)) for v in s_spec.y_err if v is not None and math.isfinite(float(v))), default=0.0)
+                    err_pt_h = (max_es / y_span_est) * max(box_h_est, 1.5) * 72.0
+                    y_off_s = max(32, int(round((err_pt_h / max(eff_phys_pt, 8.0)) * 100.0 + 36.0)))
                 ob.apply_origin_bar_gradient_and_label(
                     p_s,
                     ot.hex_to_origin_rgb_int(pastel_fills[s_idx]),
@@ -1301,9 +1360,11 @@ def _plot_layer_into_glayer(
                     border_color=bdr_grp_int,
                     border_width=bdr_lw,
                     label_color=s_lbl_col,
-                    label_size=comp_val_pt * 0.85,
-                    label_fmt=_python_fmt_to_origin_fmt(s_spec.value_format or s_first.value_format),
+                    label_size=grp_lbl_sz,
+                    label_fmt=s_fmt_use,
                     has_yerr=(err_c >= 0),
+                    label_y_offset=y_off_s,
+                    label_angle=lbl_angle_grp,
                     tnr_face_dword=tnr_dword,
                 )
             if K_grp >= 2 and added_bar_plots:
@@ -3964,7 +4025,36 @@ def _render_dual_y_panel_page(
             else:
                 y2_bounds = (0.0, eff_tc2)
         else:
-            gl_target.set_ylim(float(y_lim_use[0]), float(y_lim_use[1]))
+            raw_side_ys = [float(v) for ly in side_layers for s in ly.series for v in (s.y or []) if v is not None and math.isfinite(float(v))]
+            raw_side_max = max(raw_side_ys) if raw_side_ys else -1.0
+            if (
+                not y_log
+                and ax_spec.limits is None
+                and float(y_lim_use[0]) >= 0.0
+                and 94.0 <= raw_side_max <= 100.0
+            ):
+                eff_tpct = ob.apply_clamped_0_100_y_ticks(
+                    op,
+                    gp,
+                    gl_target,
+                    lay_num,
+                    wb,
+                    used_sheets,
+                    x_lo_use,
+                    x_hi_use,
+                    ylim_top=(134.0 if has_leg_any else 107.0),
+                    max_tick_val=100.0,
+                    step_val=20.0,
+                    side=("left" if side == "y1" else "right"),
+                    color_hex=c_y_hex,
+                    tick_pt=float(spec["tick_label_pt"]),
+                )
+                if side == "y1":
+                    y1_bounds = (0.0, eff_tpct)
+                else:
+                    y2_bounds = (0.0, eff_tpct)
+            else:
+                gl_target.set_ylim(float(y_lim_use[0]), float(y_lim_use[1]))
 
         if is_bottom_layer:
             if is_cat_x and cats:
@@ -4022,8 +4112,13 @@ def _render_dual_y_panel_page(
             _render_guides_into_glayer(op, gp, gl_for_y2, lnum_y2, g_y2, wb, used_sheets, x_b2, y2_bounds)
 
     if has_leg_any:
-        leg_fs = 19.5 if max(len(bot_leg), len(top_leg)) >= 4 else float(spec["legend_pt"])
-        if bot_leg and top_leg:
+        any_bar_leg = y1_has_bar or y2_has_bar
+        leg_fs = (
+            19.5
+            if max(len(bot_leg), len(top_leg)) >= 4
+            else (min(float(spec["legend_pt"]), 20.0) if any_bar_leg else float(spec["legend_pt"]))
+        )
+        if bot_leg and top_leg and (len(bot_leg) + len(top_leg)) > 4:
             ob.configure_custom_legend(
                 gl_bot, bot_leg, fontsize=leg_fs, horizontal=True, pos_mode="interior_top",
                 layer_rect_pct=rect_pct, op=op, gp=gp, layer_num_1based=1
@@ -4764,12 +4859,15 @@ def _render_ternary_page(
     scale_min = min(pw / 10.4, ph / 7.8)
     side_in = round(4.75 * scale_min, 4)
     left_in = round(0.5 * (pw - side_in), 4)
-    top_in = round(1.30 * (ph / 7.8), 4)
+    top_in = round(0.92 * (ph / 7.8), 4)
     gl.lt_exec(f"layer.unit=2; layer.left={left_in}; layer.top={top_in}; layer.width={side_in}; layer.height={side_in};")
 
     wb = op.new_book("w", lname=f"{page_lname}_Ternary")
     used_sheets: set[str] = set()
-    all_series: List[cg.SeriesSpec] = [s for ly in panel.layers for s in ly.series]
+    all_series_pairs: List[Tuple[str, cg.SeriesSpec]] = [
+        (ly.mark, s) for ly in panel.layers for s in ly.series
+    ]
+    all_series: List[cg.SeriesSpec] = [s for _, s in all_series_pairs]
     fb_cols = ot.resolve_series_colors(
         max(1, len(all_series)),
         scheme=(panel.layers[0].color_scheme if panel.layers else "okabe_ito"),
@@ -4782,9 +4880,12 @@ def _render_ternary_page(
     elif panel.meta.get("component_labels") and len(panel.meta["component_labels"]) >= 3:
         cl_raw = list(panel.meta["component_labels"])
         comp_labels = [str(cl_raw[0]), str(cl_raw[1]), str(cl_raw[2])]
+    comp_labels_rich = [
+        re.sub(r"([A-Z][a-z]?)(\d+)", r"\1\\-(\2)", lbl) for lbl in comp_labels
+    ]
 
-    plotted_info: List[Tuple[int, Any, cg.SeriesSpec, str]] = []
-    for s_idx, s in enumerate(all_series):
+    plotted_info: List[Tuple[int, Any, cg.SeriesSpec, str, str]] = []
+    for s_idx, (ly_mark_t, s) in enumerate(all_series_pairs):
         a_vals = [float(v) for v in (s.x or [])]
         b_vals = [float(v) for v in (s.y or [])]
         c_raw = s.meta.get("ternary_c") or s.meta.get("c") or s.meta.get("z")
@@ -4810,7 +4911,7 @@ def _render_ternary_page(
         p_t = gl.add_plot(wks, coly=1, colx=0, colz=2, type=245)
         p_idx_1 = len(gl.plot_list())
         c_hex = ot.normalize_hex(s.color or fb_cols[s_idx % len(fb_cols)])
-        plotted_info.append((p_idx_1, p_t, s, c_hex))
+        plotted_info.append((p_idx_1, p_t, s, c_hex, ly_mark_t))
 
     ob.activate_layer(op, gp, 1)
     try:
@@ -4819,10 +4920,13 @@ def _render_ternary_page(
         pass
 
     leg_entries: List[Tuple[Any, ...]] = []
-    for p_idx_1, _p_t, s, c_hex in plotted_info:
+    for p_idx_1, _p_t, s, c_hex, ly_mark_t in plotted_info:
         c_lt = ot.hex_to_origin_rgb_int(c_hex)
         ls_raw = str(s.line_style or "none").strip().lower()
-        has_ln = ls_raw not in ("none", "", "false")
+        if ly_mark_t == "ternary_scatter":
+            has_ln = bool(s.meta.get("connect_line")) and ls_raw not in ("none", "", "false")
+        else:
+            has_ln = ls_raw not in ("none", "", "false")
         d_c = _line_style_code(ls_raw)
         raw_lw = float(s.line_width_pt or spec["curve_lw_pt"])
         cw_u = int(spec["curve_w_units"]) if abs(raw_lw - 2.8) < 0.4 else max(300, int(round(raw_lw * 500.0)))
@@ -4832,7 +4936,8 @@ def _render_ternary_page(
             m_sh, m_in = 2, 1
         ln_cmd = f"set rt -l 1; set rt -d {d_c}; set rt -w {cw_u};" if has_ln else "set rt -l 0;"
         if m_sh is not None:
-            mk_sz = float(s.marker_size_pt or spec["marker_size_pt"])
+            def_mk_sz = max(11.0, float(spec["marker_size_pt"]) * 1.25) if not has_ln else float(spec["marker_size_pt"])
+            mk_sz = float(s.marker_size_pt or def_mk_sz)
             kf_code = 1 if int(m_in) == 2 else 0
             sym_cmd = f"set rt -k {int(m_sh)}; set rt -kf {kf_code}; set rt -z {mk_sz};"
         else:
@@ -4873,18 +4978,23 @@ def _render_ternary_page(
         )
         if f_id > 0:
             sub_ax_cmds.append(f"layer.{sax}.label.font={f_id};")
-    sub_ax_cmds.append(f"layer.x.inc={tern_inc}; layer.y.inc={tern_inc}; layer.z.inc={tern_inc};")
+    sub_ax_cmds.append(
+        f"layer.x.inc={tern_inc}; layer.y.inc={tern_inc}; layer.z.inc={tern_inc}; "
+        f"layer.x.firstTick={tern_inc}; layer.y.firstTick={tern_inc}; layer.z.firstTick={tern_inc};"
+    )
     sub_ax_cmds.append(
         "if (exist(YL, 16)) { label -r YL; }; if (exist(ZB, 16)) { label -r ZB; }; "
-        "if (exist(XT, 16)) { label -r XT; }; label -r Legend;"
+        "if (exist(XT, 16)) { label -r XT; }; Legend.show=0;"
     )
     gl.lt_exec(" ".join(sub_ax_cmds))
     for go in list(gl.obj.GraphObjects):
-        if getattr(go, "Name", "") in ("Legend", "BBUTN1", "YL", "ZB", "XT"):
+        if getattr(go, "Name", "") in ("BBUTN1", "YL", "ZB", "XT"):
             try:
                 go.Destroy()
             except Exception:
                 pass
+    for side_t in ("x", "y2", "z"):
+        oc.hide_axis_end_tick_labels(op, gp.name, 0, axis=side_t, hide_begin=True, hide_end=False)
 
     try:
         u_t = int(round(float(op.po.LT_evaluate("layer.unit"))))
@@ -4897,29 +5007,33 @@ def _render_ternary_page(
         else:
             ll_in, lt_in, lw_in, lh_in = pw * ll_v / 100.0, ph * lt_v / 100.0, pw * lw_v / 100.0, ph * lh_v / 100.0
     except Exception:
-        ll_in, lt_in, lw_in, lh_in = left_in, top_in, side_in, side_in * 0.866025
+        ll_in, lt_in, lw_in, lh_in = left_in, top_in, side_in, side_in
+
+    tri_bot_in = lt_in + lh_in
+    tri_top_in = tri_bot_in - 0.866025 * lw_in
+    tri_mid_y_in = 0.50 * (tri_top_in + tri_bot_in)
 
     ax_fs = min(float(spec["axis_title_pt"]), 24.5 * (ph / 7.8))
-    d_edge = 0.84 * (ph / 7.8)
-    d_bot = 0.86 * (ph / 7.8)
+    d_edge = 0.90 * (ph / 7.8)
+    d_bot = 0.88 * (ph / 7.8)
     # Native TERNARY (`XYZ`) axes: Bottom (`XB` = X = comp_labels[0]), Right (`YR` = Y = comp_labels[1]), Left (`ZF` = Z = comp_labels[2])
     lx_in = ll_in + 0.25 * lw_in - 0.866025 * d_edge
-    ly_in = lt_in + 0.50 * lh_in - 0.500000 * d_edge
+    ly_in = tri_mid_y_in - 0.500000 * d_edge
     rx_in = ll_in + 0.75 * lw_in + 0.866025 * d_edge
-    ry_in = lt_in + 0.50 * lh_in - 0.500000 * d_edge
+    ry_in = tri_mid_y_in - 0.500000 * d_edge
     bx_in = ll_in + 0.50 * lw_in
-    by_in = min(ph - 0.34 * (ph / 7.8), lt_in + lh_in + d_bot)
+    by_in = min(ph - 0.36 * (ph / 7.8), tri_bot_in + d_bot)
 
     ob.style_origin_native_axis_title(
-        gl, "XB", comp_labels[0], fontsize=ax_fs, color_int=ink_int, rotate=0,
+        gl, "XB", comp_labels_rich[0], fontsize=ax_fs, color_int=ink_int, rotate=0,
         pos_page_pct=((bx_in / pw) * 100.0, (by_in / ph) * 100.0), op=op, gp=gp, layer_num_1based=1,
     )
     ob.style_origin_native_axis_title(
-        gl, "YR", comp_labels[1], fontsize=ax_fs, color_int=ink_int, rotate=300,
+        gl, "YR", comp_labels_rich[1], fontsize=ax_fs, color_int=ink_int, rotate=300,
         pos_page_pct=((rx_in / pw) * 100.0, (ry_in / ph) * 100.0), op=op, gp=gp, layer_num_1based=1,
     )
     ob.style_origin_native_axis_title(
-        gl, "ZF", comp_labels[2], fontsize=ax_fs, color_int=ink_int, rotate=60,
+        gl, "ZF", comp_labels_rich[2], fontsize=ax_fs, color_int=ink_int, rotate=60,
         pos_page_pct=((lx_in / pw) * 100.0, (ly_in / ph) * 100.0), op=op, gp=gp, layer_num_1based=1,
     )
 
@@ -4930,7 +5044,7 @@ def _render_ternary_page(
             fontsize=min(float(spec["legend_pt"]), 19.5 * (ph / 7.8)),
             horizontal=False,
             pos_mode="page_upper_right",
-            layer_rect_pct=(62.5, 3.8, 34.5, 25.0),
+            layer_rect_pct=(64.0, 14.0, 26.0, 20.0),
             op=op,
             gp=gp,
             layer_num_1based=1,
@@ -5007,7 +5121,7 @@ def _render_polar_radar_page(
         ob.activate_layer(op, gp, 1)
         for go in list(gl.obj.GraphObjects):
             gnm = getattr(go, "Name", "")
-            if gnm in ("BBUTN1", "Legend", "XB", "XT", "YR", "label") or "BUTN" in gnm.upper():
+            if gnm in ("BBUTN1", "XB", "XT", "YR", "label") or "BUTN" in gnm.upper():
                 try:
                     go.Destroy()
                 except Exception:
@@ -5076,7 +5190,7 @@ def _render_polar_radar_page(
         scale_min = min(pw / 10.4, ph / 7.8)
         side_in = round(4.45 * scale_min, 4)
         left_in = round(0.5 * (pw - side_in), 4)
-        top_in = round(0.96 * (ph / 7.8), 4)
+        top_in = round(1.22 * (ph / 7.8), 4)
         ob.set_graph_page_inches(gp, pw, ph)
         ob.activate_layer(op, gp, 1)
 
@@ -5100,6 +5214,8 @@ def _render_polar_radar_page(
             else ""
         )
 
+        comp_rad_tk = comp_tk * 0.86
+        rad_ax_lw = max(1.0, bt * 0.72)
         gl.lt_exec(
             f"layer.unit=2; layer.left={left_in}; layer.top={top_in}; layer.width={side_in}; layer.height={side_in}; "
             f"layer.x.from=0; layer.x.to=360; layer.x.inc=45; layer.x2.inc=45; "
@@ -5108,20 +5224,34 @@ def _render_polar_radar_page(
             f"layer.x.label.bold={bold_i}; layer.x2.label.bold={bold_i}; "
             f"layer.x.label.color={ink_int}; layer.x2.label.color={ink_int}; "
             f"layer.y.from={r_lo}; layer.y.to={r_max}; layer.y.inc={r_step}; "
-            f"layer.y.showAxes=0; layer.y.ticks=0; layer.y.showLabels=0; "
+            f"layer.y.showAxes=1; layer.y.ticks=1; layer.y.showLabels=1; "
+            f"layer.y.thickness={rad_ax_lw}; layer.y.color={ink_int}; "
+            f"layer.y.label.pt={comp_rad_tk}; layer.y.label.bold={bold_i}; layer.y.label.color={ink_int}; "
             f"layer.y2.showAxes=0; layer.y2.ticks=0; layer.y2.showLabels=0; "
             f"layer.y.grid.show=1; layer.x.grid.show=1; "
             f"{f_cmd}"
             f"if (exist(XB, 16)) {{ label -r XB; }}; if (exist(XT, 16)) {{ label -r XT; }}; "
-            f"if (exist(YR, 16)) {{ label -r YR; }}; label -r Legend;"
+            f"if (exist(YR, 16)) {{ label -r YR; }}; Legend.show=0;"
         )
         for go in list(gl.obj.GraphObjects):
             gnm = getattr(go, "Name", "")
-            if gnm in ("BBUTN1", "Legend", "XB", "XT", "YR", "label") or "BUTN" in gnm.upper():
+            if gnm in ("BBUTN1", "XB", "XT", "YR", "label") or "BUTN" in gnm.upper():
                 try:
                     go.Destroy()
                 except Exception:
                     pass
+        oc.style_polar_radial_axis(
+            op,
+            gp.name,
+            0,
+            tick_pt=comp_rad_tk,
+            font_id=f_id,
+            bold_int=bold_i,
+            ink_int=ink_int,
+            line_width=rad_ax_lw,
+        )
+        ob.activate_layer(op, gp, 1)
+        gl.lt_exec(f"layer.unit=2; layer.left={left_in}; layer.top={top_in}; layer.width={side_in}; layer.height={side_in};")
 
         ob.style_origin_native_axis_title(
             gl,
@@ -5130,7 +5260,7 @@ def _render_polar_radar_page(
             fontsize=min(float(spec["axis_title_pt"]), 24.0 * (ph / 7.8)),
             color_int=ink_int,
             rotate=0,
-            pos_page_pct=(50.0, 91.5),
+            pos_page_pct=(50.0, 88.5),
             op=op,
             gp=gp,
             layer_num_1based=1,
@@ -5143,7 +5273,7 @@ def _render_polar_radar_page(
                 fontsize=min(float(spec["legend_pt"]), 19.5 * (ph / 7.8)),
                 horizontal=False,
                 pos_mode="page_upper_right",
-                layer_rect_pct=(63.5, 3.8, 33.5, 24.0),
+                layer_rect_pct=(68.0, 10.0, 25.0, 20.0),
                 op=op,
                 gp=gp,
                 layer_num_1based=1,
@@ -5747,13 +5877,14 @@ def _render_single_panel_page(
 
     has_stacked_100 = any(ly.mark == "bar_stacked_100pct" for ly in panel.layers if ly.y_axis == "y1")
     has_stacked = any(ly.mark in ("bar_stacked", "bar_stacked_100pct") for ly in panel.layers)
+    has_grouped_bar = any(ly.mark in ("bar_grouped_gradient", "bar_dot_error") and len(ly.series) >= 2 for ly in panel.layers)
     has_stat = any(ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box") for ly in panel.layers)
     has_volcano = any(ly.layer_id == "volcano_main" for ly in panel.layers) or bool(panel.meta.get("point_callouts"))
     has_dense_guides = sum(1 for g in panel.guides if g.kind in ("hline", "span_v")) >= 3
     n_leg = len(all_leg)
     want_leg = (panel.legend_style != "none") and bool(all_leg)
     use_interior_top_leg = (
-        (has_stacked or has_volcano or (has_stat and n_leg <= 7) or (has_dense_guides and n_leg <= 4 and not panel.insets))
+        (has_stacked or has_grouped_bar or has_volcano or (has_stat and n_leg <= 7) or (has_dense_guides and n_leg <= 4 and not panel.insets))
         and want_leg
     )
 
