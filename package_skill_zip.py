@@ -3,7 +3,7 @@ package_skill_zip.py - Build a clean, portable standalone Skill ZIP archive for 
 (WorkBuddy, CodeBuddy, Doubao Agent / Coze, Claude Desktop, and custom Agent hosts).
 
 Usage:
-    python package_skill_zip.py [--output-dir ./dist] [--output ./dist/sci-origin-pipeline.zip]
+    python package_skill_zip.py [--output-dir ./dist] [--output ./dist/origin-sci-pipeline.zip]
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def build_skill_zip(
     output_file: Path | None = None,
 ) -> dict:
     repo_root = repo_root.resolve()
-    skill_dir = repo_root / "skills" / "sci-origin-pipeline"
+    skill_dir = repo_root / "skills" / "origin-sci-pipeline"
     plugin_json = repo_root / "plugin.json"
 
     if not (skill_dir / "SKILL.md").exists():
@@ -49,7 +49,7 @@ def build_skill_zip(
         zip_path = output_file.resolve()
     else:
         out_root = (output_dir or (repo_root / "dist")).resolve()
-        zip_path = out_root / f"sci-origin-pipeline-v{version}-skill.zip"
+        zip_path = out_root / f"origin-sci-pipeline-v{version}-skill.zip"
     zip_path.parent.mkdir(parents=True, exist_ok=True)
 
     collected: List[Path] = []
@@ -81,7 +81,7 @@ def build_skill_zip(
     fixed_dt = (2026, 1, 1, 0, 0, 0)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for p in collected:
-            arcname = f"sci-origin-pipeline/{p.relative_to(skill_dir).as_posix()}"
+            arcname = f"origin-sci-pipeline/{p.relative_to(skill_dir).as_posix()}"
             zi = zipfile.ZipInfo(filename=arcname, date_time=fixed_dt)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = 0o644 << 16
@@ -100,7 +100,7 @@ def build_skill_zip(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Package skills/sci-origin-pipeline as a clean standalone ZIP for WorkBuddy/Doubao/Coze upload."
+        description="Package skills/origin-sci-pipeline as a clean standalone ZIP for WorkBuddy/Doubao/Coze upload."
     )
     parser.add_argument("--repo-root", default=None, help="Repository root containing plugin.json and skills/")
     parser.add_argument("--output-dir", default=None, help="Directory for generated ZIP (default: <repo_root>/dist)")

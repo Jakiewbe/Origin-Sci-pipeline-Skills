@@ -21,7 +21,7 @@ import numpy as np
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS_DIR = REPO_ROOT / "skills" / "sci-origin-pipeline" / "scripts"
+SCRIPTS_DIR = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
 GALLERY_DIR = REPO_ROOT / "assets" / "gallery"
 
 if str(SCRIPTS_DIR) not in sys.path:

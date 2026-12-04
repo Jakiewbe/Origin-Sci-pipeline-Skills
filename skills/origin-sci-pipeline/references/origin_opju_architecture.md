@@ -201,7 +201,7 @@ Bode 双层使用 `layer.unit=1`（% 页面）定位，不用 `layer.unit=2`（�
   1. 未传 `--allow-origin-extension` -> `ERR_EXTENSION_OPT_IN_REQUIRED`；
   2. 与 `--skip-origin` 共用 -> `ERR_EXTENSION_ORIGIN_REQUIRED`；
   3. 与 `update_existing` `writeback.enabled=true` 互斥 -> `ERR_EXTENSION_WRITEBACK_CONFLICT`；
-  4. `path` 须为配置目录内普通 UTF-8 文件（`<= 64 KiB`，`.ogs`/`.lt` 或 `.py`），严禁 `..` 越界、符号链接/目录联接、核心技能目录 `skills/sci-origin-pipeline/` 内路径或与 `source_opju` 别名 -> `ERR_EXTENSION_PATH`；单次读取字节并校验 `sha256` -> `ERR_EXTENSION_HASH`。
+  4. `path` 须为配置目录内普通 UTF-8 文件（`<= 64 KiB`，`.ogs`/`.lt` 或 `.py`），严禁 `..` 越界、符号链接/目录联接、核心技能目录 `skills/origin-sci-pipeline/` 内路径或与 `source_opju` 别名 -> `ERR_EXTENSION_PATH`；单次读取字节并校验 `sha256` -> `ERR_EXTENSION_HASH`。
 - **17 项受控样式白名单**（由宿主解析校验并重建安全 LabTalk，严禁变量展开、`%()`、`$`、函数调用、`run`/`save`/`doc`/`exit`/`pe_`/`win` 或文件 I/O，违反报 `ERR_EXTENSION_COMMAND`）：
   - 轴属性（`layer.{x|x2|y|y2}.*`）：`thickness` (`0.25–12.0`)、`showAxes` (`0–3`)、`ticks` (`0–5`)、`minorTicks` (`0–19`)、`showMinorTicks` (`0|1`)、`showLabels` (`0–3`)、`color` (`0–16777215` 或 `#RRGGBB`)、`grid.show`/`grid.minorShow` (`0|1`)、`grid.majorStyle` (`0–8`)、`grid.majorWidth` (`0.25–6.0`)、`label.rotate` (`-90–90`)、`label.pt` (`4–48`)、`label.bold` (`0|1`)、`label.color` (`0–16777215` 或 `#RRGGBB`)；
   - 图层属性：`layer.frame` (`0|1`)、`layer.color` (`0–16777215` 或 `#RRGGBB`)。

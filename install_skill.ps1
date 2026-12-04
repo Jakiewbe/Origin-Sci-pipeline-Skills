@@ -12,7 +12,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $SuiteRoot      = Split-Path -Parent $MyInvocation.MyCommand.Path
-$SkillSrc       = Join-Path $SuiteRoot "skills\sci-origin-pipeline"
+$SkillSrc       = Join-Path $SuiteRoot "skills\origin-sci-pipeline"
 $PluginJsonPath = Join-Path $SuiteRoot "plugin.json"
 $UserHome       = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 
@@ -125,8 +125,8 @@ function Install-StagedAntigravityPlugin {
         Copy-Item -Recurse -Force -LiteralPath (Join-Path $SuiteRoot "skills") -Destination (Join-Path $stageDir "skills")
         Scrub-PythonCaches -RootDir $stageDir
 
-        $reqSkill = Join-Path $stageDir "skills\sci-origin-pipeline\SKILL.md"
-        $reqRun   = Join-Path $stageDir "skills\sci-origin-pipeline\scripts\run_pipeline.py"
+        $reqSkill = Join-Path $stageDir "skills\origin-sci-pipeline\SKILL.md"
+        $reqRun   = Join-Path $stageDir "skills\origin-sci-pipeline\scripts\run_pipeline.py"
         if (-not (Test-Path -LiteralPath $reqSkill) -or -not (Test-Path -LiteralPath $reqRun)) {
             throw "Staged Antigravity plugin verification failed in $stageDir"
         }
@@ -154,19 +154,19 @@ function Install-StagedAntigravityPlugin {
 }
 
 $WorkspaceRelPaths = @{
-    Standard    = ".agents\skills\sci-origin-pipeline"
-    Antigravity = ".agents\skills\sci-origin-pipeline"
-    ClaudeCode  = ".claude\skills\sci-origin-pipeline"
-    WorkBuddy   = ".workbuddy\skills\sci-origin-pipeline"
-    CodeBuddy   = ".codebuddy\skills\sci-origin-pipeline"
-    Trae        = ".trae\skills\sci-origin-pipeline"
+    Standard    = ".agents\skills\origin-sci-pipeline"
+    Antigravity = ".agents\skills\origin-sci-pipeline"
+    ClaudeCode  = ".claude\skills\origin-sci-pipeline"
+    WorkBuddy   = ".workbuddy\skills\origin-sci-pipeline"
+    CodeBuddy   = ".codebuddy\skills\origin-sci-pipeline"
+    Trae        = ".trae\skills\origin-sci-pipeline"
 }
 
 $GlobalSkillRelPaths = @{
-    ClaudeCode = ".claude\skills\sci-origin-pipeline"
-    WorkBuddy  = ".workbuddy\skills\sci-origin-pipeline"
-    CodeBuddy  = ".codebuddy\skills\sci-origin-pipeline"
-    Trae       = ".trae\skills\sci-origin-pipeline"
+    ClaudeCode = ".claude\skills\origin-sci-pipeline"
+    WorkBuddy  = ".workbuddy\skills\origin-sci-pipeline"
+    CodeBuddy  = ".codebuddy\skills\origin-sci-pipeline"
+    Trae       = ".trae\skills\origin-sci-pipeline"
 }
 
 if ($Scope -in @("Workspace", "Both")) {
@@ -184,12 +184,12 @@ if ($Scope -in @("Workspace", "Both")) {
 
 if ($Scope -in @("Global", "Both")) {
     if ($Target -in @("Standard", "Antigravity", "AllWorkspace")) {
-        $GlobalPluginDir = Join-Path $UserHome ".gemini\config\plugins\sci-origin-pipeline"
+        $GlobalPluginDir = Join-Path $UserHome ".gemini\config\plugins\origin-sci-pipeline"
         $fpPlug = Install-StagedAntigravityPlugin -PluginDir $GlobalPluginDir
         Write-Host "[OK] Installed SciOrigin $VersionLabel (Antigravity Global Plugin, sha=$fpPlug) -> $GlobalPluginDir" -ForegroundColor Cyan
 
         if ($Target -eq "Standard") {
-            $GlobalStdDir = Join-Path $UserHome ".agents\skills\sci-origin-pipeline"
+            $GlobalStdDir = Join-Path $UserHome ".agents\skills\origin-sci-pipeline"
             $fpStd = Install-StagedSkillTree -SourceDir $SkillSrc -TargetDir $GlobalStdDir
             Write-Host "[OK] Synced SciOrigin $VersionLabel (Standard Global Skill, sha=$fpStd) -> $GlobalStdDir" -ForegroundColor Cyan
         }

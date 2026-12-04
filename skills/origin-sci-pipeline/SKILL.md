@@ -1,5 +1,5 @@
 ---
-name: sci-origin-pipeline
+name: origin-sci-pipeline
 description: OriginPro-native scientific plotting, template reuse, and cross-OPJU composition pipeline (v9.2). Use for plotting CSV/Excel data, exporting editable OriginPro .opju/.opj or journal TIFF/PDF (Nature/Science/Cell/ACS/IEEE), reusing .otpu/.oth templates, safely updating .opju, composing multi-panel figures across OPJUs, or offline previews on macOS/Linux/cloud agents. 触发词：科研绘图、论文出图、OriginPro、.opju、跨OPJU组图、拼版、模板复用、统计显著性、XPS/Raman/XRD/FTIR/EIS/生存曲线/火山图。
 ---
 
