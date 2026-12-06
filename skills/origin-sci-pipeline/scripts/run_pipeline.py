@@ -2017,6 +2017,8 @@ def cmd_validate_config(
 
         if mode == "render_template":
             _, _, pre_meta = validate_render_template_config(cfg, base_dir=cfg_p.parent)
+            for adv in (pre_meta.get("export_spec") or {}).get("advisories") or []:
+                findings.append({"level": "INFO_EXPORT_SPEC", "region": "Export_Spec", "detail": str(adv)})
             summary = {
                 **summary,
                 "template_kind": pre_meta["template_kind"],
@@ -2026,6 +2028,8 @@ def cmd_validate_config(
             }
         elif mode == "update_existing":
             norm_cfg, _, pre_meta = validate_update_existing_config(cfg, base_dir=cfg_p.parent, out_dir=out_dir)
+            for adv in (pre_meta.get("export_spec") or {}).get("advisories") or []:
+                findings.append({"level": "INFO_EXPORT_SPEC", "region": "Export_Spec", "detail": str(adv)})
             summary = {
                 **summary,
                 "source_opju": pre_meta["source_opju"],
@@ -2040,6 +2044,8 @@ def cmd_validate_config(
             )
             for adv in preflight_plan.get("advisories") or []:
                 findings.append({"level": "WARN_COMPOSE_LAYOUT", "region": "Compose_Layout", "detail": str(adv)})
+            for adv in (pre_meta.get("export_spec") or {}).get("advisories") or []:
+                findings.append({"level": "INFO_EXPORT_SPEC", "region": "Export_Spec", "detail": str(adv)})
             summary = {
                 **summary,
                 "layout_name": norm_cfg["layout_name"],
@@ -2071,7 +2077,7 @@ def cmd_validate_config(
             )
             _run_grammar_semantic_audits(work_cfg, fig_spec, layout_plan_obj, findings, swallow_exceptions=False)
             for adv in exp_spec.get("advisories") or []:
-                findings.append({"level": "INFO_EXPORT_ADVISORY", "region": "Export_Spec", "detail": str(adv)})
+                findings.append({"level": "INFO_EXPORT_SPEC", "region": "Export_Spec", "detail": str(adv)})
             summary = {
                 **summary,
                 "title": fig_spec.title,
@@ -2085,9 +2091,15 @@ def cmd_validate_config(
                 summary["requested_mode"] = mode
         elif mode in domain_workflows.DOMAIN_TEMPLATES:
             _resolve_config_relative_paths_in_place(cfg, cfg_p.parent, findings)
+            _, _, dom_exp_spec, _ = origin_theme.resolve_style_bundle(
+                cfg, base_dir=cfg.get("_config_dir"), validate_overrides=False
+            )
+            for adv in dom_exp_spec.get("advisories") or []:
+                findings.append({"level": "INFO_EXPORT_SPEC", "region": "Export_Spec", "detail": str(adv)})
             summary = {
                 **summary,
                 **domain_workflows.validate_domain_mode_config(cfg, mode),
+                "export_spec": dom_exp_spec,
             }
         else:
             raise ValueError(f"Unsupported pipeline mode: {mode}. Supported: {list(CANONICAL_ALL_MODES)}")
@@ -2167,7 +2179,7 @@ def main() -> None:
         dest="data_contract",
         action="store_true",
         default=False,
-        help="Emit a clean single-table read-only CSV/Excel 'data' + 'export' starter config (zero optional packs).",
+        help="For 'chart_grammar' only: emit a clean single-table CSV/Excel 'data' + 'export' starter config (zero optional packs).",
     )
     p_tpl.add_argument(
         "-o",
@@ -2238,13 +2250,13 @@ def main() -> None:
         elif args.cmd == "init-template":
             resolved_gm = chart_grammar.resolve_grammar_mode_alias(args.mode)
             if args.data_contract:
-                if resolved_gm is None:
+                if args.mode != "chart_grammar":
                     raise ValueError(
-                        f"--data-contract applies only to declarative chart grammar modes (got {args.mode!r}); "
-                        "omit --data-contract for native project or domain modes."
+                        f"--data-contract applies only to 'chart_grammar' (got {args.mode!r}); "
+                        f"run 'init-template {args.mode}' without --data-contract to get its mode-specific schema."
                     )
                 tpl_obj = {
-                    "mode": resolved_gm[0],
+                    "mode": "chart_grammar",
                     "title": "Dataset_Figure",
                     "output_dir": "./out_figure",
                     "style_preset": "style_publication_minimal",

@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+sys.dont_write_bytecode = True
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILL_ROOT = REPO_ROOT / "skills" / "origin-sci-pipeline"
 SCRIPTS_DIR = SKILL_ROOT / "scripts"
@@ -144,8 +146,8 @@ COM_STRING_RULES: List[Tuple[str, re.Pattern[str], str]] = [
     ),
     (
         "COM-13",
-        re.compile(r'\blabel\s+(?:-[a-zA-Z]+\s+)*-n\s+\S+\s+"[ \t]*"'),
-        'LabTalk `label -n <name> " "` ignores whitespace-only strings and fails to create the GraphObject; pass `"_"` then assign `go.Text`.',
+        re.compile(r'\blabel\b[^;\n]*(?:-n\s+\S+|-(?:xb|yl|yr|xt|zf|zb|__expr__))\s+"[ \t]*"', re.IGNORECASE),
+        'LabTalk `label -n/-xb/... " "` ignores whitespace-only strings and fails to create the GraphObject; pass `"_"` then assign `go.Text`.',
     ),
 ]
 
@@ -552,14 +554,32 @@ def check_architecture_and_com_lint(errors: List[str]) -> Dict[str, int]:
                     "OriginExt SWIG expects `(value, 'KeyName')`."
                 )
 
-        # COM-02..06, COM-12 on non-docstring string literals
+        # COM-02..06, COM-12, COM-13 on non-docstring string literals AND f-strings (`ast.JoinedStr`)
         doc_ids = _collect_docstring_ids(tree)
+        fstring_part_ids: Set[int] = set()
+        string_samples: List[Tuple[int, str]] = []
         for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
-                val = node.value
-                for code, rx, msg in COM_STRING_RULES:
-                    if rx.search(val):
-                        errors.append(f"{code}: {py_path.name}:{node.lineno}: {msg}")
+            if isinstance(node, ast.JoinedStr):
+                parts: List[str] = []
+                for v in node.values:
+                    if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                        fstring_part_ids.add(id(v))
+                        parts.append(v.value)
+                    else:
+                        parts.append("__EXPR__")
+                string_samples.append((node.lineno, "".join(parts)))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in doc_ids
+                and id(node) not in fstring_part_ids
+            ):
+                string_samples.append((node.lineno, node.value))
+        for lineno, val in string_samples:
+            for code, rx, msg in COM_STRING_RULES:
+                if rx.search(val):
+                    errors.append(f"{code}: {py_path.name}:{lineno}: {msg}")
 
     for label, g in (("top-level", top_graph), ("top-level+deferred", full_graph)):
         cyc = _find_cycle(g)
@@ -668,12 +688,15 @@ def check_hygiene_and_links(errors: List[str]) -> Dict[str, int]:
                 "exceeds post-ablation 6,500 B cap."
             )
 
-    # 3. Private path scan across skill tree & root tracked files
+    # 3. Private path scan across skill tree, tools/, .github/, & root tracked files
     text_exts = {".py", ".md", ".json", ".ps1", ".yml", ".yaml", ".svg"}
     scanned = 0
-    scan_targets = list(sorted(SKILL_ROOT.rglob("*"))) + [
-        p for p in sorted(REPO_ROOT.iterdir()) if p.is_file()
-    ]
+    extra_dirs = [d for d in (REPO_ROOT / "tools", REPO_ROOT / ".github") if d.is_dir()]
+    scan_targets = (
+        list(sorted(SKILL_ROOT.rglob("*")))
+        + [p for d in extra_dirs for p in sorted(d.rglob("*"))]
+        + [p for p in sorted(REPO_ROOT.iterdir()) if p.is_file()]
+    )
     for fp in scan_targets:
         if not fp.is_file() or fp.suffix.lower() not in text_exts:
             continue
@@ -764,12 +787,13 @@ def check_validate_blocking_contract(errors: List[str]) -> Dict[str, int]:
                 f"got status={res_ok.get('status')!r}, warning_count={res_ok.get('warning_count')!r}, warnings={res_ok.get('warnings')!r}"
             )
         if not any(
-            f.get("level") == "INFO_EXPORT_ADVISORY" and "crop='page'" in str(f.get("detail") or "")
+            f.get("level") == "INFO_EXPORT_SPEC" and "crop='page'" in str(f.get("detail") or "")
             for f in (res_ok.get("findings") or [])
         ):
-            errors.append("CONTRACT-EXPORT-ADV: expected INFO_EXPORT_ADVISORY suggesting crop='page' for nature_single_89mm.")
+            errors.append("CONTRACT-EXPORT-ADV: expected INFO_EXPORT_SPEC suggesting crop='page' for nature_single_89mm.")
 
         # Verify `init-template chart_grammar --data-contract` emits clean data+export contract
+        # AND non-`chart_grammar` modes reject `--data-contract` cleanly
         dc_out = td_p / "dc_tpl.json"
         p_dc = subprocess.run(
             [sys.executable, "-B", str(SCRIPTS_DIR / "run_pipeline.py"), "init-template", "chart_grammar", "--data-contract", "-o", str(dc_out)],
@@ -778,13 +802,31 @@ def check_validate_blocking_contract(errors: List[str]) -> Dict[str, int]:
             timeout=15,
             check=False,
         )
+        p_dc_bad = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS_DIR / "run_pipeline.py"), "init-template", "matrix_heatmap", "--data-contract"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
         checked += 1
         if p_dc.returncode != 0 or not dc_out.is_file():
             errors.append(f"CONTRACT-TPL: `init-template chart_grammar --data-contract` failed: {p_dc.stdout} {p_dc.stderr}")
+        elif p_dc_bad.returncode == 0:
+            errors.append("CONTRACT-TPL: `init-template matrix_heatmap --data-contract` must fail rather than emitting 1D XY schema.")
         else:
             dc_obj = json.loads(dc_out.read_text(encoding="utf-8"))
             if not (isinstance(dc_obj.get("data"), dict) and "source" in dc_obj["data"] and isinstance(dc_obj.get("export"), dict)):
                 errors.append(f"CONTRACT-TPL: unexpected --data-contract payload: {dc_obj!r}")
+
+        # Verify COM-13 catches f-string `JoinedStr` patterns (`f'label -s -n {obj_name} " ";'` and `f'label -{k} " ";'`)
+        com13_rx = dict((c, r) for c, r, _ in COM_STRING_RULES)["COM-13"]
+        for sample_fstr in ('f\'label -s -n {obj_name} " ";\'', 'f\'label -{obj_name.lower()} " ";\''):
+            t_f = ast.parse(sample_fstr)
+            j_node = next(n for n in ast.walk(t_f) if isinstance(n, ast.JoinedStr))
+            joined_s = "".join(v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else "__EXPR__" for v in j_node.values)
+            if not com13_rx.search(joined_s):
+                errors.append(f"COM-13-SELFTEST: failed to match reconstructed f-string {joined_s!r}")
 
         # Misspelled `x_axis.title` must emit WARN_CONFIG_UNKNOWN_KEY pointing to `label`
         typo_hits = val.audit_grammar_config_key_typos(

@@ -8,7 +8,7 @@ description: OriginPro-native scientific plotting, template reuse, and cross-OPJ
 - **Entry** (`<SKILL_DIR>` = directory of this file):
   - Windows native: `powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>/scripts/invoke_sciorigin.ps1" <subcmd>`
   - Cross-platform / offline: `python3 -B "<SKILL_DIR>/scripts/run_pipeline.py" <subcmd>` (pass `--skip-origin` only when Origin is unavailable)
-- **5-Step SOP**: `doctor` -> `inspect <file>` (or `inspect-opju <project.opju>`) -> `init-template <mode> [--data-contract] -o task_config.json` -> `validate task_config.json [--journal-spec ...] [--paper-style ...]` -> `run task_config.json [...]`. Run `list-modes`, `list-packs`, or `--help` for all 44 modes.
+- **5-Step SOP**: `doctor` -> `inspect <file>` (or `inspect-opju <project.opju>`) -> `init-template <mode> -o task_config.json` (`init-template chart_grammar --data-contract -o task_config.json` for single-table CSV/Excel) -> `validate task_config.json [--journal-spec ...] [--paper-style ...]` -> `run task_config.json [...]`. Run `list-modes`, `list-packs`, or `--help` for all 44 modes.
 - **Key Domain & Delivery Contracts**:
   - **Journal column width**: When a fixed column width (`nature_single_89mm`, `nature_double_183mm`, etc.) requires exact outer width on exported raster/PDF, set `export.crop: "page"` (`tight_in_page` trims outer margins).
   - **XRD / Spectroscopy waterfall**: Use `mode: "waterfall"`, `x_window: [lo, hi]`, and top-level `reference_sticks: [{"name": "...", "peaks": [...]}]`.
