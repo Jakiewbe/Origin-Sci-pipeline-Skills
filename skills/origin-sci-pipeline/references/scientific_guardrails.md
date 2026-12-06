@@ -1,0 +1,7 @@
+# Scientific & Delivery Judgment Guardrails
+
+1. **No Unrecorded Physical Premises**: Never invent missing experimental parameters or normalization denominators (such as X-ray anode wavelength $\lambda$ for Bragg $d$-spacing, active electrode mass, or unverified impurity phase IDs beyond provided reference sticks). Report observable peak positions (`2theta`, `eV`, `cm^-1`) and explicitly note missing metadata.
+2. **Independent Sample Size (`n`)**: Multiple spots or technical scans on the same physical specimen are technical replicates, not independent biological/experimental `n`.
+3. **Ill-Conditioned Deconvolution & Trace Signals**: High $R^2$ in overlapping envelopes (`O 1s`, `Raman D/G`) does not prove uniqueness. When parameters hit bounds (`WARN_CENTER_AT_BOUND`) or `SNR < 3.5` (`INFO_TRACE_SIGNAL`), report multi-model sensitivity intervals rather than a single deterministic fraction and avoid splitting trace noise into multiple peaks.
+4. **Electrochemical Transient Terminology**: Distinguish constant-current loaded recovery ($I \neq 0$) from open-circuit rest ($I = 0$, OCV), and call the first-sample step drop "apparent initial voltage drop" rather than pure ohmic $I R_\Omega$.
+5. **Audit-Grounded Failure Reporting**: When `validate` or `run` blocks an operation (e.g., `update_existing` refusing writeback due to `clipping="error"` or `rendered_audit` failure), preserve the untouched source file, verify its SHA-256, and report the exact data range vs axis limit conflict from `quality_audit.json` / CLI JSON output.

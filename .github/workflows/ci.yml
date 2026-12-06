@@ -1,0 +1,48 @@
+name: Repo Guard & Skill Packaging CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install runtime dependencies for offline guard & validation
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy scipy pandas openpyxl pillow matplotlib
+      - name: Run architecture, SSOT, COM lint & hygiene guard
+        run: python -B tools/repo_guard.py
+      - name: Verify CLI offline smoke (doctor, list-modes, init-template, validate)
+        run: |
+          python -B skills/origin-sci-pipeline/scripts/run_pipeline.py doctor
+          python -B skills/origin-sci-pipeline/scripts/run_pipeline.py list-modes > /dev/null
+          python -B skills/origin-sci-pipeline/scripts/run_pipeline.py init-template chart_grammar -o /tmp/sciorigin_tpl.json
+          python -B skills/origin-sci-pipeline/scripts/run_pipeline.py validate /tmp/sciorigin_tpl.json
+      - name: Verify deterministic skill ZIP packaging (2-build SHA-256 match & zero bytecode)
+        run: |
+          python -B -c '
+          import hashlib, json, subprocess, sys, zipfile
+          from pathlib import Path
+          p1, p2 = Path("/tmp/sciorigin_ci_1.zip"), Path("/tmp/sciorigin_ci_2.zip")
+          for p in (p1, p2):
+              r = subprocess.run([sys.executable, "-B", "package_skill_zip.py", "--output", str(p)], check=True, capture_output=True, text=True)
+              rcpt = json.loads(r.stdout)
+              assert rcpt["status"] == "success" and rcpt["file_count"] >= 20, rcpt
+          h1 = hashlib.sha256(p1.read_bytes()).hexdigest()
+          h2 = hashlib.sha256(p2.read_bytes()).hexdigest()
+          assert h1 == h2, f"Non-deterministic ZIP build: {h1} != {h2}"
+          with zipfile.ZipFile(p1, "r") as zf:
+              bad = [n for n in zf.namelist() if "__pycache__" in n or n.endswith((".pyc", ".pyo"))]
+              assert not bad, f"Bytecode leaked into skill ZIP: {bad}"
+          print(json.dumps({"deterministic_sha256": h1, "size_bytes": p1.stat().st_size}))
+          '

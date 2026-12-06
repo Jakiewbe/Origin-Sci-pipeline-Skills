@@ -923,32 +923,38 @@ def _apply_native_grobj_on_layer(
     if op is not None and gp is not None:
         activate_layer(op, gp, lay_n)
 
-    go = None
-    try:
-        go = gl.obj.GraphObjects[obj_name]
-    except Exception:
-        go = None
+    def _find_layer_grobj(lay_wrapper: Any, target_name: str) -> Any:
+        try:
+            found = lay_wrapper.obj.GraphObjects[target_name]
+            if found is not None:
+                return found
+        except Exception:
+            pass
+        t_low = target_name.lower()
+        try:
+            for item_go in lay_wrapper.obj.GraphObjects:
+                if str(getattr(item_go, "Name", "") or "").lower() == t_low:
+                    return item_go
+        except Exception:
+            pass
+        return None
+
+    go = _find_layer_grobj(gl, obj_name)
 
     if go is None:
         if obj_name == "Legend":
             gl.lt_exec("legend -r;")
         elif obj_name in ("XB", "YL", "YR", "XT", "ZF", "ZB"):
-            gl.lt_exec(f'label -{obj_name.lower()} " ";')
+            gl.lt_exec(f'label -{obj_name.lower()} "_";')
         else:
-            gl.lt_exec(f'label -s -n {obj_name} " ";')
-        try:
-            go = gl.obj.GraphObjects[obj_name]
-        except Exception:
-            go = None
+            gl.lt_exec(f'label -s -n {obj_name} "_";')
+        go = _find_layer_grobj(gl, obj_name)
         if go is None and obj_name == "Legend":
             oc.record_compat_warning(
                 f"Native 'legend -r' did not create Legend on '{getattr(gp, 'name', '')}' L{lay_n}; falling back to named label."
             )
-            gl.lt_exec('label -s -n Legend " ";')
-            try:
-                go = gl.obj.GraphObjects[obj_name]
-            except Exception:
-                go = None
+            gl.lt_exec('label -s -n Legend "_";')
+            go = _find_layer_grobj(gl, obj_name)
 
     if go is not None:
         try:
@@ -2329,6 +2335,36 @@ def _shield_native_grobj_texts_for_com_export(
                         pg_xy = oc.query_grobj_page_pct(op, g_item.name, l_idx, gnm)
                         if pg_xy is not None:
                             xp_pct, y_top_pct = pg_xy
+                        elif gnm.upper() in {"XB", "YL", "YR", "XT"}:
+                            gnm_u = gnm.upper()
+                            l_in = (l_p / 100.0) * pw_in
+                            t_in = (t_p / 100.0) * ph_in
+                            w_in = (w_p / 100.0) * pw_in
+                            h_in = (h_p / 100.0) * ph_in
+                            off_in, edge_pad = compute_axis_title_offset_in(
+                                gnm_u,
+                                pw_in=pw_in,
+                                ph_in=ph_in,
+                                w_p=w_p,
+                                h_p=h_p,
+                                t_p=t_p,
+                                u_code=_uc,
+                                axis_title_pt=phys_fs,
+                                orig_fs=phys_fs,
+                                has_vis_y_lbl=(_ysl != 0),
+                            )
+                            if gnm_u == "XB":
+                                xp_pct = l_p + 0.5 * w_p
+                                y_top_pct = (min(ph_in - edge_pad, t_in + h_in + off_in) / ph_in) * 100.0
+                            elif gnm_u == "XT":
+                                xp_pct = l_p + 0.5 * w_p
+                                y_top_pct = (max(edge_pad, t_in - off_in) / ph_in) * 100.0
+                            elif gnm_u == "YL":
+                                xp_pct = (max(edge_pad, l_in - off_in) / pw_in) * 100.0
+                                y_top_pct = t_p + 0.5 * h_p
+                            else:
+                                xp_pct = (min(pw_in - edge_pad, l_in + w_in + off_in) / pw_in) * 100.0
+                                y_top_pct = t_p + 0.5 * h_p
                         else:
                             xp_pct = l_p + 0.5 * w_p
                             y_top_pct = t_p + 0.5 * h_p

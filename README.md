@@ -306,7 +306,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ## OriginPro 版本支持与边界
 
-详细能力探测与回退链见 [`origin_opju_architecture.md`](./skills/origin-sci-pipeline/references/origin_opju_architecture.md)。
+详细能力探测与回退链由 [`origin_compat.py`](./skills/origin-sci-pipeline/scripts/origin_compat.py) 自动执行（`doctor` 可输出完整 9 项能力矩阵）。
 
 | OriginPro 版本 | 工程保存格式 | 兼容档位 | 验证状态 | 说明 |
 | :--- | :---: | :--- | :--- | :--- |
@@ -333,10 +333,9 @@ origin-sci-pipeline/
 │   ├── workflow_banner.svg                         # v9.2 输入、引擎与 QA 闭环架构图
 │   ├── compose_and_style.svg                       # 五层样式解析与跨 OPJU 组图架构图
 │   └── gallery/                                    # OriginPro 2024 实机合成展示图
-└── skills/origin-sci-pipeline/                     # 独立技能树（共 48 个文件 / 28 个 Python 模块）
-    ├── SKILL.md                                    # 跨 Agent 技能入口、5 步 SOP 与四卡契约（<= 13.5 KB 静态提示预算）
+└── skills/origin-sci-pipeline/                     # 独立技能树（30 个 Python 模块 · 4 层无环架构）
+    ├── SKILL.md                                    # 跨 Agent 技能入口与防幻觉工作流
     ├── presets/                                    # 双预设、9 种期刊栏宽、图型目录与可选谱学预设
-    ├── references/                                 # 四张工作卡、Origin 架构与出版排版工艺手册
     └── scripts/                                    # 4 层无环架构（L0 基础 -> L1 几何/I/O -> L2 引擎 -> L3 编排）
         ├── invoke_sciorigin.ps1                    # Python >=3.10 + originpro 启动脚本（UTF-8、-B 零字节码、零静默降级）
         ├── run_pipeline.py                         # [L3] CLI 编排入口（doctor/scan/inspect/list-modes/init-template -o/validate/run）

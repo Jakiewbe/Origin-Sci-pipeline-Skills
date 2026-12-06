@@ -2070,6 +2070,8 @@ def cmd_validate_config(
                 else None
             )
             _run_grammar_semantic_audits(work_cfg, fig_spec, layout_plan_obj, findings, swallow_exceptions=False)
+            for adv in exp_spec.get("advisories") or []:
+                findings.append({"level": "INFO_EXPORT_ADVISORY", "region": "Export_Spec", "detail": str(adv)})
             summary = {
                 **summary,
                 "title": fig_spec.title,
@@ -2161,6 +2163,13 @@ def main() -> None:
     p_tpl = sub.add_parser("init-template", help="Print or write a UTF-8 JSON task config template for a mode")
     p_tpl.add_argument("mode", choices=ALL_INIT_TEMPLATE_MODES, help="Pipeline mode name")
     p_tpl.add_argument(
+        "--data-contract",
+        dest="data_contract",
+        action="store_true",
+        default=False,
+        help="Emit a clean single-table read-only CSV/Excel 'data' + 'export' starter config (zero optional packs).",
+    )
+    p_tpl.add_argument(
         "-o",
         "--output",
         dest="output",
@@ -2227,7 +2236,39 @@ def main() -> None:
         elif args.cmd == "list-packs":
             out = {"domain_packs": _get_packs().list_domain_packs()}
         elif args.cmd == "init-template":
-            if chart_grammar.resolve_grammar_mode_alias(args.mode) is not None:
+            resolved_gm = chart_grammar.resolve_grammar_mode_alias(args.mode)
+            if args.data_contract:
+                if resolved_gm is None:
+                    raise ValueError(
+                        f"--data-contract applies only to declarative chart grammar modes (got {args.mode!r}); "
+                        "omit --data-contract for native project or domain modes."
+                    )
+                tpl_obj = {
+                    "mode": resolved_gm[0],
+                    "title": "Dataset_Figure",
+                    "output_dir": "./out_figure",
+                    "style_preset": "style_publication_minimal",
+                    "journal_spec": "presentation_4_3",
+                    "data": {
+                        "source": "./processed_data.csv",
+                        "x": "x_col",
+                        "y": "y_col",
+                        "group": "sample_id",
+                        "x_unit": "",
+                        "y_unit": "",
+                        "y_error": None,
+                        "error_type": "sd",
+                        "mark": "line_scatter",
+                    },
+                    "export": {
+                        "formats": ["tif", "pdf"],
+                        "dpi": 300,
+                        "compression": "lzw",
+                        "crop": "tight_in_page",
+                        "build_opju": True,
+                    },
+                }
+            elif resolved_gm is not None:
                 tpl_obj = chart_grammar.generate_mode_template(args.mode)
             else:
                 tpl_obj = copy.deepcopy(TEMPLATES[args.mode])

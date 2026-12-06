@@ -3307,6 +3307,18 @@ def resolve_export_spec(
             f"target_width_mm={target_width_mm:g}mm combined with tight crop (margin_mode={margin_mode}, '{crop_key}') "
             "crops outer whitespace; set crop='page' (margin_mode=2) when exact outer canvas width is required."
         )
+    elif (
+        journal_spec
+        and str(journal_spec).strip() not in ("", "presentation_4_3")
+        and not is_normalized_passthrough
+        and raw_crop is None
+        and raw_margin is None
+        and margin_mode in (1, 3)
+    ):
+        advisories.append(
+            f"journal_spec={journal_spec!r} with default tight crop ('{crop_key}', margin_mode={margin_mode}) "
+            "trims outer margins; set export.crop='page' (margin_mode=2) when exact journal column width is required."
+        )
     if journal_spec and target_width_mm is not None:
         advisories.append(
             f"Explicit export target_width_mm={target_width_mm:g}mm overrides journal_spec={journal_spec!r} export width."

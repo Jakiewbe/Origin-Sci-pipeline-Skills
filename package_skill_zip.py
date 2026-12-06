@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import List
 
 
-PRIVATE_PATH_RE = re.compile(r"(?:[A-Za-z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)|/Users/|/home/[a-zA-Z0-9._-]+/)")
+PRIVATE_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)"
+)
 EXCLUDED_DIR_NAMES = {"__pycache__", ".git", ".pytest_cache", ".mypy_cache"}
 EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".pyd"}
 EXCLUDED_FILENAMES = {".DS_Store", "Thumbs.db"}
