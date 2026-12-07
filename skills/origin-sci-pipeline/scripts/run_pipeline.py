@@ -39,6 +39,34 @@ if __name__ == "__main__":
         print(json.dumps({"domain_packs": _pk_fast.list_domain_packs()}, ensure_ascii=False, indent=2))
         sys.exit(0)
     if (not _has_help) and (
+        (_raw_argv and _raw_argv[0] == "list-templates")
+        or (len(_raw_argv) >= 2 and _raw_argv[0] == "--debug-traceback" and _raw_argv[1] == "list-templates")
+    ):
+        import origin_compat as _oc_tpl
+
+        _lt_parser = argparse.ArgumentParser(prog="run_pipeline.py list-templates")
+        _lt_parser.add_argument("--debug-traceback", action="store_true", default=False)
+        _lt_parser.add_argument("cmd", choices=["list-templates"])
+        _lt_parser.add_argument("-q", "--query", dest="query", default=None)
+        _lt_parser.add_argument(
+            "-k",
+            "--kind",
+            dest="kind",
+            default="all",
+            choices=["all", "template", "templates", "theme", "themes", "palette", "palettes", "project", "projects"],
+        )
+        _lt_parser.add_argument("--include-system", dest="include_system", action="store_true", default=False)
+        _lt_parser.add_argument("--limit", dest="limit", type=int, default=200)
+        _lt_args = _lt_parser.parse_args(_raw_argv)
+        _lt_out = _oc_tpl.discover_local_origin_assets(
+            query=_lt_args.query,
+            kind=_lt_args.kind,
+            include_system=bool(_lt_args.include_system),
+            max_items=int(_lt_args.limit),
+        )
+        print(json.dumps(_lt_out, ensure_ascii=False, indent=2))
+        sys.exit(0)
+    if (not _has_help) and (
         (len(_raw_argv) > 1 and _raw_argv[0] in ("doctor", "check-origin", "list-packs"))
         or (len(_raw_argv) > 2 and _raw_argv[0] == "--debug-traceback" and _raw_argv[1] in ("doctor", "check-origin", "list-packs"))
     ):
@@ -69,7 +97,7 @@ except (ModuleNotFoundError, ImportError) as _exc_dep:
             print(
                 f"usage: run_pipeline.py {_sub + ' ' if _sub else ''}[options]\n"
                 "SciOrigin Pipeline CLI (zero-dependency help).\n"
-                "Subcommands: doctor, check-origin, list-modes, list-packs, scan, inspect, inspect-opju, init-template, validate, run.\n"
+                "Subcommands: doctor, check-origin, list-modes, list-packs, list-templates, scan, inspect, inspect-opju, extract-style, init-template, validate, run.\n"
                 "Note: plotting/validation requires numpy, scipy, pandas, openpyxl, pillow, matplotlib (plus originpro on Windows)."
             )
             sys.exit(0)
@@ -207,17 +235,114 @@ def _inspect_tabular_fallback(target_p: Path) -> Dict[str, Any]:
 
 def cmd_inspect(args: argparse.Namespace) -> Dict[str, Any]:
     target_p = Path(args.target)
-    if target_p.suffix.lower() in (".opju", ".opj"):
-        return origin_builder.inspect_opju_origin(target_p)
+    ext_low = target_p.suffix.lower()
+    skip_orig = bool(getattr(args, "skip_origin", False))
+    graph_sel = getattr(args, "graph", None)
+    if not ext_low and not target_p.exists():
+        probed_uff = origin_compat.resolve_local_origin_asset(
+            args.target,
+            expected_exts=(".otpu", ".otp", ".oth", ".pal", ".opju", ".opj", ".opu"),
+        )
+        if probed_uff is not None:
+            target_p = probed_uff
+            ext_low = target_p.suffix.lower()
+    if ext_low in (".otpu", ".otp", ".oth", ".pal", ".opu"):
+        return origin_builder.inspect_template_origin(
+            str(target_p) if target_p.exists() else args.target,
+            graph_selector=graph_sel,
+            skip_origin=skip_orig,
+        )
+    if ext_low in (".opju", ".opj"):
+        resolved_opju = origin_compat.resolve_local_origin_asset(
+            str(target_p) if target_p.exists() else args.target,
+            expected_exts=(".opju", ".opj"),
+        ) or target_p
+        if graph_sel is not None or bool(getattr(args, "with_style", False)):
+            return origin_builder.inspect_template_origin(
+                str(resolved_opju),
+                graph_selector=graph_sel,
+                skip_origin=skip_orig,
+            )
+        proj_out = origin_builder.inspect_opju_origin(resolved_opju)
+        proj_out["recommended_adaptation"] = {
+            "path_a_style_profile_cmd": f'extract-style "{resolved_opju.name}" -o custom_style.json --paper-style-out paper_style.json',
+            "path_b_structural_config_cmd": f'init-template update_existing --from "{resolved_opju.name}" --data <your_new_data.csv> -o task_config.json',
+        }
+        return proj_out
     # Confirmed-header generic multi-column/categorical CSV/TSV: zero-discipline tabular report (no parsers/packs).
     if tc.sniff_generic_header_table(target_p) is not None:
         return _inspect_tabular_fallback(target_p)
     try:
         return _get_parsers().inspect_data_file(args.target)
     except ValueError:
-        if target_p.exists() and target_p.suffix.lower() in (".csv", ".tsv", ".txt", ".xlsx", ".xls", ".xlsm"):
+        if target_p.exists() and ext_low in (".csv", ".tsv", ".txt", ".xlsx", ".xls", ".xlsm"):
             return _inspect_tabular_fallback(target_p)
         raise
+
+
+def cmd_extract_style(args: argparse.Namespace) -> Dict[str, Any]:
+    """
+    Path A Personal Research Style Extractor: inspect 1..N local Origin `.otpu`/`.otp`/`.oth`/`.pal`/`.opju`
+    assets and write portable `style_preset` JSON and/or `paper_style` JSON configurations.
+    """
+    raw_sources = list(args.sources or [])
+    if not raw_sources:
+        raise ValueError("extract-style requires at least one source (.otpu, .otp, .oth, .pal, .opju).")
+
+    inspected: List[Dict[str, Any]] = []
+    for src in raw_sources:
+        inspected.append(
+            origin_builder.inspect_template_origin(
+                src,
+                graph_selector=getattr(args, "graph", None),
+                skip_origin=bool(getattr(args, "skip_origin", False)),
+            )
+        )
+
+    out_style_p = Path(args.output).resolve() if args.output else None
+    out_paper_p = Path(args.paper_style_out).resolve() if args.paper_style_out else None
+
+    style_rel_for_paper: Optional[str] = None
+    if out_style_p is not None and out_paper_p is not None:
+        try:
+            rel_sp = os.path.relpath(out_style_p, start=out_paper_p.parent).replace("\\", "/")
+            if not rel_sp.startswith((".", "/")):
+                rel_sp = f"./{rel_sp}"
+            style_rel_for_paper = rel_sp
+        except ValueError:
+            style_rel_for_paper = str(out_style_p)
+    elif out_style_p is not None:
+        style_rel_for_paper = f"./{out_style_p.name}"
+
+    synth = origin_theme.synthesize_style_profile(
+        inspected,
+        preset_id=args.preset_id,
+        paper_id=args.paper_id,
+        style_filename=style_rel_for_paper,
+        journal_spec=args.journal_spec,
+    )
+
+    written_style: Optional[str] = None
+    written_paper: Optional[str] = None
+    if out_style_p is not None:
+        out_style_p.parent.mkdir(parents=True, exist_ok=True)
+        out_style_p.write_text(json.dumps(synth["style_preset"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        written_style = str(out_style_p)
+    if out_paper_p is not None:
+        out_paper_p.parent.mkdir(parents=True, exist_ok=True)
+        out_paper_p.write_text(json.dumps(synth["paper_style"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        written_paper = str(out_paper_p)
+
+    result: Dict[str, Any] = {
+        "status": "success",
+        "style_file": written_style,
+        "paper_style_file": written_paper,
+        "extraction_report": synth["extraction_report"],
+    }
+    if out_style_p is None and out_paper_p is None:
+        result["style_preset"] = synth["style_preset"]
+        result["paper_style"] = synth["paper_style"]
+    return result
 
 
 def _resolve_config_data_path(
@@ -2160,20 +2285,69 @@ def main() -> None:
 
     p_insp = sub.add_parser(
         "inspect",
-        help="Inspect file sheets/regions/units/SNR/domain-pack metadata (or read-only .opju/.opj structure)",
+        help="Inspect data sheets/units/SNR or read-only Origin .otpu/.otp/.oth/.pal/.opju structure & style",
     )
-    p_insp.add_argument("target", help="File or directory path to inspect")
+    p_insp.add_argument("target", help="File/directory path or Origin User Files template/theme name to inspect")
+    p_insp.add_argument("--graph", dest="graph", default=None, help="Target graph name or 0-based index when inspecting .opju/.opj style")
+    p_insp.add_argument("--with-style", dest="with_style", action="store_true", default=False, help="Include extracted visual style profile when inspecting .opju/.opj")
+    p_insp.add_argument("--skip-origin", dest="skip_origin", action="store_true", default=False, help="Offline inspection for .oth/.pal/.otpu without launching OriginPro")
 
     p_insp_opju = sub.add_parser("inspect-opju", help="Read-only copy-first inspection of an existing Origin .opju/.opj project")
     p_insp_opju.add_argument("target", help="Path to .opju or .opj project file")
 
     sub.add_parser("list-modes", help="List all supported pipeline & declarative chart grammar modes")
     sub.add_parser("list-packs", help="List pluggable cross-science domain packs and supported extensions")
-    sub.add_parser("doctor", help="Detect installed Origin versions, active COM server, Python runtime, and compatibility tier")
+
+    p_ltpl = sub.add_parser("list-templates", help="Discover local Origin User Files templates (.otpu/.otp), themes (.oth), and palettes (.pal) without launching OriginPro")
+    p_ltpl.add_argument("-q", "--query", dest="query", default=None, help="Filter assets by case-insensitive keyword")
+    p_ltpl.add_argument(
+        "-k",
+        "--kind",
+        dest="kind",
+        default="all",
+        choices=["all", "template", "templates", "theme", "themes", "palette", "palettes", "project", "projects"],
+        help="Asset category filter",
+    )
+    p_ltpl.add_argument("--include-system", dest="include_system", action="store_true", default=False, help="Also list built-in templates/themes in Origin install folder")
+    p_ltpl.add_argument("--limit", dest="limit", type=int, default=200, help="Max items per category (default 200)")
+
+    sub.add_parser("doctor", help="Detect installed Origin versions, active COM server, User Files templates, Python runtime, and compatibility tier")
     sub.add_parser("check-origin", help="Alias for 'doctor': inspect Origin multi-version compatibility")
 
-    p_tpl = sub.add_parser("init-template", help="Print or write a UTF-8 JSON task config template for a mode")
+    p_ext_st = sub.add_parser(
+        "extract-style",
+        help="Path A: Extract personal style_preset JSON & paper_style.json from local .otpu/.otp/.oth/.pal/.opju assets for all 44 modes",
+    )
+    p_ext_st.add_argument("sources", nargs="+", help="One or more local .otpu/.otp/.oth/.pal/.opju files (or bare names in Origin User Files)")
+    p_ext_st.add_argument("-o", "--output", dest="output", default=None, help="Write standalone style_preset JSON to this path (UTF-8)")
+    p_ext_st.add_argument("--paper-style-out", dest="paper_style_out", default=None, help="Optional path to also write paper_style.json (UTF-8)")
+    p_ext_st.add_argument("--preset-id", dest="preset_id", default=None, help="Custom preset_id override")
+    p_ext_st.add_argument("--paper-id", dest="paper_id", default=None, help="Custom paper_id override")
+    p_ext_st.add_argument("--journal-spec", dest="journal_spec", default=None, help="Optional journal_spec to embed in paper_style.json")
+    p_ext_st.add_argument("--graph", dest="graph", default=None, help="Target graph name or 0-based index when extracting from .opju/.opj")
+    p_ext_st.add_argument("--skip-origin", dest="skip_origin", action="store_true", default=False, help="Offline extraction for .pal/.oth without launching OriginPro")
+
+    p_tpl = sub.add_parser("init-template", help="Print or write a UTF-8 JSON task config template for a mode (or scaffold from a local template via --from)")
     p_tpl.add_argument("mode", choices=ALL_INIT_TEMPLATE_MODES, help="Pipeline mode name")
+    p_tpl.add_argument(
+        "--from",
+        dest="from_asset",
+        default=None,
+        help="Path B: Scaffold render_template (.otpu/.otp/.oth) or update_existing (.opju/.opj) bindings directly from an existing asset, or attach a .json style_preset",
+    )
+    p_tpl.add_argument(
+        "--data",
+        dest="data_source",
+        default=None,
+        help="Optional CSV/TSV/Excel data file to auto-map column names when scaffolding with --from",
+    )
+    p_tpl.add_argument(
+        "--skip-origin",
+        dest="skip_origin",
+        action="store_true",
+        default=False,
+        help="Skip launching OriginPro when scaffolding from .oth/.otpu offline",
+    )
     p_tpl.add_argument(
         "--data-contract",
         dest="data_contract",
@@ -2231,7 +2405,11 @@ def main() -> None:
         elif args.cmd == "inspect":
             out = cmd_inspect(args)
         elif args.cmd == "inspect-opju":
-            out = origin_builder.inspect_opju_origin(Path(args.target))
+            resolved_opju_cli = origin_compat.resolve_local_origin_asset(
+                args.target,
+                expected_exts=(".opju", ".opj"),
+            ) or Path(args.target)
+            out = origin_builder.inspect_opju_origin(resolved_opju_cli)
         elif args.cmd in ("doctor", "check-origin"):
             out = origin_compat.detect_installed_origins()
         elif args.cmd == "list-modes":
@@ -2247,9 +2425,101 @@ def main() -> None:
             }
         elif args.cmd == "list-packs":
             out = {"domain_packs": _get_packs().list_domain_packs()}
+        elif args.cmd == "list-templates":
+            out = origin_compat.discover_local_origin_assets(
+                query=args.query,
+                kind=args.kind,
+                include_system=bool(args.include_system),
+                max_items=int(args.limit),
+            )
+        elif args.cmd == "extract-style":
+            out = cmd_extract_style(args)
         elif args.cmd == "init-template":
             resolved_gm = chart_grammar.resolve_grammar_mode_alias(args.mode)
-            if args.data_contract:
+            if args.from_asset:
+                from_p = Path(str(args.from_asset).strip())
+                from_ext = from_p.suffix.lower()
+                if args.mode == "render_template":
+                    tpl_obj = origin_builder.scaffold_render_template_config(
+                        args.from_asset,
+                        data_path=args.data_source,
+                        session_fn=origin_builder.origin_session,
+                        skip_origin=bool(args.skip_origin),
+                    )
+                elif args.mode == "update_existing":
+                    tpl_obj = origin_builder.scaffold_update_existing_config(
+                        args.from_asset,
+                        data_path=args.data_source,
+                        session_fn=origin_builder.origin_session,
+                        skip_origin=bool(args.skip_origin),
+                    )
+                elif from_ext == ".json":
+                    def _rebase_init_asset_ref(raw_ref: Any) -> str:
+                        s_ref = str(raw_ref or "").strip()
+                        if not s_ref:
+                            return s_ref
+                        cand_p = Path(s_ref)
+                        if not cand_p.is_absolute():
+                            cwd_cand = (Path.cwd() / cand_p).resolve()
+                            if cwd_cand.exists() or "/" in s_ref or "\\" in s_ref or s_ref.lower().endswith((".json", ".csv", ".tsv", ".xlsx", ".xls")):
+                                cand_p = cwd_cand
+                            else:
+                                return s_ref
+                        else:
+                            cand_p = cand_p.resolve()
+                        if args.output:
+                            out_dir_p = Path(args.output).resolve().parent
+                            try:
+                                rel_s = os.path.relpath(str(cand_p), str(out_dir_p)).replace("\\", "/")
+                                return rel_s if rel_s.startswith(".") else f"./{rel_s}"
+                            except ValueError:
+                                return str(cand_p)
+                        return str(cand_p) if Path(s_ref).is_absolute() else s_ref
+
+                    style_ref_rebased = _rebase_init_asset_ref(args.from_asset)
+                    data_ref_rebased = _rebase_init_asset_ref(args.data_source) if args.data_source else "./processed_data.csv"
+                    if args.data_contract:
+                        if args.mode != "chart_grammar":
+                            raise ValueError(f"--data-contract applies only to 'chart_grammar' (got {args.mode!r}).")
+                        tpl_obj = {
+                            "mode": "chart_grammar",
+                            "title": "Dataset_Figure",
+                            "output_dir": "./out_figure",
+                            "style_preset": style_ref_rebased,
+                            "journal_spec": "presentation_4_3",
+                            "data": {
+                                "source": data_ref_rebased,
+                                "x": "x_col",
+                                "y": "y_col",
+                                "group": "sample_id",
+                                "x_unit": "",
+                                "y_unit": "",
+                                "y_error": None,
+                                "error_type": "sd",
+                                "mark": "line_scatter",
+                            },
+                            "export": {
+                                "formats": ["tif", "pdf"],
+                                "dpi": 300,
+                                "compression": "lzw",
+                                "crop": "tight_in_page",
+                                "build_opju": True,
+                            },
+                        }
+                    elif resolved_gm is not None:
+                        tpl_obj = chart_grammar.generate_mode_template(args.mode)
+                        tpl_obj["style_preset"] = style_ref_rebased
+                    else:
+                        tpl_obj = copy.deepcopy(TEMPLATES[args.mode])
+                        tpl_obj["style_preset"] = style_ref_rebased
+                else:
+                    raise ValueError(
+                        f"ERR_CONFIG_VALIDATION: Cannot scaffold mode {args.mode!r} directly from {args.from_asset!r}. "
+                        f"Use Path A (`extract-style \"{args.from_asset}\" -o custom_style.json`, then pass `--from custom_style.json` or set `\"style_preset\": \"./custom_style.json\"`) "
+                        f"to apply its research style across all 44 modes, OR use Path B (`init-template render_template --from \"{args.from_asset}\"` for .otpu/.oth, "
+                        f"`init-template update_existing --from \"{args.from_asset}\"` for .opju) for direct 1:1 structural reuse."
+                    )
+            elif args.data_contract:
                 if args.mode != "chart_grammar":
                     raise ValueError(
                         f"--data-contract applies only to 'chart_grammar' (got {args.mode!r}); "

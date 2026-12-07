@@ -83,7 +83,7 @@ function Test-SciOriginPython {
     }
 }
 
-$KnownSubCmds = @("run", "validate", "doctor", "check-origin", "list-modes", "list-packs", "init-template", "scan", "inspect", "inspect-opju")
+$KnownSubCmds = @("run", "validate", "doctor", "check-origin", "list-modes", "list-packs", "list-templates", "extract-style", "init-template", "scan", "inspect", "inspect-opju")
 $SubCmd = ""
 $SubCmdIdx = -1
 for ($i = 0; $i -lt $PipelineArgs.Count; $i++) {
@@ -95,19 +95,92 @@ for ($i = 0; $i -lt $PipelineArgs.Count; $i++) {
 }
 $HasSkipOrigin = ($PipelineArgs -contains "--skip-origin")
 $HasHelpFlag   = ($PipelineArgs -contains "-h") -or ($PipelineArgs -contains "--help")
-$InspectsOriginProject = $false
+$LiveOriginExts = @(".opju", ".opj", ".otpu", ".otp", ".oth")
+$OfflineOnlyExts = @(".pal", ".opu")
+$AllUffAssetExts = @(".otpu", ".otp", ".oth", ".pal", ".opu", ".opju", ".opj")
+
+function Resolve-SciOriginAssetExt([string]$Token) {
+    if (-not $Token) { return "" }
+    $ext = [System.IO.Path]::GetExtension($Token)
+    if ($ext) { return $ext.ToLowerInvariant() }
+    if (Test-Path -LiteralPath $Token) { return "" }
+    $uffRoots = New-Object System.Collections.Generic.List[string]
+    if ($env:SCIORIGIN_USER_FILES_DIR) {
+        foreach ($envPart in $env:SCIORIGIN_USER_FILES_DIR.Split([System.IO.Path]::PathSeparator, [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $trimPart = $envPart.Trim()
+            if ($trimPart -and (Test-Path -LiteralPath $trimPart -PathType Container) -and (-not $uffRoots.Contains($trimPart))) {
+                $uffRoots.Add($trimPart)
+            }
+        }
+    }
+    try {
+        $regItems = Get-ChildItem -Path "HKCU:\Software\OriginLab" -ErrorAction SilentlyContinue
+        foreach ($rk in $regItems) {
+            $intlKey = Join-Path $rk.PSPath "International"
+            $pVal = (Get-ItemProperty -Path $intlKey -Name "Path" -ErrorAction SilentlyContinue).Path
+            if ($pVal -and (Test-Path -LiteralPath $pVal -PathType Container) -and (-not $uffRoots.Contains($pVal))) {
+                $uffRoots.Add($pVal)
+            }
+        }
+    } catch {}
+    $docUff = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "OriginLab\User Files"
+    if ((Test-Path -LiteralPath $docUff -PathType Container) -and (-not $uffRoots.Contains($docUff))) {
+        $uffRoots.Add($docUff)
+    }
+    foreach ($rt in $uffRoots) {
+        foreach ($ax in $AllUffAssetExts) {
+            if (Test-Path -LiteralPath (Join-Path $rt ($Token + $ax)) -PathType Leaf) {
+                return $ax
+            }
+        }
+        try {
+            $found = Get-ChildItem -LiteralPath $rt -Recurse -File -Filter "$Token.*" -ErrorAction SilentlyContinue |
+                Where-Object { ($AllUffAssetExts -contains $_.Extension.ToLowerInvariant()) -and ($_.BaseName.ToLowerInvariant() -eq $Token.ToLowerInvariant()) } |
+                Select-Object -First 1
+            if ($found) { return $found.Extension.ToLowerInvariant() }
+        } catch {}
+    }
+    return ""
+}
+
+$InspectsOriginAsset = $false
 if ($SubCmd -eq "inspect" -and $SubCmdIdx -ge 0) {
+    $ValOptsInsp = @("--graph")
     for ($j = $SubCmdIdx + 1; $j -lt $PipelineArgs.Count; $j++) {
         $tok = $PipelineArgs[$j]
+        if ($ValOptsInsp -contains $tok) { $j++; continue }
         if ($tok -and (-not $tok.StartsWith("-"))) {
-            if ($tok.ToLowerInvariant().EndsWith(".opju") -or $tok.ToLowerInvariant().EndsWith(".opj")) {
-                $InspectsOriginProject = $true
-            }
+            $effExt = Resolve-SciOriginAssetExt $tok
+            if ($LiveOriginExts -contains $effExt) { $InspectsOriginAsset = $true }
             break
         }
     }
 }
-$NeedsOriginPro = (-not $HasSkipOrigin) -and (-not $HasHelpFlag) -and (($SubCmd -in @("run", "inspect-opju")) -or $InspectsOriginProject)
+$ExtractsLiveStyle = $false
+if ($SubCmd -eq "extract-style" -and $SubCmdIdx -ge 0) {
+    $ValOptsExt = @("-o", "--output", "--paper-style-out", "--preset-id", "--paper-id", "--journal-spec", "--graph")
+    for ($j = $SubCmdIdx + 1; $j -lt $PipelineArgs.Count; $j++) {
+        $tok = $PipelineArgs[$j]
+        if ($ValOptsExt -contains $tok) { $j++; continue }
+        if ($tok -and (-not $tok.StartsWith("-"))) {
+            $effExt = Resolve-SciOriginAssetExt $tok
+            if (-not ($OfflineOnlyExts -contains $effExt)) { $ExtractsLiveStyle = $true; break }
+        }
+    }
+}
+$InitsFromLiveAsset = $false
+if ($SubCmd -eq "init-template" -and $SubCmdIdx -ge 0) {
+    for ($j = $SubCmdIdx + 1; $j -lt ($PipelineArgs.Count - 1); $j++) {
+        if ($PipelineArgs[$j] -eq "--from") {
+            $effExt = Resolve-SciOriginAssetExt $PipelineArgs[$j + 1]
+            if ($LiveOriginExts -contains $effExt) { $InitsFromLiveAsset = $true }
+            break
+        }
+    }
+}
+$NeedsOriginPro = (-not $HasSkipOrigin) -and (-not $HasHelpFlag) -and (
+    ($SubCmd -in @("run", "inspect-opju")) -or $InspectsOriginAsset -or $ExtractsLiveStyle -or $InitsFromLiveAsset
+)
 
 $SelectedPy = $null
 

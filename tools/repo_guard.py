@@ -428,6 +428,151 @@ def _collect_docstring_ids(tree: ast.AST) -> Set[int]:
     return ids
 
 
+def _check_unbound_module_names(tree: ast.AST, py_path: Path, errors: List[str]) -> None:
+    """
+    Lexically-scoped AST check across module, function, lambda, class, and comprehension scopes
+    to catch unbound module aliases or undefined identifiers without cross-function variable masking.
+    """
+    import builtins as _py_builtins
+
+    base_builtins: Set[str] = set(dir(_py_builtins)) | {
+        "__name__",
+        "__file__",
+        "__package__",
+        "__doc__",
+        "__spec__",
+        "__all__",
+        "__annotations__",
+        "__loader__",
+        "__cached__",
+    }
+    annot_ids: Set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.returns is not None:
+                for an in ast.walk(node.returns):
+                    annot_ids.add(id(an))
+            for a_item in (
+                list(node.args.posonlyargs)
+                + list(node.args.args)
+                + list(node.args.kwonlyargs)
+                + ([node.args.vararg] if node.args.vararg else [])
+                + ([node.args.kwarg] if node.args.kwarg else [])
+            ):
+                if a_item.annotation is not None:
+                    for an in ast.walk(a_item.annotation):
+                        annot_ids.add(id(an))
+        elif isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            for an in ast.walk(node.annotation):
+                annot_ids.add(id(an))
+
+    scope_types = (
+        ast.FunctionDef,
+        ast.AsyncFunctionDef,
+        ast.Lambda,
+        ast.ClassDef,
+        ast.ListComp,
+        ast.SetComp,
+        ast.DictComp,
+        ast.GeneratorExp,
+    )
+    reported: Set[Tuple[int, str]] = set()
+
+    def _iter_direct_nodes(root: ast.AST) -> List[ast.AST]:
+        out: List[ast.AST] = []
+        stack: List[ast.AST] = list(ast.iter_child_nodes(root))
+        while stack:
+            cur = stack.pop()
+            if id(cur) in annot_ids:
+                continue
+            if isinstance(cur, scope_types):
+                # Decorator / default-arg / base-class / comprehension iter0 expressions evaluate in outer scope!
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    out.append(cur)  # binds cur.name in outer scope
+                    stack.extend(cur.decorator_list)
+                    stack.extend(cur.args.defaults)
+                    stack.extend([d for d in cur.args.kw_defaults if d is not None])
+                elif isinstance(cur, ast.Lambda):
+                    stack.extend(cur.args.defaults)
+                    stack.extend([d for d in cur.args.kw_defaults if d is not None])
+                elif isinstance(cur, ast.ClassDef):
+                    out.append(cur)  # binds cur.name in outer scope
+                    stack.extend(cur.decorator_list)
+                    stack.extend(cur.bases)
+                    stack.extend(cur.keywords)
+                elif isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)) and cur.generators:
+                    stack.append(cur.generators[0].iter)
+                continue
+            out.append(cur)
+            stack.extend(ast.iter_child_nodes(cur))
+        return out
+
+    def _check_scope(scope_node: ast.AST, enclosing_visible: Set[str]) -> None:
+        local_bound: Set[str] = set()
+        if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for a_item in (
+                list(scope_node.args.posonlyargs)
+                + list(scope_node.args.args)
+                + list(scope_node.args.kwonlyargs)
+                + ([scope_node.args.vararg] if scope_node.args.vararg else [])
+                + ([scope_node.args.kwarg] if scope_node.args.kwarg else [])
+            ):
+                local_bound.add(a_item.arg)
+        elif isinstance(scope_node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for gen in scope_node.generators:
+                for tn in ast.walk(gen.target):
+                    if isinstance(tn, ast.Name) and isinstance(tn.ctx, ast.Store):
+                        local_bound.add(tn.id)
+
+        direct = _iter_direct_nodes(scope_node)
+        for dn in direct:
+            if isinstance(dn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                local_bound.add(dn.name)
+            elif isinstance(dn, (ast.Import, ast.ImportFrom)):
+                for al in dn.names:
+                    if al.name != "*":
+                        local_bound.add(al.asname or al.name.split(".")[0])
+            elif isinstance(dn, ast.Name) and isinstance(dn.ctx, (ast.Store, ast.Del)):
+                local_bound.add(dn.id)
+            elif isinstance(dn, ast.ExceptHandler) and dn.name:
+                local_bound.add(str(dn.name))
+            elif isinstance(dn, (ast.Global, ast.Nonlocal)):
+                local_bound.update(dn.names)
+            elif hasattr(ast, "MatchAs") and isinstance(dn, ast.MatchAs) and getattr(dn, "name", None):
+                local_bound.add(str(dn.name))
+            elif hasattr(ast, "MatchStar") and isinstance(dn, ast.MatchStar) and getattr(dn, "name", None):
+                local_bound.add(str(dn.name))
+            elif hasattr(ast, "MatchMapping") and isinstance(dn, ast.MatchMapping) and getattr(dn, "rest", None):
+                local_bound.add(str(dn.rest))
+
+        visible_here = enclosing_visible | local_bound | base_builtins
+        for dn in direct:
+            if isinstance(dn, ast.Name) and isinstance(dn.ctx, ast.Load):
+                if dn.id not in visible_here:
+                    key = (dn.lineno, dn.id)
+                    if key not in reported:
+                        reported.add(key)
+                        errors.append(
+                            f"ARCH-UNDEF: {py_path.name}:{dn.lineno} references unbound identifier `{dn.id}` "
+                            "(import or define it in lexical scope; fix module alias mismatches before shipping)."
+                        )
+
+        # Class bodies do NOT leak into nested method lexical scopes in Python!
+        child_enclosing = enclosing_visible if isinstance(scope_node, ast.ClassDef) else (enclosing_visible | local_bound)
+        # Descend into immediate child scopes
+        visit_q: List[ast.AST] = list(ast.iter_child_nodes(scope_node))
+        while visit_q:
+            cn = visit_q.pop()
+            if id(cn) in annot_ids:
+                continue
+            if isinstance(cn, scope_types):
+                _check_scope(cn, child_enclosing)
+            else:
+                visit_q.extend(ast.iter_child_nodes(cn))
+
+    _check_scope(tree, set())
+
+
 def check_architecture_and_com_lint(errors: List[str]) -> Dict[str, int]:
     modules = _iter_script_modules()
     known = set(modules.keys())
@@ -450,6 +595,7 @@ def check_architecture_and_com_lint(errors: List[str]) -> Dict[str, int]:
         src = py_path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(py_path))
         ast_count += 1
+        _check_unbound_module_names(tree, py_path, errors)
         top_imp, all_imp = _collect_imports(tree, known, mod)
         top_graph[mod] = top_imp
         full_graph[mod] = all_imp
@@ -649,6 +795,28 @@ def check_ssot_and_versions(errors: List[str]) -> Dict[str, int]:
         unknown = set(rec) - expected_templates
         if unknown:
             errors.append(f"SSOT-PACKS: pack `{pid}` has unknown recommended_modes: {sorted(unknown)}")
+
+    # CLI subcommand SSOT parity between `run_pipeline.py` subparsers and `invoke_sciorigin.ps1` `$KnownSubCmds`
+    rp_tree = ast.parse((SCRIPTS_DIR / "run_pipeline.py").read_text(encoding="utf-8"))
+    rp_subcmds: Set[str] = set()
+    for n_rp in ast.walk(rp_tree):
+        if (
+            isinstance(n_rp, ast.Call)
+            and isinstance(n_rp.func, ast.Attribute)
+            and n_rp.func.attr == "add_parser"
+            and n_rp.args
+            and isinstance(n_rp.args[0], ast.Constant)
+            and isinstance(n_rp.args[0].value, str)
+        ):
+            rp_subcmds.add(n_rp.args[0].value)
+    ps1_txt = (SCRIPTS_DIR / "invoke_sciorigin.ps1").read_text(encoding="utf-8")
+    m_known = re.search(r"\$KnownSubCmds\s*=\s*@\(([^)]+)\)", ps1_txt)
+    ps1_subcmds = set(re.findall(r'"([^"]+)"', m_known.group(1))) if m_known else set()
+    if rp_subcmds != ps1_subcmds:
+        errors.append(
+            f"SSOT-CLI: invoke_sciorigin.ps1 $KnownSubCmds ({sorted(ps1_subcmds)}) != "
+            f"run_pipeline.py subparsers ({sorted(rp_subcmds)})"
+        )
 
     return {
         "canonical_modes": len(rp.TEMPLATES),

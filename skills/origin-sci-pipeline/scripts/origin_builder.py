@@ -915,6 +915,7 @@ def _apply_native_grobj_on_layer(
     y_lf: Optional[float] = None,
     h_align: int = 1,
     v_align: int = 1,
+    box_frame: bool = False,
     rect_cache: Optional[Dict[int, Tuple[float, float, float, float, int, int]]] = None,
 ) -> None:
     """Create or update a true native `GraphObject` (`XB`, `YL`, `YR`, `XT`, `ZF`, `Legend`, or named text) on `gl`."""
@@ -984,9 +985,10 @@ def _apply_native_grobj_on_layer(
         pos_cl = f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};"
     else:
         pos_cl = ""
+    bg_val = 1 if box_frame else 0
     gl.lt_exec(
         f"{obj_name}.show=1; {font_cl}{obj_name}.fsize={comp_fs:.4f}; {obj_name}.color={int(color_int)}; "
-        f"{obj_name}.rotate={int(rotate_deg)}; {obj_name}.box=0; {obj_name}.background=0; {pos_cl}"
+        f"{obj_name}.rotate={int(rotate_deg)}; {obj_name}.box=0; {obj_name}.background={bg_val}; {pos_cl}"
     )
 
 
@@ -1534,12 +1536,17 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             l_p, t_p, w_p, h_p = lay_l_p, lay_t_p, lay_w_p, lay_h_p
 
         fs = float(lg["fontsize"])
-        horiz = True if (is_shared_band or is_grid_hdr) else bool(lg["horizontal"])
         ents: List[Tuple[str, str, str, str]] = list(lg["entries"])
         extra_row_groups: List[List[Tuple[str, str, str, str]]] = list(lg.get("extra_rows") or [])
         n_e = len(ents)
         if n_e == 0:
             continue
+        pref_leg_layout = str(active_spec.get("legend_layout") or "auto").strip().lower()
+        horiz = (
+            True
+            if (is_shared_band or is_grid_hdr or (pref_leg_layout == "horizontal" and n_e >= 2))
+            else (False if pref_leg_layout == "vertical" else bool(lg["horizontal"]))
+        )
 
         if pmode in ("above_frame", "above_frame_right"):
             pmode = "interior_top"
@@ -1685,6 +1692,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             y_lf=y_leg_coord,
             h_align=h_al,
             v_align=v_al,
+            box_frame=bool(active_spec.get("legend_box", False)),
             rect_cache=rect_cache,
         )
         if op is not None:
@@ -2226,6 +2234,8 @@ def _shield_native_grobj_texts_for_com_export(
 
             # Tuple: (xp_pct, yb_pct, rich_str, fs_pt, col_i, rot_deg, pos_sc, face_dw, bold_i)
             shield_primitives: List[Tuple[float, float, str, float, int, int, int, int, int]] = []
+            # Tuple: (x_left_pct, yb_bottom_pct, x_right_pct, yb_top_pct, border_col_i)
+            shield_frame_boxes: List[Tuple[float, float, float, float, int]] = []
             to_hide_on_graph: List[Tuple[int, str, Any]] = []
 
             for l_idx in range(orig_layer_cnt):
@@ -2241,6 +2251,20 @@ def _shield_native_grobj_texts_for_com_export(
 
                 l_p, t_p, w_p, h_p, _uc, _ysl = _query_layer_rect_page_pct(op, g_item, lay_num, rect_cache)
                 activate_layer(op, g_item, lay_num)
+
+                def _is_fin(val_f: Any) -> bool:
+                    return isinstance(val_f, (int, float)) and not isinstance(val_f, bool) and math.isfinite(float(val_f))
+
+                x_from_lt = oc.lt_float_safe(op, "layer.x.from")
+                x_to_lt = oc.lt_float_safe(op, "layer.x.to")
+                y_from_lt = oc.lt_float_safe(op, "layer.y.from")
+                y_to_lt = oc.lt_float_safe(op, "layer.y.to")
+                x_type_lt = oc.lt_float_safe(op, "layer.x.type")
+                y_type_lt = oc.lt_float_safe(op, "layer.y.type")
+                has_x_scale = _is_fin(x_from_lt) and _is_fin(x_to_lt) and abs(float(x_to_lt) - float(x_from_lt)) > 1e-12
+                has_y_scale = _is_fin(y_from_lt) and _is_fin(y_to_lt) and abs(float(y_to_lt) - float(y_from_lt)) > 1e-12
+                x_is_log_s = _is_fin(x_type_lt) and int(round(float(x_type_lt))) == 2
+                y_is_log_s = _is_fin(y_type_lt) and int(round(float(y_type_lt))) == 2
 
                 for go in list(gl_cur.obj.GraphObjects):
                     gnm = str(getattr(go, "Name", "") or "").strip()
@@ -2261,28 +2285,43 @@ def _shield_native_grobj_texts_for_com_export(
                         continue
                     if not raw_txt.strip():
                         continue
-                    # Never alter framed or shaded/whiteout GraphObjects (`box != 0` or `background != 0`),
-                    # and in `preserve_user_objects` mode (`render_template` / `update_existing`) only shield
-                    # unboxed single-line canonical axis titles so user notes/legends/boxes export untouched.
+                    gnm_u = gnm.upper()
+                    is_leg_obj = gnm_u == "LEGEND"
                     box_lt = oc.lt_float_safe(op, f"{gnm}.box")
                     bg_lt = oc.lt_float_safe(op, f"{gnm}.background")
-                    has_frame_or_bg = (
-                        (box_lt is not None and math.isfinite(box_lt) and int(round(box_lt)) != 0)
-                        or (bg_lt is not None and math.isfinite(bg_lt) and int(round(bg_lt)) != 0)
-                    )
-                    if has_frame_or_bg:
+                    box_int = int(round(box_lt)) if (box_lt is not None and math.isfinite(box_lt)) else 0
+                    bg_int = int(round(bg_lt)) if (bg_lt is not None and math.isfinite(bg_lt)) else 0
+                    has_frame_or_bg = (box_int != 0) or (bg_int != 0)
+                    is_framed_legend = is_leg_obj and ((bg_int == 1 and box_int in (0, 1)) or (box_int == 1 and bg_int in (0, 1)))
+                    # Never alter arbitrary shaded/framed user callouts (`UserNote` with box/shadow/whiteout);
+                    # framed `Legend` (`background == 1` black border) is shielded with an explicit crisp frame box!
+                    if has_frame_or_bg and not is_framed_legend:
                         continue
-                    if preserve_user_objects:
-                        if gnm.upper() not in {"XB", "YL", "YR", "XT", "ZF", "ZB"} or "\n" in raw_txt or "\r" in raw_txt:
+                    raw_txt_clean = raw_txt.strip("\r\n")
+                    if not raw_txt_clean.strip():
+                        continue
+                    if "%(?" in raw_txt_clean:
+                        raw_txt_clean = _resolve_placeholder_axis_text(op, g_item, lay_num, gnm, raw_txt_clean)
+                        if not raw_txt_clean:
                             continue
-                    raw_txt = raw_txt.strip()
-                    if "%(?" in raw_txt:
-                        raw_txt = _resolve_placeholder_axis_text(op, g_item, lay_num, gnm, raw_txt)
-                        if not raw_txt:
-                            continue
+                    # Resolve live `%(k)` / `%(lay.k)` plot-name macros on `Legend` before `tr.Label` shielding
+                    if is_leg_obj and "%(" in raw_txt_clean:
+                        def _sub_leg_macro(m_leg: re.Match[str]) -> str:
+                            tok_m = m_leg.group(0)
+                            try:
+                                op.lt_exec(f'__so_lres$ = "{tok_m}";')
+                                val_m = oc.get_lt_str_safe(op, "__so_lres$").strip()
+                                return val_m if val_m and val_m != tok_m else tok_m
+                            except Exception:
+                                return tok_m
+                        raw_txt_clean = re.sub(r"%\(\d+(?:\.\d+)?(?:,@[A-Za-z]+)?\)", _sub_leg_macro, raw_txt_clean)
+                        try:
+                            op.lt_exec("del -vs __so_lres$;")
+                        except Exception:
+                            pass
 
                     # Upgrade bare `\l(k)` swatch refs to `\l(lay_num.k)` so `tr.Label` on `gl_tmp` binds the exact plot!
-                    txt_upgraded = re.sub(r"\\l\((\d+)\)", rf"\\l({lay_num}.\1)", raw_txt)
+                    txt_upgraded = re.sub(r"\\l\((\d+)\)", rf"\\l({lay_num}.\1)", raw_txt_clean)
 
                     raw_fs = oc.lt_float_safe(op, f"{gnm}.fsize")
                     if raw_fs is None or not math.isfinite(raw_fs) or raw_fs <= 0:
@@ -2296,6 +2335,10 @@ def _shield_native_grobj_texts_for_com_export(
                     col_i = int(round(col_lt)) if (col_lt is not None and math.isfinite(col_lt)) else 16843009
                     if col_i in (0, 1):
                         col_i = 16843009
+                    elif 2 <= col_i <= 24:
+                        hx_idx = oc.decode_origin_color_hex(col_i)
+                        if hx_idx:
+                            col_i = ot.hex_to_origin_rgb_int(hx_idx)
                     rot_lt = oc.lt_float_safe(op, f"{gnm}.rotate")
                     rot_deg = int(round(rot_lt)) if (rot_lt is not None and math.isfinite(rot_lt)) else 0
 
@@ -2313,9 +2356,21 @@ def _shield_native_grobj_texts_for_com_export(
                     except Exception:
                         pass
 
-                    orig_att = int(round(oc.lt_float_safe(op, f"{gnm}.attach") or 0))
+                    att_lt = oc.lt_float_safe(op, f"{gnm}.attach")
+                    orig_att = int(round(float(att_lt))) if _is_fin(att_lt) else 0
                     x_raw = oc.lt_float_safe(op, f"{gnm}.x")
                     y_raw = oc.lt_float_safe(op, f"{gnm}.y")
+                    coords_resolved = False
+                    xp_pct = l_p + 0.5 * w_p
+                    y_top_pct = t_p + 0.5 * h_p
+
+                    # Linked overlay layers (`_uc == 7` or full-bleed [0,0,100,100] Layer >= 2) share Layer 1's visual frame
+                    box_l_p, box_t_p, box_w_p, box_h_p = l_p, t_p, w_p, h_p
+                    if lay_num > 1 and (_uc == 7 or (w_p >= 98.0 and h_p >= 98.0)):
+                        l1_p, t1_p, w1_p, h1_p, _, _ = _query_layer_rect_page_pct(op, g_item, 1, rect_cache)
+                        if w1_p < 98.0 or h1_p < 98.0:
+                            box_l_p, box_t_p, box_w_p, box_h_p = l1_p, t1_p, w1_p, h1_p
+
                     if (
                         orig_att == 0
                         and x_raw is not None
@@ -2325,9 +2380,23 @@ def _shield_native_grobj_texts_for_com_export(
                         and -3.5 <= float(x_raw) <= 4.5
                         and -3.5 <= float(y_raw) <= 4.5
                     ):
-                        xp_pct = l_p + float(x_raw) * w_p
-                        y_top_pct = t_p + float(y_raw) * h_p
-                    else:
+                        xp_pct = box_l_p + float(x_raw) * box_w_p
+                        y_top_pct = box_t_p + float(y_raw) * box_h_p
+                        coords_resolved = True
+                    elif (
+                        orig_att == 1
+                        and x_raw is not None
+                        and y_raw is not None
+                        and math.isfinite(x_raw)
+                        and math.isfinite(y_raw)
+                        and -1.0 <= float(x_raw) <= 2.0
+                        and -1.0 <= float(y_raw) <= 2.0
+                    ):
+                        xp_pct = float(x_raw) * 100.0
+                        y_top_pct = float(y_raw) * 100.0
+                        coords_resolved = True
+
+                    if not coords_resolved:
                         try:
                             g_item.obj.Refresh(True)
                         except Exception:
@@ -2335,41 +2404,104 @@ def _shield_native_grobj_texts_for_com_export(
                         pg_xy = oc.query_grobj_page_pct(op, g_item.name, l_idx, gnm)
                         if pg_xy is not None:
                             xp_pct, y_top_pct = pg_xy
-                        elif gnm.upper() in {"XB", "YL", "YR", "XT"}:
-                            gnm_u = gnm.upper()
-                            l_in = (l_p / 100.0) * pw_in
-                            t_in = (t_p / 100.0) * ph_in
-                            w_in = (w_p / 100.0) * pw_in
-                            h_in = (h_p / 100.0) * ph_in
-                            off_in, edge_pad = compute_axis_title_offset_in(
-                                gnm_u,
-                                pw_in=pw_in,
-                                ph_in=ph_in,
-                                w_p=w_p,
-                                h_p=h_p,
-                                t_p=t_p,
-                                u_code=_uc,
-                                axis_title_pt=phys_fs,
-                                orig_fs=phys_fs,
-                                has_vis_y_lbl=(_ysl != 0),
+                            coords_resolved = True
+                        elif (
+                            orig_att == 2
+                            and gnm_u not in {"XB", "YL", "YR", "XT", "ZF", "ZB"}
+                            and has_x_scale
+                            and has_y_scale
+                            and x_raw is not None
+                            and y_raw is not None
+                            and math.isfinite(x_raw)
+                            and math.isfinite(y_raw)
+                        ):
+                            fx_d = _map_data_to_frac(
+                                float(x_raw),
+                                min(x_from_lt, x_to_lt),
+                                max(x_from_lt, x_to_lt),
+                                x_from_lt > x_to_lt,
+                                x_is_log_s,
                             )
-                            if gnm_u == "XB":
-                                xp_pct = l_p + 0.5 * w_p
-                                y_top_pct = (min(ph_in - edge_pad, t_in + h_in + off_in) / ph_in) * 100.0
-                            elif gnm_u == "XT":
-                                xp_pct = l_p + 0.5 * w_p
-                                y_top_pct = (max(edge_pad, t_in - off_in) / ph_in) * 100.0
-                            elif gnm_u == "YL":
-                                xp_pct = (max(edge_pad, l_in - off_in) / pw_in) * 100.0
-                                y_top_pct = t_p + 0.5 * h_p
-                            else:
-                                xp_pct = (min(pw_in - edge_pad, l_in + w_in + off_in) / pw_in) * 100.0
-                                y_top_pct = t_p + 0.5 * h_p
-                        else:
-                            xp_pct = l_p + 0.5 * w_p
-                            y_top_pct = t_p + 0.5 * h_p
+                            fy_d = _map_data_to_frac(
+                                float(y_raw),
+                                min(y_from_lt, y_to_lt),
+                                max(y_from_lt, y_to_lt),
+                                y_from_lt > y_to_lt,
+                                y_is_log_s,
+                            )
+                            cand_xp = box_l_p + fx_d * box_w_p
+                            cand_yp = box_t_p + (1.0 - fy_d) * box_h_p
+                            if -10.0 <= cand_xp <= 110.0 and -10.0 <= cand_yp <= 110.0:
+                                xp_pct, y_top_pct = cand_xp, cand_yp
+                                coords_resolved = True
 
-                    bold_i = 1 if ("\\b(" in txt_upgraded) else default_bold
+                    if gnm_u in {"XB", "YL", "YR", "XT"} and (not coords_resolved or orig_att == 2):
+                        l_in = (box_l_p / 100.0) * pw_in
+                        t_in = (box_t_p / 100.0) * ph_in
+                        w_in = (box_w_p / 100.0) * pw_in
+                        h_in = (box_h_p / 100.0) * ph_in
+                        eff_u_code = 1 if (lay_num > 1 and _uc == 7) else _uc
+                        off_in, edge_pad = compute_axis_title_offset_in(
+                            gnm_u,
+                            pw_in=pw_in,
+                            ph_in=ph_in,
+                            w_p=box_w_p,
+                            h_p=box_h_p,
+                            t_p=box_t_p,
+                            u_code=eff_u_code,
+                            axis_title_pt=phys_fs,
+                            orig_fs=phys_fs,
+                            has_vis_y_lbl=(_ysl != 0),
+                        )
+                        if gnm_u == "XB":
+                            safe_xp = box_l_p + 0.5 * box_w_p
+                            safe_yp = (min(ph_in - edge_pad, t_in + h_in + off_in) / ph_in) * 100.0
+                            xp_pct = safe_xp
+                            y_top_pct = (
+                                safe_yp
+                                if (not coords_resolved or y_top_pct > 99.0 or y_top_pct < safe_yp)
+                                else y_top_pct
+                            )
+                        elif gnm_u == "XT":
+                            safe_xp = box_l_p + 0.5 * box_w_p
+                            safe_yp = (max(edge_pad, t_in - off_in) / ph_in) * 100.0
+                            xp_pct = safe_xp
+                            y_top_pct = (
+                                safe_yp
+                                if (not coords_resolved or y_top_pct < 1.0 or y_top_pct > safe_yp)
+                                else y_top_pct
+                            )
+                        elif gnm_u == "YL":
+                            safe_xp = (max(edge_pad, l_in - off_in) / pw_in) * 100.0
+                            safe_yp = box_t_p + 0.5 * box_h_p
+                            y_top_pct = safe_yp
+                            xp_pct = (
+                                safe_xp
+                                if (not coords_resolved or xp_pct < 1.0 or xp_pct > safe_xp)
+                                else xp_pct
+                            )
+                        else:
+                            yr_s = max(0.35, phys_fs / 28.0)
+                            yr_pad = max(edge_pad, 0.34 * yr_s)
+                            safe_xp = (min(pw_in - yr_pad, l_in + w_in + off_in + 0.32 * yr_s) / pw_in) * 100.0
+                            safe_yp = box_t_p + 0.5 * box_h_p
+                            y_top_pct = safe_yp
+                            xp_pct = (
+                                safe_xp
+                                if (not coords_resolved or xp_pct > 99.0 or xp_pct < safe_xp)
+                                else xp_pct
+                            )
+                        coords_resolved = True
+                    elif not coords_resolved and preserve_user_objects:
+                        # Unknown custom attachment on a preserved user object: leave untouched rather than guessing center
+                        continue
+
+                    bd_lt = oc.lt_float_safe(op, f"{gnm}.bold")
+                    bold_i = (
+                        1
+                        if ("\\b(" in txt_upgraded or (_is_fin(bd_lt) and int(round(float(bd_lt))) != 0))
+                        else (0 if _is_fin(bd_lt) else default_bold)
+                    )
                     pos_sc = 0 if h_al == 1 else (1 if h_al == 2 else 2)
 
                     lines_split = [ln_s.strip() for ln_s in txt_upgraded.splitlines()]
@@ -2379,31 +2511,86 @@ def _shield_native_grobj_texts_for_com_export(
                         lines_split.pop()
                     if not lines_split:
                         continue
-                    sh_mult = 1.84 if ("\\l(" in txt_upgraded and gnm == "Legend") else 1.46
+                    sh_mult = 1.84 if ("\\l(" in txt_upgraded and is_leg_obj) else 1.46
                     row_step_pct = max(2.0, phys_fs * sh_mult * cap_to_pct_h)
                     n_lns = len(lines_split)
+                    leg_min_x = 100.0
+                    leg_max_x = 0.0
+                    leg_min_top = 100.0
+                    leg_max_top = 0.0
+                    leg_m_box = (
+                        ls.compute_legend_swatch_metrics_pct(
+                            phys_fs,
+                            pw_in=pw_in,
+                            ph_in=ph_in,
+                            units_per_in=upi,
+                            w_pct=box_w_p,
+                            h_pct=box_h_p,
+                        )
+                        if is_leg_obj
+                        else None
+                    )
+                    pad_x_b = 1.15
+                    if is_leg_obj and leg_m_box is not None:
+                        eff_psc_pre = 2 if orig_att != 0 else pos_sc
+                        max_single_w = 0.0
+                        for ln_pre in lines_split:
+                            if not ln_pre:
+                                continue
+                            sw_pre = [
+                                sp.strip()
+                                for sp in re.split(r"(?=\\l\(\d+(?:\.\d+)?\))", ln_pre)
+                                if sp.strip()
+                            ]
+                            if len(sw_pre) >= 2:
+                                continue
+                            ln_vis_pre = re.sub(r"\\l\(\d+(?:\.\d+)?\)\s*", "", ln_pre)
+                            em_pre = ls.estimate_origin_rich_text_em(ln_vis_pre) * (1.08 if bold_i else 1.0)
+                            sw_add_pre = (leg_m_box["sw_w"] + leg_m_box["txt_gap"]) if "\\l(" in ln_pre else 0.0
+                            max_single_w = max(
+                                max_single_w,
+                                sw_add_pre + (em_pre + 0.35) * phys_fs * unit_to_pct_w,
+                            )
+                        if max_single_w > 0.0:
+                            r_guard = (98.8 - pad_x_b) if is_framed_legend else 98.8
+                            l_guard = (1.2 + pad_x_b) if is_framed_legend else 1.2
+                            if eff_psc_pre == 2:
+                                if xp_pct + max_single_w > r_guard:
+                                    xp_pct = max(l_guard, r_guard - max_single_w)
+                                elif xp_pct < l_guard:
+                                    xp_pct = l_guard
+                            elif eff_psc_pre == 0:
+                                if xp_pct + 0.5 * max_single_w > r_guard:
+                                    xp_pct = max(l_guard + 0.5 * max_single_w, r_guard - 0.5 * max_single_w)
+                                elif xp_pct - 0.5 * max_single_w < l_guard:
+                                    xp_pct = l_guard + 0.5 * max_single_w
+                            elif eff_psc_pre == 1 and xp_pct > r_guard:
+                                xp_pct = r_guard
+
                     for idx_ln, ln_str in enumerate(lines_split):
                         if not ln_str:
                             continue
                         if v_al == 0:
-                            top_off_mult = 0.50 if gnm == "Legend" else 0.45
+                            top_off_mult = 0.50 if is_leg_obj else 0.45
                             y_ln_top = y_top_pct + (idx_ln + top_off_mult) * row_step_pct
                         elif v_al == 2:
                             y_ln_top = y_top_pct - (n_lns - 1 - idx_ln + 0.45) * row_step_pct
                         else:
                             y_ln_top = y_top_pct + (idx_ln - 0.5 * (n_lns - 1)) * row_step_pct
                         yb_ln = 100.0 - y_ln_top
+                        leg_min_top = min(leg_min_top, y_ln_top)
+                        leg_max_top = max(leg_max_top, y_ln_top)
 
                         # Split multi-swatch horizontal legend rows into individual `\l(lay.p)` items for crisp spacing
                         sw_parts, seg_widths, tot_row_w = ls.split_horizontal_legend_swatch_segments(
                             ln_str,
                             phys_fs_pt=phys_fs,
-                            w_pct=w_p,
+                            w_pct=box_w_p,
                             unit_to_pct_w=unit_to_pct_w,
                             inter_gap_pct=2.4,
                         )
                         if len(sw_parts) >= 2:
-                            if gnm == "Legend" and orig_att != 0:
+                            if is_leg_obj and orig_att != 0:
                                 cur_xp = xp_pct
                             else:
                                 cur_xp = (
@@ -2412,12 +2599,30 @@ def _shield_native_grobj_texts_for_com_export(
                                     else (xp_pct - tot_row_w if h_al == 2 else xp_pct)
                                 )
                             cur_xp = max(1.2, min(98.8 - tot_row_w, cur_xp))
+                            leg_min_x = min(leg_min_x, cur_xp)
+                            leg_max_x = max(leg_max_x, cur_xp + tot_row_w)
                             for sp_s, sw_seg_w in zip(sw_parts, seg_widths):
                                 shield_primitives.append((cur_xp, yb_ln, sp_s, phys_fs, col_i, rot_deg, 2, face_dw, bold_i))
                                 cur_xp += sw_seg_w
                         else:
-                            eff_psc = 2 if (gnm == "Legend" and orig_att != 0) else pos_sc
+                            eff_psc = 2 if (is_leg_obj and orig_att != 0) else pos_sc
                             shield_primitives.append((xp_pct, yb_ln, ln_str, phys_fs, col_i, rot_deg, eff_psc, face_dw, bold_i))
+                            if is_framed_legend and leg_m_box is not None:
+                                ln_vis_s = re.sub(r"\\l\(\d+(?:\.\d+)?\)\s*", "", ln_str)
+                                em_est = ls.estimate_origin_rich_text_em(ln_vis_s) * (1.08 if bold_i else 1.0)
+                                sw_add = (leg_m_box["sw_w"] + leg_m_box["txt_gap"]) if "\\l(" in ln_str else 0.0
+                                row_w_est = sw_add + (em_est + 0.35) * phys_fs * unit_to_pct_w
+                                rx0 = xp_pct - 0.5 * row_w_est if eff_psc == 0 else (xp_pct - row_w_est if eff_psc == 1 else xp_pct)
+                                leg_min_x = min(leg_min_x, rx0)
+                                leg_max_x = max(leg_max_x, rx0 + row_w_est)
+
+                    if is_framed_legend and leg_max_x > leg_min_x and leg_max_top >= leg_min_top:
+                        pad_y_b = max(1.1, 0.52 * row_step_pct)
+                        bx_l = max(0.5, leg_min_x - pad_x_b)
+                        bx_r = min(99.5, leg_max_x + pad_x_b)
+                        by_top = 100.0 - max(0.5, leg_min_top - pad_y_b)
+                        by_bot = 100.0 - min(99.5, leg_max_top + pad_y_b)
+                        shield_frame_boxes.append((bx_l, by_bot, bx_r, by_top, col_i))
 
                     to_hide_on_graph.append((lay_num, gnm, go))
 
@@ -2428,7 +2633,7 @@ def _shield_native_grobj_texts_for_com_export(
             created_tmp_books.append(wb_tmp)
             wks_tmp = wb_tmp[0]
             wks_tmp.name = "TmpSh"
-            wks_tmp.cols = 2 * len(shield_primitives)
+            wks_tmp.cols = 2 * (len(shield_primitives) + len(shield_frame_boxes))
 
             op.lt_exec(f'win -a "{g_item.name}";')
             gl_tmp = g_item.add_layer(0)
@@ -2443,6 +2648,16 @@ def _shield_native_grobj_texts_for_com_export(
                 gl_tmp.obj.Theme = tr_ltmp
             except Exception:
                 pass
+
+            # Draw any shielded framed-legend border rectangles first (behind text labels)
+            n_prim_plots = len(shield_primitives)
+            for idx_b, (bx_l, by_bot, bx_r, by_top, b_col_i) in enumerate(shield_frame_boxes):
+                cb0 = 2 * (n_prim_plots + idx_b)
+                wks_tmp.from_list(cb0, [bx_l, bx_r, bx_r, bx_l, bx_l], axis="X")
+                wks_tmp.from_list(cb0 + 1, [by_bot, by_bot, by_top, by_top, by_bot], axis="Y")
+                p_bx = gl_tmp.add_plot(wks_tmp, coly=cb0 + 1, colx=cb0, type="l")
+                b_pn = int(gl_tmp.obj.DataPlots.Count)
+                gl_tmp.lt_exec(f"range __so_rbx = !{b_pn}; set __so_rbx -c {int(b_col_i)} -w 500 -d 0;")
 
             for idx_p, (xp_p, yb_p, r_str_p, fs_p, col_p, rot_p, psc_p, fdw_p, bld_p) in enumerate(shield_primitives):
                 c0 = 2 * idx_p
@@ -2832,21 +3047,24 @@ def _style_origin_layer_boxed(
         gl.lt_exec(f"layer.y.type=2; layer.y.minorTicks={minor_log}; layer.y.label.numFormat=2;")
 
     mode = x_tick_mode if x_tick_mode != "auto" else ("minimal" if minimal_ticks else "full")
+    tk_dir = spec.get("tick_direction", "in")
+    tk_with_min = ot.resolve_origin_tick_bitmask(tk_dir, show_minor=True)
+    tk_maj_only = ot.resolve_origin_tick_bitmask(tk_dir, show_minor=False)
     if mode in ("minimal", "continuous_minor1"):
-        x_tick_code = 5 if log_x else 1
+        x_tick_code = tk_with_min if log_x else tk_maj_only
     elif mode == "none":
         x_tick_code = 0
     else:
-        x_tick_code = 5
+        x_tick_code = tk_with_min
 
     if hide_y_labels:
         y_tick_code = 0
         y_show_lbl = 0
     elif mode != "full":
-        y_tick_code = 5 if log_y else 1
+        y_tick_code = tk_with_min if log_y else tk_maj_only
         y_show_lbl = 1
     else:
-        y_tick_code = 5
+        y_tick_code = tk_with_min
         y_show_lbl = 1
 
     x2_tick_code = x_tick_code if (mirror_ticks and x_show_axes == 3) else 0
@@ -2925,6 +3143,9 @@ list_project_pages_bfs = pio.list_project_pages_bfs
 dump_layout_page_state = pio.dump_layout_page_state
 deduplicate_and_stage_compose_sources = pio.deduplicate_and_stage_compose_sources
 import_staged_opju_into_pe_folder = pio.import_staged_opju_into_pe_folder
+inspect_origin_template_or_theme = pio.inspect_origin_template_or_theme
+scaffold_render_template_config = pio.scaffold_render_template_config
+scaffold_update_existing_config = pio.scaffold_update_existing_config
 
 
 def inspect_opju_origin(source_path: str | Path) -> Dict[str, Any]:
@@ -2935,4 +3156,21 @@ def inspect_opju_origin(source_path: str | Path) -> Dict[str, Any]:
         open_fn=open_working_project,
         snapshot_fn=snapshot_origin_project,
         bfs_fn=list_project_pages_bfs,
+    )
+
+
+def inspect_template_origin(
+    source_path: str | Path,
+    *,
+    graph_selector: Optional[str | int] = None,
+    skip_origin: bool = False,
+    base_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Copy-first read-only .otpu/.otp/.oth/.pal/.opju style & structure inspector preserving ob.origin_session seam."""
+    return pio.inspect_origin_template_or_theme(
+        source_path,
+        session_fn=origin_session,
+        graph_selector=graph_selector,
+        skip_origin=skip_origin,
+        base_dir=base_dir,
     )

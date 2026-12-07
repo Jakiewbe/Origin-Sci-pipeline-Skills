@@ -1223,6 +1223,8 @@ def _compile_bar_grouped_gradient(
                     b_roles = s_item.get("bar_roles")
                     b_scheme = "sequential_blue_red" if n_bars > 6 and not b_roles else scheme
                     b_cols = ot.resolve_series_colors(n_bars, roles=b_roles, scheme=b_scheme)
+                    if not b_roles:
+                        s_meta["_auto_bar_colors"] = True
                 b_grads = [ot.compute_gradient_pair_and_label_color(bc).to_dict() for bc in b_cols]
                 s_meta["origin_diagonal_columns"] = True
                 s_meta["bar_colors"] = b_cols
@@ -6676,7 +6678,12 @@ def _reconcile_figure_spec_styles(
         explicit per-series cfg > paper_style.samples > figure palette > paper_style.color_cycle > theme auto-palette.
     """
     matched_sample_ids: set[str] = set()
-    raw_cust_pal = theme.get("_figure_palette_override") or theme.get("_custom_palette_override")
+    raw_cust_pal = (
+        theme.get("_figure_palette_override")
+        or theme.get("_paper_style_palette")
+        or theme.get("_custom_palette_override")
+        or theme.get("_preset_palette")
+    )
     cust_pal: Optional[List[str]] = (
         [ot.normalize_hex(c) for c in raw_cust_pal]
         if isinstance(raw_cust_pal, list) and raw_cust_pal
@@ -6777,6 +6784,19 @@ def _reconcile_figure_spec_styles(
                 for s in ly.series:
                     if s.role in ("fit", "model", "ci_band", "envelope") and s.meta.get("series_group") in group_color_map:
                         _set_series_color(s, group_color_map[str(s.meta["series_group"])])
+            if (
+                len(ly.series) == 1
+                and 0 not in explicit_color_idx
+                and 0 not in matched_sample_color_idx
+                and ly.series[0].meta.get("_auto_bar_colors")
+                and isinstance(ly.series[0].meta.get("bar_colors"), list)
+            ):
+                n_bc = len(ly.series[0].meta["bar_colors"])
+                new_bcols = [cust_pal[(int(pal_start_idx) + i_b) % len(cust_pal)] for i_b in range(n_bc)]
+                new_bgrads = [ot.compute_gradient_pair_and_label_color(bc).to_dict() for bc in new_bcols]
+                ly.series[0].meta["bar_colors"] = new_bcols
+                ly.series[0].meta["bar_gradients"] = new_bgrads
+                ly.series[0].meta["bar_label_colors"] = [bg["label_hex"] for bg in new_bgrads]
 
         if colors_touched or paper_style_norm:
             ly.palette_colors = [s.color for s in ly.series if s.color]

@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.2.1-1D4ED8?style=flat-square" alt="Version 9.2.1" />
+  <img src="https://img.shields.io/badge/version-9.2.2-1D4ED8?style=flat-square" alt="Version 9.2.2" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-44%20native%20%2B%20grammar-334155?style=flat-square" alt="44 Modes" />
-  <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2028%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 28 Modules" />
+  <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2030%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 30 Modules" />
   <img src="https://img.shields.io/badge/agents-Global%20%2B%20WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
   <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License" />
 </p>
@@ -65,7 +65,7 @@
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.2.1-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.2.2-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
 
 ### 常用命令（5 步防幻觉闭环）
 
@@ -146,16 +146,22 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="release-v92"></a>
 
-## v9.2.1 / v9.2.0 更新说明（Release Highlights）
+## v9.2.2 / v9.2.1 更新说明（Release Highlights）
 
-`v9.2.1` 在 `v9.2.0` 的 4 层深模块架构基础上，全面升级 `.opju` 工程的 **100% 原生对象可编辑性** 并修复两项实测边界（完整独立技能树共 **48 个文件 / 28 个 Python 模块**）：
+`v9.2.2` 面向首次安装用户与各课题组既有 Origin 模板库，打通 **“本机模板零启动发现 → 双路径配置自动生成（跨 44 模式风格提取 + 1:1 模板绑定脚手架）→ 外向刻度/横排图例/模板导出全保真渲染”** 闭环（完整独立技能树共 **50 个文件 / 30 个 Python 模块**）：
+
+- **本机 Origin 模板库零启动发现与双路径配置生成（`v9.2.2`）**
+  - **零 COM 秒级资产检索（`doctor` + `list-templates`）**：自动通过注册表与默认路径定位本机 Origin `User Files` 目录，无需启动 `Origin64.exe` 或加载 `numpy` 即可检索全部个人 `.otpu`/`.otp` 模板、`.oth` 主题与 `.pal` 色板；`inspect` 扩展支持 `.otpu`/`.otp`/`.oth`/`.pal`/`.opju` 副本只读检查，并给出首次使用路由建议。
+  - **路径 A · 个人科研风格配置一键合成（`extract-style`）**：支持从单个或多个 `.otpu`/`.otp`/`.oth`/`.pal`/`.opju`（含 `plot:=?` 未绑定曲线槽位唤醒、`.oth` XML Base64 色板离线直解、RIFF/JASC `.pal` 解析、行内 `\f:`/`\b` 富文本与 `layer.fixed` 物理字号反解）生成标准 `style_preset` JSON 与 `paper_style.json`，让全部 44 种模式直接继承个人字体、字重、封闭框/`open_l`、内向/外向刻度（`tick_direction`）、图例边框/横排及专属色板。
+  - **路径 B · 原生模板与旧工程任务配置脚手架（`init-template --from [--data]`）**：`init-template render_template --from <tpl.otpu|theme.oth> [--data <csv/xlsx>]` 与 `init-template update_existing --from <old.opju> [--data <csv/xlsx>]` 自动探测图层数、`cloneable` 属性、曲线类型及非公式列，生成可直接校验运行的 `bindings` 配置。
+  - **存量模板导出与索引色保真修复**：修复 Origin 1–24 索引色与负值自动色解码，补齐渲染端 `tick_direction="out"|"both"`、`legend_box`、`legend_layout="horizontal"` 与纯色柱填充权重支持，并消除存量模板 `attach=2` 数据坐标轴标题与 `Legend.background=1` 带框图例在无头 COM 导出中的偏移与顶横线。
 
 0. **100% 原生 Origin 图形对象与 `v9.2.1` 实测硬化**
    - **真原生可编辑对象（零伪覆盖层）**：所有新建 `.opju` 统一使用 Origin 原生坐标轴与刻度标签（含分类轴 `layer.*.label.type=2` 数据集绑定与 `0–100%` 顶净空原生态刻度）、原生坐标轴标题（`XB`、`YL`、`YR`、`XT`、`ZF`，`attach=0` 图层框比例锚定，双击或顶栏公式栏可直接编辑）、原生 `Legend`（`\l(lay.plot)` 实时联动图块）、原生 `SPECTRUM1` 色标尺与热力图/柱顶原生 `Theme.Label`，不再生成 `_Typography_Overlay` 或 `Anchors`/`ColorBar64` 辅助表；无头 COM `expGraph` 导出通过瞬态 `try...finally` 护盾消除文本假上划线并在导出后无条件还原全部原生对象。
    - **多序列带误差棒簇状柱（`bar_grouped_gradient` `K >= 2`）修复**：改用按列索引写入与逐序列 `gl.add_plot(..., colyerr=...)` + 编组前 `Theme` 提交 + `gl.group()` + 1052B 离散 `.pal`，彻底消除 `plotxy` 将误差列误绘为独立矮柱的问题，并在 `snapshot_graph_bindings` 精确识别三元依赖误差棒。
    - **`update_existing` 旧工程覆盖层保护**：`rescale="fit_affected"` 自动跳过历史 `.opju` 中的 `is_typography_overlay` 覆盖层，并在 `audit_project_update` 与 `verify_graph_layers_unbroken` 对覆盖层范围与几何漂移执行阻断校验。
 
-1. **4 层无环深模块架构与机械门禁（`L0–L3` DAG · 28 模块）**
+1. **4 层无环深模块架构与机械门禁（`L0–L3` DAG · 30 模块）**
    - 拆解并收敛出零学科表格底座 [`tabular_core.py`](./skills/origin-sci-pipeline/scripts/tabular_core.py)、统一版面与组图几何求解器 [`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py)、Origin 工程生命周期 [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py)、受控 L3 扩展沙箱 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py)，以及 [`native_workflows.py`](./skills/origin-sci-pipeline/scripts/native_workflows.py) / [`domain_workflows.py`](./skills/origin-sci-pipeline/scripts/domain_workflows.py) 工作流层（`run_pipeline.py` 由 `7,682` 行收敛至 `2,277` 行编排入口，退役冗余 `pubstyle.py`）。
    - `packs` 改用纯静态 `_PACK_SPECS` 描述符 + `importlib` 按需懒加载，`doctor`、`check-origin`、`list-packs` 保持零 `numpy`/`pandas` 依赖，普通 CSV/TSV、`validate`、`compose_figure`、`render_template`、`update_existing` 全链路 `0/6` 学科包加载；由架构门禁 `t1_v92_architecture_gate` 机械校验 0 循环依赖、0 跨模块同名顶层 `def` 与外部兼容接缝。
 2. **单一事实来源（SSOT）与原生 / 离线 / 复现保真升级**
@@ -325,7 +331,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # 插件清单 (v9.2.1)
+├── plugin.json                                     # 插件清单 (v9.2.2)
 ├── README.md
 ├── assets/
 │   ├── hero_banner.svg                             # README 顶部宽幅门头图

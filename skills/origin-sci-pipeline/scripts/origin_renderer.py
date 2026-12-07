@@ -88,6 +88,56 @@ def _python_fmt_to_origin_fmt(fmt: Optional[str]) -> str:
     return ".2"
 
 
+_ORIGIN_ESC_WRAP_RE = re.compile(r"\\(?:[igb+\-]|g)\(([^()]*)\)")
+
+
+def _visible_origin_label_len(text: str) -> int:
+    """Estimate visible character count after stripping Origin rich-text escape wrappers."""
+    s = str(text or "")
+    for _ in range(3):
+        nxt = _ORIGIN_ESC_WRAP_RE.sub(r"\1", s)
+        if nxt == s:
+            break
+        s = nxt
+    return len(s.strip())
+
+
+def _format_origin_cat_tick_text(raw_text: str) -> str:
+    """Convert scientific categorical/heatmap tick labels (`tau`, `R_ct`, `sigma_e`, `E_1/2`) into Origin rich text."""
+    s = str(raw_text or "").strip()
+    if not s:
+        return ""
+    if any(tok in s for tok in ("\\-(", "\\+(", "\\g(", "\\i(")):
+        return s
+    s = ot.convert_unicode_scripts_to_origin(s)
+    s = s.replace("$", "").replace("\\mathrm", "")
+    # Greek words / Unicode symbols
+    greek_map = (
+        (r"(?:\\Delta|Δ|\bDelta\b)", r"\\g(D)"),
+        (r"(?:\\tau|τ|\btau\b)", r"\\g(t)"),
+        (r"(?:\\sigma|σ|\bsigma\b)", r"\\g(s)"),
+        (r"(?:\\gamma|γ|\bgamma\b)", r"\\g(g)"),
+        (r"(?:\\theta|θ|\btheta\b)", r"\\g(q)"),
+        (r"(?:\\delta|δ|\bdelta\b)", r"\\g(d)"),
+        (r"(?:\\lambda|λ|\blambda\b)", r"\\g(l)"),
+        (r"(?:\\mu|μ|\bmu\b)", r"\\g(m)"),
+        (r"(?:\\eta|η|\beta\b)", r"\\g(h)"),
+        (r"(?:\\alpha|α|\balpha\b)", r"\\g(a)"),
+        (r"(?:\\beta|β|\bbeta\b)", r"\\g(b)"),
+        (r"(?:\\omega|ω|\bomega\b)", r"\\g(w)"),
+        (r"(?:\\Omega|Ω|\bOhm\b)", r"\\g(W)"),
+    )
+    # Apply subscripts/superscripts first while token boundaries around `_` are intact
+    s = re.sub(r"\^\{([^}]+)\}", r"\\+(\1)", s)
+    s = re.sub(r"\^(-?\d+(?:/\d+)?)", r"\\+(\1)", s)
+    s = re.sub(r"_\{([^}]+)\}", r"\\-(\1)", s)
+    s = re.sub(r"\b([A-Za-z0-9]+)_([A-Za-z0-9,+/.-]+)\b", r"\1\\-(\2)", s)
+    for pat, repl in greek_map:
+        s = re.sub(pat, lambda _m, r=repl: r.replace("\\\\", "\\"), s)
+    s = re.sub(r"\{\s*([^}]*)\s*\}", r"\1", s)
+    return s
+
+
 def _format_origin_guide_text(raw_text: str) -> str:
     """Convert scientific guide/span labels (`Delta V_0,app`, `ΔVslow`, `cm^-1`, `Al₂O₃`, `g⁻¹`) into clean Origin rich text."""
     s = str(raw_text or "").strip()
@@ -772,7 +822,10 @@ def _plot_layer_into_glayer(
                 if after_cnt >= before_cnt + 2:
                     gl.lt_exec(f"range re = !{after_cnt}; set re -w {sub_w_u}; set re -c {err_ink};")
 
-                pb = ot.compute_pastel_fill_and_border(bar_cols[i % len(bar_cols)])
+                pb = ot.compute_pastel_fill_and_border(
+                    bar_cols[i % len(bar_cols)],
+                    pastel_weight=spec.get("pastel_fill_weight"),
+                )
                 c_fill = ot.hex_to_origin_rgb_int(pb["fill_hex"])
                 c_bdr = ot.hex_to_origin_rgb_int(pb["border_hex"])
                 c_lbl = ot.hex_to_origin_rgb_int(pb["label_hex"]) if show_lbl else None
@@ -839,7 +892,10 @@ def _plot_layer_into_glayer(
         wks.cols_axis("".join(axis_pattern))
 
         s_colors = [ot.normalize_hex(s.color or "#3E86DE") for s in layer.series]
-        pastel_fills = [ot.compute_pastel_fill_and_border(c)["fill_hex"] for c in s_colors]
+        pastel_fills = [
+            ot.compute_pastel_fill_and_border(c, pastel_weight=spec.get("pastel_fill_weight"))["fill_hex"]
+            for c in s_colors
+        ]
         pal_file = pal_tmp_dir / f"{gp.name}_L{layer_num_1based}_grp.pal"
         ot.write_discrete_riff_pal(pal_file, pastel_fills)
 
@@ -1037,7 +1093,7 @@ def _plot_layer_into_glayer(
         ob.activate_layer(op, gp, layer_num_1based)
 
         st_colors = [ot.normalize_hex(s.color or "#3E86DE") for s in layer.series]
-        st_pastels = [ot.compute_pastel_fill_and_border(c)["fill_hex"] for c in st_colors]
+        st_pastels = [ot.compute_pastel_fill_and_border(c, pastel_weight=spec.get("pastel_fill_weight"))["fill_hex"] for c in st_colors]
         pal_file = pal_tmp_dir / f"{gp.name}_L{layer_num_1based}_stack.pal"
         ot.write_discrete_riff_pal(pal_file, st_pastels)
         gl.set_str("plot1.colorlist", str(pal_file))
@@ -1172,7 +1228,7 @@ def _plot_layer_into_glayer(
         for gm in group_geom_meta:
             b0 = int(gm["base"])
             c_hex = str(gm["color_hex"])
-            pb_bx = ot.compute_pastel_fill_and_border(c_hex)
+            pb_bx = ot.compute_pastel_fill_and_border(c_hex, pastel_weight=spec.get("pastel_fill_weight"))
             c_oc = ob._hex_to_origin_color(op, pb_bx["border_hex"])
             pastel_oc = ob._hex_to_origin_color(op, pb_bx["fill_hex"])
 
@@ -1300,7 +1356,7 @@ def _plot_layer_into_glayer(
             if after_cnt >= before_cnt + 2:
                 gl.lt_exec(f"range re = !{after_cnt}; set re -w {sub_w_u}; set re -c {err_ink};")
 
-            pb = ot.compute_pastel_fill_and_border(gr["color"])
+            pb = ot.compute_pastel_fill_and_border(gr["color"], pastel_weight=spec.get("pastel_fill_weight"))
             c_fill = ot.hex_to_origin_rgb_int(pb["fill_hex"])
             c_bdr = ot.hex_to_origin_rgb_int(pb["border_hex"])
             c_lbl = ot.hex_to_origin_rgb_int(pb["label_hex"]) if allow_bar_lbl else None
@@ -1361,7 +1417,7 @@ def _plot_layer_into_glayer(
                     min_dot = 3.2 if page_w_cur < 5.0 else (4.2 if page_w_cur < 7.5 else 5.8)
                     dot_sz = max(min_dot, float(spec["marker_size_pt"]) * 0.88)
                 for b_col, c_hex in dot_meta:
-                    pb_d = ot.compute_pastel_fill_and_border(c_hex)
+                    pb_d = ot.compute_pastel_fill_and_border(c_hex, pastel_weight=spec.get("pastel_fill_weight"))
                     bdr_oc = ob._hex_to_origin_color(op, pb_d["border_hex"])
                     p_d = gl.add_plot(wks_dt, coly=b_col + 1, colx=b_col, type="s")
                     p_d.color = bdr_oc
@@ -1396,7 +1452,7 @@ def _plot_layer_into_glayer(
 
         for i, s in enumerate(layer.series):
             c_hex = fb_pal[i % len(fb_pal)] if use_fb_v else ot.normalize_hex(s.color or fb_pal[i % len(fb_pal)])
-            pb = ot.compute_pastel_fill_and_border(c_hex)
+            pb = ot.compute_pastel_fill_and_border(c_hex, pastel_weight=spec.get("pastel_fill_weight"))
             fi = ot.hex_to_origin_rgb_int(pb["fill_hex"])
             bi = ot.hex_to_origin_rgb_int(pb["border_hex"])
             gl.lt_exec(
@@ -2806,24 +2862,34 @@ def _apply_single_axis_layer_style(
     is_cat_x = ((x_ax.axis_kind == "categorical") or has_stat) and not has_2d_mat and not has_forest
     is_cat_y = (y_ax.axis_kind == "categorical" or has_forest) and not has_2d_mat
 
+    minor_lin = max(0, int(spec.get("minor_ticks_linear", 1)))
+    minor_log = max(0, int(spec.get("minor_ticks_log", 8)))
+    tk_dir = spec.get("tick_direction", "in")
+    tk_with_min = ot.resolve_origin_tick_bitmask(tk_dir, show_minor=True)
+    tk_lin_mask = ot.resolve_origin_tick_bitmask(tk_dir, show_minor=(minor_lin > 0))
+    tk_log_mask = ot.resolve_origin_tick_bitmask(tk_dir, show_minor=(minor_log > 0))
+    tk_maj_only = ot.resolve_origin_tick_bitmask(tk_dir, show_minor=False)
+    eff_x_mask = tk_log_mask if x_is_log else (tk_maj_only if has_2d_mat else tk_lin_mask)
+    eff_y_mask = tk_log_mask if y_is_log else (tk_maj_only if (has_2d_mat or any(ly.mark == "bar_stacked_100pct" for ly in panel.layers if ly.y_axis == "y1")) else tk_lin_mask)
+
     if x_mode == "hide":
         x_ticks = 0
         x_labels = 0
     elif x_mode == "ticks_only":
-        x_ticks = 0 if is_cat_x else 5
+        x_ticks = 0 if is_cat_x else eff_x_mask
         x_labels = 0
     else:
-        x_ticks = 0 if is_cat_x else 5
+        x_ticks = 0 if is_cat_x else eff_x_mask
         x_labels = 1
 
     if y_ax.axis_kind == "intensity_arbitrary" or hide_y_override or is_cat_y or y_mode == "hide":
         y_ticks = 0
         y_labels = 0
     elif y_mode == "ticks_only":
-        y_ticks = 5
+        y_ticks = eff_y_mask
         y_labels = 0
     else:
-        y_ticks = 5
+        y_ticks = eff_y_mask
         y_labels = 1
     y_is_100 = any(ly.mark == "bar_stacked_100pct" for ly in panel.layers if ly.y_axis == "y1")
 
@@ -2835,8 +2901,6 @@ def _apply_single_axis_layer_style(
     mirror_ticks = bool(spec.get("mirror_ticks", False))
     x2_ticks = x_ticks if (mirror_ticks and x_show_axes == 3) else 0
     y2_ticks = y_ticks if (mirror_ticks and y_show_axes == 3 and (y_labels or y_ticks > 0)) else 0
-    minor_lin = max(0, int(spec.get("minor_ticks_linear", 1)))
-    minor_log = max(0, int(spec.get("minor_ticks_log", 8)))
 
     gl.lt_exec(
         f"layer.x.grid.show=0; layer.y.grid.show=0; "
@@ -2857,16 +2921,16 @@ def _apply_single_axis_layer_style(
     if x_ticks == 0:
         gl.lt_exec("layer.x.minorTicks=0; layer.x.showMinorTicks=0;")
     elif x_is_log:
-        gl.lt_exec(f"layer.x.ticks=5; layer.x.minorTicks={minor_log}; layer.x.label.numFormat=2;")
+        gl.lt_exec(f"layer.x.ticks={tk_with_min}; layer.x.minorTicks={minor_log}; layer.x.label.numFormat=2;")
     elif not is_cat_x and not has_2d_mat:
-        gl.lt_exec(f"layer.x.ticks=5; layer.x.minorTicks={minor_lin};")
+        gl.lt_exec(f"layer.x.ticks={tk_lin_mask}; layer.x.minorTicks={minor_lin};")
 
     if y_ticks == 0:
         gl.lt_exec("layer.y.minorTicks=0; layer.y.showMinorTicks=0;")
     elif y_is_log and (y_labels or y_mode == "ticks_only"):
-        gl.lt_exec(f"layer.y.ticks=5; layer.y.minorTicks={minor_log}; layer.y.label.numFormat=2;")
+        gl.lt_exec(f"layer.y.ticks={tk_with_min}; layer.y.minorTicks={minor_log}; layer.y.label.numFormat=2;")
     elif (y_labels or y_mode == "ticks_only") and not has_2d_mat and not is_cat_y and not y_is_100:
-        gl.lt_exec(f"layer.y.ticks=5; layer.y.minorTicks={minor_lin};")
+        gl.lt_exec(f"layer.y.ticks={tk_lin_mask}; layer.y.minorTicks={minor_lin};")
 
     gl.rescale()
     x_bounds, y_bounds = _infer_panel_xy_bounds(
@@ -3526,7 +3590,8 @@ def _render_dual_y_panel_page(
     c_left_int = ot.hex_to_origin_rgb_int(c_left_hex)
     c_right_int = ot.hex_to_origin_rgb_int(c_right_hex)
     ink_int = ot.hex_to_origin_rgb_int("#111111")
-    x_ticks = 0 if is_cat_x else 1
+    dual_tk_maj = ot.resolve_origin_tick_bitmask(spec.get("tick_direction", "in"), show_minor=False)
+    x_ticks = 0 if is_cat_x else dual_tk_maj
     x_log = 1 if panel.x_axis.scale == "log10" else 0
 
     ob.activate_layer(op, gp, 1)
@@ -3587,7 +3652,7 @@ def _render_dual_y_panel_page(
             f"layer.y.type={2 if y_log else 1}; "
             f"layer.y.showAxes={y_show_ax}; layer.y.showLabels={y_show_lbl}; "
             f"layer.y.thickness={bt}; layer.y2.thickness={bt}; "
-            f"layer.y.ticks=1; layer.y2.ticks=1; "
+            f"layer.y.ticks={dual_tk_maj}; layer.y2.ticks={dual_tk_maj}; "
             f"layer.y.showMinorTicks={y_log}; layer.y2.showMinorTicks={y_log}; "
             f"layer.y.color={c_y}; layer.y2.color={c_y}; "
             f"layer.y.label.color={c_y}; layer.y2.label.color={c_y}; "
@@ -4024,7 +4089,7 @@ def _render_contour_2d_page(
     spec = ob.get_active_spec()
     wb_aux = op.new_book("w", lname=f"{page_lname}_Aux")
     used_sheets: set[str] = set()
-    has_long_state_y = bool(state_labels and max((len(str(s)) for s in state_labels), default=0) >= 4)
+    has_long_state_y = bool(state_labels and max((_visible_origin_label_len(str(s)) for s in state_labels), default=0) >= 4)
     ink_int = ot.hex_to_origin_rgb_int("#111111")
     white_txt_int = ot.hex_to_origin_rgb_int("#FFFFFF")
     layout_spec = getattr(fig_spec, "layout", None)
@@ -4279,7 +4344,8 @@ def _render_contour_2d_page(
         wks_st.cols = 2
 
     if has_y_lbls and state_labels and wks_st is not None:
-        wks_st.from_list(0, [str(s) for s in state_labels], lname="StateY", axis="N")
+        rich_y_lbls = [_format_origin_cat_tick_text(str(s)) for s in state_labels]
+        wks_st.from_list(0, rich_y_lbls, lname="StateY", axis="N")
         rng_st_y = f"[{wb_aux.name}]{wks_st.name}!A"
         yl_fs = 19.5 if ny >= 11 else (20.5 if ny >= 8 else float(cbar_tick_fs if layout_plan is not None else spec["tick_label_pt"]))
         if side_panel is not None and side_panel.col <= contour_panel.col:
@@ -4302,9 +4368,10 @@ def _render_contour_2d_page(
         )
 
     if has_x_lbls and x_mat_labels and wks_st is not None:
-        wks_st.from_list(1, [str(s) for s in x_mat_labels], lname="StateX", axis="N")
+        rich_x_lbls = [_format_origin_cat_tick_text(str(s)) for s in x_mat_labels]
+        wks_st.from_list(1, rich_x_lbls, lname="StateX", axis="N")
         rng_st_x = f"[{wb_aux.name}]{wks_st.name}!B"
-        rot_deg = 45 if max((len(str(s)) for s in x_mat_labels), default=0) >= 4 else 0
+        rot_deg = 45 if max((_visible_origin_label_len(s) for s in rich_x_lbls), default=0) >= 4 else 0
         xl_fs = 18.0 if nx >= 9 else (19.5 if nx >= 8 else float(cbar_tick_fs if layout_plan is not None else spec["tick_label_pt"]))
         comp_xl_2d = ob._compute_compensated_layer_pt(op, gp, 1, xl_fs)
         f_xl_cl = f"layer.x.label.font={f_id_2d}; " if f_id_2d > 0 else ""
@@ -6019,6 +6086,8 @@ def _render_multi_panel_composite_page(
             y2_inv = bool(y2_ax.invert)
             y2_font_clause = f"layer.y2.label.font={f_id}; " if f_id > 0 else ""
 
+            y2_tk_cnt = minor_log if y2_is_log else minor_lin
+            y2_tk_mask = ot.resolve_origin_tick_bitmask(spec.get("tick_direction", "in"), show_minor=(y2_tk_cnt > 0))
             ob.activate_layer(op, gp, y2_lay_num)
             gl_y2.lt_exec(
                 f"layer.unit=2; layer.left={li2}; layer.top={ti2}; layer.width={wi2}; layer.height={hi2}; "
@@ -6028,7 +6097,7 @@ def _render_multi_panel_composite_page(
                 f"layer.x.ticks=0; layer.x.minorTicks=0; layer.x.showMinorTicks=0; layer.x2.ticks=0; "
                 f"layer.y.type={2 if y2_is_log else 1}; layer.y.showAxes=2; layer.y.showLabels=2; "
                 f"layer.y.ticks=0; layer.y.minorTicks=0; layer.y.showMinorTicks=0; "
-                f"layer.y2.ticks=5; layer.y2.minorTicks={minor_log if y2_is_log else minor_lin}; "
+                f"layer.y2.ticks={y2_tk_mask}; layer.y2.minorTicks={y2_tk_cnt}; "
                 f"layer.y2.thickness={bt2}; layer.y2.color={c_y2_int}; layer.y2.label.color={c_y2_int}; "
                 f"{y2_font_clause}"
                 f"layer.y2.label.pt={comp_tk_y2}; layer.y2.label.bold={bold_i};"
@@ -6760,9 +6829,12 @@ def _render_bode_dual_panel_page(
             top_leg.append((f"1.{e_bt[0]}", *e_bt[1:]))
 
     bt = float(spec["box_lw_pt"])
+    bode_tk_dir = spec.get("tick_direction", "in")
+    bode_tk_min = ot.resolve_origin_tick_bitmask(bode_tk_dir, show_minor=True)
+    bode_tk_maj = ot.resolve_origin_tick_bitmask(bode_tk_dir, show_minor=False)
     y_is_log_top = p_top.y1_axis.scale == "log10"
     top_x_mode = _normalize_axis_label_mode(pl_top.x_plan.label_mode) if pl_top is not None else "ticks_only"
-    top_x_ticks = 0 if top_x_mode == "hide" else 5
+    top_x_ticks = 0 if top_x_mode == "hide" else bode_tk_min
     top_x_show_lbl = 1 if top_x_mode == "show" else 0
     top_x_minor = 0 if top_x_mode == "hide" else 8
 
@@ -6779,7 +6851,7 @@ def _render_bode_dual_panel_page(
         f"layer.x2.color={ink_int}; layer.y2.color={ink_int}; "
         f"layer.x.label.color={ink_int}; layer.y.label.color={ink_int}; "
         f"layer.x.ticks={top_x_ticks}; layer.x2.ticks=0; "
-        f"layer.y.ticks={5 if y_is_log_top else 1}; layer.y2.ticks=0; "
+        f"layer.y.ticks={bode_tk_min if y_is_log_top else bode_tk_maj}; layer.y2.ticks=0; "
         f"{font_clause}"
         f"layer.x.label.pt={comp_bode_tk_top}; layer.y.label.pt={comp_bode_tk_top}; "
         f"layer.x.label.bold={bold_i}; layer.y.label.bold={bold_i}; "
@@ -6815,7 +6887,7 @@ def _render_bode_dual_panel_page(
         inc_z = 2 if n_dec_z >= 4 else 1
         gl_top.set_ylim(z0, z1)
         gl_top.lt_exec(
-            f"layer.y.from={z0}; layer.y.to={z1}; layer.y.inc={inc_z}; layer.y.ticks=5; layer.y.minorTicks=8; "
+            f"layer.y.from={z0}; layer.y.to={z1}; layer.y.inc={inc_z}; layer.y.ticks={bode_tk_min}; layer.y.minorTicks=8; "
             f"layer.y.label.numFormat=2;"
         )
 
@@ -6850,7 +6922,7 @@ def _render_bode_dual_panel_page(
 
     y_is_log_bot = p_bot.y1_axis.scale == "log10"
     bot_x_mode = _normalize_axis_label_mode(pl_bot.x_plan.label_mode) if pl_bot is not None else "show"
-    bot_x_ticks = 0 if bot_x_mode == "hide" else 5
+    bot_x_ticks = 0 if bot_x_mode == "hide" else bode_tk_min
     bot_x_show_lbl = 1 if bot_x_mode == "show" else 0
     bot_x_minor = 0 if bot_x_mode == "hide" else 8
 
@@ -6867,7 +6939,7 @@ def _render_bode_dual_panel_page(
         f"layer.x2.color={ink_int}; layer.y2.color={ink_int}; "
         f"layer.x.label.color={ink_int}; layer.y.label.color={ink_int}; "
         f"layer.x.ticks={bot_x_ticks}; layer.x2.ticks=0; layer.x.showLabels={bot_x_show_lbl}; "
-        f"layer.y.ticks={5 if y_is_log_bot else 1}; layer.y2.ticks=0; "
+        f"layer.y.ticks={bode_tk_min if y_is_log_bot else bode_tk_maj}; layer.y2.ticks=0; "
         f"{font_clause}"
         f"layer.x.label.pt={comp_bode_tk_bot}; layer.y.label.pt={comp_bode_tk_bot}; "
         f"layer.x.label.bold={bold_i}; layer.y.label.bold={bold_i}; "

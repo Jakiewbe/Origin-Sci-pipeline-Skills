@@ -25,6 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import chart_grammar
+import origin_compat
 import origin_renderer
 import origin_theme
 import tabular_core as tc
@@ -476,6 +477,10 @@ def validate_render_template_config(
         if tpl_obj["kind"] not in ("standard", "cloneable"):
             raise ValueError(f"Unsupported template.kind {tpl_obj['kind']!r}; expected 'standard' or 'cloneable'.")
         tpl_p = tc.resolve_asset_path(tpl_obj["path"], base_dir)
+        if tpl_p is not None and not tpl_p.exists():
+            tpl_p = origin_compat.resolve_local_origin_asset(
+                tpl_obj["path"], base_dir=base_dir, expected_exts=(".otpu", ".otp")
+            ) or tpl_p
         assert tpl_p is not None
         if tpl_p.suffix.lower() not in (".otpu", ".otp"):
             raise ValueError(f"template.path must have .otpu or .otp suffix, got {tpl_p.name!r}.")
@@ -486,6 +491,10 @@ def validate_render_template_config(
 
         if tpl_obj["legacy_path"]:
             leg_p = tc.resolve_asset_path(tpl_obj["legacy_path"], base_dir)
+            if leg_p is not None and not leg_p.exists():
+                leg_p = origin_compat.resolve_local_origin_asset(
+                    tpl_obj["legacy_path"], base_dir=base_dir, expected_exts=(".otp",)
+                ) or leg_p
             assert leg_p is not None
             if leg_p.suffix.lower() != ".otp":
                 raise ValueError(f"template.legacy_path must have .otp suffix, got {leg_p.name!r}.")
@@ -508,6 +517,10 @@ def validate_render_template_config(
         if not isinstance(raw_thm, str):
             raise TypeError(f"theme must be a .oth path string or null, got {type(raw_thm).__name__}.")
         thm_p = tc.resolve_asset_path(raw_thm, base_dir)
+        if thm_p is not None and not thm_p.exists():
+            thm_p = origin_compat.resolve_local_origin_asset(
+                raw_thm, base_dir=base_dir, expected_exts=(".oth",)
+            ) or thm_p
         assert thm_p is not None
         if thm_p.suffix.lower() != ".oth":
             raise ValueError(f"theme path must have .oth suffix, got {thm_p.name!r}.")
@@ -886,6 +899,14 @@ def validate_update_existing_config(
         raise ValueError("ERR_SOURCE_NOT_FOUND: update_existing requires non-empty 'source_opju'.")
     src_p = tc.resolve_asset_path(raw_src, base_dir)
     assert src_p is not None
+    if not src_p.exists() and Path(str(raw_src).strip()).parent == Path("."):
+        uf_proj = origin_compat.resolve_local_origin_asset(
+            str(raw_src).strip(),
+            base_dir=base_dir,
+            expected_exts=(".opju", ".opj"),
+        )
+        if uf_proj is not None:
+            src_p = uf_proj
     if src_p.suffix.lower() not in (".opju", ".opj"):
         raise ValueError(f"source_opju must have .opju or .opj suffix, got {src_p.name!r}.")
     if not src_p.exists():

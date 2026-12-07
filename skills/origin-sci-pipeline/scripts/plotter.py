@@ -92,10 +92,36 @@ def _clean_mpl_text(text: Any) -> str:
     return _unicode_sub_sup_to_mathtext(ot.strip_origin_rich_text(str(text or "")))
 
 
+def _resolve_mpl_tick_params(
+    tick_dir_raw: Any,
+    major_len: float,
+    minor_len: float,
+) -> Tuple[str, float, float]:
+    """Map canonical Origin/SciOrigin `tick_direction` (`in|out|both|none`) to legal Matplotlib rcParams."""
+    try:
+        td = ot.normalize_tick_direction(tick_dir_raw) if tick_dir_raw is not None else "in"
+    except ValueError:
+        td = "in"
+    if td == "both":
+        return ("inout", float(major_len), float(minor_len))
+    if td == "none":
+        return ("in", 0.0, 0.0)
+    if td == "out":
+        return ("out", float(major_len), float(minor_len))
+    return ("in", float(major_len), float(minor_len))
+
+
 def apply_rcparams(style: Dict[str, Any]) -> None:
     bw = float(style.get("figure_box_linewidth", 1.8))
     font_fam = str(style.get("font_family") or "Times New Roman").strip()
     is_sans = any(tok in font_fam.lower() for tok in ("arial", "helvetica", "calibri", "sans"))
+    mpl_tdir, mpl_maj, mpl_min = _resolve_mpl_tick_params(
+        style.get("tick_direction", "in"),
+        float(style.get("major_tick_length", 5.5)),
+        float(style.get("minor_tick_length", 3.0)),
+    )
+    raw_fw = str(style.get("font_weight") or "bold").strip().lower()
+    mpl_fw = "normal" if raw_fw in ("regular", "normal") else "bold"
     cfg: Dict[str, Any] = {
         "font.family": "sans-serif" if is_sans else "serif",
         "font.sans-serif": [font_fam, "Arial", "DejaVu Sans", "Microsoft YaHei"],
@@ -104,24 +130,24 @@ def apply_rcparams(style: Dict[str, Any]) -> None:
         "mathtext.fontset": style.get("mathtext_fontset", "dejavusans" if is_sans else "stix"),
         "mathtext.default": "regular",
         "axes.linewidth": bw,
-        "xtick.direction": style.get("tick_direction", "in"),
-        "ytick.direction": style.get("tick_direction", "in"),
+        "xtick.direction": mpl_tdir,
+        "ytick.direction": mpl_tdir,
         "xtick.top": bool(style.get("tick_top", False)),
         "ytick.right": bool(style.get("tick_right", False)),
-        "xtick.major.size": float(style.get("major_tick_length", 5.5)),
-        "ytick.major.size": float(style.get("major_tick_length", 5.5)),
-        "xtick.minor.size": float(style.get("minor_tick_length", 3.0)),
-        "ytick.minor.size": float(style.get("minor_tick_length", 3.0)),
+        "xtick.major.size": mpl_maj,
+        "ytick.major.size": mpl_maj,
+        "xtick.minor.size": mpl_min,
+        "ytick.minor.size": mpl_min,
         "xtick.major.width": float(style.get("tick_width", 1.5)),
         "ytick.major.width": float(style.get("tick_width", 1.5)),
         "xtick.minor.width": float(style.get("tick_width", 1.5)) * 0.8,
         "axes.labelsize": float(style.get("axis_label_size", 15)),
-        "axes.labelweight": "bold",
+        "axes.labelweight": mpl_fw,
         "xtick.labelsize": float(style.get("tick_label_size", 13)),
         "ytick.labelsize": float(style.get("tick_label_size", 13)),
     }
     if style.get("font_weight"):
-        cfg["font.weight"] = str(style["font_weight"])
+        cfg["font.weight"] = mpl_fw
     plt.rcParams.update(cfg)
 
 
@@ -1697,6 +1723,23 @@ def render_figure_spec_offline_preview(
     fig_h_in = max(2.6, min(11.0, fig_h_in))
 
     font_scale = max(0.72, min(1.08, fig_w_in / 6.2))
+    raw_prev_tdir = (
+        (style.get("tick_direction") if isinstance(style, dict) else None)
+        or st.get("tick_direction")
+        or axes_so.get("tick_direction")
+        or "in"
+    )
+    prev_tdir, prev_maj, prev_min = _resolve_mpl_tick_params(
+        raw_prev_tdir,
+        4.2 * font_scale,
+        2.4 * font_scale,
+    )
+    raw_prev_fw = str(
+        (style.get("font_weight") if isinstance(style, dict) else None)
+        or st.get("font_weight")
+        or ("normal" if is_sans else "bold")
+    ).strip().lower()
+    prev_fw = "normal" if raw_prev_fw in ("regular", "normal") else "bold"
     rc_override: Dict[str, Any] = {
         "font.family": "sans-serif" if is_sans else "serif",
         "font.sans-serif": [font_fam, "Arial", "DejaVu Sans", "Microsoft YaHei"],
@@ -1706,13 +1749,15 @@ def render_figure_spec_offline_preview(
         "mathtext.default": "regular",
         "axes.linewidth": max(0.85, min(1.6, 1.15 * font_scale)),
         "axes.labelsize": 10.5 * font_scale,
-        "axes.labelweight": "normal" if is_sans else "bold",
+        "axes.labelweight": prev_fw,
         "xtick.labelsize": 9.0 * font_scale,
         "ytick.labelsize": 9.0 * font_scale,
-        "xtick.direction": "in",
-        "ytick.direction": "in",
-        "xtick.major.size": 4.2 * font_scale,
-        "ytick.major.size": 4.2 * font_scale,
+        "xtick.direction": prev_tdir,
+        "ytick.direction": prev_tdir,
+        "xtick.major.size": prev_maj,
+        "ytick.major.size": prev_maj,
+        "xtick.minor.size": prev_min,
+        "ytick.minor.size": prev_min,
         "xtick.major.width": max(0.8, 1.0 * font_scale),
         "ytick.major.width": max(0.8, 1.0 * font_scale),
         "legend.fontsize": 8.5 * font_scale,
@@ -2323,7 +2368,7 @@ def render_figure_spec_offline_preview(
                         ax.set_ylim(ylo, sig_max_y)
                 if ax2 is not None and y2_spec is not None:
                     ax2.set_ylabel(_fmt_axis_label(y2_spec), color=getattr(y2_spec, "color", "#111111"))
-                    ax2.tick_params(axis="y", colors=getattr(y2_spec, "color", "#111111"), direction="in")
+                    ax2.tick_params(axis="y", colors=getattr(y2_spec, "color", "#111111"), direction=prev_tdir, length=prev_maj)
                     if str(getattr(y2_spec, "scale", "linear")).startswith("log"):
                         ax2.set_yscale("log")
                     if getattr(y2_spec, "limits", None) is not None:
@@ -2478,7 +2523,7 @@ def render_figure_spec_offline_preview(
                             ax_top.set_xticklabels([])
                         if linked_top.get("label"):
                             ax_top.set_xlabel(_clean_mpl_text(linked_top["label"]))
-                        ax_top.tick_params(axis="x", direction="in", top=True)
+                        ax_top.tick_params(axis="x", direction=prev_tdir, length=prev_maj, top=True)
                         ax_top.spines["top"].set_visible(True)
                         if frame_style != "box" and ax2 is None:
                             ax_top.spines["right"].set_visible(False)

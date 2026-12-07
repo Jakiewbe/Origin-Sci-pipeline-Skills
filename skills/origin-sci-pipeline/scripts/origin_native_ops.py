@@ -103,7 +103,7 @@ _EXT_AXIS_PREFIXES: Tuple[str, ...] = ("layer.x.", "layer.x2.", "layer.y.", "lay
 _EXT_AXIS_PROPERTY_RULES: Dict[str, Dict[str, Any]] = {
     "thickness": {"kind": "float", "min": 0.25, "max": 12.0},
     "showAxes": {"kind": "int_set", "allowed": {0, 1, 2, 3}},
-    "ticks": {"kind": "int_set", "allowed": {0, 1, 2, 3, 4, 5}},
+    "ticks": {"kind": "int_set", "allowed": set(range(16))},
     "minorTicks": {"kind": "int_range", "min": 0, "max": 19},
     "showMinorTicks": {"kind": "int_set", "allowed": {0, 1}},
     "showLabels": {"kind": "int_set", "allowed": {0, 1, 2, 3}},
@@ -796,7 +796,15 @@ def render_template_origin(
                 f"Unsupported template.kind {template_kind!r}; expected 'standard' or 'cloneable'.",
             )
         tpl_path = tc.resolve_asset_path(tpl_cfg.get("path"), base_dir=base_dir)
+        if tpl_path is not None and not tpl_path.exists():
+            tpl_path = oc.resolve_local_origin_asset(
+                tpl_cfg.get("path"), base_dir=base_dir, expected_exts=(".otpu", ".otp")
+            ) or tpl_path
         legacy_path = tc.resolve_asset_path(tpl_cfg.get("legacy_path"), base_dir=base_dir)
+        if legacy_path is not None and not legacy_path.exists():
+            legacy_path = oc.resolve_local_origin_asset(
+                tpl_cfg.get("legacy_path"), base_dir=base_dir, expected_exts=(".otp",)
+            ) or legacy_path
         if tpl_path is None:
             return _fail("ERR_ASSET_NOT_FOUND", "template.path is required when template is specified.")
         if tpl_path.exists() and tpl_path.is_file():
@@ -804,6 +812,10 @@ def render_template_origin(
 
     if raw_thm is not None:
         theme_path = tc.resolve_asset_path(raw_thm, base_dir=base_dir)
+        if theme_path is not None and not theme_path.exists():
+            theme_path = oc.resolve_local_origin_asset(
+                raw_thm, base_dir=base_dir, expected_exts=(".oth",)
+            ) or theme_path
         if theme_path is None or not theme_path.exists():
             return _fail("ERR_ASSET_NOT_FOUND", f"Graph theme file not found: {raw_thm}")
 
@@ -1227,6 +1239,19 @@ def update_existing_origin(
 
     source_raw = cfg.get("source_opju")
     source_path = tc.resolve_asset_path(source_raw, base_dir=base_dir)
+    if (
+        source_path is not None
+        and not source_path.exists()
+        and isinstance(source_raw, str)
+        and Path(source_raw.strip()).parent == Path(".")
+    ):
+        uf_src = oc.resolve_local_origin_asset(
+            source_raw.strip(),
+            base_dir=base_dir,
+            expected_exts=(".opju", ".opj"),
+        )
+        if uf_src is not None:
+            source_path = uf_src
     formula_policy = str(cfg.get("formula_policy") or "protect").strip().lower()
     missing_policy = str(cfg.get("missing") or "error").strip().lower()
     recalc_cfg = cfg.get("recalc") if isinstance(cfg.get("recalc"), dict) else {"policy": "auto_only"}

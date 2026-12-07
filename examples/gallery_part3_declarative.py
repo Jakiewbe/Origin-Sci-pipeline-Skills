@@ -328,7 +328,7 @@ def _make_synthetic_xy_fit_band_spec() -> cg.FigureSpec:
 
 def _make_synthetic_matrix_heatmap_spec() -> cg.FigureSpec:
     """Synthetic 6x6 structure-property Pearson correlation matrix heatmap with diverging blue-white-red RIFF .pal."""
-    labels = ["tau", "R_ct", "D_ion", "sigma_e", "Q_rev", "E_1/2"]
+    labels = [r"\g(t)", r"\i(R)\-(ct)", r"\i(D)\-(ion)", r"\g(s)\-(e)", r"\i(Q)\-(rev)", r"\i(E)\-(1/2)"]
     # Positive-definite synthetic structure-property correlation matrix:
     # (tau, R_ct) impedance resistance block negatively correlated with transport/capacity (D_ion, sigma_e, Q_rev, E_1/2)
     corr = np.array(

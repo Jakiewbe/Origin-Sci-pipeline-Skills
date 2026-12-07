@@ -8,11 +8,13 @@ loading for style_academic_acs_nature.json and custom JSON presets).
 """
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import math
 import re
 import struct
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -258,6 +260,100 @@ VALID_AXIS_KINDS = (
 )
 
 VALID_AXIS_SCALES = ("linear", "log10")
+VALID_TICK_DIRECTIONS = ("in", "out", "both", "none")
+VALID_LEGEND_LAYOUTS = ("auto", "vertical", "horizontal")
+
+_TICK_DIRECTION_ALIASES: Dict[str, str] = {
+    "in": "in",
+    "inward": "in",
+    "inside": "in",
+    "out": "out",
+    "outward": "out",
+    "outside": "out",
+    "both": "both",
+    "inout": "both",
+    "in_out": "both",
+    "none": "none",
+    "off": "none",
+    "hide": "none",
+}
+
+_ORIGIN_INDEXED_24_THEME: Dict[int, str] = {
+    1: "#000000",
+    2: "#FF0000",
+    3: "#00FF00",
+    4: "#0000FF",
+    5: "#00FFFF",
+    6: "#FF00FF",
+    7: "#FFFF00",
+    8: "#808000",
+    9: "#000080",
+    10: "#800080",
+    11: "#800000",
+    12: "#008000",
+    13: "#008080",
+    14: "#0000A0",
+    15: "#FF8000",
+    16: "#8000FF",
+    17: "#FF0080",
+    18: "#FFFFFF",
+    19: "#C0C0C0",
+    20: "#808080",
+    21: "#FFFF80",
+    22: "#80FFFF",
+    23: "#FF80FF",
+    24: "#404040",
+}
+
+
+def normalize_tick_direction(raw: Any, default: str = "in") -> str:
+    """Normalize tick direction token into one of `('in', 'out', 'both', 'none')`."""
+    if raw is None:
+        return default
+    tok = str(raw).strip().lower()
+    if not tok:
+        return default
+    if tok in _TICK_DIRECTION_ALIASES:
+        return _TICK_DIRECTION_ALIASES[tok]
+    raise ValueError(
+        f"ERR_CONFIG_VALIDATION: Unsupported tick_direction {raw!r}; expected one of {VALID_TICK_DIRECTIONS}."
+    )
+
+
+def resolve_origin_tick_bitmask(tick_direction: Any = "in", *, show_minor: bool = True) -> int:
+    """
+    Convert normalized tick direction + minor-tick flag to Origin LabTalk `layer.x.ticks` bitmask:
+      - `1` = Major In, `2` = Major Out, `4` = Minor In, `8` = Minor Out
+      - `'in'` -> `5` (or `1`), `'out'` -> `10` (or `2`), `'both'` -> `15` (or `3`), `'none'` -> `0`
+    """
+    d = normalize_tick_direction(tick_direction, default="in")
+    if d == "none":
+        return 0
+    if d == "out":
+        return 10 if show_minor else 2
+    if d == "both":
+        return 15 if show_minor else 3
+    return 5 if show_minor else 1
+
+
+def decode_origin_tick_bitmask(mask: Any) -> Tuple[str, bool]:
+    """Decode Origin LabTalk `layer.*.ticks` integer bitmask into `(tick_direction, has_minor_ticks)`."""
+    try:
+        iv = int(round(float(mask)))
+    except (TypeError, ValueError):
+        return ("in", True)
+    if iv <= 0:
+        return ("none", False)
+    maj_in = bool(iv & 1)
+    maj_out = bool(iv & 2)
+    min_in = bool(iv & 4)
+    min_out = bool(iv & 8)
+    has_minor = min_in or min_out
+    if (maj_in and maj_out) or (min_in and min_out and not maj_in and not maj_out):
+        return ("both", has_minor)
+    if maj_out or (min_out and not maj_in):
+        return ("out", has_minor)
+    return ("in", has_minor)
 
 
 class GradientLabelColors(NamedTuple):
@@ -679,12 +775,15 @@ UNIFIED_SPEC: Dict[str, Any] = {
     "marker_cmd_2d": 2,  # Origin `-k 2`: pure 2D circle (interior 1=solid, 2=open white)
     "marker_size_pt": 7.5,
     "inset_marker_size_pt": 5.0,
-    # Composable Axis Frame / Tick / Ink Defaults (v8.4)
+    # Composable Axis Frame / Tick / Ink / Legend Defaults (v8.4 / v9.2.2)
     "axis_frame": "box",
+    "tick_direction": "in",
     "mirror_ticks": False,
     "minor_ticks_linear": 1,
     "minor_ticks_log": 8,
     "ink_color": "#111111",
+    "legend_box": False,
+    "legend_layout": "auto",
     "series_palette": None,
 }
 
@@ -730,6 +829,18 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
             flat["inset_box_lw_pt"] = float(axes_ov["inset_box_lw_pt"])
         if axes_ov.get("ink_color"):
             flat["ink_color"] = str(axes_ov["ink_color"]).strip()
+        td_val = axes_ov.get("tick_direction", axes_ov.get("ticks"))
+        if td_val is not None and str(td_val).strip():
+            flat["tick_direction"] = normalize_tick_direction(td_val)
+
+    leg_ov = style_overrides.get("legend")
+    if isinstance(leg_ov, dict):
+        if leg_ov.get("box") is not None:
+            flat["legend_box"] = bool(leg_ov["box"])
+        elif leg_ov.get("framed") is not None:
+            flat["legend_box"] = bool(leg_ov["framed"])
+        if leg_ov.get("layout") is not None and str(leg_ov["layout"]).strip():
+            flat["legend_layout"] = str(leg_ov["layout"]).strip().lower()
 
     colors_ov = style_overrides.get("colors")
     if isinstance(colors_ov, dict):
@@ -779,12 +890,18 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
     if style_overrides.get("axis_frame") is not None:
         fv = str(style_overrides["axis_frame"]).strip().lower()
         flat["axis_frame"] = "open_l" if fv in ("open_l", "l_frame", "open", "l") else "box"
+    if style_overrides.get("tick_direction") is not None and str(style_overrides["tick_direction"]).strip():
+        flat["tick_direction"] = normalize_tick_direction(style_overrides["tick_direction"])
     if style_overrides.get("mirror_ticks") is not None:
         flat["mirror_ticks"] = bool(style_overrides["mirror_ticks"])
     if style_overrides.get("minor_ticks_linear") is not None:
         flat["minor_ticks_linear"] = max(0, int(style_overrides["minor_ticks_linear"]))
     if style_overrides.get("minor_ticks_log") is not None:
         flat["minor_ticks_log"] = max(0, int(style_overrides["minor_ticks_log"]))
+    if style_overrides.get("legend_box") is not None:
+        flat["legend_box"] = bool(style_overrides["legend_box"])
+    if style_overrides.get("legend_layout") is not None and str(style_overrides["legend_layout"]).strip():
+        flat["legend_layout"] = str(style_overrides["legend_layout"]).strip().lower()
     if style_overrides.get("ink_color"):
         flat["ink_color"] = str(style_overrides["ink_color"]).strip()
     if isinstance(style_overrides.get("custom_palette"), (list, tuple)) and style_overrides["custom_palette"]:
@@ -868,11 +985,16 @@ def _apply_flat_overrides_to_theme_inplace(
         out["_color_scheme_override"] = flat["color_scheme"]
     if "ink_color" in flat:
         out["ink_color"] = normalize_hex(flat["ink_color"])
-    for ax_k in ("axis_frame", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log"):
+    for ax_k in ("axis_frame", "tick_direction", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "legend_box", "legend_layout"):
         if ax_k in flat:
             out[ax_k] = flat[ax_k]
+    if "mirror_ticks" in flat:
+        out["tick_top"] = bool(flat["mirror_ticks"])
+        out["tick_right"] = bool(flat["mirror_ticks"])
+    if "minor_ticks_linear" in flat:
+        out["show_minor_ticks"] = bool(int(flat["minor_ticks_linear"]) > 0)
 
-    if ("box_lw_pt" in flat or "inset_box_lw_pt" in flat) and isinstance(out.get("axis_tick_matrix"), dict):
+    if ("box_lw_pt" in flat or "inset_box_lw_pt" in flat or "tick_direction" in flat or "mirror_ticks" in flat) and isinstance(out.get("axis_tick_matrix"), dict):
         for ak, apol in out["axis_tick_matrix"].items():
             if not isinstance(apol, dict):
                 continue
@@ -880,6 +1002,19 @@ def _apply_flat_overrides_to_theme_inplace(
                 apol["box_linewidth_pt"] = flat["inset_box_lw_pt"]
             elif ak != "inset" and "box_lw_pt" in flat:
                 apol["box_linewidth_pt"] = flat["box_lw_pt"]
+            if "tick_direction" in flat and ak != "inset":
+                td_m = flat["tick_direction"]
+                if apol.get("x_major") not in (None, "none"):
+                    apol["x_major"] = td_m
+                if apol.get("y_major") not in (None, "none"):
+                    apol["y_major"] = td_m
+                if apol.get("y2_major") not in (None, "none"):
+                    apol["y2_major"] = td_m
+            if "mirror_ticks" in flat and ak != "inset":
+                if "top_ticks" in apol:
+                    apol["top_ticks"] = bool(flat["mirror_ticks"])
+                if "right_ticks" in apol:
+                    apol["right_ticks"] = bool(flat["mirror_ticks"])
 
     if isinstance(out.get("bar_style"), dict) and isinstance(out["bar_style"].get("grouped_gradient"), dict):
         gg = out["bar_style"]["grouped_gradient"]
@@ -1078,9 +1213,9 @@ def load_paper_style(
         js_tok = str(raw_js).strip()
         journal_spec = _JOURNAL_SPEC_ALIASES.get(js_tok.lower(), js_tok)
 
-    # Merge optional top-level structured blocks (`typography`, `axes`, `colors`, `plots`) with `style_overrides`
+    # Merge optional top-level structured blocks (`typography`, `axes`, `colors`, `plots`, `legend`) with `style_overrides`
     merged_so: Dict[str, Any] = {}
-    for sec_k in ("typography", "axes", "colors", "plots"):
+    for sec_k in ("typography", "axes", "colors", "plots", "legend"):
         if isinstance(raw.get(sec_k), dict):
             merged_so[sec_k] = copy.deepcopy(raw[sec_k])
     raw_so = raw.get("style_overrides")
@@ -1209,7 +1344,7 @@ def _extract_theme_runtime_snapshot(theme_dict: Dict[str, Any]) -> Dict[str, Any
         "marker_size_pt": float(on.get("marker_size_pt", UNIFIED_SPEC["marker_size_pt"])),
         "inset_marker_size_pt": float(on.get("inset_marker_size_pt", UNIFIED_SPEC["inset_marker_size_pt"])),
     }
-    for ax_k in ("axis_frame", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color"):
+    for ax_k in ("axis_frame", "tick_direction", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color", "legend_box", "legend_layout"):
         if ax_k in theme_dict:
             snap[ax_k] = theme_dict[ax_k]
     if isinstance(theme_dict.get("series_palette"), list):
@@ -1615,7 +1750,7 @@ def resolve_runtime_spec(
     ):
         if on_k in on:
             prov[sp_k] = preset_tag
-    for ax_k in ("axis_frame", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color"):
+    for ax_k in ("axis_frame", "tick_direction", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color", "legend_box", "legend_layout"):
         if ax_k in th:
             prov[ax_k] = preset_tag
     if isinstance(th.get("series_palette"), list):
@@ -1703,6 +1838,7 @@ def resolve_runtime_spec(
             "sub_w_units": sub_w,
             "inset_box_lw_pt": inset_lw,
             "bar_border_lw_pt": float(on.get("bar_border_linewidth_pt", spec["bar_border_lw_pt"])),
+            "pastel_fill_weight": float(on.get("pastel_fill_mix", spec["pastel_fill_weight"])),
             "axis_title_pt": float(th.get("axis_label_size", on.get("axis_title_pt", spec["axis_title_pt"]))),
             "tick_label_pt": float(th.get("tick_label_size", on.get("tick_label_pt", spec["tick_label_pt"]))),
             "legend_pt": float(th.get("title_annot_size", on.get("legend_pt", spec["legend_pt"]))),
@@ -1726,10 +1862,13 @@ def resolve_runtime_spec(
             "marker_size_pt": float(on.get("marker_size_pt", spec["marker_size_pt"])),
             "inset_marker_size_pt": float(on.get("inset_marker_size_pt", spec["inset_marker_size_pt"])),
             "axis_frame": str(th.get("axis_frame") or spec["axis_frame"]),
+            "tick_direction": normalize_tick_direction(th.get("tick_direction"), default=str(spec["tick_direction"])),
             "mirror_ticks": bool(th.get("mirror_ticks", spec["mirror_ticks"])),
             "minor_ticks_linear": int(th.get("minor_ticks_linear", spec["minor_ticks_linear"])),
             "minor_ticks_log": int(th.get("minor_ticks_log", spec["minor_ticks_log"])),
             "ink_color": str(th.get("ink_color") or spec["ink_color"]),
+            "legend_box": bool(th.get("legend_box", spec["legend_box"])),
+            "legend_layout": str(th.get("legend_layout") or spec["legend_layout"]).strip().lower(),
             "series_palette": list(th["series_palette"]) if isinstance(th.get("series_palette"), list) else None,
         }
     )
@@ -1797,10 +1936,14 @@ def compute_pastel_fill_and_border(
     hex_color: str, pastel_weight: Optional[float] = None
 ) -> Dict[str, str]:
     """
-    Unified Bar / Stacked-Bar / Boxplot / Band visual language:
-    Returns `{'fill_hex': luminous_pastel, 'border_hex': crisp_deep_stroke, 'label_hex': crisp_deep_stroke}`.
+    Unified Bar / Stacked-Bar / Boxplot / Band visual language.
+    `pastel_weight` (`origin_native.pastel_fill_mix` in `[0.0, 1.0]`) is the **series-color weight**:
+      - `0.0` -> `#FFFFFF` (pure white / hollow interior),
+      - `0.38` (default) -> luminous pastel (`62%` white + `38%` stroke color),
+      - `1.0` -> `100%` pure solid `hex_color` (preserving bright hues without border darkening).
+    Returns `{'fill_hex': fill_color, 'border_hex': crisp_deep_stroke, 'label_hex': crisp_deep_stroke}`.
     """
-    pw = float(UNIFIED_SPEC["pastel_fill_weight"] if pastel_weight is None else pastel_weight)
+    pw = max(0.0, min(1.0, float(UNIFIED_SPEC["pastel_fill_weight"] if pastel_weight is None else pastel_weight)))
     primary = normalize_hex(hex_color)
     lum = relative_luminance(primary)
     r, g, b = parse_hex_rgb(primary)
@@ -1810,7 +1953,15 @@ def compute_pastel_fill_and_border(
         border_hex = mix_hex(primary, anchor, 0.55)
     else:
         border_hex = primary
-    fill_hex = mix_hex("#FFFFFF", border_hex, pw)
+    if pw >= 0.995:
+        fill_hex = primary
+    elif pw > 0.65 and lum >= 0.52:
+        # Smoothly transition toward true `primary` hue as weight approaches solid fill (`1.0`)
+        t_hue = (pw - 0.65) / 0.35
+        fill_target = mix_hex(border_hex, primary, t_hue)
+        fill_hex = mix_hex("#FFFFFF", fill_target, pw)
+    else:
+        fill_hex = mix_hex("#FFFFFF", border_hex, pw)
     return {
         "fill_hex": fill_hex,
         "border_hex": border_hex,
@@ -3025,22 +3176,24 @@ def load_theme(
     if preset_name_or_path is None or str(preset_name_or_path).strip() == "":
         return copy.deepcopy(base_theme)
 
-    target, _ = resolve_theme_file_source(preset_name_or_path, base_dir)
+    target, is_builtin = resolve_theme_file_source(preset_name_or_path, base_dir)
 
     loaded: Dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
-    if target.stem == DEFAULT_STYLE_PRESET:
+    if target.stem == DEFAULT_STYLE_PRESET and is_builtin:
         return copy.deepcopy(loaded)
 
     # Preserve all explicit settings while deep-merging structural sub-dicts (`origin_native`, `semantic_palette`, etc.)
     merged = copy.deepcopy(base_theme)
     if "minimal_axes" not in loaded:
         merged["minimal_axes"] = False
-    merged["preset_id"] = target.stem
+    merged["preset_id"] = str(loaded.get("preset_id") or target.stem)
     for k, v in copy.deepcopy(loaded).items():
         if isinstance(v, dict) and isinstance(merged.get(k), dict):
             merged[k].update(v)
         else:
             merged[k] = v
+    if not is_builtin and isinstance(loaded.get("series_palette"), list) and loaded["series_palette"]:
+        merged["_preset_palette"] = [normalize_hex(str(c)) for c in loaded["series_palette"]]
     return merged
 
 
@@ -3058,7 +3211,7 @@ def _validate_style_overrides_dict(style_overrides: Any) -> None:
         )
     if not style_overrides:
         return
-    for sub_k in ("typography", "axes", "colors", "plots"):
+    for sub_k in ("typography", "axes", "colors", "plots", "legend"):
         if sub_k in style_overrides and style_overrides[sub_k] is not None and not isinstance(style_overrides[sub_k], dict):
             raise ValueError(
                 f"ERR_CONFIG_VALIDATION: 'style_overrides.{sub_k}' must be a dict, got {type(style_overrides[sub_k]).__name__}."
@@ -3070,6 +3223,17 @@ def _validate_style_overrides_dict(style_overrides: Any) -> None:
             if fv not in ("box", "closed", "full", "open_l", "l_frame", "open", "l"):
                 raise ValueError(
                     f"ERR_CONFIG_VALIDATION: Unsupported axis frame {raw_fv!r}; expected 'box' or 'open_l'."
+                )
+    for raw_td in (axes_ov.get("tick_direction"), axes_ov.get("ticks"), style_overrides.get("tick_direction")):
+        if raw_td is not None and str(raw_td).strip():
+            normalize_tick_direction(raw_td)
+    leg_ov = style_overrides.get("legend") if isinstance(style_overrides.get("legend"), dict) else {}
+    for raw_ll in (leg_ov.get("layout"), style_overrides.get("legend_layout")):
+        if raw_ll is not None and str(raw_ll).strip():
+            ll_tok = str(raw_ll).strip().lower()
+            if ll_tok not in VALID_LEGEND_LAYOUTS:
+                raise ValueError(
+                    f"ERR_CONFIG_VALIDATION: Unsupported legend_layout {raw_ll!r}; expected one of {VALID_LEGEND_LAYOUTS}."
                 )
     flat = _extract_flat_style_overrides(style_overrides)
     if "color_scheme" in flat and flat["color_scheme"] not in VALID_COLOR_SCHEMES:
@@ -3338,4 +3502,571 @@ def resolve_export_spec(
         "target_width_mm": target_width_mm,
         "target_width_in": target_width_in,
         "advisories": advisories,
+    }
+
+
+# ---------------------------------------------------------------------------
+# v9.2.2 Offline `.pal` / `.oth` Decoders & Multi-Source Style Profile Synthesis
+# ---------------------------------------------------------------------------
+def _decode_ocolor_uint32_theme(uval: int) -> Optional[str]:
+    """Decode an unsigned 32-bit Origin `ocolor` integer (`1..24` indexed or `0x01BBGGRR` RGB)."""
+    flag = (uval >> 24) & 0xFF
+    if flag in (0xFF, 0xFE, 0xFD):
+        return None
+    if flag == 0 and 1 <= uval <= 24:
+        return _ORIGIN_INDEXED_24_THEME[uval]
+    if uval == 0:
+        return "#000000"
+    r = uval & 0xFF
+    g = (uval >> 8) & 0xFF
+    b = (uval >> 16) & 0xFF
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _sample_distinct_palette_stops(colors_all: Sequence[str], max_stops: int = 8) -> List[str]:
+    """Extract a clean discrete palette cycle or evenly sampled ramp stops from a raw palette list."""
+    if not colors_all:
+        return []
+    dedup_adj: List[str] = []
+    for c in colors_all:
+        hx = normalize_hex(c)
+        if not dedup_adj or dedup_adj[-1] != hx:
+            dedup_adj.append(hx)
+    # Detect periodic discrete cycling inside 256-slot RIFF palettes (e.g. [c1, c2, c3, c1, c2, c3, ...])
+    n_raw = len(colors_all)
+    if n_raw >= 16:
+        raw_norm = [normalize_hex(c) for c in colors_all]
+        for period in range(2, min(17, n_raw // 2 + 1)):
+            prefix = raw_norm[:period]
+            if len(set(prefix)) >= 2 and all(raw_norm[i] == prefix[i % period] for i in range(min(n_raw, period * 3))):
+                return prefix[:max_stops]
+    if len(dedup_adj) <= max_stops:
+        return dedup_adj
+    cap = max(2, int(max_stops))
+    return [dedup_adj[round(i * (len(dedup_adj) - 1) / (cap - 1))] for i in range(cap)]
+
+
+def read_origin_pal_file(
+    path: str | Path,
+    *,
+    max_discrete_stops: int = 8,
+) -> Dict[str, Any]:
+    """
+    Pure-Python offline parser for Origin `.pal` (Microsoft RIFF `PAL data` or `JASC-PAL` text)
+    and `.opu` XML ColorList files. Requires ZERO Origin COM runtime.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"ERR_ASSET_NOT_FOUND: Palette file not found: {p}")
+    raw = p.read_bytes()
+    if not raw:
+        raise ValueError(f"ERR_PALETTE_PARSE_FAILED: Palette file is empty: {p}")
+
+    colors_all: List[str] = []
+    fmt = "unknown"
+
+    if len(raw) >= 24 and raw[:4] == b"RIFF" and raw[8:16] == b"PAL data":
+        fmt = "riff_pal"
+        cnt = struct.unpack_from("<H", raw, 22)[0]
+        max_avail = max(0, (len(raw) - 24) // 4)
+        n_read = min(int(cnt), max_avail)
+        for i in range(n_read):
+            off = 24 + i * 4
+            r, g, b = raw[off], raw[off + 1], raw[off + 2]
+            colors_all.append(f"#{r:02X}{g:02X}{b:02X}")
+    else:
+        txt = raw.decode("utf-8-sig", errors="replace").strip()
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        if lines and lines[0].upper().startswith("JASC-PAL"):
+            fmt = "jasc_pal"
+            for ln in lines[3:]:
+                parts = ln.split()
+                if len(parts) >= 3:
+                    try:
+                        r, g, b = int(parts[0]), int(parts[1]), int(parts[2])
+                        colors_all.append(rgb_to_hex(r, g, b))
+                    except ValueError:
+                        continue
+        elif "<OriginStorage" in txt or "<?xml" in txt:
+            fmt = "xml_colorlist"
+            oth_res = extract_oth_color_lists_offline(p)
+            for cl in oth_res.get("color_lists", ()):
+                if cl:
+                    colors_all.extend(cl)
+                    break
+        else:
+            # Plain hex list fallback (one `#RRGGBB` or `R G B` per line)
+            for ln in lines:
+                if ln.startswith(("#", ";", "//")) and not _HEX_RE.match(ln):
+                    continue
+                if _HEX_RE.match(ln):
+                    colors_all.append(normalize_hex(ln))
+                else:
+                    parts = re.split(r"[\s,]+", ln)
+                    if len(parts) >= 3:
+                        try:
+                            colors_all.append(rgb_to_hex(int(parts[0]), int(parts[1]), int(parts[2])))
+                        except ValueError:
+                            continue
+            if colors_all:
+                fmt = "text_rgb"
+
+    if not colors_all:
+        raise ValueError(f"ERR_PALETTE_PARSE_FAILED: Unrecognized or empty palette format in '{p}'.")
+
+    sampled = _sample_distinct_palette_stops(colors_all, max_stops=max_discrete_stops)
+    is_continuous = bool(len(colors_all) > 32 and len(set(colors_all)) > 16)
+    return {
+        "status": "ok",
+        "kind": "origin_palette",
+        "source_path": str(p.resolve()),
+        "name": p.name,
+        "stem": p.stem,
+        "format": fmt,
+        "color_count": len(colors_all),
+        "unique_color_count": len(set(colors_all)),
+        "is_continuous_ramp": is_continuous,
+        "sampled_stops": sampled,
+        "colors_preview": colors_all[:16],
+    }
+
+
+def extract_oth_color_lists_offline(path: str | Path) -> Dict[str, Any]:
+    """
+    Offline XML inspector for Origin `.oth` Graph Theme files (`<OriginStorage>`).
+    Decodes embedded Base64 `ColorList` binary blobs (`BlobArrElementaryType="3"`, 32-bit `ocolor` array)
+    and inline rich-text font hints without launching OriginPro.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"ERR_ASSET_NOT_FOUND: Graph theme file not found: {p}")
+    raw = p.read_bytes()
+    if b"<OriginStorage" not in raw[:1024] and b"<?xml" not in raw[:1024]:
+        raise ValueError(f"ERR_THEME_PARSE_FAILED: '{p}' is not a valid Origin XML Graph Theme (.oth).")
+
+    txt = raw.decode("utf-8-sig", errors="replace")
+    root = ET.fromstring(txt)
+    color_lists: List[List[str]] = []
+    font_hints: List[str] = []
+
+    for elem in root.iter():
+        dt_attr = ""
+        for k, v in elem.attrib.items():
+            if k.endswith("dt") or k == "dt":
+                dt_attr = str(v).strip().lower()
+                break
+        blob_elem_type = str(elem.attrib.get("BlobArrElementaryType") or "").strip()
+        body = (elem.text or "").strip()
+        if not body:
+            continue
+        if "base64" in dt_attr and blob_elem_type == "3":
+            try:
+                b_dec = base64.b64decode(body)
+                if len(b_dec) >= 4 and len(b_dec) % 4 == 0:
+                    n_u = len(b_dec) // 4
+                    u_vals = struct.unpack(f"<{n_u}I", b_dec)
+                    cols = [c for c in (_decode_ocolor_uint32_theme(u) for u in u_vals) if c is not None]
+                    if len(cols) >= 2 and len(cols) <= 256:
+                        color_lists.append(cols)
+            except Exception:
+                pass
+        elif "\\f:" in body:
+            for m in re.finditer(r"\\f:([^(\r\n\\]+)\(", body):
+                fn = m.group(1).strip()
+                if fn and fn not in font_hints:
+                    font_hints.append(fn)
+
+    primary_palette = _sample_distinct_palette_stops(color_lists[0], max_stops=10) if color_lists else []
+    return {
+        "source_path": str(p.resolve()),
+        "name": p.name,
+        "stem": p.stem,
+        "theme_version": root.attrib.get("OThemeVersion"),
+        "color_lists_count": len(color_lists),
+        "color_lists": color_lists,
+        "primary_palette": primary_palette,
+        "inline_font_hints": font_hints,
+    }
+
+
+def _sanitize_profile_id(raw: Optional[str], prefix: str = "style_custom") -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return prefix
+    cleaned = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", s).strip("_")
+    return cleaned or prefix
+
+
+def synthesize_style_profile(
+    inspected_sources: Sequence[Dict[str, Any]],
+    *,
+    preset_id: Optional[str] = None,
+    paper_id: Optional[str] = None,
+    style_filename: Optional[str] = None,
+    journal_spec: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Synthesize a standalone `style_preset` JSON dictionary, a companion `paper_style` JSON
+    dictionary, and an auditable `extraction_report` from 1..N inspected local Origin
+    templates/themes/palettes/projects (`.otpu`, `.otp`, `.oth`, `.pal`, `.opju`).
+
+    Multi-source composition rule:
+      - First graph-bearing source (`.otpu` / `.otp` / `.oth` / `.opju`) establishes base
+        typography, canvas geometry, axis frame, tick direction, stroke widths, and legend rules.
+      - Any source with a multi-color `series_palette` (or later `.pal` / color-list `.oth`
+        explicitly passed after the base template) supplies/overrides `series_palette`.
+      - Any bar-plot-bearing source refines `bar_style` (`enable_vertical_gradient`, border width/color).
+      - Any multi-peak filled curve source (e.g. XPS template) refines `deconv_colors`.
+    """
+    if not inspected_sources:
+        raise ValueError("synthesize_style_profile requires at least one inspected source.")
+
+    base_theme = load_theme(DEFAULT_STYLE_PRESET)
+    first_stem = str(inspected_sources[0].get("stem") or Path(str(inspected_sources[0].get("source_path") or "custom")).stem)
+    eff_preset_id = _sanitize_profile_id(preset_id or f"style_{first_stem}", prefix="style_custom")
+    eff_paper_id = _sanitize_profile_id(paper_id or f"paper_{first_stem}", prefix="paper_custom")
+
+    extracted_facts: Dict[str, Any] = {}
+    inferred_mappings: List[str] = []
+    unmapped_features: List[str] = []
+    sources_meta: List[Dict[str, Any]] = []
+
+    typo_locked = False
+    axes_locked = False
+    canvas_locked = False
+    curve_locked = False
+    legend_locked = False
+    chosen_palette: Optional[List[str]] = None
+    palette_source_name: Optional[str] = None
+    bar_extracted: Optional[Dict[str, Any]] = None
+    deconv_extracted: Optional[Dict[str, Any]] = None
+
+    for idx_s, src in enumerate(inspected_sources):
+        s_kind = str(src.get("kind") or "")
+        s_name = str(src.get("name") or Path(str(src.get("source_path") or f"source_{idx_s + 1}")).name)
+        sources_meta.append(
+            {
+                "name": s_name,
+                "kind": s_kind,
+                "source_path": src.get("source_path"),
+                "probe_mode": src.get("probe_mode", "offline"),
+            }
+        )
+
+        # 1. Pure palette source (`.pal` / `.opu`)
+        if s_kind == "origin_palette":
+            stops = [normalize_hex(c) for c in (src.get("sampled_stops") or []) if c]
+            if stops:
+                chosen_palette = stops
+                palette_source_name = s_name
+                extracted_facts["palette_from_pal"] = {"source": s_name, "colors": stops}
+            continue
+
+        style_blk = src.get("extracted_style") if isinstance(src.get("extracted_style"), dict) else {}
+        for uf in (src.get("unmapped_features") or ()):
+            uf_s = str(uf).strip()
+            if uf_s and uf_s not in unmapped_features:
+                unmapped_features.append(uf_s)
+        for im in (style_blk.get("inferred_notes") or ()):
+            im_s = f"[{s_name}] {str(im).strip()}"
+            if im_s not in inferred_mappings:
+                inferred_mappings.append(im_s)
+
+        # 2. Typography
+        if not typo_locked and style_blk.get("font_family"):
+            fam = str(style_blk["font_family"]).strip()
+            wt = str(style_blk.get("font_weight") or "regular").strip().lower()
+            base_theme["font_family"] = fam
+            base_theme["font_weight"] = "bold" if wt == "bold" else "regular"
+            is_sans = any(t in fam.lower() for t in ("arial", "helvetica", "calibri", "sans", "yahei", "heiti"))
+            base_theme["mathtext_fontset"] = "dejavusans" if is_sans else "stix"
+            on_d = base_theme.setdefault("origin_native", {})
+            if style_blk.get("axis_title_pt"):
+                ax_pt = round(float(style_blk["axis_title_pt"]), 2)
+                base_theme["axis_label_size"] = ax_pt
+                on_d["axis_title_pt"] = ax_pt
+                on_d["dual_y_axis_title_pt"] = ax_pt
+            if style_blk.get("tick_label_pt"):
+                tk_pt = round(float(style_blk["tick_label_pt"]), 2)
+                base_theme["tick_label_size"] = tk_pt
+                on_d["tick_label_pt"] = tk_pt
+                on_d["inset_tick_label_pt"] = round(max(6.0, tk_pt * 0.72), 2)
+                on_d["inset_title_pt"] = round(max(6.5, tk_pt * 0.78), 2)
+            if style_blk.get("legend_pt"):
+                lg_pt = round(float(style_blk["legend_pt"]), 2)
+                base_theme["title_annot_size"] = lg_pt
+                base_theme["callout_font_size"] = lg_pt
+                base_theme["bar_value_label_size"] = lg_pt
+                on_d["legend_pt"] = lg_pt
+                on_d["value_label_pt"] = lg_pt
+            extracted_facts["typography"] = {
+                "source": s_name,
+                "font_family": base_theme["font_family"],
+                "font_weight": base_theme["font_weight"],
+                "axis_title_pt": base_theme.get("axis_label_size"),
+                "tick_label_pt": base_theme.get("tick_label_size"),
+                "legend_pt": base_theme.get("title_annot_size"),
+            }
+            typo_locked = True
+
+        # 3. Axes, Frame & Ticks
+        if not axes_locked and style_blk.get("axis_frame"):
+            af = "open_l" if str(style_blk["axis_frame"]).lower() == "open_l" else "box"
+            td = normalize_tick_direction(style_blk.get("tick_direction"), default="in")
+            mir = bool(style_blk.get("mirror_ticks", False)) if af == "box" else False
+            min_lin = max(0, int(style_blk.get("minor_ticks_linear", 1)))
+            box_lw = round(float(style_blk.get("box_lw_pt") or base_theme["figure_box_linewidth"]), 2)
+            raw_ink = str(style_blk.get("ink_color") or "#111111").upper()
+            ink = "#111111" if raw_ink in ("#000000", "#010101") else normalize_hex(raw_ink)
+
+            base_theme["axis_frame"] = af
+            base_theme["tick_direction"] = td
+            base_theme["mirror_ticks"] = mir
+            base_theme["tick_top"] = mir
+            base_theme["tick_right"] = mir
+            base_theme["minor_ticks_linear"] = min_lin
+            base_theme["show_minor_ticks"] = bool(min_lin > 0)
+            base_theme["minimal_axes"] = bool(min_lin <= 1 and not mir)
+            base_theme["figure_box_linewidth"] = box_lw
+            base_theme["tick_width"] = box_lw
+            base_theme["major_tick_length"] = max(2.4, round(box_lw * 3.2, 2))
+            base_theme["minor_tick_length"] = round(base_theme["major_tick_length"] * 0.55, 2) if min_lin > 0 else 0.0
+            base_theme["inset_box_linewidth"] = round(max(0.5, box_lw * 0.67), 2)
+            base_theme["ink_color"] = ink
+
+            on_d = base_theme.setdefault("origin_native", {})
+            on_d["box_linewidth_pt"] = box_lw
+            on_d["inset_box_linewidth_pt"] = base_theme["inset_box_linewidth"]
+
+            if isinstance(base_theme.get("axis_tick_matrix"), dict):
+                for ak, apol in base_theme["axis_tick_matrix"].items():
+                    if not isinstance(apol, dict):
+                        continue
+                    apol["box_linewidth_pt"] = base_theme["inset_box_linewidth"] if ak == "inset" else box_lw
+                    if ak != "inset":
+                        if apol.get("x_major") not in (None, "none"):
+                            apol["x_major"] = td
+                        if apol.get("y_major") not in (None, "none"):
+                            apol["y_major"] = td
+                        if apol.get("y2_major") not in (None, "none"):
+                            apol["y2_major"] = td
+                        if "top_ticks" in apol:
+                            apol["top_ticks"] = mir
+                        if "right_ticks" in apol:
+                            apol["right_ticks"] = mir
+
+            extracted_facts["axes"] = {
+                "source": s_name,
+                "axis_frame": af,
+                "tick_direction": td,
+                "mirror_ticks": mir,
+                "minor_ticks_linear": min_lin,
+                "box_lw_pt": box_lw,
+                "ink_color": ink,
+            }
+            axes_locked = True
+
+        # 4. Physical Canvas & Layer Geometry
+        if not canvas_locked and isinstance(style_blk.get("canvas_in"), dict):
+            cv = style_blk["canvas_in"]
+            pw = float(cv.get("page_w_in") or 0.0)
+            ph = float(cv.get("page_h_in") or 0.0)
+            bl = float(cv.get("box_left_in") or 0.0)
+            bt = float(cv.get("box_top_in") or 0.0)
+            bw = float(cv.get("box_w_in") or 0.0)
+            bh = float(cv.get("box_h_in") or 0.0)
+            if pw > 1.0 and ph > 1.0 and bw > 0.5 and bh > 0.5:
+                aspect = bw / max(bh, 1e-6)
+                if 0.35 <= aspect <= 3.0 and pw <= 16.0:
+                    on_d = base_theme.setdefault("origin_native", {})
+                    on_d["page_rect_w_in"] = round(pw, 4)
+                    on_d["page_rect_h_in"] = round(ph, 4)
+                    on_d["box_rect_left_in"] = round(bl, 4)
+                    on_d["box_rect_top_in"] = round(bt, 4)
+                    on_d["box_rect_w_in"] = round(bw, 4)
+                    on_d["box_rect_h_in"] = round(bh, 4)
+                    sq_side = round(min(bw, bh), 4)
+                    on_d["page_sq_w_in"] = round(pw, 4)
+                    on_d["page_sq_h_in"] = round(ph, 4)
+                    on_d["box_sq_left_in"] = round(bl + 0.5 * max(0.0, bw - sq_side), 4)
+                    on_d["box_sq_top_in"] = round(bt, 4)
+                    on_d["box_sq_side_in"] = sq_side
+                    extracted_facts["canvas_in"] = {
+                        "source": s_name,
+                        "page_in": [round(pw, 3), round(ph, 3)],
+                        "box_rect_in": [round(bl, 3), round(bt, 3), round(bw, 3), round(bh, 3)],
+                    }
+                    canvas_locked = True
+                else:
+                    inferred_mappings.append(
+                        f"[{s_name}] Wide/non-standard canvas ({pw:.2f}x{ph:.2f} in, box aspect {aspect:.2f}) "
+                        "not forced onto general single-panel preset; kept balanced 4:3 canvas."
+                    )
+
+        # 5. Curve / Symbol Stroke
+        if not curve_locked and style_blk.get("curve_lw_pt"):
+            clw = round(float(style_blk["curve_lw_pt"]), 2)
+            slw = round(max(0.5, clw * 0.56), 2)
+            base_theme["curve_linewidth"] = clw
+            base_theme["guide_linewidth"] = slw
+            base_theme["callout_leader_linewidth"] = slw
+            on_d = base_theme.setdefault("origin_native", {})
+            on_d["curve_w"] = int(round(clw * 500.0))
+            on_d["fit_envelope_w"] = int(round(clw * 500.0))
+            on_d["component_w"] = int(round(slw * 500.0))
+            on_d["baseline_w"] = int(round(slw * 460.0))
+            on_d["guide_w"] = int(round(slw * 500.0))
+            if style_blk.get("marker_size_pt"):
+                msz = round(float(style_blk["marker_size_pt"]), 2)
+                on_d["marker_size_pt"] = msz
+                on_d["inset_marker_size_pt"] = round(max(3.0, msz * 0.67), 2)
+            extracted_facts["curves"] = {
+                "source": s_name,
+                "curve_lw_pt": clw,
+                "marker_size_pt": on_d.get("marker_size_pt"),
+            }
+            curve_locked = True
+
+        # 6. Legend Frame & Layout
+        if not legend_locked and ("legend_box" in style_blk or "legend_layout" in style_blk):
+            lbox = bool(style_blk.get("legend_box", False))
+            llay = str(style_blk.get("legend_layout") or "auto").strip().lower()
+            if llay not in VALID_LEGEND_LAYOUTS:
+                llay = "auto"
+            base_theme["legend_box"] = lbox
+            base_theme["legend_layout"] = llay
+            if style_blk.get("legend_style"):
+                base_theme["legend_style"] = str(style_blk["legend_style"])
+            extracted_facts["legend"] = {
+                "source": s_name,
+                "legend_box": lbox,
+                "legend_layout": llay,
+                "legend_style": base_theme.get("legend_style"),
+            }
+            legend_locked = True
+
+        # 7. Palette (later explicit color-rich sources override monochrome base sources)
+        cand_pal = [normalize_hex(c) for c in (style_blk.get("series_palette") or []) if c]
+        non_mono = [c for c in cand_pal if c not in ("#000000", "#010101", "#FFFFFF", "#515151")]
+        if len(non_mono) >= 2:
+            if chosen_palette is None or idx_s > 0:
+                chosen_palette = cand_pal
+                palette_source_name = s_name
+        elif chosen_palette is None and len(cand_pal) >= 1 and idx_s == len(inspected_sources) - 1:
+            # Keep default multi-series palette when only a single monochrome black/gray placeholder plot existed
+            inferred_mappings.append(
+                f"[{s_name}] Source plots had no multi-color cycle ({cand_pal}); retained distinguishable default series_palette (pass a .pal or multi-curve template to override)."
+            )
+
+        # 8. Bar & Deconvolution sub-profiles
+        if isinstance(style_blk.get("bar_style"), dict) and bar_extracted is None:
+            bar_extracted = {"source": s_name, **style_blk["bar_style"]}
+        if isinstance(style_blk.get("deconv_colors"), dict) and deconv_extracted is None:
+            deconv_extracted = {"source": s_name, **style_blk["deconv_colors"]}
+
+    if chosen_palette:
+        base_theme["series_palette"] = list(chosen_palette)
+        extracted_facts["series_palette"] = {"source": palette_source_name, "colors": list(chosen_palette)}
+
+    if bar_extracted is not None:
+        gg = base_theme.setdefault("bar_style", {}).setdefault("grouped_gradient", {})
+        if "enable_vertical_gradient" in bar_extracted:
+            gg["enable_vertical_gradient"] = bool(bar_extracted["enable_vertical_gradient"])
+        if bar_extracted.get("edge_color"):
+            gg["edge_color"] = normalize_hex(str(bar_extracted["edge_color"]))
+        if bar_extracted.get("edge_linewidth_pt") is not None:
+            elw = round(float(bar_extracted["edge_linewidth_pt"]), 2)
+            gg["edge_linewidth_pt"] = elw
+            base_theme.setdefault("origin_native", {})["bar_border_linewidth_pt"] = elw
+        if bar_extracted.get("pastel_fill_mix") is not None:
+            base_theme.setdefault("origin_native", {})["pastel_fill_mix"] = round(float(bar_extracted["pastel_fill_mix"]), 2)
+        gg["value_label_size_pt"] = float(base_theme.get("bar_value_label_size", 14.0))
+        extracted_facts["bar_style"] = bar_extracted
+    else:
+        # Keep bar value label size synced with extracted typography
+        gg = base_theme.setdefault("bar_style", {}).setdefault("grouped_gradient", {})
+        cp = float(base_theme.get("callout_font_size", 14.0))
+        gg["value_label_size_pt"] = cp
+        gg["dense_value_label_size_pt"] = max(5.0, round(cp - 1.5, 2)) if cp <= 14.0 else max(6.0, round(cp * 0.75, 2))
+
+    if deconv_extracted is not None:
+        dc = base_theme.setdefault("deconv_colors", {})
+        for k_dc in ("raw_scatter", "envelope_fit", "baseline", "components"):
+            if deconv_extracted.get(k_dc):
+                dc[k_dc] = deconv_extracted[k_dc]
+        extracted_facts["deconv_colors"] = deconv_extracted
+
+    base_theme["preset_id"] = eff_preset_id
+    src_names_str = ", ".join(s["name"] for s in sources_meta)
+    base_theme["description"] = f"Extracted from local Origin asset(s): {src_names_str}"
+
+    eff_js: Optional[str] = None
+    if journal_spec and str(journal_spec).strip():
+        js_tok = str(journal_spec).strip()
+        eff_js = _JOURNAL_SPEC_ALIASES.get(js_tok.lower(), js_tok)
+
+    eff_pal = list(base_theme.get("series_palette") or _PAIRED_INTERLEAVED)
+    on_final = base_theme.get("origin_native") or {}
+    paper_so: Dict[str, Any] = {
+        "typography": {
+            "font_family": base_theme["font_family"],
+            "font_weight": base_theme["font_weight"],
+            "axis_title_pt": float(base_theme["axis_label_size"]),
+            "tick_label_pt": float(base_theme["tick_label_size"]),
+            "legend_pt": float(base_theme["title_annot_size"]),
+            "callout_pt": float(base_theme["callout_font_size"]),
+        },
+        "axes": {
+            "frame": base_theme.get("axis_frame", "box"),
+            "tick_direction": base_theme.get("tick_direction", "in"),
+            "mirror_ticks": bool(base_theme.get("mirror_ticks", False)),
+            "minor_ticks_linear": int(base_theme.get("minor_ticks_linear", 1)),
+            "box_lw_pt": float(base_theme["figure_box_linewidth"]),
+            "ink_color": base_theme.get("ink_color", "#111111"),
+        },
+        "colors": {
+            "palette": eff_pal,
+        },
+        "plots": {
+            "curve_lw_pt": float(base_theme["curve_linewidth"]),
+            "sub_lw_pt": float(base_theme["guide_linewidth"]),
+            "marker_size_pt": float(on_final.get("marker_size_pt", 7.5)),
+            "bar_border_lw_pt": float(on_final.get("bar_border_linewidth_pt", 1.2)),
+        },
+        "legend": {
+            "box": bool(base_theme.get("legend_box", False)),
+            "layout": str(base_theme.get("legend_layout", "auto")),
+        },
+    }
+
+    paper_style_dict: Dict[str, Any] = {
+        "paper_id": eff_paper_id,
+        "base_theme": str(style_filename) if style_filename else DEFAULT_STYLE_PRESET,
+        "journal_spec": eff_js,
+        "color_cycle": eff_pal,
+        "style_overrides": paper_so,
+        "samples": {},
+    }
+
+    # Self-verify generated overrides pass validator cleanly
+    _validate_style_overrides_dict(paper_so)
+
+    style_ref_hint = str(style_filename or f"./{eff_preset_id}.json")
+    extraction_report = {
+        "preset_id": eff_preset_id,
+        "paper_id": eff_paper_id,
+        "sources": sources_meta,
+        "extracted_facts": extracted_facts,
+        "inferred_mappings": inferred_mappings,
+        "unmapped_template_features": unmapped_features,
+        "recommended_usage": {
+            "in_task_config": {"style_preset": style_ref_hint},
+            "cli_paper_wide": f'--paper-style "./{eff_paper_id}.json"',
+        },
+    }
+
+    return {
+        "style_preset": base_theme,
+        "paper_style": paper_style_dict,
+        "extraction_report": extraction_report,
     }

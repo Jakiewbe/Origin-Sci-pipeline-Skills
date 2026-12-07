@@ -909,6 +909,7 @@ def detect_installed_origins() -> Dict[str, Any]:
             originext_installed=ox_inst,
             win32com_installed=w32_inst,
         )
+        uff_snap = discover_local_origin_assets(max_items=0)
         return {
             "schema_version": 1,
             "probe_mode": "static",
@@ -924,6 +925,8 @@ def detect_installed_origins() -> Dict[str, Any]:
             "active_com_server": None,
             "registry_versions": [],
             "installed_folders": [],
+            "user_files_dir": uff_snap["user_files_dir"],
+            "user_asset_counts": uff_snap["counts"],
             "capabilities": caps.to_dict(),
             "capability_matrix": caps.matrix,
             "diagnostics": [d.to_dict() for d in diagnostics],
@@ -1172,6 +1175,11 @@ def detect_installed_origins() -> Dict[str, Any]:
 
     has_blocking_err = any(d.severity == "error" for d in diagnostics)
     ready_native = bool(op_inst and ox_inst and active_exe_exists and not has_blocking_err)
+    uff_snap = discover_local_origin_assets(
+        max_items=0,
+        preferred_version=detected_ver,
+        active_exe=active_exe,
+    )
 
     return {
         "schema_version": 1,
@@ -1189,6 +1197,8 @@ def detect_installed_origins() -> Dict[str, Any]:
         "com_servers": com_servers,
         "registry_versions": reg_versions,
         "installed_folders": installed_folders,
+        "user_files_dir": uff_snap["user_files_dir"],
+        "user_asset_counts": uff_snap["counts"],
         "capabilities": caps.to_dict(),
         "capability_matrix": caps.matrix,
         "diagnostics": [d.to_dict() for d in diagnostics],
@@ -1196,6 +1206,439 @@ def detect_installed_origins() -> Dict[str, Any]:
         "recommended_execution_mode": "origin_native" if ready_native else "offline_preview",
         "switch_version_hint": switch_hint,
     }
+
+
+_ASSET_SCAN_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "__pycache__",
+        "apps",
+        "autosave",
+        "backup",
+        "filters",
+        "fitfunc",
+        "originc",
+        "pyworkflow",
+    }
+)
+
+
+def discover_origin_user_files_dirs(
+    *,
+    preferred_version: float = 0.0,
+    active_exe: str = "",
+) -> Tuple[List[Path], List[Path]]:
+    """
+    Zero-COM static discovery of Origin User Files Folder(s) and System Install Folder(s).
+    Priority: `SCIORIGIN_USER_FILES_DIR` env > HKCU Origin International/UserPath registry
+    (ordered by `preferred_version` / highest Origin version) > `~/Documents/OriginLab/User Files`.
+    Returns `(user_dirs, system_dirs)`.
+    """
+    user_dirs: List[Path] = []
+    system_dirs: List[Path] = []
+    seen_u: set[str] = set()
+    seen_s: set[str] = set()
+
+    def _add_u(raw_p: Optional[str | Path]) -> None:
+        if not raw_p:
+            return
+        s = str(raw_p).strip().strip('"')
+        if not s:
+            return
+        p = Path(s)
+        try:
+            if p.is_dir():
+                rp = p.resolve()
+                k = str(rp).lower()
+                if k not in seen_u:
+                    seen_u.add(k)
+                    user_dirs.append(rp)
+        except OSError:
+            pass
+
+    def _add_s(raw_p: Optional[str | Path]) -> None:
+        if not raw_p:
+            return
+        s = str(raw_p).strip().strip('"')
+        if not s:
+            return
+        p = Path(s)
+        try:
+            if p.is_dir():
+                rp = p.resolve()
+                k = str(rp).lower()
+                if k not in seen_s:
+                    seen_s.add(k)
+                    system_dirs.append(rp)
+        except OSError:
+            pass
+
+    env_uff = os.environ.get("SCIORIGIN_USER_FILES_DIR", "").strip()
+    if env_uff:
+        for part in env_uff.split(os.pathsep):
+            _add_u(part)
+
+    if active_exe:
+        try:
+            _add_s(Path(active_exe).parent)
+        except OSError:
+            pass
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            eff_pref = float(preferred_version or 0.0)
+            if eff_pref <= 0.0 and not active_exe:
+                for progid in ("Origin.ApplicationSI", "Origin.Application"):
+                    try:
+                        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, f"{progid}\\CLSID") as kc:
+                            clsid, _ = winreg.QueryValueEx(kc, "")
+                        if clsid:
+                            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, f"CLSID\\{clsid}\\LocalServer32") as ks:
+                                srv_raw, _ = winreg.QueryValueEx(ks, "")
+                            exe_c = _clean_com_server_exe(str(srv_raw or ""))
+                            if exe_c:
+                                _add_s(Path(exe_c).parent)
+                                eff_pref = parse_origin_version(Path(exe_c).parent.name)
+                                break
+                    except OSError:
+                        pass
+
+            reg_hits: List[Tuple[Tuple[int, float], str, str]] = []
+            for base in (r"Software\OriginLab", r"Software\WOW6432Node\OriginLab"):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as k_base:
+                        idx = 0
+                        while True:
+                            try:
+                                sub = winreg.EnumKey(k_base, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            if not sub.lower().startswith("origin"):
+                                continue
+                            vf = parse_origin_version(sub)
+                            is_pref = 1 if (eff_pref > 0.0 and abs(vf - eff_pref) < 0.06) else 0
+                            u_cand = ""
+                            e_cand = ""
+                            for rel_sk in (f"{base}\\{sub}\\International", f"{base}\\{sub}"):
+                                try:
+                                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rel_sk) as sk:
+                                        j = 0
+                                        while True:
+                                            try:
+                                                vn, vv, _ = winreg.EnumValue(sk, j)
+                                                j += 1
+                                            except OSError:
+                                                break
+                                            vnl = str(vn).strip().lower()
+                                            vvs = str(vv or "").strip()
+                                            if not vvs:
+                                                continue
+                                            if vnl in ("path", "userpath", "userfilesfolder") and not u_cand:
+                                                u_cand = vvs
+                                            elif vnl in ("executable path", "installdir", "exepath") and not e_cand:
+                                                e_cand = vvs
+                                except OSError:
+                                    pass
+                            if u_cand or e_cand:
+                                reg_hits.append(((is_pref, vf), u_cand, e_cand))
+                except OSError:
+                    pass
+
+            for _prio, u_cand, e_cand in sorted(reg_hits, key=lambda item: item[0], reverse=True):
+                _add_u(u_cand)
+                _add_s(e_cand)
+        except Exception:
+            pass
+
+    try:
+        doc_ol = Path.home() / "Documents" / "OriginLab"
+        if doc_ol.is_dir():
+            _add_u(doc_ol / "User Files")
+            for sub_d in sorted(doc_ol.iterdir(), reverse=True):
+                if sub_d.is_dir():
+                    _add_u(sub_d / "User Files")
+    except OSError:
+        pass
+
+    return user_dirs, system_dirs
+
+
+def _walk_origin_asset_root(
+    root_dir: Path,
+    *,
+    scope: str,
+    max_depth: int = 3,
+) -> Dict[str, List[Dict[str, Any]]]:
+    buckets: Dict[str, List[Dict[str, Any]]] = {
+        "templates": [],
+        "themes": [],
+        "palettes": [],
+        "projects": [],
+    }
+    ext_to_bucket = {
+        ".otpu": "templates",
+        ".otp": "templates",
+        ".oth": "themes",
+        ".pal": "palettes",
+        ".opu": "palettes",
+        ".opju": "projects",
+        ".opj": "projects",
+    }
+
+    def _recurse(cur: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = sorted(cur.iterdir(), key=lambda p: (not p.is_file(), p.name.lower()))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    if entry.name.lower() in _ASSET_SCAN_SKIP_DIRS:
+                        continue
+                    _recurse(entry, depth + 1)
+                elif entry.is_file():
+                    ext = entry.suffix.lower()
+                    b_key = ext_to_bucket.get(ext)
+                    if b_key is None:
+                        continue
+                    if b_key == "projects" and (scope == "system" or depth > 1):
+                        continue
+                    sz = entry.stat().st_size
+                    if sz <= 0:
+                        continue
+                    rel = entry.relative_to(root_dir).as_posix()
+                    buckets[b_key].append(
+                        {
+                            "name": entry.name,
+                            "stem": entry.stem,
+                            "ext": ext,
+                            "rel_path": rel,
+                            "path": str(entry.resolve()),
+                            "scope": scope,
+                            "size_bytes": int(sz),
+                        }
+                    )
+            except OSError:
+                continue
+
+    _recurse(root_dir, 0)
+    return buckets
+
+
+def discover_local_origin_assets(
+    *,
+    query: Optional[str] = None,
+    kind: str = "all",
+    include_system: bool = False,
+    max_items: int = 200,
+    user_files_dir: Optional[str | Path] = None,
+    preferred_version: float = 0.0,
+    active_exe: str = "",
+) -> Dict[str, Any]:
+    """
+    Enumerate local Origin templates (`.otpu`/`.otp`), graph themes (`.oth`), color palettes
+    (`.pal`/`.opu`), and top-level User Files reference projects (`.opju`/`.opj`) without COM.
+    """
+    if user_files_dir is not None and str(user_files_dir).strip():
+        u_cand = Path(str(user_files_dir).strip())
+        user_dirs = [u_cand.resolve()] if u_cand.is_dir() else []
+        _, sys_dirs = discover_origin_user_files_dirs(preferred_version=preferred_version, active_exe=active_exe)
+    else:
+        user_dirs, sys_dirs = discover_origin_user_files_dirs(
+            preferred_version=preferred_version,
+            active_exe=active_exe,
+        )
+
+    kind_norm = str(kind or "all").strip().lower()
+    kind_map = {
+        "all": ("templates", "themes", "palettes", "projects"),
+        "template": ("templates",),
+        "templates": ("templates",),
+        "theme": ("themes",),
+        "themes": ("themes",),
+        "palette": ("palettes",),
+        "palettes": ("palettes",),
+        "project": ("projects",),
+        "projects": ("projects",),
+    }
+    if kind_norm not in kind_map:
+        raise ValueError(
+            f"Unsupported asset kind {kind!r}; expected one of ('all', 'template', 'theme', 'palette', 'project')."
+        )
+    active_buckets = set(kind_map[kind_norm])
+    q_norm = str(query or "").strip().lower()
+
+    merged: Dict[str, List[Dict[str, Any]]] = {
+        "templates": [],
+        "themes": [],
+        "palettes": [],
+        "projects": [],
+    }
+    seen_paths: set[str] = set()
+
+    scan_plan: List[Tuple[Path, str]] = [(d, "user") for d in user_dirs]
+    if include_system:
+        scan_plan.extend((d, "system") for d in sys_dirs)
+
+    for r_dir, sc in scan_plan:
+        found = _walk_origin_asset_root(r_dir, scope=sc, max_depth=(2 if sc == "system" else 3))
+        for bk, items in found.items():
+            for it in items:
+                pk = it["path"].lower()
+                if pk in seen_paths:
+                    continue
+                seen_paths.add(pk)
+                merged[bk].append(it)
+
+    total_counts = {bk: len(items) for bk, items in merged.items()}
+
+    filtered: Dict[str, List[Dict[str, Any]]] = {}
+    cap = max(0, int(max_items))
+    for bk in ("templates", "themes", "palettes", "projects"):
+        if bk not in active_buckets:
+            filtered[bk] = []
+            continue
+        items_b = merged[bk]
+        if q_norm:
+            items_b = [
+                it
+                for it in items_b
+                if q_norm in it["name"].lower() or q_norm in it["rel_path"].lower()
+            ]
+        filtered[bk] = items_b[:cap] if cap > 0 else []
+
+    primary_uff = str(user_dirs[0]) if user_dirs else None
+    return {
+        "status": "ok",
+        "user_files_dir": primary_uff,
+        "user_search_roots": [str(d) for d in user_dirs],
+        "system_search_roots": [str(d) for d in sys_dirs] if include_system else [],
+        "query": query if q_norm else None,
+        "kind": kind_norm,
+        "include_system": bool(include_system),
+        "counts": total_counts,
+        "matched_counts": {
+            bk: (
+                len([it for it in merged[bk] if (not q_norm or q_norm in it["name"].lower() or q_norm in it["rel_path"].lower())])
+                if bk in active_buckets
+                else 0
+            )
+            for bk in ("templates", "themes", "palettes", "projects")
+        },
+        **filtered,
+    }
+
+
+def resolve_local_origin_asset(
+    raw_path: Optional[str | Path],
+    *,
+    base_dir: Optional[str | Path] = None,
+    expected_exts: Optional[Sequence[str]] = None,
+    user_files_dir: Optional[str | Path] = None,
+    include_system: bool = False,
+) -> Optional[Path]:
+    """
+    Resolve a local Origin template/theme/palette/project path:
+      1. Explicit absolute path, `base_dir`-relative path, or CWD-relative path.
+      2. If `raw_path` is a non-absolute name/subpath not found locally, search Origin
+         `User Files` (and optional system folder when `include_system=True`), failing fast
+         with `ERR_ASSET_AMBIGUOUS` when multiple files match the same bare name.
+    """
+    if raw_path is None:
+        return None
+    s = str(raw_path).strip()
+    if not s:
+        return None
+    cand = Path(s)
+    exts_norm = tuple(str(e).lower() for e in (expected_exts or ()) if str(e).strip())
+
+    # 1. Explicit / relative local filesystem checks first (zero accidental UFF hijacking)
+    local_bases: List[Path] = []
+    if cand.is_absolute():
+        if cand.is_file():
+            return cand.resolve()
+        if not cand.suffix and exts_norm:
+            for ext in exts_norm:
+                with_ext = cand.with_name(cand.name + ext)
+                if with_ext.is_file():
+                    return with_ext.resolve()
+        return cand
+    if base_dir is not None:
+        local_bases.append(Path(base_dir))
+    local_bases.append(Path.cwd())
+
+    for b_dir in local_bases:
+        direct = b_dir / cand
+        if direct.is_file():
+            return direct.resolve()
+        if not cand.suffix and exts_norm:
+            for ext in exts_norm:
+                with_ext = direct.with_name(direct.name + ext)
+                if with_ext.is_file():
+                    return with_ext.resolve()
+
+    # 2. Origin User Files (and optional system folder) lookup for bare names / relative subpaths
+    if user_files_dir is not None and str(user_files_dir).strip():
+        u_p = Path(str(user_files_dir).strip())
+        u_roots = [u_p.resolve()] if u_p.is_dir() else []
+        _, s_roots = discover_origin_user_files_dirs()
+    else:
+        u_roots, s_roots = discover_origin_user_files_dirs()
+
+    roots_to_check = list(u_roots) + (list(s_roots) if include_system else [])
+    for r_dir in roots_to_check:
+        # Exact relative path under UFF (including standard subfolders Themes/Graph and Palettes)
+        for sub_prefix in (Path("."), Path("Themes/Graph"), Path("Palettes")):
+            probe = r_dir / sub_prefix / cand
+            if probe.is_file():
+                return probe.resolve()
+            if not cand.suffix and exts_norm:
+                for ext in exts_norm:
+                    p_ext = probe.with_name(probe.name + ext)
+                    if p_ext.is_file():
+                        return p_ext.resolve()
+
+    # Bare filename search across discovered UFF assets (strict ambiguity check)
+    if len(cand.parts) == 1:
+        inv = discover_local_origin_assets(
+            include_system=include_system,
+            max_items=5000,
+            user_files_dir=user_files_dir,
+        )
+        target_low = cand.name.lower()
+        acceptable_names = {target_low}
+        if not cand.suffix and exts_norm:
+            acceptable_names = {f"{target_low}{ext}" for ext in exts_norm}
+        hits: List[Path] = []
+        seen_h: set[str] = set()
+        for bk in ("templates", "themes", "palettes", "projects"):
+            for it in inv.get(bk, ()):
+                if exts_norm and it["ext"] not in exts_norm:
+                    continue
+                if it["name"].lower() in acceptable_names:
+                    hp = Path(it["path"])
+                    hk = str(hp).lower()
+                    if hk not in seen_h:
+                        seen_h.add(hk)
+                        hits.append(hp)
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            rels = [str(p) for p in hits[:6]]
+            raise ValueError(
+                f"ERR_ASSET_AMBIGUOUS: Bare name {s!r} matched {len(hits)} files in Origin folders ({rels}); "
+                "specify a relative subpath (e.g. 'Themes/Graph/...') or full path."
+            )
+
+    # Not found anywhere: return base_dir-anchored candidate path so existing ERR_ASSET_NOT_FOUND callers format cleanly
+    return ((Path(base_dir) / cand).resolve() if base_dir is not None else cand.resolve())
 
 
 @dataclass
@@ -1372,22 +1815,62 @@ def detect_live_session_capabilities(op: Any) -> OriginCapabilities:
     return caps
 
 
+# Origin standard 1-based 24-color indexed LabTalk palette (`color(1)`..`color(24)`)
+ORIGIN_INDEXED_COLORS_24: Dict[int, str] = {
+    1: "#000000",   # Black
+    2: "#FF0000",   # Red
+    3: "#00FF00",   # Green
+    4: "#0000FF",   # Blue
+    5: "#00FFFF",   # Cyan
+    6: "#FF00FF",   # Magenta
+    7: "#FFFF00",   # Yellow
+    8: "#808000",   # Dark Yellow
+    9: "#000080",   # Navy
+    10: "#800080",  # Purple
+    11: "#800000",  # Wine
+    12: "#008000",  # Olive
+    13: "#008080",  # Dark Cyan
+    14: "#0000A0",  # Royal
+    15: "#FF8000",  # Orange
+    16: "#8000FF",  # Violet
+    17: "#FF0080",  # Pink
+    18: "#FFFFFF",  # White
+    19: "#C0C0C0",  # LT Gray
+    20: "#808080",  # Gray
+    21: "#FFFF80",  # LT Yellow
+    22: "#80FFFF",  # LT Cyan
+    23: "#FF80FF",  # LT Magenta
+    24: "#404040",  # Dark Gray
+}
+
+
 def decode_origin_color_hex(
     val: Any,
     *,
     zero_hex: str = "#000000",
     nonpos_default: Optional[str] = None,
+    decode_indexed: bool = True,
 ) -> Optional[str]:
-    """Decode an Origin LabTalk RGB/COLORREF integer (`R + (G << 8) + (B << 16)`) into `#RRGGBB`."""
+    """
+    Decode an Origin LabTalk ocolor (`1..24` indexed palette or `0x01BBGGRR` custom RGB)
+    or raw `COLORREF` integer into uppercase `#RRGGBB`. Negative codes (`-1` None, `-4` Auto
+    border, `-9` Auto) return `nonpos_default` (`None` by default).
+    """
+    if isinstance(val, bool) or val is None:
+        return nonpos_default
     try:
-        iv = int(round(float(val)))
+        fv = float(val)
+        if not math.isfinite(fv):
+            return nonpos_default
+        iv = int(round(fv))
     except (TypeError, ValueError):
         return nonpos_default
-    if iv <= 0:
-        if nonpos_default is not None:
-            return nonpos_default
-        if iv == 0:
-            return zero_hex
+    if iv < 0:
+        return nonpos_default
+    if iv == 0:
+        return nonpos_default if nonpos_default is not None else zero_hex
+    if decode_indexed and (iv & 0xFF000000) == 0 and 1 <= iv <= 24:
+        return ORIGIN_INDEXED_COLORS_24[iv]
     rgb = iv & 0xFFFFFF
     r = rgb & 0xFF
     g = (rgb >> 8) & 0xFF

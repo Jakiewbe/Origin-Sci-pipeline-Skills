@@ -880,7 +880,7 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
                 if gnm.upper() in ("SPECTRUM1", "COLORSCALE"):
                     has_color_scale = _grobj_is_shown(go, fallback=True)
                     continue
-                if gnm == "Legend":
+                if gnm.lower() == "legend":
                     try:
                         leg_raw = str(go.Text or "")
                     except Exception:
@@ -2708,3 +2708,1242 @@ def capture_compose_graphs_snapshot(
     except Exception:
         pass
     return graph_snaps
+
+
+# ---------------------------------------------------------------------------
+# v9.2.2 Read-Only Local Template / Theme / Project Style & Structure Inspector
+# & First-Time User Config Scaffolders (Path A & Path B)
+# ---------------------------------------------------------------------------
+_PROBE_FONT_CANDIDATES: Tuple[str, ...] = (
+    "Times New Roman",
+    "Arial",
+    "Calibri",
+    "Helvetica",
+    "Cambria",
+    "Georgia",
+    "Verdana",
+    "Tahoma",
+    "Segoe UI",
+    "Courier New",
+    "Symbol",
+    "SimSun",
+    "SimHei",
+    "Microsoft YaHei",
+    "KaiTi",
+    "FangSong",
+    "DengXian",
+)
+
+_INLINE_FONT_RE = re.compile(r"\\f:([^(\r\n\\]+)\(")
+_INLINE_PCT_RE = re.compile(r"\\p(\d{2,3})\(")
+
+
+def _build_runtime_font_id_map(op: Any) -> Dict[int, str]:
+    """Build a session mapping from Origin LabTalk integer font IDs (`font('Name')`) to font family names."""
+    fmap: Dict[int, str] = {}
+    for fam in _PROBE_FONT_CANDIDATES:
+        try:
+            raw_v = oc.lt_float_safe(op, f'font("{fam}")')
+            if math.isfinite(raw_v):
+                fid = int(round(raw_v))
+                if fid > 0 and fid not in fmap:
+                    fmap[fid] = fam
+        except Exception:
+            continue
+    return fmap
+
+
+def _inspect_origin_rich_text_style(raw_text: str) -> Dict[str, Any]:
+    """Detect inline Origin rich-text font family (`\\f:Name(...)`), bold (`\\b(...)`), scale (`\\pNNN(...)`), and multi-column swatches."""
+    s = str(raw_text or "")
+    fonts: List[str] = []
+    for m in _INLINE_FONT_RE.finditer(s):
+        fn = m.group(1).strip()
+        if fn and fn not in fonts:
+            fonts.append(fn)
+    pcts = [int(m.group(1)) for m in _INLINE_PCT_RE.finditer(s)]
+    has_bold = "\\b(" in s
+    lines = [ln for ln in s.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()]
+    has_horiz_swatches = any(len(re.findall(r"\\l\(\s*\d+(?:\.\d+)?\s*\)", ln)) >= 2 for ln in lines)
+    return {
+        "inline_fonts": fonts,
+        "has_inline_bold": has_bold,
+        "inline_pct_scales": pcts,
+        "has_horiz_swatches": has_horiz_swatches,
+        "line_count": len(lines),
+    }
+
+
+def _col_idx_to_short_letters(idx_0based: int) -> str:
+    """Convert 0-based column index (`0 -> 'A'`, `25 -> 'Z'`, `26 -> 'AA'`) to Origin worksheet short name."""
+    n = int(idx_0based)
+    out = ""
+    while True:
+        out = chr(ord("A") + (n % 26)) + out
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return out
+
+
+def _extract_axis_label_and_unit_hint(raw_text: str, default_label: str) -> Tuple[str, str]:
+    """Extract human-readable axis label and trailing unit from Origin axis title text (ignoring `%(?X)` placeholders)."""
+    plain = ot.strip_origin_rich_text(str(raw_text or "")).strip()
+    if not plain or "%(" in plain:
+        return (default_label, "")
+    m_paren = re.match(r"^(.*?)\s*[\(\[（]([^()\[\]（）]{1,24})[\)\]）]\s*$", plain)
+    if m_paren and m_paren.group(1).strip():
+        return (m_paren.group(1).strip(), m_paren.group(2).strip())
+    if " / " in plain:
+        lhs, rhs = plain.rsplit(" / ", 1)
+        if lhs.strip() and 1 <= len(rhs.strip()) <= 20:
+            return (lhs.strip(), rhs.strip())
+    return (plain, "")
+
+
+def _read_layer_plots_style(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    layer_num_1based: int,
+) -> List[Dict[str, Any]]:
+    """Read plot types, RGB colors, line widths (pt), symbol shapes/sizes, and fill/bar shading on an active layer."""
+    activate_layer(op, gp, layer_num_1based)
+    plist = gl.plot_list()
+    plots_meta: List[Dict[str, Any]] = []
+    for p_idx, dp in enumerate(plist):
+        pn = p_idx + 1
+        try:
+            ptype = int(gl.get_int(f"plot{pn}.type"))
+        except Exception:
+            ptype = 0
+
+        dp_rgb_hex: Optional[str] = None
+        try:
+            c_prop = dp.color
+            if isinstance(c_prop, (tuple, list)) and len(c_prop) >= 3:
+                dp_rgb_hex = ot.rgb_to_hex(int(c_prop[0]), int(c_prop[1]), int(c_prop[2]))
+            elif isinstance(c_prop, str) and c_prop.strip():
+                dp_rgb_hex = ot.normalize_hex(c_prop)
+        except Exception:
+            dp_rgb_hex = None
+
+        gl.lt_exec(
+            f"range __so_rp = [{gp.name}]{int(layer_num_1based)}!{pn}; "
+            "get __so_rp -c __so_pc; get __so_rp -cl __so_pcl; get __so_rp -cf __so_pcf; "
+            "get __so_rp -w __so_pw; get __so_rp -k __so_pk; get __so_rp -z __so_pz; get __so_rp -d __so_pd;"
+        )
+
+        def _lt_v(vname: str, dflt: float = -1.0) -> float:
+            val = oc.lt_float_safe(op, vname)
+            return val if math.isfinite(val) else dflt
+
+        lt_c_hex = oc.decode_origin_color_hex(_lt_v("__so_pc"))
+        lt_cl_hex = oc.decode_origin_color_hex(_lt_v("__so_pcl"))
+        lt_cf_hex = oc.decode_origin_color_hex(_lt_v("__so_pcf"))
+        w_units = _lt_v("__so_pw", 0.0)
+        lw_pt = round(w_units / 500.0, 2) if w_units > 0.0 else None
+        sym_k = int(round(_lt_v("__so_pk", 0.0)))
+        sym_z = round(_lt_v("__so_pz", 0.0), 2)
+        line_d = int(round(_lt_v("__so_pd", 0.0)))
+
+        fill_hex: Optional[str] = None
+        border_hex: Optional[str] = None
+        border_w_pt: Optional[float] = None
+        shading_mode: Optional[int] = None
+        sym_edge_hex: Optional[str] = None
+        try:
+            dp_raw = getattr(dp, "obj", None)
+            dp_theme = getattr(dp_raw, "Theme", None) if dp_raw is not None else None
+            if dp_theme is not None:
+                if lw_pt is None:
+                    line_node = getattr(dp_theme, "Line", None)
+                    if line_node is not None:
+                        tw_pt = float(line_node.GetDoubleValue("Width"))
+                        if math.isfinite(tw_pt) and tw_pt > 0.0:
+                            lw_pt = round(tw_pt, 2)
+                sym_node = getattr(dp_theme, "Symbol", None)
+                if sym_node is not None:
+                    sym_edge_hex = oc.decode_origin_color_hex(sym_node.GetIntValue("EdgeColor"))
+                pat_node = getattr(dp_theme, "Pattern", None)
+                if pat_node is not None:
+                    fill_node = getattr(pat_node, "Fill", None)
+                    if fill_node is not None:
+                        fill_hex = oc.decode_origin_color_hex(fill_node.GetIntValue("FillColor"))
+                        shading_mode = int(fill_node.GetIntValue("ShadingMode"))
+                    bdr_node = getattr(pat_node, "Border", None)
+                    if bdr_node is not None:
+                        border_hex = oc.decode_origin_color_hex(bdr_node.GetIntValue("Color"))
+                        bw_raw = float(bdr_node.GetDoubleValue("Width"))
+                        if math.isfinite(bw_raw) and bw_raw > 0:
+                            border_w_pt = round(bw_raw, 2)
+        except Exception:
+            pass
+
+        is_bar_like = ptype in (203, 213, 215, 219) or (fill_hex is not None and ptype not in (200, 201, 202))
+        primary_color = (
+            (fill_hex or lt_cf_hex or dp_rgb_hex or lt_c_hex)
+            if is_bar_like
+            else (dp_rgb_hex or sym_edge_hex or lt_cl_hex or lt_c_hex or fill_hex)
+        )
+        plots_meta.append(
+            {
+                "plot": pn,
+                "plot_type": ptype,
+                "primary_color": primary_color,
+                "line_color": dp_rgb_hex or lt_cl_hex or lt_c_hex,
+                "fill_color": fill_hex or lt_cf_hex,
+                "border_color": border_hex,
+                "border_width_pt": border_w_pt,
+                "shading_mode": shading_mode,
+                "line_width_pt": lw_pt,
+                "line_style_code": line_d,
+                "symbol_code": sym_k,
+                "symbol_size_pt": sym_z if sym_z > 0 else None,
+            }
+        )
+    try:
+        op.lt_exec("del -vs __so_pc; del -vs __so_pcl; del -vs __so_pcf; del -vs __so_pw; del -vs __so_pk; del -vs __so_pz; del -vs __so_pd;")
+    except Exception:
+        pass
+    return plots_meta
+
+
+def _extract_live_graph_style_profile(
+    op: Any,
+    gp: Any,
+    *,
+    probed_plots_by_layer: Optional[Dict[int, List[Dict[str, Any]]]] = None,
+    offline_palette_fallback: Optional[Sequence[str]] = None,
+    font_id_map: Optional[Dict[int, str]] = None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], List[str]]:
+    """
+    Extract normalized `extracted_style`, per-layer structural details, and `unmapped_features`
+    from a live Origin `GraphPage` (handling `layer.fixed` scale compensation & inline rich-text overrides).
+    """
+    fmap = font_id_map if font_id_map is not None else _build_runtime_font_id_map(op)
+    pw_in, ph_in, _, _, _ = _page_dimensions_inches(gp)
+    n_layers = len(gp)
+    layers_detail: List[Dict[str, Any]] = []
+    unmapped: List[str] = []
+    inferred_notes: List[str] = []
+
+    layer1_rect: Optional[Tuple[float, float, float, float]] = None
+    for idx in range(n_layers):
+        gl = gp[idx]
+        ln = idx + 1
+        activate_layer(op, gp, ln)
+        _, rect_in, _ = _layer_rect_inches_verified(op, gp, ln, pw_in, ph_in, layer1_rect_in=layer1_rect)
+        if idx == 0:
+            layer1_rect = rect_in
+
+        def _lt_num(expr: str, dflt: float = 0.0) -> float:
+            v = oc.lt_float_safe(op, expr)
+            return v if math.isfinite(v) else dflt
+
+        fixed = int(round(_lt_num("layer.fixed", 0.0)))
+        factor = float(_lt_num("layer.factor", 1.0))
+        if factor <= 0.0:
+            factor = 1.0
+        scale_k = (
+            factor
+            if fixed == 1
+            else (ot.compute_origin_layer_scale(rect_in[2], rect_in[3], pw_in, ph_in) * factor)
+        )
+        if scale_k <= 0.05:
+            scale_k = 1.0
+
+        x_show = int(round(_lt_num("layer.x.showAxes", 1.0)))
+        y_show = int(round(_lt_num("layer.y.showAxes", 1.0)))
+        x_ticks = int(round(_lt_num("layer.x.ticks", 5.0)))
+        y_ticks = int(round(_lt_num("layer.y.ticks", 5.0)))
+        x2_ticks = int(round(_lt_num("layer.x2.ticks", 0.0)))
+        y2_ticks = int(round(_lt_num("layer.y2.ticks", 0.0)))
+        x_thick = round(max(0.25, _lt_num("layer.x.thickness", 1.5)), 2)
+        y_thick = round(max(0.25, _lt_num("layer.y.thickness", x_thick)), 2)
+        x_min_cnt = max(0, int(round(_lt_num("layer.x.minorTicks", 1.0))))
+        y_min_cnt = max(0, int(round(_lt_num("layer.y.minorTicks", 1.0))))
+        lbl_fid = int(round(_lt_num("layer.x.label.font", 1.0)))
+        lbl_pt_raw = _lt_num("layer.x.label.pt", 18.0)
+        lbl_pt_phys = round(max(5.0, lbl_pt_raw * scale_k), 1)
+        lbl_bold = bool(int(round(_lt_num("layer.x.label.bold", 0.0))) != 0)
+        x_col_hex = oc.decode_origin_color_hex(_lt_num("layer.x.color", 1.0)) or "#111111"
+        is_3d = bool(int(round(_lt_num("layer.is3D", 0.0))) != 0)
+        if is_3d:
+            unmapped.append(f"Layer {ln} uses 3D coordinate projection (`layer.is3D=1`); prefer Path B `render_template` for exact 3D reuse.")
+
+        ax_x_snap = _read_single_axis_snapshot(gl, "x")
+        ax_y_snap = _read_single_axis_snapshot(gl, "y")
+
+        gobjs_info: Dict[str, Dict[str, Any]] = {}
+        try:
+            for go in gl.obj.GraphObjects:
+                raw_gnm = str(getattr(go, "Name", "") or "")
+                gnm = "Legend" if raw_gnm.lower() == "legend" else raw_gnm.upper()
+                if gnm not in ("XB", "YL", "YR", "XT", "Legend"):
+                    continue
+                raw_t = str(getattr(go, "Text", "") or "")
+                f_id = int(round(_lt_num(f"{raw_gnm}.font", float(lbl_fid))))
+                fs_raw = _lt_num(f"{raw_gnm}.fsize", 22.0)
+                bd_prop = bool(int(round(_lt_num(f"{raw_gnm}.bold", 0.0))) != 0)
+                bg_code = int(round(_lt_num(f"{raw_gnm}.background", 0.0)))
+                box_code = int(round(_lt_num(f"{raw_gnm}.box", 0.0)))
+                rt_meta = _inspect_origin_rich_text_style(raw_t)
+                pct_pos = oc.query_grobj_page_pct(op, gp.name, idx, raw_gnm)
+                gobjs_info[gnm] = {
+                    "raw_text": raw_t,
+                    "plain_text": ot.strip_origin_rich_text(raw_t).strip(),
+                    "font_id": f_id,
+                    "font_name": (rt_meta["inline_fonts"][0] if rt_meta["inline_fonts"] else fmap.get(f_id)),
+                    "fsize_raw": fs_raw,
+                    "pt_physical": round(max(5.0, fs_raw * scale_k), 1),
+                    "bold_prop": bd_prop,
+                    "has_inline_bold": rt_meta["has_inline_bold"],
+                    "effective_bold": bool(bd_prop or rt_meta["has_inline_bold"]),
+                    "background": bg_code,
+                    "box": box_code,
+                    "has_horiz_swatches": rt_meta["has_horiz_swatches"],
+                    "page_pct": pct_pos,
+                }
+        except Exception:
+            pass
+
+        live_plots = _read_layer_plots_style(op, gp, gl, ln)
+        eff_plots = live_plots if live_plots else list((probed_plots_by_layer or {}).get(ln) or ())
+
+        layers_detail.append(
+            {
+                "layer": ln,
+                "rect_in": [round(v, 4) for v in rect_in],
+                "fixed_scale": fixed == 1,
+                "scale_factor_k": round(scale_k, 4),
+                "show_axes_xy": [x_show, y_show],
+                "ticks_x_y_x2_y2": [x_ticks, y_ticks, x2_ticks, y2_ticks],
+                "thickness_xy_pt": [x_thick, y_thick],
+                "minor_ticks_xy": [x_min_cnt, y_min_cnt],
+                "x_scale": ax_x_snap.get("scale") or "linear",
+                "y_scale": ax_y_snap.get("scale") or "linear",
+                "x_limits": [ax_x_snap["from"], ax_x_snap["to"]] if ax_x_snap["from"] is not None else None,
+                "y_limits": [ax_y_snap["from"], ax_y_snap["to"]] if ax_y_snap["from"] is not None else None,
+                "tick_font_id": lbl_fid,
+                "tick_font_name": fmap.get(lbl_fid, "Arial" if lbl_fid == 1 else None),
+                "tick_label_pt": lbl_pt_phys,
+                "tick_bold": lbl_bold,
+                "ink_color": x_col_hex,
+                "grobjs": gobjs_info,
+                "plots": eff_plots,
+                "bound_plot_count": len(live_plots),
+                "effective_plot_count": len(eff_plots),
+            }
+        )
+
+    if n_layers > 1:
+        unmapped.append(
+            f"Source has {n_layers} layers (e.g. dual-Y overlay or multi-panel); Path A transfers its visual style across all 44 modes, while Path B `render_template` preserves exact multi-layer topology."
+        )
+
+    if not layers_detail:
+        return ({}, [], unmapped)
+
+    L1 = layers_detail[0]
+    g1 = L1["grobjs"]
+    xb_g = g1.get("XB") or {}
+    yl_g = g1.get("YL") or {}
+    leg_g = g1.get("Legend") or {}
+
+    # Font family resolution: explicit inline `\f:Name(...)` on XB/YL/Legend > mapped font_id > Arial (for id==1)
+    inline_fam = xb_g.get("font_name") or yl_g.get("font_name") or leg_g.get("font_name")
+    axis_fid_fam = L1.get("tick_font_name")
+    if inline_fam and L1["tick_font_id"] == 1 and inline_fam != "Arial":
+        resolved_font = str(inline_fam)
+        inferred_notes.append(f"Detected inline rich-text font override `\\f:{resolved_font}(...)` on axis titles.")
+    else:
+        resolved_font = str(axis_fid_fam or inline_fam or "Arial")
+
+    # Bold resolution: tick label bold OR both/primary axis title bold (property or inline `\b(...)`)
+    title_bold = bool(xb_g.get("effective_bold") or yl_g.get("effective_bold"))
+    resolved_bold = bool(L1["tick_bold"] or title_bold)
+    if not L1["tick_bold"] and (xb_g.get("has_inline_bold") or yl_g.get("has_inline_bold")):
+        inferred_notes.append("Promoted inline rich-text `\\b(...)` on axis titles to `font_weight='bold'`.")
+
+    ax_pt = float(xb_g.get("pt_physical") or yl_g.get("pt_physical") or round(L1["tick_label_pt"] * 1.18, 1))
+    tk_pt = float(L1["tick_label_pt"])
+    lg_pt = float(leg_g.get("pt_physical") or tk_pt)
+
+    # Frame & ticks: check whether Layer 2 is a linked right/top border overlay (`show_axes_xy == [2, 2]`)
+    has_linked_top_right_layer = any(
+        ly["layer"] > 1 and (ly["show_axes_xy"][0] in (2, 3) or ly["show_axes_xy"][1] in (2, 3))
+        for ly in layers_detail[1:]
+    )
+    is_open_l = (L1["show_axes_xy"] == [1, 1]) and not has_linked_top_right_layer
+    axis_frame = "open_l" if is_open_l else "box"
+
+    # Decode tick direction & minor ticks (prefer Y ticks if X ticks are hidden/major-only categorical)
+    x_tk_mask, y_tk_mask, x2_tk_mask, y2_tk_mask = L1["ticks_x_y_x2_y2"]
+    ref_mask = y_tk_mask if (x_tk_mask == 0 or (not (x_tk_mask & 12) and (y_tk_mask & 12))) else x_tk_mask
+    tick_dir, mask_has_minor = ot.decode_origin_tick_bitmask(ref_mask)
+    minor_lin = int(L1["minor_ticks_xy"][1] if x_tk_mask == 0 else max(L1["minor_ticks_xy"])) if mask_has_minor else 0
+    mirror_ticks = bool(
+        axis_frame == "box"
+        and not has_linked_top_right_layer
+        and (x2_tk_mask > 0 or y2_tk_mask > 0)
+    )
+
+    # Legend style, box & horizontal multi-column detection
+    leg_box = bool(leg_g.get("background", 0) == 1 or leg_g.get("box", 0) == 1)
+    leg_layout = "horizontal" if leg_g.get("has_horiz_swatches") else "auto"
+    leg_style = "corner_upper_left"
+    leg_pct = leg_g.get("page_pct")
+    if isinstance(leg_pct, (list, tuple)) and len(leg_pct) >= 2 and pw_in > 0 and ph_in > 0:
+        l_in, t_in, w_in, h_in = L1["rect_in"]
+        cx_l = (l_in + 0.5 * w_in) / pw_in * 100.0
+        cy_l = (t_in + 0.5 * h_in) / ph_in * 100.0
+        is_right = float(leg_pct[0]) > cx_l
+        is_low = float(leg_pct[1]) > cy_l
+        if is_right and is_low:
+            leg_style = "corner_lower_right"
+        elif is_right:
+            leg_style = "corner_upper_right"
+        elif is_low:
+            leg_style = "corner_lower_left"
+
+    # Aggregate plot colors, line width, symbol size, bar/deconv profiles
+    all_plots = [p for ly in layers_detail for p in ly["plots"]]
+    palette_seen: List[str] = []
+    lw_candidates: List[float] = []
+    sym_sizes: List[float] = []
+    bar_plots: List[Dict[str, Any]] = []
+    fill_curve_colors: List[str] = []
+
+    for p in all_plots:
+        pc = p.get("primary_color")
+        if pc:
+            hx = ot.normalize_hex(pc)
+            if hx not in palette_seen:
+                palette_seen.append(hx)
+        if p.get("line_width_pt") and float(p["line_width_pt"]) > 0:
+            lw_candidates.append(float(p["line_width_pt"]))
+        if p.get("symbol_size_pt") and float(p["symbol_size_pt"]) > 0:
+            sym_sizes.append(float(p["symbol_size_pt"]))
+        if p.get("plot_type") in (203, 213, 215, 219):
+            bar_plots.append(p)
+        elif p.get("fill_color") and p["fill_color"] not in ("#000000", "#010101", "#FFFFFF"):
+            fill_curve_colors.append(ot.normalize_hex(p["fill_color"]))
+
+    non_mono_live = [c for c in palette_seen if c not in ("#000000", "#010101", "#FFFFFF", "#515151")]
+    if len(non_mono_live) < 2 and offline_palette_fallback:
+        palette_final = [ot.normalize_hex(c) for c in offline_palette_fallback if c]
+        if palette_final:
+            inferred_notes.append("Adopted embedded ColorList palette from theme XML storage.")
+    else:
+        palette_final = palette_seen
+
+    curve_lw = round(float(np.median(lw_candidates)), 2) if lw_candidates else None
+    marker_sz = round(float(np.median(sym_sizes)), 2) if sym_sizes else None
+
+    bar_profile: Optional[Dict[str, Any]] = None
+    if bar_plots:
+        b0 = bar_plots[0]
+        sh_mode = b0.get("shading_mode")
+        b0_fill_u = str(b0.get("fill_color") or "").strip().upper()
+        # `pastel_fill_mix` is series-color weight (`0.0` = white/hollow, `0.36` = pastel, `1.0` = solid series color)
+        is_hollow_white = (sh_mode == 0) and (b0_fill_u in ("#FFFFFF", "NONE"))
+        bar_profile = {
+            "enable_vertical_gradient": bool(sh_mode is not None and int(sh_mode) != 0),
+            "edge_color": b0.get("border_color") or L1["ink_color"],
+            "edge_linewidth_pt": b0.get("border_width_pt") or min(1.5, L1["thickness_xy_pt"][0]),
+            "pastel_fill_mix": (0.0 if is_hollow_white else 1.0) if (sh_mode == 0) else 0.36,
+        }
+
+    deconv_profile: Optional[Dict[str, Any]] = None
+    if len(fill_curve_colors) >= 3 and len(all_plots) >= 4:
+        deconv_profile = {
+            "raw_scatter": all_plots[0].get("primary_color") or "#404040",
+            "components": fill_curve_colors[:8],
+            "baseline": all_plots[-1].get("line_color") or "#222222",
+        }
+
+    extracted_style: Dict[str, Any] = {
+        "font_family": resolved_font,
+        "font_weight": "bold" if resolved_bold else "regular",
+        "axis_title_pt": ax_pt,
+        "tick_label_pt": tk_pt,
+        "legend_pt": lg_pt,
+        "axis_frame": axis_frame,
+        "tick_direction": tick_dir,
+        "mirror_ticks": mirror_ticks,
+        "minor_ticks_linear": minor_lin,
+        "box_lw_pt": L1["thickness_xy_pt"][0],
+        "ink_color": L1["ink_color"],
+        "curve_lw_pt": curve_lw,
+        "marker_size_pt": marker_sz,
+        "legend_box": leg_box,
+        "legend_layout": leg_layout,
+        "legend_style": leg_style,
+        "series_palette": palette_final,
+        "canvas_in": {
+            "page_w_in": round(pw_in, 4),
+            "page_h_in": round(ph_in, 4),
+            "box_left_in": L1["rect_in"][0],
+            "box_top_in": L1["rect_in"][1],
+            "box_w_in": L1["rect_in"][2],
+            "box_h_in": L1["rect_in"][3],
+        },
+        "inferred_notes": inferred_notes,
+    }
+    if bar_profile is not None:
+        extracted_style["bar_style"] = bar_profile
+    if deconv_profile is not None:
+        extracted_style["deconv_colors"] = deconv_profile
+
+    return (extracted_style, layers_detail, unmapped)
+
+
+def _create_dummy_probe_workbook(op: Any, n_series: int = 6) -> Any:
+    """Create an in-memory 5-row multi-series XY worksheet for awakening unbound template/theme plot slots."""
+    wb = op.new_book("w", lname="SciOriginProbe")
+    wks = wb[0]
+    xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+    wks.from_list(0, xs, lname="X", axis="X")
+    for s_i in range(1, n_series + 1):
+        wks.from_list(s_i, [float(s_i) * v for v in xs], lname=f"Series_{s_i}", axis="Y")
+    return wb
+
+
+def _build_first_time_user_guidance(
+    *,
+    kind: str,
+    source_display: str,
+    layer_count: int = 1,
+    has_3d_or_complex: bool = False,
+) -> Dict[str, Any]:
+    """Build actionable Path A vs Path B routing advice for first-time users and AI agents."""
+    q_src = f'"{source_display}"'
+    path_a_cmd = f"extract-style {q_src} -o custom_style.json --paper-style-out paper_style.json"
+    if kind in ("origin_template", "origin_theme"):
+        path_b_cmd = f"init-template render_template --from {q_src} --data <your_data.csv> -o task_config.json"
+        prefer = (
+            "Path B (`render_template`)"
+            if (layer_count > 1 or has_3d_or_complex)
+            else "Path A (`extract-style` for any of 44 modes) or Path B (`render_template` for exact 1:1 template reuse)"
+        )
+    elif kind == "origin_project":
+        path_b_cmd = f"init-template update_existing --from {q_src} --data <your_new_data.csv> -o task_config.json"
+        prefer = "Path A (`extract-style` to plot new chart types in this project's style) or Path B (`update_existing` to refresh worksheet data in place)"
+    else:
+        path_b_cmd = None
+        prefer = "Path A (`extract-style` to turn this palette into `style_preset` / `paper_style`)"
+    return {
+        "recommended_preference": prefer,
+        "path_a_style_profile_cmd": path_a_cmd,
+        "path_b_structural_config_cmd": path_b_cmd,
+    }
+
+
+def inspect_origin_template_or_theme(
+    source_path: str | Path,
+    *,
+    session_fn: Callable[[], Any],
+    graph_selector: Optional[str | int] = None,
+    skip_origin: bool = False,
+    base_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """
+    Copy-first, zero-mutation inspector for local Origin assets:
+      - `.pal` / `.opu`: offline RIFF / JASC / XML palette extraction
+      - `.oth`: offline XML Base64 ColorList extraction + live probe-graph `ApplyFormat` style readback
+      - `.otpu` / `.otp`: copy-first template opening, `cloneable` test, unbound `plot:=?` slot awakening,
+        layer/axis/rich-text/color style extraction
+      - `.opju` / `.opj`: copy-first project inventory + target graph visual style extraction
+    NEVER opens or modifies the user's original file in place.
+    """
+    resolved = oc.resolve_local_origin_asset(
+        source_path,
+        base_dir=base_dir,
+        expected_exts=(".otpu", ".otp", ".oth", ".pal", ".opu", ".opju", ".opj"),
+    )
+    if resolved is None or not resolved.is_file():
+        raise FileNotFoundError(f"ERR_ASSET_NOT_FOUND: Origin template/theme/palette/project not found: {source_path}")
+
+    ext = resolved.suffix.lower()
+    file_sha = tc.sha256_file(resolved)
+
+    # 1. Pure palette (`.pal` / `.opu`) — always 100% offline
+    if ext in (".pal", ".opu"):
+        pal_info = ot.read_origin_pal_file(resolved)
+        pal_info["source_sha256"] = file_sha
+        pal_info["probe_mode"] = "offline_palette"
+        pal_info["recommended_adaptation"] = _build_first_time_user_guidance(
+            kind="origin_palette",
+            source_display=resolved.name,
+        )
+        return pal_info
+
+    # 2. Graph Theme (`.oth`)
+    if ext == ".oth":
+        off_oth = ot.extract_oth_color_lists_offline(resolved)
+        if skip_origin:
+            est_style: Dict[str, Any] = {
+                "series_palette": off_oth["primary_palette"],
+                "inferred_notes": ["Offline XML parse (--skip-origin); run without --skip-origin on Windows OriginPro to extract full typography/axis/stroke dimensions."],
+            }
+            if off_oth["inline_font_hints"]:
+                est_style["font_family"] = off_oth["inline_font_hints"][0]
+            return {
+                "status": "ok",
+                "kind": "origin_theme",
+                "probe_mode": "offline_xml",
+                "source_path": str(resolved),
+                "source_sha256": file_sha,
+                "name": resolved.name,
+                "stem": resolved.stem,
+                "offline_xml": off_oth,
+                "extracted_style": est_style,
+                "unmapped_features": [],
+                "recommended_adaptation": _build_first_time_user_guidance(
+                    kind="origin_theme",
+                    source_display=resolved.name,
+                ),
+            }
+
+        with tempfile.TemporaryDirectory(prefix="sciorigin_oth_insp_") as td:
+            copied_oth = Path(td) / f"probe_theme{ext}"
+            shutil.copy2(resolved, copied_oth)
+            with session_fn() as op:
+                fmap = _build_runtime_font_id_map(op)
+                wb_p = _create_dummy_probe_workbook(op, n_series=6)
+                gp_p = op.new_graph(template="ORIGIN", lname="ThemeInspect")
+                activate_layer(op, gp_p, 1)
+                op.lt_exec(f"plotxy iy:=[{wb_p.name}]1!(1,2:7) plot:=202 ogl:=[{gp_p.name}]1!;")
+                gp_p[0].lt_exec("legend -r;")
+                receipt = oc.apply_graph_theme_file(op, gp_p, copied_oth)
+                ext_style, layers_det, unmapped = _extract_live_graph_style_profile(
+                    op,
+                    gp_p,
+                    offline_palette_fallback=off_oth["primary_palette"],
+                    font_id_map=fmap,
+                )
+        return {
+            "status": "ok",
+            "kind": "origin_theme",
+            "probe_mode": "origin_live",
+            "source_path": str(resolved),
+            "source_sha256": file_sha,
+            "name": resolved.name,
+            "stem": resolved.stem,
+            "theme_receipt": {
+                "method": receipt.method,
+                "applied": receipt.applied,
+                "warnings": list(receipt.warnings),
+            },
+            "offline_xml": off_oth,
+            "layer_count": len(layers_det),
+            "layers": layers_det,
+            "extracted_style": ext_style,
+            "unmapped_features": unmapped,
+            "recommended_adaptation": _build_first_time_user_guidance(
+                kind="origin_theme",
+                source_display=resolved.name,
+                layer_count=len(layers_det),
+            ),
+        }
+
+    # 3. Graph Template (`.otpu` / `.otp`)
+    if ext in (".otpu", ".otp"):
+        if skip_origin:
+            return {
+                "status": "ok",
+                "kind": "origin_template",
+                "probe_mode": "offline_header",
+                "source_path": str(resolved),
+                "source_sha256": file_sha,
+                "name": resolved.name,
+                "stem": resolved.stem,
+                "size_bytes": resolved.stat().st_size,
+                "extracted_style": {},
+                "unmapped_features": [
+                    "Binary .otpu/.otp template inspection requires live Windows OriginPro (rerun without --skip-origin)."
+                ],
+                "recommended_adaptation": _build_first_time_user_guidance(
+                    kind="origin_template",
+                    source_display=resolved.name,
+                ),
+            }
+
+        with tempfile.TemporaryDirectory(prefix="sciorigin_tpl_insp_") as td:
+            copied_tpl = Path(td) / f"probe_tpl{ext}"
+            shutil.copy2(resolved, copied_tpl)
+            with session_fn() as op:
+                fmap = _build_runtime_font_id_map(op)
+                wb_p = _create_dummy_probe_workbook(op, n_series=6)
+                wks_p = wb_p[0]
+
+                # Step A: test whether template is `cloneable` (and whether 1-layer cloneable expands dynamically via `B:end`)
+                tpl_kind = "standard"
+                cloneable_dynamic = False
+                gp_clone: Optional[Any] = None
+                try:
+                    gp_clone = oc.plot_cloneable_exact(op, wks_p, copied_tpl, lname="CloneProbe")
+                    tpl_kind = "cloneable"
+                except Exception:
+                    gp_clone = None
+                    tpl_kind = "standard"
+
+                # Step B: open raw template for untouched layer/axis/text metadata
+                gp_raw = oc.open_graph_template_exact(op, copied_tpl, lname="RawInspect")
+                probed_plots: Dict[int, List[Dict[str, Any]]] = {}
+
+                if gp_clone is not None:
+                    for i_c in range(len(gp_clone)):
+                        probed_plots[i_c + 1] = _read_layer_plots_style(op, gp_clone, gp_clone[i_c], i_c + 1)
+                    if len(gp_clone) == 1 and len(probed_plots.get(1, ())) == 6:
+                        try:
+                            wb_p1 = _create_dummy_probe_workbook(op, n_series=1)
+                            gp_c1 = oc.plot_cloneable_exact(op, wb_p1[0], copied_tpl, lname="CloneProbe1")
+                            if len(gp_c1) == 1 and len(gp_c1[0].plot_list()) == 1:
+                                cloneable_dynamic = True
+                        except Exception:
+                            cloneable_dynamic = False
+                else:
+                    # Awaken unbound plot holders on an isolated second copy via `plotxy ... plot:=?`
+                    gp_slot = oc.open_graph_template_exact(op, copied_tpl, lname="SlotProbe")
+                    n_l_slot = len(gp_slot)
+                    for i_s in range(n_l_slot):
+                        ln_s = i_s + 1
+                        activate_layer(op, gp_slot, ln_s)
+                        existing_p = gp_slot[i_s].plot_list()
+                        if not existing_p:
+                            col_end = 7 if n_l_slot == 1 else min(7, 2 + i_s)
+                            col_start = 2 if n_l_slot == 1 else min(7, 2 + i_s)
+                            iy_rng = f"(1,{col_start}:{col_end})" if col_end > col_start else f"(1,{col_start})"
+                            try:
+                                op.lt_exec(f"plotxy iy:=[{wb_p.name}]1!{iy_rng} plot:=? ogl:=[{gp_slot.name}]{ln_s}!;")
+                            except Exception:
+                                pass
+                        probed_plots[ln_s] = _read_layer_plots_style(op, gp_slot, gp_slot[i_s], ln_s)
+
+                ext_style, layers_det, unmapped = _extract_live_graph_style_profile(
+                    op,
+                    gp_raw,
+                    probed_plots_by_layer=probed_plots,
+                    font_id_map=fmap,
+                )
+
+        plots_per_layer = [
+            (
+                ly["bound_plot_count"]
+                if (tpl_kind == "cloneable" and ly["bound_plot_count"] > 0)
+                else max(1, int(ly.get("bound_plot_count") or 1))
+            )
+            for ly in layers_det
+        ]
+        if tpl_kind == "cloneable" and gp_clone is not None:
+            if cloneable_dynamic and len(layers_det) == 1:
+                plots_per_layer = [1]
+            else:
+                plots_per_layer = [max(1, len(probed_plots.get(i + 1, ()))) for i in range(len(layers_det))]
+
+        has_complex = any("3D" in u for u in unmapped)
+        return {
+            "status": "ok",
+            "kind": "origin_template",
+            "probe_mode": "origin_live",
+            "source_path": str(resolved),
+            "source_sha256": file_sha,
+            "name": resolved.name,
+            "stem": resolved.stem,
+            "template_kind": tpl_kind,
+            "cloneable_dynamic": bool(cloneable_dynamic),
+            "layer_count": len(layers_det),
+            "plots_per_layer_hint": plots_per_layer,
+            "layers": layers_det,
+            "extracted_style": ext_style,
+            "unmapped_features": unmapped,
+            "recommended_adaptation": _build_first_time_user_guidance(
+                kind="origin_template",
+                source_display=resolved.name,
+                layer_count=len(layers_det),
+                has_3d_or_complex=has_complex,
+            ),
+        }
+
+    # 4. Existing Origin Project (`.opju` / `.opj`)
+    if ext in (".opju", ".opj"):
+        if skip_origin:
+            raise RuntimeError(
+                "ERR_ORIGIN_REQUIRED: Inspecting .opju/.opj requires live Windows OriginPro (cannot use --skip-origin)."
+            )
+        with tempfile.TemporaryDirectory(prefix="sciorigin_proj_style_") as td:
+            td_path = Path(td)
+            copy_info = prepare_working_opju_copy(resolved, td_path, output_opju_name=f"inspect_style{ext}")
+            with session_fn() as op:
+                open_working_project(op, Path(copy_info["working_opju"]), readonly=True)
+                fmap = _build_runtime_font_id_map(op)
+                proj_snap = snapshot_origin_project(op)
+                bfs_pages: List[Dict[str, Any]] = []
+                try:
+                    bfs_pages = list_project_pages_bfs(op, td_path)
+                except Exception:
+                    bfs_pages = []
+
+                bfs_graphs = [p for p in bfs_pages if int(p.get("oc_type") or 0) == 3]
+                target_gp: Optional[Any] = None
+                target_folder = "/"
+                if graph_selector is not None and str(graph_selector).strip() != "":
+                    sel_s = str(graph_selector).strip()
+                    if sel_s.isdigit() and bfs_graphs:
+                        g_i = int(sel_s)
+                        if 0 <= g_i < len(bfs_graphs):
+                            bp = bfs_graphs[g_i]
+                            target_folder = str(bp.get("pe_folder") or "/")
+                            oc.set_lt_str_safe(op, "__so_scd$", target_folder)
+                            op.lt_exec('pe_cd "%(__so_scd$)";')
+                            target_gp = op.find_graph(str(bp["name"]))
+                    if target_gp is None:
+                        for bp in bfs_graphs:
+                            if str(bp.get("name") or "").lower() == sel_s.lower():
+                                target_folder = str(bp.get("pe_folder") or "/")
+                                oc.set_lt_str_safe(op, "__so_scd$", target_folder)
+                                op.lt_exec('pe_cd "%(__so_scd$)";')
+                                target_gp = op.find_graph(str(bp["name"]))
+                                break
+                        if target_gp is None:
+                            target_gp = op.find_graph(sel_s)
+                    if target_gp is None:
+                        raise ValueError(f"ERR_GRAPH_NOT_FOUND: Graph {graph_selector!r} not found in '{resolved.name}'.")
+                else:
+                    if bfs_graphs:
+                        bp0 = bfs_graphs[0]
+                        target_folder = str(bp0.get("pe_folder") or "/")
+                        oc.set_lt_str_safe(op, "__so_scd$", target_folder)
+                        op.lt_exec('pe_cd "%(__so_scd$)";')
+                        target_gp = op.find_graph(str(bp0["name"]))
+                    if target_gp is None:
+                        all_gps = list(op.pages("g"))
+                        target_gp = all_gps[0] if all_gps else None
+
+                try:
+                    op.lt_exec("pe_cd /; del -vs __so_scd$;")
+                except Exception:
+                    pass
+
+                ext_style_p: Dict[str, Any] = {}
+                layers_det_p: List[Dict[str, Any]] = []
+                unmapped_p: List[str] = []
+                selected_gname: Optional[str] = None
+                if target_gp is not None:
+                    selected_gname = str(target_gp.name)
+                    if target_folder and target_folder != "/":
+                        oc.set_lt_str_safe(op, "__so_scd2$", target_folder)
+                        op.lt_exec('pe_cd "%(__so_scd2$)";')
+                    ext_style_p, layers_det_p, unmapped_p = _extract_live_graph_style_profile(
+                        op, target_gp, font_id_map=fmap
+                    )
+                    try:
+                        op.lt_exec("pe_cd /; del -vs __so_scd2$;")
+                    except Exception:
+                        pass
+
+        return {
+            "status": "ok",
+            "kind": "origin_project",
+            "probe_mode": "origin_live",
+            "source_path": copy_info["source_opju"],
+            "source_sha256": copy_info["source_sha256"],
+            "name": resolved.name,
+            "stem": resolved.stem,
+            "project_format": ext,
+            "selected_graph": selected_gname,
+            "layer_count": len(layers_det_p),
+            "layers": layers_det_p,
+            "extracted_style": ext_style_p,
+            "unmapped_features": unmapped_p,
+            "workbooks": proj_snap["workbooks"],
+            "operations": proj_snap["operations"],
+            "graphs": proj_snap["graphs"],
+            "recommended_adaptation": _build_first_time_user_guidance(
+                kind="origin_project",
+                source_display=resolved.name,
+                layer_count=len(layers_det_p),
+            ),
+        }
+
+    raise ValueError(
+        f"ERR_UNSUPPORTED_ORIGIN_ASSET: Unsupported file extension {ext!r} for '{resolved}'; "
+        "expected .otpu, .otp, .oth, .pal, .opu, .opju, or .opj."
+    )
+
+
+def scaffold_render_template_config(
+    source_path: str | Path,
+    *,
+    data_path: Optional[str | Path] = None,
+    output_dir: str = "./out_template",
+    session_fn: Callable[[], Any],
+    skip_origin: bool = False,
+    base_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """
+    Path B1 Config Generator: Inspect an existing local `.otpu`/`.otp` template or `.oth` theme
+    (plus optional CSV/TSV/Excel `--data` table) and generate a structurally matched, ready-to-run
+    `render_template` JSON task configuration.
+    """
+    insp = inspect_origin_template_or_theme(
+        source_path,
+        session_fn=session_fn,
+        skip_origin=skip_origin,
+        base_dir=base_dir,
+    )
+    kind = insp.get("kind")
+    if kind not in ("origin_template", "origin_theme"):
+        raise ValueError(
+            f"ERR_CONFIG_VALIDATION: `init-template render_template --from` expects a .otpu/.otp template or .oth theme "
+            f"(got {kind!r} from '{source_path}'). For .opju/.opj projects, use `init-template update_existing --from` or `extract-style`."
+        )
+
+    src_abs = str(insp["source_path"])
+    stem = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", str(insp.get("stem") or "Template")).strip("_") or "Template"
+    layers = list(insp.get("layers") or [])
+    n_layers = max(1, len(layers))
+    tpl_kind = str(insp.get("template_kind") or "standard") if kind == "origin_template" else "theme_only"
+    cloneable_dynamic = bool(insp.get("cloneable_dynamic", False)) if tpl_kind == "cloneable" else False
+    ppl_hint: List[int] = list(insp.get("plots_per_layer_hint") or [1] * n_layers)
+    while len(ppl_hint) < n_layers:
+        ppl_hint.append(1)
+
+    # Optional real data table column discovery
+    real_cols: List[str] = []
+    data_src_str = "path/to/your_data.csv"
+    if data_path is not None and str(data_path).strip():
+        res_data = tc.resolve_asset_path(str(data_path).strip(), base_dir)
+        if res_data is None or not res_data.is_file():
+            raise FileNotFoundError(f"ERR_ASSET_NOT_FOUND: Data file not found: {data_path}")
+        data_src_str = str(res_data)
+        tbl = tc.load_strict_table({"source": str(res_data), "header_row": 0}, base_dir=base_dir, missing="keep")
+        real_cols = [str(c) for c in (tbl.get("columns") or [])]
+
+    ppl_use: List[int] = (
+        [1] * n_layers
+        if (tpl_kind == "cloneable" and cloneable_dynamic and n_layers == 1)
+        else [max(1, int(cnt)) for cnt in ppl_hint[:n_layers]]
+    )
+    total_y_needed = sum(ppl_use)
+    if real_cols:
+        avail_y = len(real_cols) - 1
+        if tpl_kind == "cloneable" and not cloneable_dynamic:
+            if avail_y != total_y_needed:
+                raise ValueError(
+                    f"ERR_CONFIG_VALIDATION: Fixed-slot cloneable template '{insp.get('name') or source_path}' "
+                    f"requires exactly {total_y_needed} Y column(s) (plots_per_layer={ppl_use}, "
+                    f"{1 + total_y_needed} columns total including X), but data table '{data_path}' provides "
+                    f"{max(0, avail_y)} Y column(s) ({len(real_cols)} column(s): {real_cols}). "
+                    "Supply a matching table, switch template.kind to 'standard', or use Path A `extract-style`."
+                )
+        else:
+            if avail_y < max(1, n_layers):
+                raise ValueError(
+                    f"ERR_CONFIG_VALIDATION: Data table '{data_path}' has {len(real_cols)} column(s) ({real_cols}), "
+                    f"providing {max(0, avail_y)} Y column(s), but {n_layers}-layer {tpl_kind} template "
+                    f"'{insp.get('name') or source_path}' requires at least 1 X column + {max(1, n_layers)} Y column(s) "
+                    f"({1 + max(1, n_layers)} columns total)."
+                )
+            if n_layers == 1:
+                # Single-layer standard / dynamic-cloneable / theme_only templates bind all supplied Y columns 1-to-1
+                ppl_use = [avail_y]
+            else:
+                # Multi-layer standard template: adjust per-layer counts so every supplied Y column binds 1-to-1 without duplication or truncation
+                while sum(ppl_use) > avail_y:
+                    max_idx = max(range(n_layers), key=lambda idx_l: ppl_use[idx_l])
+                    if ppl_use[max_idx] <= 1:
+                        break
+                    ppl_use[max_idx] -= 1
+                if sum(ppl_use) < avail_y:
+                    ppl_use[0] += avail_y - sum(ppl_use)
+        ppl_hint = list(ppl_use)
+        total_y_needed = sum(ppl_hint)
+    else:
+        ppl_hint = list(ppl_use)
+        total_y_needed = sum(ppl_hint)
+
+    L1_g = (layers[0].get("grobjs") if layers else None) or {}
+    x_lbl_def, x_unit_def = _extract_axis_label_and_unit_hint((L1_g.get("XB") or {}).get("raw_text", ""), "X")
+
+    x_source: Any = real_cols[0] if real_cols else "x_col"
+    sheet_cols: List[Dict[str, Any]] = [
+        {
+            "id": "A",
+            "source": x_source,
+            "designation": "X",
+            "long_name": str(x_source) if real_cols else x_lbl_def,
+            "units": x_unit_def,
+        }
+    ]
+
+    bindings: List[Dict[str, Any]] = []
+    y_cursor = 0
+    for l_idx in range(n_layers):
+        ln = l_idx + 1
+        ly_obj = layers[l_idx] if l_idx < len(layers) else {}
+        ly_g = ly_obj.get("grobjs") or {}
+        y_gobj_key = "YR" if (ln > 1 and "YR" in ly_g and (ly_obj.get("show_axes_xy") or [1, 1])[1] == 2) else "YL"
+        y_lbl_h, y_unit_h = _extract_axis_label_and_unit_hint((ly_g.get(y_gobj_key) or {}).get("raw_text", ""), f"Y{ln}")
+        ly_plots = list(ly_obj.get("plots") or [])
+        n_p_lay = max(1, int(ppl_hint[l_idx]))
+
+        for p_i in range(n_p_lay):
+            y_cursor += 1
+            cid = _col_idx_to_short_letters(y_cursor)
+            if real_cols:
+                if y_cursor >= len(real_cols):
+                    break
+                y_src: Any = real_cols[y_cursor]
+                y_lname = str(y_src)
+            else:
+                y_src = f"y_col_{y_cursor}" if total_y_needed > 1 else "y_col"
+                y_lname = f"{y_lbl_h}_{p_i + 1}" if n_p_lay > 1 else y_lbl_h
+
+            sheet_cols.append(
+                {
+                    "id": cid,
+                    "source": y_src,
+                    "designation": "Y",
+                    "long_name": y_lname,
+                    "units": y_unit_h,
+                }
+            )
+            pt_hint: Any = "?"
+            if kind == "origin_theme":
+                pt_hint = 202
+            elif p_i < len(ly_plots) and int(ly_plots[p_i].get("plot_type") or 0) > 0:
+                pt_hint = int(ly_plots[p_i]["plot_type"])
+            elif ly_plots and int(ly_plots[-1].get("plot_type") or 0) > 0:
+                pt_hint = int(ly_plots[-1]["plot_type"])
+
+            bindings.append(
+                {
+                    "layer": ln,
+                    "plot": p_i + 1,
+                    "sheet": "Data1",
+                    "x": "A",
+                    "y": cid,
+                    "plot_type": "?" if tpl_kind == "cloneable" else pt_hint,
+                }
+            )
+
+    cfg_out: Dict[str, Any] = {
+        "mode": "render_template",
+        "title": f"{stem}_Figure",
+        "output_dir": output_dir,
+        "template": (
+            {"path": src_abs, "kind": tpl_kind, "legacy_path": None}
+            if kind == "origin_template"
+            else None
+        ),
+        "theme": src_abs if kind == "origin_theme" else None,
+        "preserve_template_style": True,
+        "rescale": "auto",
+        "missing": "error",
+        "data": {
+            "sheets": [
+                {
+                    "id": "Data1",
+                    "table": {"source": data_src_str, "header_row": 0},
+                    "columns": sheet_cols,
+                }
+            ]
+        },
+        "bindings": bindings,
+        "export": {
+            "formats": ["tif", "pdf"],
+            "dpi": 300,
+            "compression": "lzw",
+            "crop": "tight_in_page",
+            "build_opju": True,
+        },
+        "verify_reopen": True,
+    }
+    if tpl_kind == "cloneable":
+        cfg_out["plots_per_layer"] = ppl_hint[:n_layers]
+    return cfg_out
+
+
+def is_snapshot_column_protected(col_rec: Dict[str, Any]) -> bool:
+    """
+    SSOT predicate for whether a `snapshot_origin_project` worksheet column record is protected
+    under `formula_policy='protect'` (column formula, cell formulas, analysis operation lock, or Data Connector).
+    """
+    return bool(
+        col_rec.get("formula")
+        or col_rec.get("has_cell_formula")
+        or col_rec.get("locked")
+        or col_rec.get("is_locked")
+        or col_rec.get("operation_lock")
+        or col_rec.get("locked_by_op")
+        or col_rec.get("locked_op_uids")
+        or col_rec.get("connector_lock")
+        or col_rec.get("connector_locked")
+    )
+
+
+def scaffold_update_existing_config(
+    source_opju: str | Path,
+    *,
+    data_path: Optional[str | Path] = None,
+    output_dir: str = "./out_updated",
+    session_fn: Callable[[], Any],
+    skip_origin: bool = False,
+    base_dir: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """
+    Path B2 Config Generator: Inspect an existing `.opju`/`.opj` project (plus optional new CSV/Excel
+    `--data` table) and generate a copy-first `update_existing` JSON task config with non-formula
+    column bindings and exact `expected_sha256`.
+    """
+    resolved_proj = oc.resolve_local_origin_asset(
+        source_opju,
+        base_dir=base_dir,
+        expected_exts=(".opju", ".opj"),
+    )
+    if resolved_proj is None or not resolved_proj.is_file():
+        raise FileNotFoundError(f"ERR_SOURCE_NOT_FOUND: Origin project not found: {source_opju}")
+    if skip_origin:
+        raise RuntimeError(
+            f"ERR_ORIGIN_REQUIRED: Cannot scaffold update_existing from '{resolved_proj.name}' with --skip-origin; "
+            "binary .opju/.opj worksheet inspection requires a live OriginPro COM session."
+        )
+
+    snap = inspect_opju_project(resolved_proj, session_fn=session_fn)
+    stem = re.sub(r"[^A-Za-z0-9_\u4e00-\u9fff-]+", "_", resolved_proj.stem).strip("_") or "Project"
+
+    real_cols: List[str] = []
+    data_src_str = "path/to/new_data.csv"
+    if data_path is not None and str(data_path).strip():
+        res_data = tc.resolve_asset_path(str(data_path).strip(), base_dir)
+        if res_data is None or not res_data.is_file():
+            raise FileNotFoundError(f"ERR_ASSET_NOT_FOUND: Data file not found: {data_path}")
+        data_src_str = str(res_data)
+        tbl = tc.load_strict_table({"source": str(res_data), "header_row": 0}, base_dir=base_dir, missing="keep")
+        real_cols = [str(c) for c in (tbl.get("columns") or [])]
+
+    # Prefer the first worksheet referenced by an active graph plot; fall back to the first workbook sheet
+    plotted_pairs: List[Tuple[str, str]] = []
+    for g_rec in (snap.get("graphs_ordered") or ()):
+        for ly in (g_rec.get("layers") or ()):
+            for pl in (ly.get("plots") or ()):
+                bk = str(pl.get("book") or "").strip()
+                sh = str(pl.get("sheet") or "").strip()
+                if bk and sh and (bk, sh) not in plotted_pairs:
+                    plotted_pairs.append((bk, sh))
+
+    wbs = snap.get("workbooks") or {}
+    wb_entries: List[Tuple[str, Dict[str, Any]]] = (
+        [(str(k), v) for k, v in wbs.items() if isinstance(v, dict)]
+        if isinstance(wbs, dict)
+        else [(str(v.get("book") or v.get("name") or ""), v) for v in wbs if isinstance(v, dict)]
+    )
+    target_book = "Book1"
+    target_sheet = "Sheet1"
+    editable_cols: List[str] = []
+
+    def _iter_sheets_of(wb_rec: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+        raw_shs = wb_rec.get("sheets") or {}
+        if isinstance(raw_shs, dict):
+            return [(str(sk), sv) for sk, sv in raw_shs.items() if isinstance(sv, dict)]
+        return [(str(sv.get("sheet") or sv.get("name") or ""), sv) for sv in raw_shs if isinstance(sv, dict)]
+
+    total_inspected_cols = 0
+
+    def _find_sheet_cols(bk_name: str, sh_name: str) -> Optional[List[str]]:
+        nonlocal total_inspected_cols
+        for b_key, wb_rec in wb_entries:
+            b_nm = str(wb_rec.get("book") or wb_rec.get("name") or b_key)
+            if b_nm.lower() != bk_name.lower():
+                continue
+            for s_key, sh_rec in _iter_sheets_of(wb_rec):
+                s_nm = str(sh_rec.get("sheet") or sh_rec.get("name") or s_key)
+                if s_nm.lower() == sh_name.lower():
+                    if sh_rec.get("has_dc"):
+                        raw_dc_cols = sh_rec.get("columns") or ()
+                        total_inspected_cols += len(raw_dc_cols.values() if isinstance(raw_dc_cols, dict) else raw_dc_cols)
+                        return []
+                    cols_ok: List[str] = []
+                    raw_cols = sh_rec.get("columns") or ()
+                    col_items = raw_cols.values() if isinstance(raw_cols, dict) else raw_cols
+                    for c_rec in col_items:
+                        if not isinstance(c_rec, dict):
+                            continue
+                        total_inspected_cols += 1
+                        if is_snapshot_column_protected(c_rec):
+                            continue
+                        sn = str(c_rec.get("short_name") or "").strip()
+                        if sn:
+                            cols_ok.append(sn)
+                    return cols_ok
+        return None
+
+    for bk_c, sh_c in plotted_pairs:
+        found_c = _find_sheet_cols(bk_c, sh_c)
+        if found_c:
+            target_book, target_sheet, editable_cols = bk_c, sh_c, found_c
+            break
+
+    if not editable_cols and wb_entries:
+        for b_key, wb_rec in wb_entries:
+            b_nm = str(wb_rec.get("book") or wb_rec.get("name") or b_key or "Book1")
+            for s_key, sh_rec in _iter_sheets_of(wb_rec):
+                s_nm = str(sh_rec.get("sheet") or sh_rec.get("name") or s_key or "Sheet1")
+                found_any = _find_sheet_cols(b_nm, s_nm)
+                if found_any:
+                    target_book, target_sheet, editable_cols = b_nm, s_nm, found_any
+                    break
+            if editable_cols:
+                break
+
+    if not editable_cols:
+        if total_inspected_cols > 0:
+            raise ValueError(
+                f"ERR_FORMULA_COLUMN_PROTECTED: Project '{resolved_proj.name}' has no writable non-formula / non-locked "
+                f"worksheet columns across {total_inspected_cols} inspected column(s) (all columns are locked by formulas, "
+                "analysis operations, or Data Connectors). Unlock or supply a raw input worksheet before scaffolding."
+            )
+        editable_cols = ["A", "B"]
+
+    max_map = min(len(editable_cols), len(real_cols)) if real_cols else min(len(editable_cols), 4)
+    col_mappings: List[Dict[str, Any]] = []
+    for idx_m in range(max(1, max_map)):
+        tgt_sn = editable_cols[idx_m]
+        src_col = real_cols[idx_m] if (real_cols and idx_m < len(real_cols)) else f"col_{tgt_sn}"
+        col_mappings.append({"target": tgt_sn, "from": src_col})
+
+    return {
+        "mode": "update_existing",
+        "title": f"{stem}_Updated",
+        "source_opju": str(snap["source_path"]),
+        "output_dir": output_dir,
+        "output_opju_name": f"{stem}_updated.opju",
+        "formula_policy": "protect",
+        "missing": "error",
+        "recalc": {"policy": "auto_only"},
+        "rescale": "preserve",
+        "clipping": "warn",
+        "data": {
+            "run": {"source": data_src_str, "header_row": 0}
+        },
+        "bindings": [
+            {
+                "book": target_book,
+                "sheet": target_sheet,
+                "source": "run",
+                "strategy": "replace_truncate",
+                "preserve_metadata": True,
+                "columns": col_mappings,
+            }
+        ],
+        "graphs": "affected",
+        "verify_reopen": True,
+        "writeback": {
+            "enabled": False,
+            "expected_sha256": snap["source_sha256"],
+            "allow_clipped_writeback": False,
+        },
+    }
