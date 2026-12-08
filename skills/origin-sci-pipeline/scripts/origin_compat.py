@@ -2163,6 +2163,270 @@ def _build_expgraph_margin_cascade(
     return margins
 
 
+def has_3d_opengl_layer(op: Any, gp: Any) -> bool:
+    """
+    Detect whether `gp` contains any 3D OpenGL `GLayer` (`layer.is3D == 1`) while restoring the
+    originally active layer index. Used to bypass 2D overlay injection and route headless COM export
+    through visible WGL framebuffer `save_fig`.
+    """
+    if op is None or gp is None:
+        return False
+    gname = str(getattr(gp, "name", "") or "").strip()
+    if not gname:
+        return False
+    n_layers = 0
+    try:
+        if hasattr(gp, "obj") and hasattr(gp.obj, "Layers"):
+            n_layers = int(gp.obj.Layers.Count)
+        elif hasattr(gp, "__len__"):
+            n_layers = len(gp)
+    except Exception:
+        n_layers = 0
+    if n_layers <= 0:
+        return False
+    prev_act = lt_float_safe(op, "page.active")
+    found_3d = False
+    try:
+        for idx_1 in range(1, n_layers + 1):
+            op.lt_exec(f'win -a "{gname}"; page.active = {idx_1};')
+            v3 = lt_float_safe(op, "layer.is3D")
+            if v3 is not None and math.isfinite(v3) and int(round(v3)) == 1:
+                found_3d = True
+                break
+    except Exception:
+        found_3d = False
+    finally:
+        if prev_act is not None and math.isfinite(prev_act) and int(round(prev_act)) >= 1:
+            try:
+                op.lt_exec(f'win -a "{gname}"; page.active = {int(round(prev_act))};')
+            except Exception:
+                pass
+    return found_3d
+
+
+def trim_raster_uniform_pad(
+    image_path: str | Path,
+    pad_px: int,
+    *,
+    expected_dpi: int = 300,
+    tif_compression: str = "lzw",
+    bg_threshold: int = 252,
+) -> Dict[str, Any]:
+    """
+    Losslessly trim excess uniform outer white margins (`RGB >= bg_threshold`) from a `.tif` or `.png`,
+    leaving an exact `pad_px` uniform border while preserving 24-bit RGB, DPI metadata, and LZW
+    compression (zero `numpy` dependency, lock-safe memory read + atomic `os.replace`).
+
+    Returns exact affine crop telemetry `{trimmed, pre_trim_size_px, post_trim_size_px, trim_crop_box_px, trim_pad_px}`
+    for downstream `validator.audit_rendered_deliverables` page-% -> pixel projections.
+    """
+    from PIL import Image
+
+    p = Path(image_path).resolve()
+    pad_i = max(0, int(pad_px))
+    thr_i = max(1, min(255, int(bg_threshold)))
+    raw_bytes = p.read_bytes()
+    with Image.open(io.BytesIO(raw_bytes)) as im_in:
+        orig_fmt = str(im_in.format or "").upper()
+        rgb = im_in.convert("RGB")
+        w, h = rgb.size
+        lut = [255 if v < thr_i else 0 for v in range(256)]
+        fg_bbox = rgb.point(lut * 3).convert("L").getbbox()
+        if fg_bbox is None:
+            return {
+                "trimmed": False,
+                "pre_trim_size_px": [w, h],
+                "post_trim_size_px": [w, h],
+                "trim_crop_box_px": [0, 0, w, h],
+                "trim_pad_px": pad_i,
+            }
+        bx0, by0, bx1, by1 = fg_bbox
+        x0 = max(0, int(bx0) - pad_i)
+        y0 = max(0, int(by0) - pad_i)
+        x1 = min(w, int(bx1) + pad_i)
+        y1 = min(h, int(by1) + pad_i)
+        if (x0, y0, x1, y1) == (0, 0, w, h):
+            return {
+                "trimmed": False,
+                "pre_trim_size_px": [w, h],
+                "post_trim_size_px": [w, h],
+                "trim_crop_box_px": [0, 0, w, h],
+                "trim_pad_px": pad_i,
+            }
+        cropped = rgb.crop((x0, y0, x1, y1))
+        nw, nh = cropped.size
+        ext_low = p.suffix.lower()
+        is_tif = ext_low in (".tif", ".tiff") or orig_fmt == "TIFF"
+        save_kw: Dict[str, Any] = {
+            "format": "TIFF" if is_tif else "PNG",
+            "dpi": (int(expected_dpi), int(expected_dpi)),
+        }
+        if is_tif:
+            comp_low = str(tif_compression or "lzw").strip().lower()
+            if comp_low == "lzw":
+                save_kw["compression"] = "tiff_lzw"
+            elif comp_low == "packbits":
+                save_kw["compression"] = "packbits"
+        tmp_out = p.parent / f"_sciorigin_trim_{os.getpid()}_{uuid.uuid4().hex[:8]}{p.suffix}"
+        try:
+            cropped.save(tmp_out, **save_kw)
+            os.replace(tmp_out, p)
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+        return {
+            "trimmed": True,
+            "pre_trim_size_px": [w, h],
+            "post_trim_size_px": [nw, nh],
+            "trim_crop_box_px": [x0, y0, x1, y1],
+            "trim_pad_px": pad_i,
+        }
+
+
+def apply_dataplot_label_twopass(
+    dp_or_plot: Any,
+    *,
+    form: int = 1,
+    format_string: str = "",
+    font_face_dword: int = 0,
+    size_pt: float = 19.0,
+    bold: int = 1,
+    color_int: int = 16843009,
+    pos_scatter: Optional[int] = None,
+    pos_column: Optional[int] = None,
+    y_offset: Optional[int] = None,
+    x_offset: Optional[int] = None,
+    angle_deg: Optional[int] = None,
+    custom_col_name: Optional[str] = None,
+) -> bool:
+    """
+    Atomic two-pass `OriginExt.DataPlot.Theme.Label` committer for OriginPro 2024+:
+      - Pass 1 commits `Enable=1` + `Form` (`1`=Y value, `4`=Custom/bound worksheet column) so Origin
+        materializes form-dependent `TreeNode` children without reverting to `Form=0` (X value).
+      - Pass 2 commits typography, `0x01000000` direct RGB (or `-9` auto-contrast), and offsets.
+    """
+    if isinstance(color_int, int) and (color_int & 0xFF000000) == 0x02000000:
+        raise ValueError(
+            f"Invalid Origin ocolor mask {hex(color_int)} (0x02000000 renders black in Origin 2024); "
+            "use origin_theme.hex_to_origin_rgb_int (0x01000000) or -9 for auto-contrast."
+        )
+    raw_obj = getattr(dp_or_plot, "obj", None)
+    dp_obj = raw_obj if (raw_obj is not None and hasattr(raw_obj, "Theme")) else dp_or_plot
+    if dp_obj is None or not hasattr(dp_obj, "Theme"):
+        return False
+    try:
+        tr1 = dp_obj.Theme
+        lb1 = getattr(tr1, "Label", None) if tr1 is not None else None
+        if lb1 is None:
+            return False
+        lb1.SetIntValue(1, "Enable")
+        lb1.SetIntValue(int(form), "Form")
+        if custom_col_name and int(form) == 4:
+            try:
+                lb1.SetStrValue(str(custom_col_name), "ColName")
+            except Exception:
+                pass
+        dp_obj.Theme = tr1
+
+        tr2 = dp_obj.Theme
+        lb2 = getattr(tr2, "Label", None) if tr2 is not None else None
+        if lb2 is None:
+            return False
+        lb2.SetIntValue(1, "Enable")
+        lb2.SetIntValue(int(form), "Form")
+        if custom_col_name and int(form) == 4:
+            try:
+                lb2.SetStrValue(str(custom_col_name), "ColName")
+            except Exception:
+                pass
+        if format_string:
+            lb2.SetStrValue(str(format_string), "FormatString")
+        if int(font_face_dword) != 0:
+            try:
+                lb2.SetIntValue(int(font_face_dword), "Face")
+            except Exception:
+                pass
+        lb2.SetDoubleValue(float(size_pt), "Size")
+        lb2.SetIntValue(int(bold), "Bold")
+        lb2.SetIntValue(int(color_int), "Color")
+        for z_key in ("FrameType", "WhiteOut"):
+            try:
+                lb2.SetIntValue(0, z_key)
+            except Exception:
+                pass
+        if pos_scatter is not None:
+            try:
+                lb2.SetIntValue(int(pos_scatter), "PosScatter")
+            except Exception:
+                pass
+        if pos_column is not None:
+            for k_col in ("PosColumn", "PosBar", "Position"):
+                try:
+                    lb2.SetIntValue(int(pos_column), k_col)
+                except Exception:
+                    pass
+        if y_offset is not None:
+            for k_yo in ("YOffset", "OffsetY"):
+                try:
+                    lb2.SetIntValue(int(y_offset), k_yo)
+                except Exception:
+                    pass
+        if x_offset is not None:
+            for k_xo in ("XOffset", "OffsetX"):
+                try:
+                    lb2.SetIntValue(int(x_offset), k_xo)
+                except Exception:
+                    pass
+        if angle_deg is not None:
+            try:
+                lb2.SetIntValue(int(angle_deg), "Angle")
+            except Exception:
+                pass
+        dp_obj.Theme = tr2
+        return True
+    except Exception:
+        return False
+
+
+def destroy_layer_graph_objects(
+    gl: Any,
+    *,
+    names: Optional[Sequence[str]] = None,
+    prefixes: Optional[Sequence[str]] = None,
+    keep_names: Sequence[str] = ("3D", "__FRAMESRCDATAINFOS", "__BCO2", "SPECTRUM1", "COLORSCALE"),
+) -> List[str]:
+    """
+    Deterministically destroy matching `GraphObject`s on `gl` via COM `go.Destroy()` (replacing
+    unreliable LabTalk `if (exist(name)) label -r`), returning the destroyed object names.
+    """
+    if gl is None:
+        return []
+    gl_obj = getattr(gl, "obj", gl)
+    grobjs = getattr(gl_obj, "GraphObjects", None)
+    if grobjs is None:
+        return []
+    exact_low = {str(n).strip().lower() for n in (names or ()) if str(n).strip()}
+    pref_low = tuple(str(p).strip().lower() for p in (prefixes or ()) if str(p).strip())
+    keep_low = {str(k).strip().lower() for k in keep_names if str(k).strip()}
+    removed: List[str] = []
+    for go in list(grobjs):
+        nm = str(getattr(go, "Name", "") or "").strip()
+        if not nm or nm.lower() in keep_low:
+            continue
+        nm_l = nm.lower()
+        match = (nm_l in exact_low) or (bool(pref_low) and nm_l.startswith(pref_low))
+        if match:
+            try:
+                go.Destroy()
+                removed.append(nm)
+            except Exception:
+                pass
+    return removed
+
+
 def safe_expgraph_tif_and_png(
     op: Any,
     gp: Any,
@@ -2178,11 +2442,13 @@ def safe_expgraph_tif_and_png(
     caps: Optional[OriginCapabilities] = None,
     record_receipt: bool = True,
     enforce_rgb_tif: bool = True,
+    trim_pad_px: Optional[int] = None,
 ) -> Dict[str, str]:
     """
     Export DPI-controlled RGB `.tif` (and/or `.png`) across Origin 9.0–2026+
-    using margin cascade (`3 -> 1 -> 2 -> 0` or `1 -> 2 -> 0`), `overwrite` fallback,
-    and `gp.save_fig` + Pillow conversion if `expGraph` fails on older Origin releases.
+    using margin cascade (`3 -> 1 -> 2 -> 0` or `1 -> 2 -> 0`), automatic visible WGL framebuffer
+    routing for 3D OpenGL layers (`layer.is3D == 1`), optional lossless uniform outer margin trim
+    (`trim_pad_px`) with affine crop receipts, and `gp.save_fig` + Pillow fallback.
     """
     from PIL import Image
 
@@ -2196,12 +2462,103 @@ def safe_expgraph_tif_and_png(
 
     size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
     dpi_val = int(tif_dpi)
+    comp_key = str(tif_compression or "lzw").strip().lower()
     tif_path = out_p / f"{stem}.tif"
     png_path = out_p / f"{stem}.png"
 
     res: Dict[str, str] = {}
     png_pre_exported_backend: Optional[str] = None
     png_pre_exported_margin: Optional[int] = None
+
+    # First-class 3D OpenGL path: headless `expGraph -sw` skips WGL framebuffer and renders blank white;
+    # briefly activate visible window + `gp.save_fig` and restore hidden state unconditionally.
+    if (export_tif or export_png) and has_3d_opengl_layer(op, gp):
+        eff_3d_pad = 36 if trim_pad_px is None else int(trim_pad_px)
+        try:
+            op.set_show(True)
+            op.lt_exec(f'win -a "{gp_name}"; doc -uw; sec -p 0.5;')
+            if export_tif:
+                _export_via_save_fig_and_pillow(
+                    gp,
+                    tif_path,
+                    png_path if export_png else None,
+                    dpi_val,
+                    tif_compression=comp_key,
+                )
+            elif export_png:
+                tmp_3d_stem = f"_sciorigin_3dpng_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                tmp_3d_png = out_p / f"{tmp_3d_stem}.png"
+                cand_3d: Optional[Path] = None
+                try:
+                    res_3d_p = gp.save_fig(str(tmp_3d_png), width=max(1800, int(round(dpi_val * 8.0))))
+                    cand_3d = _resolve_owned_expgraph_file(str(res_3d_p or ""), tmp_3d_png, tmp_3d_stem)
+                    if cand_3d is None:
+                        raise RuntimeError(f"Origin 3D save_fig failed for '{gp_name}' -> {png_path}")
+                    os.replace(cand_3d, png_path)
+                finally:
+                    for stale_3d in (tmp_3d_png, cand_3d):
+                        if stale_3d is not None and stale_3d != png_path.resolve() and stale_3d.exists():
+                            try:
+                                stale_3d.unlink()
+                            except OSError:
+                                pass
+        finally:
+            try:
+                op.set_show(False)
+            except Exception:
+                pass
+
+        if export_tif and tif_path.exists():
+            if enforce_rgb_tif:
+                ensure_rgb_lzw_tiff(tif_path, expected_dpi=dpi_val, compression=comp_key)
+            trim_meta_t = trim_raster_uniform_pad(
+                tif_path,
+                eff_3d_pad,
+                expected_dpi=dpi_val,
+                tif_compression=comp_key,
+            )
+            res["tif"] = str(tif_path.resolve())
+            if record_receipt:
+                record_export_receipt(
+                    {
+                        "graph_name": gp_name,
+                        "format": "tif",
+                        "path": str(tif_path.resolve()),
+                        "requested": True,
+                        "backend": "save_fig_opengl_3d",
+                        "requested_margin": req_margin,
+                        "effective_margin": None,
+                        "requested_width_in": req_width_in,
+                        "requested_dpi": dpi_val,
+                        "image_size_px": trim_meta_t["post_trim_size_px"],
+                        **trim_meta_t,
+                    }
+                )
+        if export_png and png_path.exists():
+            trim_meta_p = trim_raster_uniform_pad(
+                png_path,
+                eff_3d_pad,
+                expected_dpi=dpi_val,
+                tif_compression=comp_key,
+            )
+            res["png"] = str(png_path.resolve())
+            if record_receipt:
+                record_export_receipt(
+                    {
+                        "graph_name": gp_name,
+                        "format": "png",
+                        "path": str(png_path.resolve()),
+                        "requested": True,
+                        "backend": "save_fig_opengl_3d",
+                        "requested_margin": req_margin,
+                        "effective_margin": None,
+                        "requested_width_in": req_width_in,
+                        "requested_dpi": dpi_val,
+                        "image_size_px": trim_meta_p["post_trim_size_px"],
+                        **trim_meta_p,
+                    }
+                )
+        return res
 
     if export_tif:
         comp_key = str(tif_compression or "lzw").strip().lower()
@@ -2314,6 +2671,16 @@ def safe_expgraph_tif_and_png(
                 )
                 raise err_dim
 
+        tif_trim_meta: Dict[str, Any] = {}
+        if trim_pad_px is not None:
+            tif_trim_meta = trim_raster_uniform_pad(
+                exported_tif,
+                int(trim_pad_px),
+                expected_dpi=dpi_val,
+                tif_compression=comp_key,
+            )
+            fw, fh = int(tif_trim_meta["post_trim_size_px"][0]), int(tif_trim_meta["post_trim_size_px"][1])
+
         res["tif"] = str(exported_tif)
         if comp_key == "lzw":
             mark_capability_live(
@@ -2333,6 +2700,8 @@ def safe_expgraph_tif_and_png(
                     "effective_margin": eff_tif_margin,
                     "requested_width_in": req_width_in,
                     "requested_dpi": dpi_val,
+                    "image_size_px": [fw, fh],
+                    **tif_trim_meta,
                 }
             )
 
@@ -2404,6 +2773,18 @@ def safe_expgraph_tif_and_png(
                             stale_sf.unlink()
                         except OSError:
                             pass
+        png_trim_meta: Dict[str, Any] = {}
+        if trim_pad_px is not None:
+            png_trim_meta = trim_raster_uniform_pad(
+                exported_png,
+                int(trim_pad_px),
+                expected_dpi=dpi_val,
+                tif_compression=comp_key,
+            )
+            pw_px, ph_px = int(png_trim_meta["post_trim_size_px"][0]), int(png_trim_meta["post_trim_size_px"][1])
+        else:
+            with Image.open(io.BytesIO(exported_png.read_bytes())) as ip_final:
+                pw_px, ph_px = ip_final.size
         res["png"] = str(exported_png)
         if record_receipt:
             record_export_receipt(
@@ -2417,6 +2798,8 @@ def safe_expgraph_tif_and_png(
                     "effective_margin": eff_png_margin,
                     "requested_width_in": req_width_in,
                     "requested_dpi": dpi_val,
+                    "image_size_px": [pw_px, ph_px],
+                    **png_trim_meta,
                 }
             )
 
@@ -3054,6 +3437,26 @@ int sciorigin_set_grobj_page_pct(string strGraph, int nLayer0, string strObj, do
     gp.Refresh(TRUE);
     return ok ? 1 : 0;
 }
+
+int sciorigin_is_2d_cartesian_layer(string strGraph, int nLayer0)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+    Tree tr;
+    tr = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode rt = tr.Root;
+    if (!rt.IsValid()) return -3;
+    if (rt.GetNode("DimAxes").IsValid()) return 0;
+    if (rt.GetNode("NewAxes").IsValid()) return 0;
+    if (rt.GetNode("Pies").IsValid()) return 0;
+    TreeNode tnAxes = rt.GetNode("Axes");
+    if (!tnAxes.IsValid()) return 0;
+    if (tnAxes.GetNode("Z").IsValid()) return 0;
+    if (!tnAxes.GetNode("X").IsValid() || !tnAxes.GetNode("Y").IsValid()) return 0;
+    return 1;
+}
 """
 
 
@@ -3456,6 +3859,48 @@ def set_axis_ticks_dataset(
         return bool(math.isfinite(rc) and int(round(rc)) == 1)
     except Exception:
         return False
+
+
+def is_2d_cartesian_layer(
+    op: Any,
+    graph_name: Optional[str] = None,
+    layer_idx_0based: int = 0,
+) -> bool:
+    """
+    Determine from Origin's active LabTalk layer state and Origin C `GraphLayer` format tree
+    whether a layer is strictly 2D Cartesian (`Axes.X` + `Axes.Y`, no `Axes.Z` / `DimAxes` /
+    `NewAxes` / `Pies`, and `layer.is3D == 0`).
+
+    Excludes 3D OpenGL (`gl3D`), Ternary (`Axes.Z`), Polar (`DimAxes`), Radar (`NewAxes`),
+    and 2D/3D Pie (`Pies` / `x.showAxes == 0 && y.showAxes == 0`), where `attach=0` evaluates
+    in top-down `[0..1]` Layer-Frame fraction rather than bottom-up 2D Cartesian data scale.
+    """
+    if op is None:
+        return False
+    is3d = lt_float_safe(op, "layer.is3D")
+    if is3d is not None and math.isfinite(is3d) and int(round(is3d)) != 0:
+        return False
+    z_show = lt_float_safe(op, "layer.z.showAxes")
+    if z_show is not None and math.isfinite(z_show):
+        return False
+    x_show = lt_float_safe(op, "layer.x.showAxes")
+    y_show = lt_float_safe(op, "layer.y.showAxes")
+    if x_show is None or not math.isfinite(x_show) or y_show is None or not math.isfinite(y_show):
+        return False
+    if int(round(x_show)) == 0 and int(round(y_show)) == 0:
+        return False
+    safe_gn = str(graph_name or "").replace('"', "").strip()
+    if safe_gn and ensure_origin_c_bridge(op):
+        try:
+            rc = lt_float_safe(
+                op,
+                f'sciorigin_is_2d_cartesian_layer("{safe_gn}", {int(layer_idx_0based)})',
+            )
+            if rc is not None and math.isfinite(rc) and int(round(rc)) in (0, 1):
+                return int(round(rc)) == 1
+        except Exception:
+            pass
+    return True
 
 
 def set_grobj_page_pct(

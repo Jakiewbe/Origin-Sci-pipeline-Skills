@@ -42,10 +42,12 @@ from layout_solver import (
     _normalize_share_axis_mode,
     _quantize_rect_mm_to_lu,
     _to_jsonable,
+    axis_data_to_frac,
     compose_axis_title_unit,
     compute_isometric_4_3_bounds,
     compute_panel_data_bounds,
     fit_object_in_slot_mm,
+    frac_to_axis_data,
     pick_iso_4_3_step,
     quantize_mm_to_lu,
     solve_compose_layout_mm,
@@ -2230,9 +2232,15 @@ def _compile_contour_pseudocolor_2d(
         "color_scheme",
         "diverging_blue_white_red" if is_diverging else "pseudocolor_zero_white",
     )
+    raw_custom_stops = cfg.get("palette_colors") or cfg.get("color_stops")
+    custom_stops_2d = (
+        [ot.normalize_hex(str(c)) for c in raw_custom_stops if str(c or "").strip()]
+        if isinstance(raw_custom_stops, (list, tuple)) and len(raw_custom_stops) >= 2
+        else []
+    )
     cmap_stops = (
-        list(cfg["color_stops"])
-        if cfg.get("color_stops")
+        custom_stops_2d
+        if len(custom_stops_2d) >= 2
         else (
             list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
             if cmap_scheme == "diverging_blue_white_red"
@@ -3435,7 +3443,12 @@ def _compile_matrix_heatmap_new(
     build_opju = bool(cfg.get("build_opju", True))
 
     raw_cs = str(cfg.get("color_scheme") or cfg.get("colormap") or "diverging_blue_white_red").strip().lower()
-    if raw_cs in ("blue_white_red", "bwr", "diverging", "coolwarm", "diverging_blue_white_red") or "diverging" in raw_cs or "blue_white_red" in raw_cs:
+    raw_hm_stops = cfg.get("palette_colors") or cfg.get("color_stops")
+    if isinstance(raw_hm_stops, (list, tuple)) and len(raw_hm_stops) >= 2:
+        palette_colors = [ot.normalize_hex(str(c)) for c in raw_hm_stops if str(c or "").strip()]
+        color_scheme = raw_cs if raw_cs else "custom_stops"
+        default_center_zero = "diverging" in raw_cs or "blue_white_red" in raw_cs
+    elif raw_cs in ("blue_white_red", "bwr", "diverging", "coolwarm", "diverging_blue_white_red") or "diverging" in raw_cs or "blue_white_red" in raw_cs:
         color_scheme = "diverging_blue_white_red"
         palette_colors = list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
         default_center_zero = True
@@ -6798,7 +6811,7 @@ def _reconcile_figure_spec_styles(
                 ly.series[0].meta["bar_gradients"] = new_bgrads
                 ly.series[0].meta["bar_label_colors"] = [bg["label_hex"] for bg in new_bgrads]
 
-        if colors_touched or paper_style_norm:
+        if (colors_touched or paper_style_norm) and ly.mark not in ("contour_pseudocolor", "matrix_heatmap"):
             ly.palette_colors = [s.color for s in ly.series if s.color]
         if paper_style_norm and ly.mark == "line_scatter":
             has_markers = any(sr.marker_style != "none" for sr in ly.series)
@@ -7022,6 +7035,8 @@ def compile_config_to_figure_spec(
             p0.x_axis.linked_top = _normalize_linked_top(work_cfg["linked_top_x"])
         p0.validate()
 
+    if isinstance(work_cfg.get("export"), dict) or work_cfg.get("trim_pad_px") is not None:
+        fig_spec.meta["export_spec"] = ot.resolve_export_spec(work_cfg, journal_spec=fig_spec.journal_spec)
     if work_cfg.get("export_pdf") is not None:
         fig_spec.meta["export_pdf"] = bool(work_cfg["export_pdf"])
     if "locale" in work_cfg and "locale" not in fig_spec.meta:

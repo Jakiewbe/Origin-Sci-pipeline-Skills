@@ -3415,6 +3415,20 @@ def resolve_export_spec(
     raw_qa = nested.get("make_qa_preview", c.get("make_qa_preview", True))
     make_qa_preview = True if raw_qa is None else bool(raw_qa)
 
+    raw_trim_pad = nested.get("trim_pad_px", c.get("trim_pad_px"))
+    trim_pad_px: Optional[int] = None
+    if raw_trim_pad is not None:
+        if isinstance(raw_trim_pad, bool) or not isinstance(raw_trim_pad, int):
+            raise ValueError(f"export.trim_pad_px must be a non-negative integer (0..512), got {raw_trim_pad!r}.")
+        if raw_trim_pad < 0 or raw_trim_pad > 512:
+            raise ValueError(f"export.trim_pad_px must be between 0 and 512 pixels, got {raw_trim_pad}.")
+        if crop_key == "page":
+            raise ValueError(
+                "Conflicting export options: export.trim_pad_px cannot be combined with export.crop='page' "
+                "(fixed outer page width); use crop='tight_in_page' or 'tight' when trimming outer pixel margins."
+            )
+        trim_pad_px = int(raw_trim_pad)
+
     is_normalized_passthrough = (
         not isinstance(c.get("export"), dict)
         and not isinstance(c.get("export_spec"), dict)
@@ -3494,6 +3508,7 @@ def resolve_export_spec(
         "compression": compression,
         "crop": crop_key,
         "margin_mode": margin_mode,
+        "trim_pad_px": trim_pad_px,
         "build_opju": build_opju,
         "make_qa_preview": make_qa_preview,
         "export_tif": export_tif,

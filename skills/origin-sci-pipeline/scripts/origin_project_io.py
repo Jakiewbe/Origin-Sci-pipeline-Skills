@@ -27,6 +27,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import layout_solver as ls
 import origin_compat as oc
 import origin_theme as ot
 import tabular_core as tc
@@ -3947,3 +3948,1173 @@ def scaffold_update_existing_config(
             "allow_clipped_writeback": False,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Content-Hash Delivery Ownership, Transactional Staging/Deploy/Rollback & Native Triage
+# ---------------------------------------------------------------------------
+
+_PROTECTED_DELIVERABLE_EXTS = frozenset({".opju", ".opj", ".tif", ".tiff", ".png", ".pdf"})
+_STAGEABLE_DELIVERABLE_EXTS = frozenset({".opju", ".opj", ".tif", ".tiff", ".png", ".pdf", ".xlsx", ".json", ".csv", ".txt"})
+_AUDIT_EXCLUDE_DIR_NAMES = frozenset({"_staging", "_backups", "_qa_previews", "__pycache__", "旧版", "历史原始工程", "_3d创新方案预览", "原始数据"})
+_FORBIDDEN_OVERLAY_BOOK_RE = re.compile(r"(_Typography_Overlay|Anchors|ColorBar64)", re.IGNORECASE)
+_NONNATIVE_SCRIPT_OBJ_RE = re.compile(r"^(hm_|imm13c_|sh13c_|cl_|fl_|lbV|CustLeg|LDR_)", re.IGNORECASE)
+_EMBEDDED_IMAGE_OBJ_RE = re.compile(r"^(CVIMG|EMF|BMP|IMG|PIC)", re.IGNORECASE)
+_CUSTOM_VECTOR_OBJ_RE = re.compile(r"^(Line|Arrow|Polyline|Polygon|Curv|Circ|CalloutLine|Rect|Oval)", re.IGNORECASE)
+
+
+def _load_owned_deliverable_hashes(out_dir: Path) -> Dict[str, str]:
+    """Read `deliverable_hashes` from `out_dir/quality_audit.json` (lowercased relative key -> sha256)."""
+    aud_p = out_dir / "quality_audit.json"
+    if not aud_p.is_file():
+        return {}
+    try:
+        import json as _json
+
+        obj = _json.loads(aud_p.read_text(encoding="utf-8"))
+        dh = obj.get("deliverable_hashes") if isinstance(obj, dict) else None
+        if isinstance(dh, dict):
+            return {
+                str(k).replace("\\", "/").lower(): str(v).strip().lower()
+                for k, v in dh.items()
+                if isinstance(k, str) and isinstance(v, str) and k and v
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def _predict_config_output_stems(cfg: Dict[str, Any], mode: str) -> set[str]:
+    """Predict normalized lowercase output filename stems that a `run` task may write into `output_dir`."""
+    stems: set[str] = set()
+
+    def _add_stem(raw_s: Any) -> None:
+        s = str(raw_s or "").strip()
+        if not s:
+            return
+        if s.lower().endswith((".opju", ".opj", ".tif", ".tiff", ".png", ".pdf")):
+            s = Path(s).stem
+        stems.add(s.lower())
+        s_fs = re.sub(r'[<>:"/\\|?*]+', "_", s).strip(" ._")
+        if s_fs:
+            stems.add(s_fs.lower())
+        s_ascii = re.sub(r"[^A-Za-z0-9_.-]+", "_", s).strip("_")
+        if s_ascii:
+            stems.add(s_ascii.lower())
+
+    _add_stem(cfg.get("title"))
+    _add_stem(cfg.get("output_stem"))
+    _add_stem(cfg.get("output_opju_name"))
+    _add_stem(cfg.get("layout_name"))
+    if mode == "update_existing" and isinstance(cfg.get("source_opju"), str) and not cfg.get("output_opju_name"):
+        src_st = Path(cfg["source_opju"]).stem
+        _add_stem(f"{src_st}_updated")
+    if mode == "render_template" and isinstance(cfg.get("template"), dict):
+        tpl_p = cfg["template"].get("path")
+        if isinstance(tpl_p, str) and tpl_p.strip() and not cfg.get("title") and not cfg.get("output_opju_name"):
+            _add_stem(Path(tpl_p).stem)
+    for base_st in list(stems):
+        stems.add(f"{base_st}_offline_preview")
+    return stems
+
+
+def evaluate_delivery_target_guard(
+    cfg: Dict[str, Any],
+    mode: str,
+    out_dir: str | Path,
+) -> Dict[str, Any]:
+    """
+    Content-addressed overwrite guard for `run`:
+      - Empty/non-existent `out_dir` -> allowed.
+      - Existing deliverable matching `out_dir/quality_audit.json["deliverable_hashes"]` -> allowed
+        (pipeline-authored & untouched by human GUI edits).
+      - Existing deliverable matching this run's predicted stem(s) with missing or mismatched SHA-256 ->
+        blocked (`ERR_TARGET_EXISTS_PROTECTED`) unless caller opted into `--stage` or `--overwrite`.
+    """
+    out_p = Path(out_dir).resolve()
+    if not out_p.is_dir():
+        return {"blocked": False, "protected_files": [], "sibling_warning": None}
+
+    owned_map = _load_owned_deliverable_hashes(out_p)
+    pred_stems = _predict_config_output_stems(cfg, mode)
+    src_opju_abs: Optional[Path] = None
+    if isinstance(cfg.get("source_opju"), str) and cfg["source_opju"].strip():
+        try:
+            cand_src = Path(cfg["source_opju"])
+            if cand_src.is_file():
+                src_opju_abs = cand_src.resolve()
+        except OSError:
+            src_opju_abs = None
+
+    protected_collisions: List[Dict[str, str]] = []
+    unowned_siblings: List[str] = []
+
+    for child in sorted(out_p.iterdir()):
+        if not child.is_file():
+            continue
+        ext = child.suffix.lower()
+        if ext not in _PROTECTED_DELIVERABLE_EXTS:
+            continue
+        rel_key = child.name.lower()
+        cur_sha = tc.sha256_file(child)
+        rec_sha = owned_map.get(rel_key)
+        if rec_sha and rec_sha == cur_sha:
+            continue  # Untouched pipeline-authored output: safe for iterative re-run
+
+        c_stem = child.stem.lower()
+        stem_collides = bool(pred_stems and c_stem in pred_stems)
+        # Do not mistake a distinct `source_opju` sitting in the same folder for a collision unless output stem matches it
+        if not stem_collides:
+            if ext in (".opju", ".opj") and (src_opju_abs is None or child.resolve() != src_opju_abs):
+                unowned_siblings.append(child.name)
+            continue
+
+        reason = "modified_since_pipeline_run" if rec_sha else "pre_existing_unowned_file"
+        protected_collisions.append(
+            {
+                "file": str(child),
+                "rel_path": child.name,
+                "sha256": cur_sha,
+                "reason": reason,
+            }
+        )
+
+    sibling_warn: Optional[Dict[str, str]] = None
+    if unowned_siblings and not owned_map:
+        sibling_warn = {
+            "level": "WARN_UNOWNED_SIBLING_OPJU_IN_DIR",
+            "region": "output_dir",
+            "detail": (
+                f"Target directory '{out_p}' already contains {len(unowned_siblings)} non-pipeline Origin project(s) "
+                f"({', '.join(unowned_siblings[:3])}); prefer `run --stage` when batch-upgrading live figure folders."
+            ),
+        }
+
+    if protected_collisions:
+        names_str = ", ".join(it["rel_path"] for it in protected_collisions[:5])
+        return {
+            "blocked": True,
+            "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+            "protected_files": protected_collisions,
+            "detail": (
+                f"Refusing to silently overwrite {len(protected_collisions)} existing non-pipeline or GUI-edited "
+                f"deliverable(s) in '{out_p}': {names_str}. Pass `--stage` to render into `_staging/<batch_id>/` "
+                "with automatic 1:1 visual diff, or pass `--overwrite` to snapshot a recoverable backup before replacing."
+            ),
+            "sibling_warning": sibling_warn,
+        }
+
+    return {"blocked": False, "protected_files": [], "sibling_warning": sibling_warn}
+
+
+def _generate_batch_id(explicit_batch_id: Optional[str] = None) -> str:
+    raw = str(explicit_batch_id or "").strip()
+    if raw:
+        cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("._")
+        if not cleaned:
+            raise ValueError(f"Invalid batch_id {explicit_batch_id!r}; use alphanumeric/underscore/hyphen characters.")
+        return cleaned
+    return time.strftime("batch_%Y%m%d_%H%M%S")
+
+
+def prepare_staging_batch_dir(
+    target_out_dir: str | Path,
+    *,
+    batch_id: Optional[str] = None,
+) -> Tuple[str, Path]:
+    """Create `<target_out_dir>/_staging/<batch_id>/` without mutating existing deliverables in `target_out_dir`."""
+    tgt = Path(target_out_dir).resolve()
+    bid = _generate_batch_id(batch_id)
+    stage_dir = tgt / "_staging" / bid
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    return bid, stage_dir
+
+
+def _collect_run_deliverable_relpaths(run_dir: Path) -> List[str]:
+    """Collect relative POSIX paths of primary deliverables produced inside `run_dir`."""
+    rels: List[str] = []
+    for p in sorted(run_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(run_dir)
+        top_part = rel.parts[0].lower()
+        if top_part in ("_staging", "_backups", "_qa_previews", "__pycache__"):
+            continue
+        if rel.name in ("stage_manifest.json", "backup_manifest.json", "deploy_receipt.json", "preview_grid.jpg", "diff_grid.jpg"):
+            continue
+        if p.suffix.lower() in _STAGEABLE_DELIVERABLE_EXTS:
+            rels.append(rel.as_posix())
+    return rels
+
+
+def build_1to1_visual_diff_image(
+    reference_raster: str | Path,
+    candidate_raster: str | Path,
+    out_jpg_path: str | Path,
+    *,
+    max_long_edge_px: int = 1024,
+    jpeg_quality: int = 80,
+) -> Dict[str, Any]:
+    """
+    Compose a lightweight (`<= 1024 px` long edge) side-by-side 1:1 visual comparison sheet
+    (`Left: Reference/Before | Right: Candidate/After`) and report resolution & aspect ratio deltas.
+    """
+    import io as _io
+    from PIL import Image, ImageDraw
+
+    ref_p = Path(reference_raster).resolve()
+    cand_p = Path(candidate_raster).resolve()
+    out_p = Path(out_jpg_path).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    with Image.open(_io.BytesIO(ref_p.read_bytes())) as im_r, Image.open(_io.BytesIO(cand_p.read_bytes())) as im_c:
+        rgb_r = im_r.convert("RGB")
+        rgb_c = im_c.convert("RGB")
+        rw, rh = rgb_r.size
+        cw, ch = rgb_c.size
+
+        slot_w = max(240, (int(max_long_edge_px) - 36) // 2)
+        slot_h = max(200, int(max_long_edge_px) - 64)
+        thumb_r = rgb_r.copy()
+        thumb_c = rgb_c.copy()
+        thumb_r.thumbnail((slot_w, slot_h), Image.Resampling.LANCZOS)
+        thumb_c.thumbnail((slot_w, slot_h), Image.Resampling.LANCZOS)
+
+        hdr_h = 26
+        pad = 12
+        canvas_w = pad * 3 + slot_w * 2
+        canvas_h = hdr_h + pad * 2 + max(thumb_r.height, thumb_c.height)
+        canvas = Image.new("RGB", (canvas_w, canvas_h), (248, 249, 251))
+        draw = ImageDraw.Draw(canvas)
+        draw.text((pad + 4, 6), f"BEFORE / REF ({rw}x{rh})", fill=(40, 48, 60))
+        draw.text((pad * 2 + slot_w + 4, 6), f"AFTER / NEW ({cw}x{ch})", fill=(24, 92, 170))
+        draw.line([(pad + slot_w + pad // 2, 4), (pad + slot_w + pad // 2, canvas_h - 4)], fill=(210, 214, 222), width=1)
+
+        ry_off = hdr_h + pad + (max(thumb_r.height, thumb_c.height) - thumb_r.height) // 2
+        cy_off = hdr_h + pad + (max(thumb_r.height, thumb_c.height) - thumb_c.height) // 2
+        canvas.paste(thumb_r, (pad + (slot_w - thumb_r.width) // 2, ry_off))
+        canvas.paste(thumb_c, (pad * 2 + slot_w + (slot_w - thumb_c.width) // 2, cy_off))
+
+        tmp_p = out_p.parent / f"_sciorigin_diff_{os.getpid()}_{int(time.time() * 1000)}.jpg"
+        try:
+            canvas.save(tmp_p, format="JPEG", quality=int(jpeg_quality), optimize=True)
+            os.replace(tmp_p, out_p)
+        finally:
+            if tmp_p.exists():
+                try:
+                    tmp_p.unlink()
+                except OSError:
+                    pass
+
+    ref_ar = rw / max(float(rh), 1.0)
+    cand_ar = cw / max(float(ch), 1.0)
+    ar_delta_pct = round(abs(cand_ar - ref_ar) / max(ref_ar, 1e-6) * 100.0, 2)
+    return {
+        "diff_image": str(out_p),
+        "reference_path": str(ref_p),
+        "candidate_path": str(cand_p),
+        "reference_size_px": [rw, rh],
+        "candidate_size_px": [cw, ch],
+        "aspect_delta_pct": ar_delta_pct,
+    }
+
+
+def _stitch_batch_grid_jpeg(image_paths: Sequence[Path], out_jpg: Path, *, max_width_px: int = 1024) -> Optional[str]:
+    """Stitch 1..N preview or 1:1 diff JPEGs into a compact vertical/2-column contact sheet (`<= 1024 px`)."""
+    import io as _io
+    from PIL import Image
+
+    valid = [p for p in image_paths if p.is_file()]
+    if not valid:
+        return None
+    is_wide_pairs = all("_diff_1to1" in p.name for p in valid)
+    ncols = 1 if (is_wide_pairs or len(valid) == 1) else 2
+    nrows = math.ceil(len(valid) / ncols)
+    pad = 10
+    cell_w = (max_width_px - pad * (ncols + 1)) // ncols
+    cell_h = 260 if is_wide_pairs else 320
+    thumbs: List[Any] = []
+    for vp in valid:
+        with Image.open(_io.BytesIO(vp.read_bytes())) as im:
+            rgb = im.convert("RGB")
+            rgb.thumbnail((cell_w, cell_h), Image.Resampling.LANCZOS)
+            thumbs.append(rgb)
+    row_heights = [
+        max((thumbs[r * ncols + c].height for c in range(ncols) if r * ncols + c < len(thumbs)), default=120)
+        for r in range(nrows)
+    ]
+    tot_h = pad * (nrows + 1) + sum(row_heights)
+    sheet = Image.new("RGB", (max_width_px, tot_h), (255, 255, 255))
+    y_cur = pad
+    for r in range(nrows):
+        rh = row_heights[r]
+        for c in range(ncols):
+            idx = r * ncols + c
+            if idx >= len(thumbs):
+                break
+            th = thumbs[idx]
+            x_cur = pad + c * (cell_w + pad) + (cell_w - th.width) // 2
+            sheet.paste(th, (x_cur, y_cur + (rh - th.height) // 2))
+        y_cur += rh + pad
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_jpg, format="JPEG", quality=80, optimize=True)
+    return str(out_jpg)
+
+
+def maybe_build_1to1_visual_diff(
+    cfg: Dict[str, Any],
+    run_payload: Dict[str, Any],
+    *,
+    exec_out_dir: Path,
+    target_out_dir: Path,
+    base_dir: Path,
+    skip_origin: bool = False,
+    session_fn: Optional[Callable[[], Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Locate a reference raster (`cfg["reference_image"]`, pre-existing raster in `target_out_dir`,
+    or read-only `source_opju` snapshot matching `graph_name`) and emit `_qa_previews/<stem>_diff_1to1.jpg`.
+    """
+    figs = run_payload.get("figures") if isinstance(run_payload.get("figures"), dict) else {}
+    cand_str = figs.get("png") or figs.get("tif") or figs.get("qa_preview_jpg")
+    if not cand_str or not Path(str(cand_str)).is_file():
+        qa_dir_cand = exec_out_dir / "_qa_previews"
+        if qa_dir_cand.is_dir():
+            first_prev = next(iter(sorted(p for p in qa_dir_cand.glob("*_preview.jpg") if p.is_file())), None)
+            cand_str = str(first_prev) if first_prev else None
+    if not cand_str or not Path(str(cand_str)).is_file():
+        return None
+    cand_p = Path(str(cand_str)).resolve()
+    raw_cand_stem = cand_p.stem
+    if raw_cand_stem.endswith("_preview"):
+        stem = raw_cand_stem[:-8]
+    elif raw_cand_stem.endswith("_offline_preview"):
+        stem = raw_cand_stem[:-16]
+    else:
+        stem = raw_cand_stem
+    cand_stems_lookup = [raw_cand_stem] if raw_cand_stem == stem else [raw_cand_stem, stem]
+
+    ref_raster: Optional[Path] = None
+    if isinstance(cfg.get("reference_image"), str) and cfg["reference_image"].strip():
+        rp = tc.resolve_asset_path(cfg["reference_image"], base_dir)
+        if rp.is_file():
+            ref_raster = rp.resolve()
+
+    if ref_raster is None and exec_out_dir.resolve() != target_out_dir.resolve() and target_out_dir.is_dir():
+        for sub_d in (target_out_dir, target_out_dir / "终稿图"):
+            if not sub_d.is_dir():
+                continue
+            for st_lk in cand_stems_lookup:
+                for ext_r in (".tif", ".tiff", ".png", ".jpg"):
+                    p_try = sub_d / f"{st_lk}{ext_r}"
+                    if p_try.is_file():
+                        ref_raster = p_try.resolve()
+                        break
+                if ref_raster is not None:
+                    break
+            if ref_raster is not None:
+                break
+
+    tmp_opju_dir: Optional[tempfile.TemporaryDirectory[str]] = None
+    try:
+        if ref_raster is None and isinstance(cfg.get("source_opju"), str) and cfg["source_opju"].strip():
+            src_opju_p = tc.resolve_asset_path(cfg["source_opju"], base_dir)
+            if src_opju_p.is_file():
+                for sub_s in (src_opju_p.parent, src_opju_p.parent / "终稿图"):
+                    if not sub_s.is_dir():
+                        continue
+                    for st_try in (stem, src_opju_p.stem):
+                        for ext_s in (".tif", ".tiff", ".png"):
+                            ps_try = sub_s / f"{st_try}{ext_s}"
+                            if ps_try.is_file() and ps_try.resolve() != cand_p:
+                                ref_raster = ps_try.resolve()
+                                break
+                        if ref_raster is not None:
+                            break
+                    if ref_raster is not None:
+                        break
+                if ref_raster is None and (not skip_origin) and session_fn is not None:
+                    tmp_opju_dir = tempfile.TemporaryDirectory(prefix="sciorigin_refsnap_")
+                    tmp_root = Path(tmp_opju_dir.name)
+                    work_cp = tmp_root / src_opju_p.name
+                    shutil.copy2(src_opju_p, work_cp)
+                    req_gn = str(cfg.get("graph_name") or "").strip()
+                    with session_fn() as op:
+                        op.new()
+                        op.open(str(work_cp), readonly=True)
+                        gpages = list(op.pages("g"))
+                        gp_sel = None
+                        if req_gn:
+                            for g_it in gpages:
+                                if str(g_it.name).lower() == req_gn.lower() or str(getattr(g_it, "lname", "") or "").lower() == req_gn.lower():
+                                    gp_sel = g_it
+                                    break
+                        if gp_sel is None and gpages:
+                            gp_sel = gpages[0]
+                        if gp_sel is not None:
+                            snap_res = oc.safe_expgraph_tif_and_png(
+                                op,
+                                gp_sel,
+                                tmp_root,
+                                "ref_before",
+                                tif_dpi=200,
+                                margin_mode=3,
+                                export_tif=False,
+                                export_png=True,
+                                record_receipt=False,
+                            )
+                            if snap_res.get("png") and Path(snap_res["png"]).is_file():
+                                ref_raster = Path(snap_res["png"]).resolve()
+
+        if ref_raster is None or ref_raster.resolve() == cand_p:
+            return None
+
+        out_diff = exec_out_dir / "_qa_previews" / f"{stem}_diff_1to1.jpg"
+        diff_info = build_1to1_visual_diff_image(ref_raster, cand_p, out_diff)
+        if isinstance(cfg.get("source_opju"), str) and cfg["source_opju"].strip() and str(ref_raster).startswith(tempfile.gettempdir()):
+            diff_info["reference_path"] = str(tc.resolve_asset_path(cfg["source_opju"], base_dir))
+            diff_info["reference_kind"] = "source_opju_live_snapshot"
+        else:
+            diff_info["reference_kind"] = "raster_file"
+        return diff_info
+    except Exception:
+        return None
+    finally:
+        if tmp_opju_dir is not None:
+            try:
+                tmp_opju_dir.cleanup()
+            except Exception:
+                pass
+
+
+def finalize_staged_batch_run(
+    *,
+    target_out_dir: Path,
+    stage_dir: Path,
+    batch_id: str,
+    run_payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Record or merge staged deliverables, SHA-256 hashes, and contact-sheet grids into `stage_manifest.json`."""
+    import json as _json
+
+    tgt_res = target_out_dir.resolve()
+    stg_res = stage_dir.resolve()
+    manifest_p = stg_res / "stage_manifest.json"
+    existing_items: Dict[str, Dict[str, Any]] = {}
+    prev_passed = True
+    if manifest_p.is_file():
+        try:
+            old_m = _json.loads(manifest_p.read_text(encoding="utf-8"))
+            if isinstance(old_m, dict):
+                prev_passed = bool(old_m.get("quality_passed", True))
+                for it in (old_m.get("deliverables") or []):
+                    if isinstance(it, dict) and isinstance(it.get("rel_path"), str):
+                        existing_items[it["rel_path"]] = it
+        except Exception:
+            pass
+
+    for rel_p in _collect_run_deliverable_relpaths(stg_res):
+        if rel_p == "quality_audit.json":
+            continue
+        stg_fp = stg_res / rel_p
+        tgt_fp = tgt_res / rel_p
+        tgt_exists = tgt_fp.is_file()
+        existing_items[rel_p] = {
+            "rel_path": rel_p,
+            "staged_sha256": tc.sha256_file(stg_fp),
+            "size_bytes": int(stg_fp.stat().st_size),
+            "target_existed_at_stage": tgt_exists,
+            "target_sha256_at_stage": tc.sha256_file(tgt_fp) if tgt_exists else None,
+        }
+
+    qa_dir = stg_res / "_qa_previews"
+    prev_imgs = sorted(qa_dir.glob("*_preview.jpg")) if qa_dir.is_dir() else []
+    diff_imgs = sorted(qa_dir.glob("*_diff_1to1.jpg")) if qa_dir.is_dir() else []
+    prev_grid = _stitch_batch_grid_jpeg(prev_imgs, stg_res / "preview_grid.jpg") if prev_imgs else None
+    diff_grid = _stitch_batch_grid_jpeg(diff_imgs, stg_res / "diff_grid.jpg") if diff_imgs else None
+
+    cur_ok = str(run_payload.get("status") or "").strip().lower() == "success"
+    manifest_obj: Dict[str, Any] = {
+        "schema_version": 1,
+        "batch_id": batch_id,
+        "target_dir": str(tgt_res),
+        "stage_dir": str(stg_res),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "quality_passed": bool(prev_passed and cur_ok),
+        "deliverable_count": len(existing_items),
+        "deliverables": [existing_items[k] for k in sorted(existing_items.keys())],
+        "preview_grid": prev_grid,
+        "diff_grid": diff_grid,
+        "diff_images": [str(p) for p in diff_imgs],
+    }
+    manifest_p.write_text(_json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "staged": True,
+        "batch_id": batch_id,
+        "target_dir": str(tgt_res),
+        "stage_dir": str(stg_res),
+        "manifest_file": str(manifest_p),
+        "deliverable_count": len(existing_items),
+        "preview_grid": prev_grid,
+        "diff_grid": diff_grid,
+        "deploy_hint": f'run_pipeline.py deploy "{tgt_res}" --batch-id {batch_id}',
+    }
+
+
+def snapshot_pre_overwrite_backup(
+    target_out_dir: str | Path,
+    protected_files: Sequence[Dict[str, str]],
+    *,
+    batch_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Write-ahead backup before `run --overwrite` so the batch can be restored losslessly via `rollback`."""
+    import json as _json
+
+    tgt_res = Path(target_out_dir).resolve()
+    bid = _generate_batch_id(batch_id or f"ow_{time.strftime('%Y%m%d_%H%M%S')}")
+    bdir = tgt_res / "_backups" / bid
+    files_dir = bdir / "files"
+    files_dir.mkdir(parents=True, exist_ok=True)
+
+    pre_existing_Snapshot: Dict[str, str] = {}
+    for child in sorted(tgt_res.rglob("*")):
+        if not child.is_file():
+            continue
+        rel = child.relative_to(tgt_res)
+        if rel.parts[0].lower() in ("_staging", "_backups", "__pycache__"):
+            continue
+        pre_existing_Snapshot[rel.as_posix()] = tc.sha256_file(child)
+
+    backed_up: List[Dict[str, Any]] = []
+    for item in protected_files:
+        rel_p = str(item["rel_path"]).replace("\\", "/")
+        src_p = tgt_res / rel_p
+        if not src_p.is_file():
+            continue
+        dst_p = files_dir / rel_p
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_p, dst_p)
+        backed_up.append(
+            {
+                "rel_path": rel_p,
+                "existed_before_deploy": True,
+                "pre_deploy_sha256": tc.sha256_file(dst_p),
+            }
+        )
+
+    b_manifest = {
+        "schema_version": 1,
+        "kind": "overwrite_backup",
+        "batch_id": bid,
+        "target_dir": str(tgt_res),
+        "backup_dir": str(bdir),
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "pre_existing_tree": pre_existing_Snapshot,
+        "backed_up_files": backed_up,
+    }
+    (bdir / "backup_manifest.json").write_text(_json.dumps(b_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return b_manifest
+
+
+def finalize_overwrite_deploy_receipt(
+    *,
+    target_out_dir: Path,
+    backup_info: Dict[str, Any],
+    run_payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Complete `deploy_receipt.json` after `run --overwrite` so `rollback` protects post-run GUI edits identically."""
+    import json as _json
+
+    _ = run_payload
+    tgt_res = target_out_dir.resolve()
+    bdir = Path(str(backup_info["backup_dir"])).resolve()
+    bid = str(backup_info["batch_id"])
+    pre_tree: Dict[str, str] = dict(backup_info.get("pre_existing_tree") or {})
+    backed_by_rel = {str(it["rel_path"]): it for it in (backup_info.get("backed_up_files") or [])}
+
+    entries: List[Dict[str, Any]] = []
+    for rel_p in _collect_run_deliverable_relpaths(tgt_res):
+        if rel_p == "quality_audit.json":
+            continue
+        cur_fp = tgt_res / rel_p
+        if not cur_fp.is_file():
+            continue
+        cur_sha = tc.sha256_file(cur_fp)
+        if rel_p in backed_by_rel:
+            entries.append(
+                {
+                    "rel_path": rel_p,
+                    "existed_before_deploy": True,
+                    "pre_deploy_sha256": backed_by_rel[rel_p]["pre_deploy_sha256"],
+                    "deployed_sha256": cur_sha,
+                }
+            )
+        elif rel_p not in pre_tree:
+            entries.append(
+                {
+                    "rel_path": rel_p,
+                    "existed_before_deploy": False,
+                    "pre_deploy_sha256": None,
+                    "deployed_sha256": cur_sha,
+                }
+            )
+
+    receipt = {
+        "schema_version": 1,
+        "batch_id": bid,
+        "target_dir": str(tgt_res),
+        "backup_dir": str(bdir),
+        "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "rolled_back": False,
+        "entries": entries,
+    }
+    rec_p = bdir / "deploy_receipt.json"
+    rec_p.write_text(_json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "batch_id": bid,
+        "backup_dir": str(bdir),
+        "receipt_file": str(rec_p),
+        "rollback_hint": f'run_pipeline.py rollback "{tgt_res}" --batch-id {bid}',
+    }
+
+
+def _resolve_batch_subdir(
+    target_or_sub: str | Path,
+    container_name: str,
+    marker_filename: str,
+    batch_id: Optional[str] = None,
+) -> Path:
+    p = Path(target_or_sub).resolve()
+    if p.is_file() and p.name == marker_filename:
+        return p.parent
+    if p.is_dir() and (p / marker_filename).is_file():
+        return p
+    cont = p if (p.is_dir() and p.name == container_name) else (p / container_name)
+    if not cont.is_dir():
+        raise FileNotFoundError(
+            f"ERR_BATCH_NOT_FOUND: No '{container_name}' ledger directory found under '{p}'."
+        )
+    if batch_id:
+        cand = cont / str(batch_id).strip()
+        if not (cand / marker_filename).is_file():
+            raise FileNotFoundError(
+                f"ERR_BATCH_NOT_FOUND: Batch {batch_id!r} missing '{marker_filename}' under '{cont}'."
+            )
+        return cand
+    batches = sorted(d for d in cont.iterdir() if d.is_dir() and (d / marker_filename).is_file())
+    if not batches:
+        raise FileNotFoundError(f"ERR_BATCH_NOT_FOUND: No valid batch with '{marker_filename}' found in '{cont}'.")
+    if len(batches) > 1:
+        ids = [d.name for d in batches]
+        raise ValueError(
+            f"ERR_BATCH_AMBIGUOUS: Multiple batches exist in '{cont}' ({ids}); specify `--batch-id <id>` explicitly."
+        )
+    return batches[0]
+
+
+def deploy_staged_batch(
+    target_or_stage_dir: str | Path,
+    *,
+    batch_id: Optional[str] = None,
+    allow_failed_audit: bool = False,
+) -> Dict[str, Any]:
+    """
+    Atomically promote a staged batch (`_staging/<batch_id>/stage_manifest.json`) into `target_dir`:
+      1. Verifies `quality_passed` (unless `allow_failed_audit=True`) and every staged SHA-256.
+      2. Writes a pre-deploy backup (`_backups/<batch_id>/files/` + `backup_manifest.json`) BEFORE mutation.
+      3. Atomically promotes staged files via temp-copy + `os.replace`, stamps `deliverable_hashes`,
+         and writes `deploy_receipt.json` for hash-verified `rollback`.
+    """
+    import json as _json
+
+    stg_dir = _resolve_batch_subdir(target_or_stage_dir, "_staging", "stage_manifest.json", batch_id=batch_id)
+    manifest = _json.loads((stg_dir / "stage_manifest.json").read_text(encoding="utf-8"))
+    bid = str(manifest["batch_id"])
+    tgt_dir = Path(str(manifest["target_dir"])).resolve()
+    items = list(manifest.get("deliverables") or [])
+    if not items:
+        raise ValueError(f"ERR_DEPLOY_EMPTY: Stage manifest in '{stg_dir}' lists 0 deliverables.")
+    if (not bool(manifest.get("quality_passed", False))) and (not allow_failed_audit):
+        raise ValueError(
+            f"ERR_DEPLOY_AUDIT_FAILED: Staged batch '{bid}' did not pass quality audit; inspect preview/audit "
+            "or pass `--allow-failed-audit` to force deployment."
+        )
+
+    # 1. Verify staged artifact integrity before touching target_dir
+    for it in items:
+        rel_p = str(it["rel_path"])
+        sfp = stg_dir / rel_p
+        if not sfp.is_file():
+            raise FileNotFoundError(f"ERR_DEPLOY_INTEGRITY: Staged deliverable missing: {sfp}")
+        cur_s_sha = tc.sha256_file(sfp)
+        if cur_s_sha != str(it["staged_sha256"]):
+            raise ValueError(
+                f"ERR_DEPLOY_INTEGRITY: Staged deliverable '{rel_p}' SHA-256 drifted "
+                f"(expected {it['staged_sha256']}, got {cur_s_sha})."
+            )
+        # Detect concurrent external modification to target since staging
+        tfp = tgt_dir / rel_p
+        if bool(it.get("target_existed_at_stage")) and it.get("target_sha256_at_stage"):
+            if tfp.is_file() and tc.sha256_file(tfp) != str(it["target_sha256_at_stage"]):
+                raise ValueError(
+                    f"ERR_DEPLOY_TARGET_DRIFT: Target file '{tfp}' was modified after staging; "
+                    "re-stage against the updated target before deploying."
+                )
+
+    # 2. Write-ahead pre-deploy backup
+    tgt_dir.mkdir(parents=True, exist_ok=True)
+    bdir = tgt_dir / "_backups" / bid
+    bfiles = bdir / "files"
+    bfiles.mkdir(parents=True, exist_ok=True)
+
+    receipt_entries: List[Dict[str, Any]] = []
+    for it in items:
+        rel_p = str(it["rel_path"])
+        dst_p = tgt_dir / rel_p
+        if dst_p.is_file():
+            bk_p = bfiles / rel_p
+            bk_p.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dst_p, bk_p)
+            pre_sha: Optional[str] = tc.sha256_file(bk_p)
+            existed = True
+        else:
+            pre_sha = None
+            existed = False
+        receipt_entries.append(
+            {
+                "rel_path": rel_p,
+                "existed_before_deploy": existed,
+                "pre_deploy_sha256": pre_sha,
+                "deployed_sha256": str(it["staged_sha256"]),
+            }
+        )
+
+    (bdir / "backup_manifest.json").write_text(
+        _json.dumps(
+            {
+                "schema_version": 1,
+                "kind": "staged_deploy_backup",
+                "batch_id": bid,
+                "target_dir": str(tgt_dir),
+                "stage_dir": str(stg_dir),
+                "backup_dir": str(bdir),
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "entries": receipt_entries,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. Atomic promotion into target_dir
+    promoted: List[str] = []
+    for it in items:
+        rel_p = str(it["rel_path"])
+        src_p = stg_dir / rel_p
+        dst_p = tgt_dir / rel_p
+        dst_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dst = dst_p.parent / f"._sciorigin_dep_{os.getpid()}_{dst_p.name}"
+        try:
+            shutil.copy2(src_p, tmp_dst)
+            os.replace(tmp_dst, dst_p)
+            promoted.append(rel_p)
+        finally:
+            if tmp_dst.exists():
+                try:
+                    tmp_dst.unlink()
+                except OSError:
+                    pass
+
+    # Merge deployed deliverable hashes into target `quality_audit.json`
+    aud_tgt = tgt_dir / "quality_audit.json"
+    aud_stg = stg_dir / "quality_audit.json"
+    merged_dh: Dict[str, str] = {}
+    if aud_tgt.is_file():
+        try:
+            old_aud = _json.loads(aud_tgt.read_text(encoding="utf-8"))
+            if isinstance(old_aud, dict) and isinstance(old_aud.get("deliverable_hashes"), dict):
+                merged_dh.update({str(k): str(v) for k, v in old_aud["deliverable_hashes"].items()})
+        except Exception:
+            pass
+    base_aud_obj: Dict[str, Any] = {}
+    if aud_stg.is_file():
+        try:
+            base_aud_obj = _json.loads(aud_stg.read_text(encoding="utf-8"))
+        except Exception:
+            base_aud_obj = {}
+    for ent in receipt_entries:
+        merged_dh[str(ent["rel_path"])] = str(ent["deployed_sha256"])
+    base_aud_obj["deliverable_hashes"] = merged_dh
+    aud_tgt.write_text(_json.dumps(base_aud_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    rec_p = bdir / "deploy_receipt.json"
+    rec_p.write_text(
+        _json.dumps(
+            {
+                "schema_version": 1,
+                "batch_id": bid,
+                "target_dir": str(tgt_dir),
+                "stage_dir": str(stg_dir),
+                "backup_dir": str(bdir),
+                "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "rolled_back": False,
+                "entries": receipt_entries,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "status": "success",
+        "action": "deploy",
+        "batch_id": bid,
+        "target_dir": str(tgt_dir),
+        "backup_dir": str(bdir),
+        "receipt_file": str(rec_p),
+        "promoted_count": len(promoted),
+        "promoted_files": promoted,
+    }
+
+
+def rollback_deployed_batch(
+    target_or_backup_dir: str | Path,
+    *,
+    batch_id: Optional[str] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """
+    Losslessly roll back a deployed or `--overwrite` batch using `deploy_receipt.json`:
+      - Verifies every target file's current SHA-256 matches `deployed_sha256` BEFORE mutating disk,
+        protecting any manual OriginPro GUI edits saved after deployment (unless `force=True`).
+      - Restores pre-existing files from `_backups/<batch_id>/files/` and quarantines newly added files
+        into `_backups/<batch_id>/rolled_back_new/`.
+    """
+    import json as _json
+
+    bdir = _resolve_batch_subdir(target_or_backup_dir, "_backups", "deploy_receipt.json", batch_id=batch_id)
+    rec_p = bdir / "deploy_receipt.json"
+    receipt = _json.loads(rec_p.read_text(encoding="utf-8"))
+    bid = str(receipt["batch_id"])
+    tgt_dir = Path(str(receipt["target_dir"])).resolve()
+    entries = list(receipt.get("entries") or [])
+    bfiles = bdir / "files"
+
+    if bool(receipt.get("rolled_back", False)) and not force:
+        raise ValueError(f"ERR_ALREADY_ROLLED_BACK: Batch '{bid}' was already rolled back.")
+
+    # 1. Pre-flight check: protect post-deploy user GUI edits & verify backup copies exist
+    modified_post_deploy: List[str] = []
+    for ent in entries:
+        rel_p = str(ent["rel_path"])
+        cur_p = tgt_dir / rel_p
+        dep_sha = str(ent.get("deployed_sha256") or "")
+        if cur_p.is_file() and dep_sha:
+            if tc.sha256_file(cur_p) != dep_sha:
+                modified_post_deploy.append(rel_p)
+        if bool(ent.get("existed_before_deploy")):
+            bk_p = bfiles / rel_p
+            if not bk_p.is_file():
+                raise FileNotFoundError(f"ERR_ROLLBACK_BACKUP_MISSING: Backup file missing: {bk_p}")
+            if ent.get("pre_deploy_sha256") and tc.sha256_file(bk_p) != str(ent["pre_deploy_sha256"]):
+                raise ValueError(f"ERR_ROLLBACK_BACKUP_CORRUPT: Backup SHA-256 mismatch for '{bk_p}'.")
+
+    if modified_post_deploy and not force:
+        raise ValueError(
+            f"ERR_ROLLBACK_POST_DEPLOY_MODIFIED: Refusing to overwrite {len(modified_post_deploy)} file(s) "
+            f"modified after deployment ({', '.join(modified_post_deploy[:5])}); pass `--force` only if you "
+            "intend to discard those post-deploy manual edits."
+        )
+
+    # 2. Execute atomic restore & quarantine newly added files
+    quarantine_dir = bdir / "rolled_back_new"
+    restored: List[str] = []
+    quarantined_new: List[str] = []
+    for ent in entries:
+        rel_p = str(ent["rel_path"])
+        cur_p = tgt_dir / rel_p
+        if bool(ent.get("existed_before_deploy")):
+            bk_p = bfiles / rel_p
+            cur_p.parent.mkdir(parents=True, exist_ok=True)
+            tmp_r = cur_p.parent / f"._sciorigin_rb_{os.getpid()}_{cur_p.name}"
+            try:
+                shutil.copy2(bk_p, tmp_r)
+                os.replace(tmp_r, cur_p)
+                restored.append(rel_p)
+            finally:
+                if tmp_r.exists():
+                    try:
+                        tmp_r.unlink()
+                    except OSError:
+                        pass
+        elif cur_p.is_file():
+            q_dst = quarantine_dir / rel_p
+            q_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(cur_p), str(q_dst))
+            quarantined_new.append(rel_p)
+
+    receipt["rolled_back"] = True
+    receipt["rolled_back_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    rec_p.write_text(_json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "status": "success",
+        "action": "rollback",
+        "batch_id": bid,
+        "target_dir": str(tgt_dir),
+        "restored_count": len(restored),
+        "restored_files": restored,
+        "quarantined_new_count": len(quarantined_new),
+        "quarantined_new_files": quarantined_new,
+    }
+
+
+def _audit_tiff_files_offline(tif_paths: Sequence[Path], root_ref: Path) -> Tuple[int, List[Dict[str, Any]]]:
+    """Verify `.tif`/`.tiff` publication deliverables meet `300+ DPI + 24-bit RGB + LZW`."""
+    import io as _io
+    from PIL import Image
+
+    ok_cnt = 0
+    issues: List[Dict[str, Any]] = []
+    for tp in tif_paths:
+        try:
+            rel_s = tp.resolve().relative_to(root_ref.resolve()).as_posix()
+        except ValueError:
+            rel_s = tp.name
+        try:
+            with Image.open(_io.BytesIO(tp.read_bytes())) as im:
+                dpi = im.info.get("dpi", (0.0, 0.0))
+                dx, dy = float(dpi[0] or 0.0), float(dpi[1] or 0.0)
+                comp = str(im.info.get("compression", "")).lower()
+                if im.mode != "RGB" or dx < 298.0 or dy < 298.0 or "lzw" not in comp:
+                    issues.append(
+                        {
+                            "file": rel_s,
+                            "mode": im.mode,
+                            "dpi": [round(dx, 1), round(dy, 1)],
+                            "compression": comp,
+                        }
+                    )
+                else:
+                    ok_cnt += 1
+        except Exception as exc:
+            issues.append({"file": rel_s, "error": str(exc)})
+    return ok_cnt, issues
+
+
+def audit_opju_project_or_dir(
+    target_path: str | Path,
+    *,
+    session_fn: Optional[Callable[[], Any]] = None,
+    skip_origin: bool = False,
+) -> Dict[str, Any]:
+    """
+    Read-only native health & pre-redraw triage auditor for a single `.opju`/`.opj` or a figure directory tree:
+      - Detects legacy fake-overlay workbooks (`_Typography_Overlay`/`Anchors`/`ColorBar64`),
+        non-live `Legend` objects (missing `\\l(`), drifted 2D `attach=0` axis titles (via
+        `layout_solver.axis_data_to_frac`), and scripted fake labels (`hm_*`/`CustLeg`/`cl_*`).
+      - Distinguishes legitimate embedded micrographs (layers with real `DataPlots` or 3D/vector art)
+        from pasted curve images (`0` `DataPlots`), and flags 3D OpenGL (`layer.is3D == 1`) or
+        custom-drawn vector art (`Line*`/`Circ*`/`CalloutLine*`) so valuable manual projects are NEVER
+        blindly downgraded by generic 2D redraws.
+      - Emits per-project `triage_action`: `'native_clean' | 'manual_preserve' | 'surgical_update' | 'safe_redraw'`.
+    """
+    tgt = Path(target_path).resolve()
+    if not tgt.exists():
+        raise FileNotFoundError(f"ERR_FILE_NOT_FOUND: Audit target does not exist: {tgt}")
+
+    def _is_active_path(p: Path, base: Path) -> bool:
+        try:
+            rel_parts = p.relative_to(base).parts
+        except ValueError:
+            rel_parts = p.parts
+        return not any(pt.lower() in _AUDIT_EXCLUDE_DIR_NAMES for pt in rel_parts)
+
+    if tgt.is_file():
+        if tgt.suffix.lower() not in (".opju", ".opj"):
+            raise ValueError(f"ERR_CONFIG_VALIDATION: audit-opju file target must be .opju or .opj, got {tgt.name!r}")
+        opjus = [tgt]
+        sib_tifs = sorted(p for p in tgt.parent.glob("*.tif*") if p.is_file())
+        root_ref = tgt.parent
+    else:
+        opjus = sorted(
+            p for p in tgt.rglob("*")
+            if p.is_file() and p.suffix.lower() in (".opju", ".opj") and _is_active_path(p, tgt)
+        )
+        sib_tifs = sorted(
+            p for p in tgt.rglob("*")
+            if p.is_file() and p.suffix.lower() in (".tif", ".tiff") and _is_active_path(p, tgt)
+        )
+        root_ref = tgt
+
+    tif_ok, tif_issues = _audit_tiff_files_offline(sib_tifs, root_ref)
+
+    if skip_origin or not opjus:
+        return {
+            "status": "success",
+            "execution_mode": "offline_preview" if skip_origin else "origin_native",
+            "target": str(tgt),
+            "opju_total": len(opjus),
+            "opju_audited": 0,
+            "opju_native_clean": 0,
+            "triage_counts": {},
+            "projects": [],
+            "tif_total": len(sib_tifs),
+            "tif_pass": tif_ok,
+            "tif_issues": tif_issues,
+            "note": "Origin COM project audit skipped (--skip-origin)." if (skip_origin and opjus) else None,
+        }
+
+    if session_fn is None:
+        raise RuntimeError("ERR_ORIGIN_SESSION_REQUIRED: audit_opju_project_or_dir requires session_fn when skip_origin=False.")
+
+    projects_rep: List[Dict[str, Any]] = []
+    triage_counts: Dict[str, int] = {"native_clean": 0, "manual_preserve": 0, "surgical_update": 0, "safe_redraw": 0}
+    clean_cnt = 0
+
+    with session_fn() as op:
+        for opj_p in opjus:
+            try:
+                rel_opj = opj_p.resolve().relative_to(root_ref.resolve()).as_posix()
+            except ValueError:
+                rel_opj = opj_p.name
+
+            with tempfile.TemporaryDirectory(prefix="sciorigin_aud_") as tmp_d:
+                cp_p = Path(tmp_d) / opj_p.name
+                shutil.copy2(opj_p, cp_p)
+                op.new()
+                op.open(str(cp_p), readonly=True)
+
+                fake_books: List[str] = []
+                for wb in op.pages("w"):
+                    for nm in (wb.name, getattr(wb, "lname", "") or ""):
+                        if _FORBIDDEN_OVERLAY_BOOK_RE.search(str(nm)):
+                            fake_books.append(str(nm))
+                            break
+
+                graphs = list(op.pages("g"))
+                issues: List[str] = [f"legacy_overlay_book:{b}" for b in fake_books]
+                if not graphs:
+                    issues.append("no_graph_page")
+
+                has_3d_any = False
+                has_custom_vec_any = False
+                has_embedded_photo_with_data = False
+                has_pasted_curve_image_only = False
+                total_dataplots = 0
+
+                for gp in graphs:
+                    for l_idx in range(len(gp)):
+                        gl = gp[l_idx]
+                        activate_layer(op, gp, l_idx + 1)
+                        is3d_v = oc.lt_float_safe(op, "layer.is3D")
+                        is_3d = bool(is3d_v is not None and math.isfinite(is3d_v) and int(round(is3d_v)) == 1)
+                        if is_3d:
+                            has_3d_any = True
+
+                        n_dp = 0
+                        try:
+                            n_dp = int(gl.obj.DataPlots.Count)
+                        except Exception:
+                            try:
+                                n_dp = len(gl.plot_list())
+                            except Exception:
+                                n_dp = 0
+                        total_dataplots += n_dp
+
+                        xf = oc.lt_float_safe(op, "layer.x.from")
+                        xt = oc.lt_float_safe(op, "layer.x.to")
+                        yf = oc.lt_float_safe(op, "layer.y.from")
+                        yt = oc.lt_float_safe(op, "layer.y.to")
+                        xtype = oc.lt_float_safe(op, "layer.x.type")
+                        ytype = oc.lt_float_safe(op, "layer.y.type")
+                        xlog = bool(xtype is not None and math.isfinite(xtype) and int(round(xtype)) == 2)
+                        ylog = bool(ytype is not None and math.isfinite(ytype) and int(round(ytype)) == 2)
+                        is_2d_cart_aud = (not is_3d) and oc.is_2d_cartesian_layer(op, gp.name, l_idx)
+                        valid_2d_scale = (
+                            is_2d_cart_aud
+                            and xf is not None
+                            and xt is not None
+                            and yf is not None
+                            and yt is not None
+                            and abs(xt - xf) > 1e-12
+                            and abs(yt - yf) > 1e-12
+                        )
+
+                        for go in list(gl.obj.GraphObjects):
+                            gnm = str(getattr(go, "Name", "") or "").strip()
+                            if not gnm or gnm.startswith("_"):
+                                continue
+                            if _NONNATIVE_SCRIPT_OBJ_RE.search(gnm):
+                                issues.append(f"non_native_label:{gp.name}/L{l_idx + 1}/{gnm}")
+                                continue
+                            if _CUSTOM_VECTOR_OBJ_RE.search(gnm):
+                                has_custom_vec_any = True
+                            if _EMBEDDED_IMAGE_OBJ_RE.search(gnm):
+                                if n_dp == 0 and (not is_3d):
+                                    has_pasted_curve_image_only = True
+                                    issues.append(f"pasted_image_without_dataplot:{gp.name}/L{l_idx + 1}/{gnm}")
+                                else:
+                                    has_embedded_photo_with_data = True
+                                    issues.append(f"clipboard_or_embedded_image:{gp.name}/L{l_idx + 1}/{gnm}")
+                                continue
+
+                            sh = oc.lt_float_safe(op, f"{gnm}.show")
+                            if sh is None or not math.isfinite(sh) or int(round(sh)) == 0:
+                                continue
+                            if gnm.lower() == "legend":
+                                txt = str(getattr(go, "Text", "") or "")
+                                if "\\l(" not in txt:
+                                    issues.append(f"non_live_legend:{gp.name}/L{l_idx + 1}")
+                            elif valid_2d_scale and gnm in ("XB", "YL", "YR", "XT"):
+                                att = oc.lt_float_safe(op, f"{gnm}.attach")
+                                att_i = int(round(att)) if (att is not None and math.isfinite(att)) else 0
+                                if att_i == 0:
+                                    vx = oc.lt_float_safe(op, f"{gnm}.x")
+                                    vy = oc.lt_float_safe(op, f"{gnm}.y")
+                                    if vx is not None and vy is not None and math.isfinite(vx) and math.isfinite(vy):
+                                        fx = ls.axis_data_to_frac(float(vx), float(xf), float(xt), is_log=xlog)
+                                        fy = ls.axis_data_to_frac(float(vy), float(yf), float(yt), is_log=ylog)
+                                        if not (-1.2 <= fx <= 2.2 and -1.2 <= fy <= 2.2):
+                                            issues.append(
+                                                f"drifted_axis_title:{gp.name}/L{l_idx + 1}/{gnm}=({fx:.2f},{fy:.2f})"
+                                            )
+
+                if not issues:
+                    clean_cnt += 1
+                    triage = "manual_preserve" if (has_3d_any or has_custom_vec_any or has_embedded_photo_with_data) else "native_clean"
+                elif has_3d_any or has_custom_vec_any or has_embedded_photo_with_data:
+                    triage = "surgical_update"
+                elif fake_books or has_pasted_curve_image_only or total_dataplots == 0:
+                    triage = "safe_redraw"
+                else:
+                    triage = "surgical_update"
+
+                triage_counts[triage] = triage_counts.get(triage, 0) + 1
+                projects_rep.append(
+                    {
+                        "file": rel_opj,
+                        "graph_count": len(graphs),
+                        "dataplot_count": total_dataplots,
+                        "has_3d_layer": has_3d_any,
+                        "has_custom_vector_art": has_custom_vec_any,
+                        "has_embedded_micrograph_inset": has_embedded_photo_with_data,
+                        "issues": issues,
+                        "triage_action": triage,
+                    }
+                )
+
+    return {
+        "status": "success",
+        "execution_mode": "origin_native",
+        "target": str(tgt),
+        "opju_total": len(opjus),
+        "opju_audited": len(projects_rep),
+        "opju_native_clean": clean_cnt,
+        "triage_counts": triage_counts,
+        "projects": projects_rep,
+        "tif_total": len(sib_tifs),
+        "tif_pass": tif_ok,
+        "tif_issues": tif_issues,
+    }
+

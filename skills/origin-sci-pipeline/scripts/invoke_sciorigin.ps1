@@ -83,7 +83,7 @@ function Test-SciOriginPython {
     }
 }
 
-$KnownSubCmds = @("run", "validate", "doctor", "check-origin", "list-modes", "list-packs", "list-templates", "extract-style", "init-template", "scan", "inspect", "inspect-opju")
+$KnownSubCmds = @("run", "validate", "doctor", "check-origin", "list-modes", "list-packs", "list-templates", "extract-style", "init-template", "scan", "inspect", "inspect-opju", "audit-opju", "deploy", "rollback")
 $SubCmd = ""
 $SubCmdIdx = -1
 for ($i = 0; $i -lt $PipelineArgs.Count; $i++) {
@@ -179,7 +179,7 @@ if ($SubCmd -eq "init-template" -and $SubCmdIdx -ge 0) {
     }
 }
 $NeedsOriginPro = (-not $HasSkipOrigin) -and (-not $HasHelpFlag) -and (
-    ($SubCmd -in @("run", "inspect-opju")) -or $InspectsOriginAsset -or $ExtractsLiveStyle -or $InitsFromLiveAsset
+    ($SubCmd -in @("run", "inspect-opju", "audit-opju")) -or $InspectsOriginAsset -or $ExtractsLiveStyle -or $InitsFromLiveAsset
 )
 
 $SelectedPy = $null

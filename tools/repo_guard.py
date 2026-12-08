@@ -700,6 +700,23 @@ def check_architecture_and_com_lint(errors: List[str]) -> Dict[str, int]:
                     "OriginExt SWIG expects `(value, 'KeyName')`."
                 )
 
+            # COM-14: forbid 0x02000000 (33554432) RGB bitmask encoding (renders black in OriginPro 2024)
+            if (
+                isinstance(node, ast.BinOp)
+                and isinstance(node.op, (ast.BitOr, ast.Add))
+                and any(
+                    isinstance(side, ast.Constant)
+                    and isinstance(side.value, int)
+                    and not isinstance(side.value, bool)
+                    and side.value == 0x02000000
+                    for side in (node.left, node.right)
+                )
+            ):
+                errors.append(
+                    f"COM-14: {py_path.name}:{node.lineno} encodes RGB color with `0x02000000` (renders solid black in Origin 2024); "
+                    "use `origin_theme.hex_to_origin_rgb_int` (`0x01000000`) for direct RGB or `0x20000000` for palette-index reset."
+                )
+
         # COM-02..06, COM-12, COM-13 on non-docstring string literals AND f-strings (`ast.JoinedStr`)
         doc_ids = _collect_docstring_ids(tree)
         fstring_part_ids: Set[int] = set()

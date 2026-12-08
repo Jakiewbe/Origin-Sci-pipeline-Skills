@@ -542,7 +542,7 @@ def _infer_panel_xy_bounds(
     target_ax = panel.y2_axis if (y_axis_filter == "y2" and panel.y2_axis is not None) else panel.y1_axis
     has_stat_y = any(ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box") for ly in panel.layers if ly.y_axis == y_axis_filter)
     has_km_y = any(ly.mark == "km_step" for ly in panel.layers if ly.y_axis == y_axis_filter)
-    if target_ax.limits is not None and not reserve_top_legend_space:
+    if target_ax.limits is not None:
         y_bounds = (float(min(target_ax.limits)), float(max(target_ax.limits)))
     elif has_km_y:
         y_top_km = 105.0 if (ys and max(ys) > 1.5) else 1.05
@@ -668,6 +668,87 @@ def _resolve_clean_origin_template(panel_layers: Sequence[cg.LayerSpec]) -> Opti
         if ly.origin_template:
             return ly.origin_template
     return None
+
+
+def _should_use_interior_top_legend(
+    panel: cg.PanelSpec,
+    n_leg: int,
+    *,
+    allow_mark_auto: bool = True,
+) -> bool:
+    """
+    Canonical interior-top horizontal legend policy shared across single-panel and regression/fit pages.
+    Honors explicit `panel.legend_style == "interior_top"` everywhere while preserving automatic
+    mark-driven top-band layout for stacked/grouped bars, volcano callouts, and compact distributions.
+    """
+    if n_leg <= 0 or (panel.legend_style or "").strip().lower() == "none":
+        return False
+    if (panel.legend_style or "").strip().lower() == "interior_top":
+        return True
+    if not allow_mark_auto:
+        return False
+    has_stacked = any(ly.mark in ("bar_stacked", "bar_stacked_100pct") for ly in panel.layers)
+    has_grouped_bar = any(ly.mark in ("bar_grouped_gradient", "bar_dot_error") and len(ly.series) >= 2 for ly in panel.layers)
+    has_stat = any(ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box") for ly in panel.layers)
+    has_volcano = any(ly.layer_id == "volcano_main" for ly in panel.layers) or bool(panel.meta.get("point_callouts"))
+    has_dense_guides = sum(1 for g in panel.guides if g.kind in ("hline", "span_v")) >= 3
+    return bool(
+        has_stacked
+        or has_grouped_bar
+        or has_volcano
+        or (has_stat and n_leg <= 7)
+        or (has_dense_guides and n_leg <= 4 and not panel.insets)
+    )
+
+
+def _configure_panel_main_legend(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    panel: cg.PanelSpec,
+    all_leg: Sequence[Tuple[Any, ...]],
+    x_bounds: Tuple[float, float],
+    y_bounds: Tuple[float, float],
+    rect_pct: Tuple[float, float, float, float],
+    *,
+    use_interior_top: bool,
+    page_h_in: float,
+    base_legend_pt: float,
+) -> str:
+    """Configure or remove native `Legend` on Layer 1 under one shared placement & font-scaling rule."""
+    n_leg = len(all_leg)
+    want_leg = ((panel.legend_style or "").strip().lower() != "none") and bool(all_leg)
+    if not want_leg:
+        ob.activate_layer(op, gp, 1)
+        gl.lt_exec("label -r Legend;")
+        return "none"
+    if use_interior_top:
+        fs_top = (18.5 if n_leg >= 6 else 20.0) if (n_leg >= 5 and page_h_in >= 4.8) else float(base_legend_pt)
+        ob.configure_custom_legend(
+            gl,
+            all_leg,
+            fontsize=fs_top,
+            horizontal=True,
+            pos_mode="interior_top",
+            layer_rect_pct=rect_pct,
+            op=op,
+            gp=gp,
+            layer_num_1based=1,
+        )
+        return "interior_top"
+    pos_m = _pick_cleanest_legend_corner(panel, x_bounds, y_bounds)
+    ob.configure_custom_legend(
+        gl,
+        all_leg,
+        fontsize=(19.5 if (n_leg >= 6 and page_h_in >= 4.8) else float(base_legend_pt)),
+        horizontal=False,
+        pos_mode=pos_m,
+        layer_rect_pct=rect_pct,
+        op=op,
+        gp=gp,
+        layer_num_1based=1,
+    )
+    return pos_m
 
 
 def _pick_cleanest_legend_corner(
@@ -2993,7 +3074,7 @@ def _apply_single_axis_layer_style(
 
         if y_plan_limits is not None:
             y_bounds = (float(min(y_plan_limits)), float(max(y_plan_limits)))
-        elif y_ax.limits is not None and not reserve_top_legend_space:
+        elif y_ax.limits is not None:
             y_bounds = (float(min(y_ax.limits)), float(max(y_ax.limits)))
         y_from, y_to = (y_bounds[1], y_bounds[0]) if y_invert else (y_bounds[0], y_bounds[1])
         gl.set_ylim(y_from, y_to)
@@ -3982,22 +4063,26 @@ def _render_contour_2d_page(
             y_map_lo, y_map_hi = 0.5, float(ny) + 0.5
             y_knots = np.concatenate(([0.5], np.arange(1, ny + 1, dtype=float), [float(ny) + 0.5]))
             z_knots = np.vstack([z_clipped[0:1, :], z_clipped, z_clipped[-1:, :]])
-            y_dense = np.linspace(0.5, float(ny) + 0.5, 260)
-            z_up_y = np.empty((260, nx), dtype=float)
+            y_dense = np.linspace(0.5, float(ny) + 0.5, 160)
+            z_up_y = np.empty((160, nx), dtype=float)
             for j_col in range(nx):
                 z_up_y[:, j_col] = np.interp(y_dense, y_knots, z_knots[:, j_col])
-            z_render = _upsample_2d_linear(z_up_y, target_min_ny=260, target_min_nx=max(260, nx))
+            z_render = _upsample_2d_linear(z_up_y, target_min_ny=160, target_min_nx=max(160, nx))
         else:
             y_map_lo, y_map_hi = y1, y2
             z_render = (
-                _upsample_2d_linear(z_clipped, target_min_ny=260, target_min_nx=max(260, nx))
+                _upsample_2d_linear(z_clipped, target_min_ny=160, target_min_nx=max(160, nx))
                 if contour_layer.hide_contour_lines
                 else z_clipped
             )
         ms.from_np(z_render)
         ms.xymap = (x1, x2, y_map_lo, y_map_hi)
-        tpl_name = "CONTOUR"
-        plot_code = 226
+        if contour_layer.hide_contour_lines:
+            tpl_name = "Heat_Map_With_Labels"
+            plot_code = 105
+        else:
+            tpl_name = "CONTOUR"
+            plot_code = 226
     else:
         y_map_lo, y_map_hi = y1, y2
         ms_raw = mb.add_sheet("RawMatrix")
@@ -4024,6 +4109,32 @@ def _render_contour_2d_page(
     ob.activate_layer(op, gp, 1)
     gl_c = gp[0]
     p_c = gl_c.add_mplot(ms, 0, type=plot_code)
+    gl_c.lt_exec("if (exist(3DCOLOR, 16)) { label -r 3DCOLOR; }; layer.speed.mode=0;")
+    if (not is_heatmap) and contour_layer.hide_contour_lines and plot_code == 105:
+        try:
+            tr_sc = p_c.obj.Theme
+            if tr_sc is not None:
+                tr_sc.SetDoubleValue(0.0, "SeparatorWidth")
+                if tr_sc.DataPlot is not None:
+                    tr_sc.DataPlot.SetDoubleValue(0.0, "MeshLineWidth")
+                if getattr(tr_sc, "Pattern", None) is not None and tr_sc.Pattern.Border is not None:
+                    tr_sc.Pattern.Border.SetDoubleValue(0.0, "Width")
+                if getattr(tr_sc, "Label", None) is not None:
+                    tr_sc.Label.SetIntValue(0, "Enable")
+                p_c.obj.Theme = tr_sc
+        except Exception:
+            pass
+        gl_c.lt_exec("range rhm = !1; set rhm -Z 0;")
+        try:
+            tr_lsp = gl_c.obj.Theme
+            if getattr(tr_lsp, "Speed", None) is not None:
+                tr_lsp.Speed.SetIntValue(0, "Matrix")
+                tr_lsp.Speed.SetIntValue(0, "Worksheet")
+                tr_lsp.Speed.SetIntValue(500, "XMax")
+                tr_lsp.Speed.SetIntValue(500, "YMax")
+                gl_c.obj.Theme = tr_lsp
+        except Exception:
+            pass
 
     want_hm_labels = bool(is_heatmap and (contour_layer.show_value_labels or mat_s.show_value_labels))
     if is_heatmap:
@@ -5593,17 +5704,10 @@ def _render_single_panel_page(
     ob.set_graph_page_inches(gp, pw, ph)
 
     has_stacked_100 = any(ly.mark == "bar_stacked_100pct" for ly in panel.layers if ly.y_axis == "y1")
-    has_stacked = any(ly.mark in ("bar_stacked", "bar_stacked_100pct") for ly in panel.layers)
-    has_grouped_bar = any(ly.mark in ("bar_grouped_gradient", "bar_dot_error") and len(ly.series) >= 2 for ly in panel.layers)
     has_stat = any(ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box") for ly in panel.layers)
-    has_volcano = any(ly.layer_id == "volcano_main" for ly in panel.layers) or bool(panel.meta.get("point_callouts"))
-    has_dense_guides = sum(1 for g in panel.guides if g.kind in ("hline", "span_v")) >= 3
     n_leg = len(all_leg)
     want_leg = (panel.legend_style != "none") and bool(all_leg)
-    use_interior_top_leg = (
-        (has_stacked or has_grouped_bar or has_volcano or (has_stat and n_leg <= 7) or (has_dense_guides and n_leg <= 4 and not panel.insets))
-        and want_leg
-    )
+    use_interior_top_leg = _should_use_interior_top_legend(panel, n_leg, allow_mark_auto=True)
 
     x_bounds, y_bounds = _apply_single_axis_layer_style(
         op,
@@ -5622,7 +5726,11 @@ def _render_single_panel_page(
     )
 
     if has_stacked_100:
-        top_100 = 130.0 if want_leg else 100.0
+        top_100 = (
+            float(max(panel.y1_axis.limits))
+            if panel.y1_axis.limits is not None
+            else (138.0 if want_leg else 100.0)
+        )
         eff_100 = ob.apply_clamped_0_100_y_ticks(
             op,
             gp,
@@ -5761,37 +5869,21 @@ def _render_single_panel_page(
         if panel.equal_aspect and panel.insets:
             _draw_zoom_connectors(op, gp, gl, 1, panel, panel.insets, x_bounds, y_bounds, wb, used_sheets)
 
-    # Configure main layer custom legend STRICTLY INSIDE plot box!
-    chosen_leg_corner = "corner_upper_right"
-    if not want_leg:
-        ob.activate_layer(op, gp, 1)
-        gl.lt_exec("label -r Legend;")
-    elif use_interior_top_leg:
-        chosen_leg_corner = "interior_top"
-        ob.configure_custom_legend(
-            gl,
-            all_leg,
-            fontsize=(20.0 if n_leg >= 5 and ph >= 4.8 else float(spec["legend_pt"])),
-            horizontal=True,
-            pos_mode="interior_top",
-            layer_rect_pct=rect_for_leg,
-            op=op,
-            gp=gp,
-            layer_num_1based=1,
-        )
-    else:
-        pos_m = _pick_cleanest_legend_corner(panel, x_bounds, y_bounds)
-        chosen_leg_corner = pos_m
-        ob.configure_custom_legend(
-            gl,
-            all_leg,
-            fontsize=(19.5 if n_leg >= 6 and ph >= 4.8 else float(spec["legend_pt"])),
-            pos_mode=pos_m,
-            layer_rect_pct=rect_for_leg,
-            op=op,
-            gp=gp,
-            layer_num_1based=1,
-        )
+    # Configure main layer custom legend STRICTLY INSIDE plot box via unified policy!
+    chosen_leg_corner = _configure_panel_main_legend(
+        op,
+        gp,
+        gl,
+        panel,
+        all_leg,
+        x_bounds,
+        y_bounds,
+        rect_for_leg,
+        use_interior_top=use_interior_top_leg,
+        page_h_in=ph,
+        base_legend_pt=float(spec["legend_pt"]),
+    )
+    _ = chosen_leg_corner
 
     # Kaplan-Meier Aligned `Number at risk` Table + `Log-rank p / HR` Summary Block
     if has_at_risk and at_risk_tbl is not None:
@@ -6555,22 +6647,20 @@ def _render_xy_fit_and_band_page(
             log_y=(panel.y1_axis.scale == "log10"),
         )
 
-    leg_corner = _pick_cleanest_legend_corner(panel, x_bounds, y_bounds)
-    if panel.legend_style != "none" and all_leg:
-        ob.configure_custom_legend(
-            gl,
-            all_leg,
-            fontsize=float(spec["legend_pt"]),
-            horizontal=False,
-            pos_mode=leg_corner,
-            layer_rect_pct=rect_use,
-            op=op,
-            gp=gp,
-            layer_num_1based=1,
-        )
-    else:
-        ob.activate_layer(op, gp, 1)
-        gl.lt_exec("label -r Legend;")
+    use_xyf_itop = _should_use_interior_top_legend(panel, len(all_leg), allow_mark_auto=False)
+    leg_corner = _configure_panel_main_legend(
+        op,
+        gp,
+        gl,
+        panel,
+        all_leg,
+        x_bounds,
+        y_bounds,
+        rect_use,
+        use_interior_top=use_xyf_itop,
+        page_h_in=float(spec["page_rect_h_in"]),
+        base_legend_pt=float(spec["legend_pt"]),
+    )
 
     # Build clean annotation lines (per-compound IC50 + R^2 for multi-series 4PL, or single equation + R^2)
     ann_lines: List[str] = []
@@ -7142,6 +7232,7 @@ def render_figure_spec_origin(
         "export_pdf": want_pdf,
         "tif_dpi": int(exp_spec["dpi"]),
         "margin_mode": int(exp_spec["margin_mode"]),
+        "trim_pad_px": exp_spec.get("trim_pad_px"),
         "export_tif": bool(exp_spec["export_tif"]),
         "tif_compression": str(exp_spec["compression"]),
         "export_png": bool(exp_spec["export_png"]),

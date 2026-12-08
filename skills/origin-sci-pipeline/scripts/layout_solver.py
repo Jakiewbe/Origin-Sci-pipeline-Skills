@@ -2044,3 +2044,52 @@ def split_horizontal_legend_swatch_segments(
     tot_row_w = sum(seg_widths) - inter_gap_pct
     return sw_parts, seg_widths, tot_row_w
 
+
+def frac_to_axis_data(
+    frac: float,
+    axis_from: float,
+    axis_to: float,
+    invert: bool = False,
+    is_log: bool = False,
+) -> float:
+    """
+    Canonical 1D scale bijection (`FrameFrac [0..1] -> DataCoord`) across linear, inverted,
+    and `log10` axes. Accepts either signed `(layer.x.from, layer.x.to)` directly or sorted
+    `(lo, hi)` with `invert=True`.
+    """
+    a, b = (
+        (float(axis_to), float(axis_from))
+        if (invert and float(axis_from) < float(axis_to))
+        else (float(axis_from), float(axis_to))
+    )
+    f = float(frac)
+    if is_log and a > 0.0 and b > 0.0:
+        la, lb = math.log10(a), math.log10(b)
+        return 10.0 ** (la + f * (lb - la))
+    return a + f * (b - a)
+
+
+def axis_data_to_frac(
+    val: float,
+    axis_from: float,
+    axis_to: float,
+    invert: bool = False,
+    is_log: bool = False,
+) -> float:
+    """
+    Exact inverse of `frac_to_axis_data` (`DataCoord -> FrameFrac [0..1]`), preserving precision
+    across micro-ranges (e.g. BJH `0..0.018`, nano-current `0..1e-12`), narrow spans (EPR `3410..3610`),
+    inverted spectroscopy axes (XPS `1300..0`), and `log10` axes.
+    """
+    a, b = (
+        (float(axis_to), float(axis_from))
+        if (invert and float(axis_from) < float(axis_to))
+        else (float(axis_from), float(axis_to))
+    )
+    v = float(val)
+    if is_log and a > 0.0 and b > 0.0 and v > 0.0:
+        la, lb, lv = math.log10(a), math.log10(b), math.log10(v)
+        return (lv - la) / (lb - la) if abs(lb - la) > 1e-12 else 0.5
+    return (v - a) / (b - a) if abs(b - a) > 1e-15 else 0.5
+
+

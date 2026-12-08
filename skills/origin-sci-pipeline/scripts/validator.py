@@ -14,6 +14,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import layout_solver as ls
 import origin_theme as ot
+import tabular_core as tc
 
 
 def classify_finding(finding: Any) -> Tuple[str, str, str]:
@@ -4445,6 +4446,61 @@ def finalize_audit(
     payload["execution_mode"] = exec_mode
     payload["native_origin_executed"] = native_executed
 
+    # Cumulative content-addressed ownership ledger (`deliverable_hashes`) for pipeline-authored outputs:
+    # preserves prior untouched pipeline hashes in `out_dir` and records newly produced deliverables.
+    audit_path = out_dir / "quality_audit.json"
+    out_root_res = out_dir.resolve()
+    deliverable_hashes: Dict[str, str] = {}
+    if audit_path.is_file():
+        try:
+            prev_aud = json.loads(audit_path.read_text(encoding="utf-8"))
+            prev_dh = prev_aud.get("deliverable_hashes") if isinstance(prev_aud, dict) else None
+            if isinstance(prev_dh, dict):
+                for rel_k, old_sha in prev_dh.items():
+                    if not isinstance(rel_k, str) or not isinstance(old_sha, str) or not rel_k:
+                        continue
+                    cand_prev = (out_root_res / rel_k).resolve()
+                    try:
+                        cand_prev.relative_to(out_root_res)
+                    except ValueError:
+                        continue
+                    if cand_prev.is_file():
+                        try:
+                            if tc.sha256_file(cand_prev) == old_sha:
+                                deliverable_hashes[rel_k] = old_sha
+                        except OSError:
+                            pass
+        except Exception:
+            pass
+
+    cand_deliverables: List[str] = list(expected_files)
+    for k_top in ("opju", "excel", "source_data_xlsx", "repro_config"):
+        v_top = payload.get(k_top)
+        if isinstance(v_top, str) and v_top.strip():
+            cand_deliverables.append(v_top.strip())
+    figs_blk = payload.get("figures")
+    if isinstance(figs_blk, Mapping):
+        for fv in figs_blk.values():
+            if isinstance(fv, str) and fv.strip():
+                cand_deliverables.append(fv.strip())
+            elif isinstance(fv, Mapping):
+                for sub_v in fv.values():
+                    if isinstance(sub_v, str) and sub_v.strip():
+                        cand_deliverables.append(sub_v.strip())
+
+    for raw_dp in cand_deliverables:
+        if not raw_dp:
+            continue
+        dp_obj = Path(str(raw_dp))
+        if not dp_obj.is_file():
+            continue
+        try:
+            dp_res = dp_obj.resolve()
+            rel_posix = dp_res.relative_to(out_root_res).as_posix()
+            deliverable_hashes[rel_posix] = tc.sha256_file(dp_res)
+        except (ValueError, OSError):
+            continue
+
     audit_obj: Dict[str, Any] = {
         "execution_mode": exec_mode,
         "native_origin_executed": native_executed,
@@ -4452,6 +4508,7 @@ def finalize_audit(
         "passed_semantic_audit": (not has_blocking_semantic) and (not ra_failed) and (not off_failed) and (not ext_failed),
         "finding_count": len(all_findings),
         "findings": all_findings,
+        "deliverable_hashes": deliverable_hashes,
     }
     if rendered_audit is not None:
         audit_obj["rendered_audit"] = rendered_audit
@@ -4460,7 +4517,6 @@ def finalize_audit(
     if origin_extension_receipt is not None:
         audit_obj["origin_extension"] = origin_extension_receipt
 
-    audit_path = out_dir / "quality_audit.json"
     audit_path.write_text(json.dumps(audit_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
     if rendered_audit is not None:

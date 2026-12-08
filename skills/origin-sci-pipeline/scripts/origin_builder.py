@@ -576,12 +576,12 @@ def render_categorical_x_labels_clean(
     max_single_len = max(vis_lens, default=4)
     max_em_cat = max(vis_ems, default=2.5)
     fits_horiz = (
-        max_single_len <= 6
+        (n_cats <= 6 and max_single_len <= 6)
         or (n_cats <= 4 and max_single_len <= 7)
         or (n_cats <= 6 and ((1.38 * max_em_cat * pt_full) / upi) <= 0.84 * slot_in)
     )
     is_tilted = not fits_horiz
-    rot_deg = 28 if is_tilted else 0
+    rot_deg = 45 if (is_tilted and n_cats >= 9) else (28 if is_tilted else 0)
     eff_pt = (min(pt_full, 20.5 if max_single_len <= 11 else 19.0) if is_tilted else pt_full)
     comp_pt = (eff_pt / max(fac, 0.1)) if is_fixed else ot.compensate_origin_layer_pt(eff_pt, lw_in, lh_in, pw_in, ph_in)
 
@@ -918,7 +918,13 @@ def _apply_native_grobj_on_layer(
     box_frame: bool = False,
     rect_cache: Optional[Dict[int, Tuple[float, float, float, float, int, int]]] = None,
 ) -> None:
-    """Create or update a true native `GraphObject` (`XB`, `YL`, `YR`, `XT`, `ZF`, `Legend`, or named text) on `gl`."""
+    """
+    Create or update a native `GraphObject` under the canonical dual-anchor contract:
+      - 2D Cartesian axis titles (`XB`, `XT`, `YL`, `YR`): strip template-born `AutoPos` (`label -r` + recreate)
+        and bind exact `attach=0` layer data coordinates via `ls.frac_to_axis_data` (linear/inverted/log10).
+      - Floating annotations (`Callout*`, `Note*`, `PnlTitle*`, `SigBrk_*`, etc.): place via `oc.set_grobj_page_pct`
+        (`attach=1`, `UNITS_PAGE`) with horizontal margin clamping to eliminate LabTalk grid quantization.
+    """
     lay_n = int(layer_num_1based or 1)
     face_dw = get_font_face_dword(op) if op is not None else 0
     if op is not None and gp is not None:
@@ -939,6 +945,48 @@ def _apply_native_grobj_on_layer(
         except Exception:
             pass
         return None
+
+    # Resolve canonical anchor contract when explicit layer-fraction `(x_lf, y_lf)` placement is requested
+    use_axis_data_anchor = False
+    axis_xy_data: Tuple[float, float] = (0.0, 0.0)
+    use_page_pct_anchor = False
+    if x_lf is not None and y_lf is not None and op is not None and gp is not None and obj_name not in ("Legend", "ZF", "ZB"):
+        if obj_name in ("XB", "XT", "YL", "YR"):
+            if oc.is_2d_cartesian_layer(op, getattr(gp, "name", ""), lay_n - 1):
+                xf = oc.lt_float_safe(op, "layer.x.from")
+                xt = oc.lt_float_safe(op, "layer.x.to")
+                yf = oc.lt_float_safe(op, "layer.y.from")
+                yt = oc.lt_float_safe(op, "layer.y.to")
+                xtype = oc.lt_float_safe(op, "layer.x.type")
+                ytype = oc.lt_float_safe(op, "layer.y.type")
+                x_log = (xtype is not None) and math.isfinite(xtype) and int(round(xtype)) == 2
+                y_log = (ytype is not None) and math.isfinite(ytype) and int(round(ytype)) == 2
+                valid_x = (
+                    xf is not None
+                    and xt is not None
+                    and math.isfinite(xf)
+                    and math.isfinite(xt)
+                    and abs(xt - xf) > 1e-15
+                    and ((not x_log) or (xf > 0 and xt > 0))
+                )
+                valid_y = (
+                    yf is not None
+                    and yt is not None
+                    and math.isfinite(yf)
+                    and math.isfinite(yt)
+                    and abs(yt - yf) > 1e-15
+                    and ((not y_log) or (yf > 0 and yt > 0))
+                )
+                if valid_x and valid_y:
+                    gl.lt_exec(f"if (exist({obj_name}, 16)) {{ label -r {obj_name}; }};")
+                    gl.lt_exec(f'label -{obj_name.lower()} "_";')
+                    axis_xy_data = (
+                        ls.frac_to_axis_data(float(x_lf), float(xf), float(xt), is_log=x_log),
+                        ls.frac_to_axis_data(1.0 - float(y_lf), float(yf), float(yt), is_log=y_log),
+                    )
+                    use_axis_data_anchor = True
+        else:
+            use_page_pct_anchor = True
 
     go = _find_layer_grobj(gl, obj_name)
 
@@ -981,7 +1029,9 @@ def _apply_native_grobj_on_layer(
     comp_fs = _compute_compensated_layer_pt(op, gp, lay_n, float(physical_pt), rect_cache)
     f_id = get_font_id(op) if op is not None else 0
     font_cl = f"{obj_name}.font={f_id}; " if f_id > 0 else ""
-    if x_lf is not None and y_lf is not None:
+    if use_axis_data_anchor:
+        pos_cl = f"{obj_name}.attach=0; {obj_name}.x={axis_xy_data[0]:.12g}; {obj_name}.y={axis_xy_data[1]:.12g};"
+    elif x_lf is not None and y_lf is not None and not use_page_pct_anchor:
         pos_cl = f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};"
     else:
         pos_cl = ""
@@ -990,6 +1040,44 @@ def _apply_native_grobj_on_layer(
         f"{obj_name}.show=1; {font_cl}{obj_name}.fsize={comp_fs:.4f}; {obj_name}.color={int(color_int)}; "
         f"{obj_name}.rotate={int(rotate_deg)}; {obj_name}.box=0; {obj_name}.background={bg_val}; {pos_cl}"
     )
+
+    if use_page_pct_anchor and x_lf is not None and y_lf is not None:
+        rcache = rect_cache if rect_cache is not None else {}
+        l_p, t_p, w_p, h_p, _u, _ysl = _query_layer_rect_page_pct(op, gp, lay_n, rcache)
+        xp_pct = l_p + float(x_lf) * w_p
+        y_top_pct = t_p + float(y_lf) * h_p
+        active_spec = get_active_spec()
+        tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
+        pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(gp.obj, "Width", 8.0)))
+        upi = _origin_units_per_inch(active_spec)
+        unit_to_pct_w = 100.0 / (pw_in * upi)
+        em_len = max(1.5, ls.estimate_origin_rich_text_em(str(rich_text)))
+        est_w_pct = (em_len + 0.35) * float(physical_pt) * unit_to_pct_w
+        if int(h_align) == 0:
+            if xp_pct + est_w_pct > 98.5:
+                xp_pct = max(1.5, 98.5 - est_w_pct)
+            xp_pct = max(1.5, xp_pct)
+        elif int(h_align) == 2:
+            if xp_pct - est_w_pct < 1.5:
+                xp_pct = min(98.5, 1.5 + est_w_pct)
+            xp_pct = min(98.5, xp_pct)
+        else:
+            half_w = 0.5 * est_w_pct
+            if xp_pct - half_w < 1.5:
+                xp_pct = 1.5 + half_w
+            elif xp_pct + half_w > 98.5:
+                xp_pct = 98.5 - half_w
+        ok_set = oc.set_grobj_page_pct(
+            op,
+            gp.name,
+            lay_n - 1,
+            obj_name,
+            float(xp_pct),
+            float(max(1.5, min(98.5, y_top_pct))),
+            left_pct=float(xp_pct),
+        )
+        if not ok_set:
+            gl.lt_exec(f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};")
 
 
 def style_origin_native_axis_title(
@@ -1126,12 +1214,7 @@ def _query_layer_rect_page_pct(
     return res
 
 
-def _map_data_to_frac(val: float, lo: float, hi: float, invert: bool, is_log: bool) -> float:
-    a, b = (max(lo, hi), min(lo, hi)) if invert else (min(lo, hi), max(lo, hi))
-    if is_log and a > 0 and b > 0 and val > 0:
-        la, lb, lv = math.log10(a), math.log10(b), math.log10(val)
-        return (lv - la) / (lb - la) if abs(lb - la) > 1e-9 else 0.5
-    return (val - a) / (b - a) if abs(b - a) > 1e-9 else 0.5
+_map_data_to_frac = ls.axis_data_to_frac
 
 
 def compute_axis_title_offset_in(
@@ -2251,6 +2334,10 @@ def _shield_native_grobj_texts_for_com_export(
 
                 l_p, t_p, w_p, h_p, _uc, _ysl = _query_layer_rect_page_pct(op, g_item, lay_num, rect_cache)
                 activate_layer(op, g_item, lay_num)
+                _is3d_sh = oc.lt_float_safe(op, "layer.is3D")
+                if _is3d_sh is not None and math.isfinite(_is3d_sh) and int(round(_is3d_sh)) == 1:
+                    continue
+                is_2d_cart_sh = oc.is_2d_cartesian_layer(op, g_item.name, l_idx)
 
                 def _is_fin(val_f: Any) -> bool:
                     return isinstance(val_f, (int, float)) and not isinstance(val_f, bool) and math.isfinite(float(val_f))
@@ -2364,15 +2451,57 @@ def _shield_native_grobj_texts_for_com_export(
                     xp_pct = l_p + 0.5 * w_p
                     y_top_pct = t_p + 0.5 * h_p
 
-                    # Linked overlay layers (`_uc == 7` or full-bleed [0,0,100,100] Layer >= 2) share Layer 1's visual frame
+                    # Full-bleed [0,0,100,100] overlay layers (Layer >= 2) share Layer 1's visual frame;
+                    # inset sub-layers (`_uc == 7`, small rect) preserve their own independent layer rect.
                     box_l_p, box_t_p, box_w_p, box_h_p = l_p, t_p, w_p, h_p
-                    if lay_num > 1 and (_uc == 7 or (w_p >= 98.0 and h_p >= 98.0)):
+                    if lay_num > 1 and (w_p >= 98.0 and h_p >= 98.0):
                         l1_p, t1_p, w1_p, h1_p, _, _ = _query_layer_rect_page_pct(op, g_item, 1, rect_cache)
                         if w1_p < 98.0 or h1_p < 98.0:
                             box_l_p, box_t_p, box_w_p, box_h_p = l1_p, t1_p, w1_p, h1_p
 
-                    if (
+                    if orig_att == 1:
+                        try:
+                            g_item.obj.Refresh(True)
+                        except Exception:
+                            pass
+                        pg_xy_1 = oc.query_grobj_page_pct(op, g_item.name, l_idx, gnm)
+                        if pg_xy_1 is not None:
+                            xp_pct, y_top_pct = pg_xy_1
+                            coords_resolved = True
+                        elif (
+                            x_raw is not None
+                            and y_raw is not None
+                            and math.isfinite(x_raw)
+                            and math.isfinite(y_raw)
+                            and -1.0 <= float(x_raw) <= 2.0
+                            and -1.0 <= float(y_raw) <= 2.0
+                        ):
+                            xp_pct = float(x_raw) * 100.0
+                            y_top_pct = float(y_raw) * 100.0
+                            coords_resolved = True
+                    elif (
                         orig_att == 0
+                        and is_2d_cart_sh
+                        and has_x_scale
+                        and has_y_scale
+                        and x_raw is not None
+                        and y_raw is not None
+                        and math.isfinite(x_raw)
+                        and math.isfinite(y_raw)
+                        and (
+                            gnm_u in {"XB", "XT", "YL", "YR"}
+                            or (gnm_u == "LEGEND" and (float(x_raw) > 1.2 or float(y_raw) > 1.2 or float(x_raw) < -0.2))
+                        )
+                    ):
+                        fx_ax = ls.axis_data_to_frac(float(x_raw), float(x_from_lt), float(x_to_lt), is_log=x_is_log_s)
+                        fy_ax = ls.axis_data_to_frac(float(y_raw), float(y_from_lt), float(y_to_lt), is_log=y_is_log_s)
+                        if -1.5 <= fx_ax <= 2.5 and -1.5 <= fy_ax <= 2.5:
+                            xp_pct = box_l_p + fx_ax * box_w_p
+                            y_top_pct = box_t_p + (1.0 - fy_ax) * box_h_p
+                            coords_resolved = True
+                    if (
+                        not coords_resolved
+                        and orig_att == 0
                         and x_raw is not None
                         and y_raw is not None
                         and math.isfinite(x_raw)
@@ -2382,18 +2511,6 @@ def _shield_native_grobj_texts_for_com_export(
                     ):
                         xp_pct = box_l_p + float(x_raw) * box_w_p
                         y_top_pct = box_t_p + float(y_raw) * box_h_p
-                        coords_resolved = True
-                    elif (
-                        orig_att == 1
-                        and x_raw is not None
-                        and y_raw is not None
-                        and math.isfinite(x_raw)
-                        and math.isfinite(y_raw)
-                        and -1.0 <= float(x_raw) <= 2.0
-                        and -1.0 <= float(y_raw) <= 2.0
-                    ):
-                        xp_pct = float(x_raw) * 100.0
-                        y_top_pct = float(y_raw) * 100.0
                         coords_resolved = True
 
                     if not coords_resolved:
@@ -2602,11 +2719,29 @@ def _shield_native_grobj_texts_for_com_export(
                             leg_min_x = min(leg_min_x, cur_xp)
                             leg_max_x = max(leg_max_x, cur_xp + tot_row_w)
                             for sp_s, sw_seg_w in zip(sw_parts, seg_widths):
-                                shield_primitives.append((cur_xp, yb_ln, sp_s, phys_fs, col_i, rot_deg, 2, face_dw, bold_i))
+                                _m_sp = re.match(r"^(\\l\(\d+(?:\.\d+)?\))\s+(.+)$", sp_s) if (linked_graphs and is_leg_obj) else None
+                                if _m_sp and leg_m_box is not None:
+                                    _sw_w_h = leg_m_box["sw_w"]
+                                    _gap_h = leg_m_box["txt_gap"]
+                                    _em_h = ls.estimate_origin_rich_text_em(_m_sp.group(2)) * (1.08 if bold_i else 1.0)
+                                    _tw_h = (_em_h + 0.15) * phys_fs * unit_to_pct_w
+                                    shield_primitives.append((cur_xp + 0.5 * _sw_w_h, yb_ln - 0.74 * row_step_pct, _m_sp.group(1), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                    shield_primitives.append((cur_xp + _sw_w_h + _gap_h + 0.5 * _tw_h, yb_ln, _m_sp.group(2), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                else:
+                                    shield_primitives.append((cur_xp, yb_ln, sp_s, phys_fs, col_i, rot_deg, 2, face_dw, bold_i))
                                 cur_xp += sw_seg_w
                         else:
                             eff_psc = 2 if (is_leg_obj and orig_att != 0) else pos_sc
-                            shield_primitives.append((xp_pct, yb_ln, ln_str, phys_fs, col_i, rot_deg, eff_psc, face_dw, bold_i))
+                            _m_ln = re.match(r"^(\\l\(\d+(?:\.\d+)?\))\s+(.+)$", ln_str) if (linked_graphs and is_leg_obj) else None
+                            if _m_ln and eff_psc == 2 and leg_m_box is not None:
+                                _sw_w_v = leg_m_box["sw_w"]
+                                _gap_v = leg_m_box["txt_gap"]
+                                _em_v = ls.estimate_origin_rich_text_em(_m_ln.group(2)) * (1.08 if bold_i else 1.0)
+                                _tw_v = (_em_v + 0.15) * phys_fs * unit_to_pct_w
+                                shield_primitives.append((xp_pct + 0.5 * _sw_w_v, yb_ln - 0.74 * row_step_pct, _m_ln.group(1), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                shield_primitives.append((xp_pct + _sw_w_v + _gap_v + 0.5 * _tw_v, yb_ln, _m_ln.group(2), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                            else:
+                                shield_primitives.append((xp_pct, yb_ln, ln_str, phys_fs, col_i, rot_deg, eff_psc, face_dw, bold_i))
                             if is_framed_legend and leg_m_box is not None:
                                 ln_vis_s = re.sub(r"\\l\(\d+(?:\.\d+)?\)\s*", "", ln_str)
                                 em_est = ls.estimate_origin_rich_text_em(ln_vis_s) * (1.08 if bold_i else 1.0)
@@ -2813,6 +2948,7 @@ def export_origin_publication_figures(
     *,
     tif_dpi: Optional[int] = None,
     margin_mode: Optional[int] = None,
+    trim_pad_px: Optional[int] = None,
     export_tif: Optional[bool] = None,
     tif_compression: Optional[str] = None,
     export_png: Optional[bool] = None,
@@ -2845,6 +2981,8 @@ def export_origin_publication_figures(
     eff_make_qa_preview = bool(make_qa_preview) if make_qa_preview is not None else bool(es.get("make_qa_preview", True))
     eff_tif_dpi = int(tif_dpi) if tif_dpi is not None else int(es.get("dpi") or 300)
     eff_margin_mode = int(margin_mode) if margin_mode is not None else int(es.get("margin_mode", 3))
+    raw_es_trim = es.get("trim_pad_px")
+    eff_trim_pad_px = int(trim_pad_px) if trim_pad_px is not None else (int(raw_es_trim) if raw_es_trim is not None else None)
     eff_export_tif = bool(export_tif) if export_tif is not None else bool(es.get("export_tif", True))
     eff_tif_compression = str(tif_compression) if tif_compression is not None else str(es.get("compression", "lzw"))
     eff_export_png = bool(export_png) if export_png is not None else bool(es.get("export_png", False))
@@ -2905,6 +3043,7 @@ def export_origin_publication_figures(
                 tif_compression=eff_tif_compression,
                 export_png=eff_export_png,
                 caps=caps_cur,
+                trim_pad_px=eff_trim_pad_px,
             )
         if eff_export_pdf:
             if prep_mode == "generated" and tgt_wh is not None:
@@ -3146,6 +3285,44 @@ import_staged_opju_into_pe_folder = pio.import_staged_opju_into_pe_folder
 inspect_origin_template_or_theme = pio.inspect_origin_template_or_theme
 scaffold_render_template_config = pio.scaffold_render_template_config
 scaffold_update_existing_config = pio.scaffold_update_existing_config
+evaluate_delivery_target_guard = pio.evaluate_delivery_target_guard
+prepare_staging_batch_dir = pio.prepare_staging_batch_dir
+build_1to1_visual_diff_image = pio.build_1to1_visual_diff_image
+finalize_staged_batch_run = pio.finalize_staged_batch_run
+snapshot_pre_overwrite_backup = pio.snapshot_pre_overwrite_backup
+finalize_overwrite_deploy_receipt = pio.finalize_overwrite_deploy_receipt
+deploy_staged_batch = pio.deploy_staged_batch
+rollback_deployed_batch = pio.rollback_deployed_batch
+
+
+def audit_opju_origin(target_path: str | Path, *, skip_origin: bool = False) -> Dict[str, Any]:
+    """Read-only native health & pre-redraw triage auditor preserving ob.origin_session mock seam."""
+    return pio.audit_opju_project_or_dir(
+        target_path,
+        session_fn=origin_session,
+        skip_origin=skip_origin,
+    )
+
+
+def build_run_1to1_visual_diff(
+    cfg: Dict[str, Any],
+    run_payload: Dict[str, Any],
+    *,
+    exec_out_dir: Path,
+    target_out_dir: Path,
+    base_dir: Path,
+    skip_origin: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Build `_qa_previews/<stem>_diff_1to1.jpg` preserving ob.origin_session mock seam for `source_opju` snapshots."""
+    return pio.maybe_build_1to1_visual_diff(
+        cfg,
+        run_payload,
+        exec_out_dir=exec_out_dir,
+        target_out_dir=target_out_dir,
+        base_dir=base_dir,
+        skip_origin=skip_origin,
+        session_fn=origin_session,
+    )
 
 
 def inspect_opju_origin(source_path: str | Path) -> Dict[str, Any]:
