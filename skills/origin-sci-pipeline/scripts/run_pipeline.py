@@ -1982,6 +1982,31 @@ def _validate_delivery_and_reference_cfg(
     return eff_stage, eff_overwrite, eff_batch_id
 
 
+def _assert_source_outside_target_ledgers(
+    src_p: Path,
+    target_out_dir: Path,
+    *,
+    src_label: str,
+) -> None:
+    """Reject source assets residing inside `<target_out_dir>/_staging` or `<target_out_dir>/_backups` (`ERR_SOURCE_ALIAS`)."""
+    tgt_res = target_out_dir.resolve()
+    cand_paths = [Path(os.path.abspath(str(src_p)))]
+    if src_p.exists():
+        cand_paths.append(src_p.resolve())
+    for ledger_sub in ("_staging", "_backups"):
+        led_dir = tgt_res / ledger_sub
+        led_res = led_dir.resolve() if led_dir.exists() else Path(os.path.abspath(str(led_dir)))
+        led_nc = os.path.normcase(str(led_res)).rstrip("\\/")
+        led_prefix = led_nc + os.sep
+        for cp in cand_paths:
+            cp_nc = os.path.normcase(str(cp)).rstrip("\\/")
+            if cp_nc == led_nc or cp_nc.startswith(led_prefix):
+                raise ValueError(
+                    f"ERR_SOURCE_ALIAS: {src_label} '{src_p}' resides inside managed delivery ledger directory "
+                    f"('{ledger_sub}') under '{target_out_dir}'; move the source asset outside '_staging'/'_backups'."
+                )
+
+
 def _check_native_source_alias_against_target(
     cfg: Mapping[str, Any],
     mode: str,
@@ -1989,8 +2014,15 @@ def _check_native_source_alias_against_target(
     base_dir: Path,
     target_out_dir: Path,
 ) -> None:
-    """Enforce `ERR_SOURCE_ALIAS` / `ERR_COMPOSE_SOURCE_ALIAS` against final `target_out_dir` before sandbox execution."""
-    if mode == "update_existing":
+    """Enforce `ERR_SOURCE_ALIAS` / `ERR_COMPOSE_SOURCE_ALIAS` against final `target_out_dir` (and `_staging`/`_backups`) before execution."""
+    if mode == "render_template":
+        tpl_raw = cfg.get("template")
+        raw_tpl_p = tpl_raw.get("path") if isinstance(tpl_raw, dict) else None
+        if isinstance(raw_tpl_p, str) and raw_tpl_p.strip():
+            tpl_p = tc.resolve_asset_path(raw_tpl_p, base_dir)
+            if tpl_p is not None:
+                _assert_source_outside_target_ledgers(tpl_p, target_out_dir, src_label="template.path")
+    elif mode == "update_existing":
         raw_src = cfg.get("source_opju")
         if isinstance(raw_src, str) and raw_src.strip():
             src_p = tc.resolve_asset_path(raw_src, base_dir)
@@ -2001,6 +2033,8 @@ def _check_native_source_alias_against_target(
                     )
                     or src_p
                 )
+            if src_p is not None:
+                _assert_source_outside_target_ledgers(src_p, target_out_dir, src_label="source_opju")
             if src_p is not None and src_p.exists() and src_p.suffix.lower() in (".opju", ".opj"):
                 raw_out_name = cfg.get("output_opju_name")
                 if raw_out_name is not None and str(raw_out_name).strip():
@@ -2048,9 +2082,15 @@ def _check_native_source_alias_against_target(
             for p_raw in raw_panels:
                 if not isinstance(p_raw, dict):
                     continue
-                for src_kind, raw_val in (("source_opju", p_raw.get("source_opju")), ("source_image", p_raw.get("source_image"))):
+                for src_kind, raw_val in (
+                    ("source_opju", p_raw.get("source_opju")),
+                    ("source_image", p_raw.get("source_image")),
+                    ("image_path", p_raw.get("image_path")),
+                ):
                     if isinstance(raw_val, str) and raw_val.strip():
                         src_p = tc.resolve_asset_path(raw_val, base_dir)
+                        if src_p is not None:
+                            _assert_source_outside_target_ledgers(src_p, target_out_dir, src_label=src_kind)
                         if src_p is not None and src_p.exists() and src_p.is_file():
                             src_res = src_p.resolve()
                             src_ci = os.path.normcase(str(src_res))
@@ -2368,10 +2408,13 @@ def cmd_run_config(
                         )
             return run_res
         finally:
+            preserve_sentinel = getattr(
+                origin_project_io, "_UNDO_FAILURE_SENTINEL", "_PRESERVE_RECOVERY_ON_UNDO_FAILURE.json"
+            )
             for tmp_ws in (work_stage_dir, sandbox_dir):
                 if tmp_ws is not None:
                     stg_parent = tmp_ws.parent
-                    if tmp_ws.exists():
+                    if tmp_ws.exists() and not (tmp_ws / preserve_sentinel).exists():
                         shutil.rmtree(tmp_ws, ignore_errors=True)
                     try:
                         if stg_parent.is_dir() and not any(stg_parent.iterdir()):

@@ -4029,6 +4029,101 @@ def _prepare_contour_2d_render_matrix(
     return z_render, y_map_lo, y_map_hi
 
 
+def _resolve_contour_2d_z_range(
+    z_np: np.ndarray,
+    contour_panel: cg.PanelSpec,
+    contour_layer: cg.LayerSpec,
+) -> Tuple[float, float]:
+    """
+    Canonical SSOT Z-range resolver shared across standalone `_render_contour_2d_page`
+    and multi-panel `_render_multi_panel_composite_page`: honors explicit `panel.z_axis.limits`,
+    diverging zero-centered symmetry, and positive 96th-percentile DRT ridge outlier capping.
+    """
+    is_heatmap = contour_layer.mark == "matrix_heatmap"
+    mat_s = contour_layer.series[0]
+    z_ax = contour_panel.z_axis
+    is_center_zero = bool(
+        mat_s.meta.get("center_zero")
+        or (isinstance(contour_layer.style_overrides, dict) and contour_layer.style_overrides.get("center_zero"))
+        or contour_layer.color_scheme == "diverging_blue_white_red"
+    )
+    if z_ax is not None and z_ax.limits is not None:
+        z_lo, z_hi = float(z_ax.limits[0]), float(z_ax.limits[1])
+    elif is_heatmap and is_center_zero and float(np.min(z_np)) >= -1.05 and float(np.max(z_np)) <= 1.05:
+        z_lo, z_hi = -1.0, 1.0
+    elif is_center_zero:
+        z_abs = max(abs(float(np.min(z_np))), abs(float(np.max(z_np))))
+        z_lo, z_hi = (-z_abs, z_abs) if z_abs > 0.0 else (-1.0, 1.0)
+    else:
+        z_lo, z_hi = float(np.min(z_np)), float(np.max(z_np))
+        if not is_heatmap and z_lo >= 0.0:
+            p96 = float(np.percentile(z_np, 96.0))
+            if p96 > 0.0 and z_hi > 2.8 * p96:
+                raw_cap = 1.25 * p96
+                step_z = 50.0 if raw_cap >= 150.0 else (10.0 if raw_cap >= 30.0 else 1.0)
+                z_hi = math.ceil(raw_cap / step_z) * step_z
+                z_lo = 0.0
+    if z_hi <= z_lo:
+        z_hi = z_lo + 1.0
+    return z_lo, z_hi
+
+
+def _apply_2d_mplot_colormap_and_zlevels(
+    p_c: Any,
+    contour_layer: cg.LayerSpec,
+    pal_file: Path,
+    z_lo: float,
+    z_hi: float,
+) -> List[float]:
+    """Bind continuous 256-entry RIFF `.pal`, `BelowColor`/`AboveColor`, and `[z_lo..z_hi]` `zlevels` onto `p_c`."""
+    is_heatmap = contour_layer.mark == "matrix_heatmap"
+    z_span = z_hi - z_lo
+    n_maj_lvls = 5 if (is_heatmap and abs(z_lo + z_hi) < 1e-6) else 6
+    maj_levels = [0.0 if abs(float(v)) < 1e-6 else float(v) for v in np.linspace(z_lo, z_hi, n_maj_lvls)]
+
+    if contour_layer.palette_colors:
+        stops = list(contour_layer.palette_colors)
+    elif contour_layer.color_scheme and contour_layer.color_scheme in (
+        "vik",
+        "magma",
+        "viridis",
+        "diverging_blue_red",
+        "diverging_blue_white_red",
+        "sequential_blue_red",
+    ):
+        stops = list(ot.get_scheme_color_stops(contour_layer.color_scheme))
+    elif is_heatmap and ("diverging" in str(contour_layer.color_scheme or "") or z_lo < -1e-6):
+        stops = list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
+    else:
+        stops = list(ot.PSEUDOCOLOR_ZERO_WHITE_STOPS)
+    ot.write_continuous_riff_pal(pal_file, stops, n_colors=256)
+    p_c.colormap = str(pal_file)
+    try:
+        tr_cm = p_c.obj.Theme
+        if tr_cm.ColorMap is not None:
+            if not is_heatmap and contour_layer.hide_contour_lines:
+                tr_cm.ColorMap.SetIntValue(0, "MajorLines")
+                tr_cm.ColorMap.SetIntValue(0, "MinorLines")
+                tr_cm.ColorMap.SetIntValue(1, "ColorFillControl")
+            if tr_cm.ColorMap.Details is not None:
+                tr_cm.ColorMap.Details.SetIntValue(ot.hex_to_origin_rgb_int(stops[0]), "BelowColor")
+                tr_cm.ColorMap.Details.SetIntValue(ot.hex_to_origin_rgb_int(stops[-1]), "AboveColor")
+        p_c.obj.Theme = tr_cm
+    except Exception:
+        pass
+    try:
+        zd = p_c.zlevels
+        zd["minors"] = 16
+        lvls_adj = list(maj_levels)
+        lvls_adj[0] = z_lo - 1e-5 * z_span
+        lvls_adj[-1] = z_hi + 1e-5 * z_span
+        zd["levels"] = lvls_adj
+        p_c.zlevels = zd
+    except Exception:
+        pass
+    return maj_levels
+
+
 def _render_contour_2d_page(
     op: Any,
     fig_spec: cg.FigureSpec,
@@ -4073,21 +4168,7 @@ def _render_contour_2d_page(
     has_x_lbls = bool(is_heatmap and x_mat_labels and len(x_mat_labels) == nx)
 
     z_ax = contour_panel.z_axis
-    if z_ax is not None and z_ax.limits is not None:
-        z_lo, z_hi = float(z_ax.limits[0]), float(z_ax.limits[1])
-    elif is_heatmap and mat_s.meta.get("center_zero") and float(np.min(z_np)) >= -1.05 and float(np.max(z_np)) <= 1.05:
-        z_lo, z_hi = -1.0, 1.0
-    else:
-        z_lo, z_hi = float(np.min(z_np)), float(np.max(z_np))
-        if not is_heatmap and z_lo >= 0.0:
-            p96 = float(np.percentile(z_np, 96.0))
-            if p96 > 0.0 and z_hi > 2.8 * p96:
-                raw_cap = 1.25 * p96
-                step_z = 50.0 if raw_cap >= 150.0 else (10.0 if raw_cap >= 30.0 else 1.0)
-                z_hi = math.ceil(raw_cap / step_z) * step_z
-                z_lo = 0.0
-    if z_hi <= z_lo:
-        z_hi = z_lo + 1.0
+    z_lo, z_hi = _resolve_contour_2d_z_range(z_np, contour_panel, contour_layer)
 
     mb = op.new_book("m", lname=f"{page_lname}_Matrix")
     ms = mb[0]
@@ -4190,43 +4271,8 @@ def _render_contour_2d_page(
             gl_c.lt_exec("range rhm = !1; set rhm -Z 0;")
 
     z_span = z_hi - z_lo
-    n_maj_lvls = 5 if (is_heatmap and abs(z_lo + z_hi) < 1e-6) else 6
-    maj_levels = [0.0 if abs(float(v)) < 1e-6 else float(v) for v in np.linspace(z_lo, z_hi, n_maj_lvls)]
-
-    if contour_layer.palette_colors:
-        stops = list(contour_layer.palette_colors)
-    elif contour_layer.color_scheme and contour_layer.color_scheme in ("vik", "magma", "viridis", "diverging_blue_red", "sequential_blue_red"):
-        stops = list(ot.get_scheme_color_stops(contour_layer.color_scheme))
-    elif is_heatmap and ("diverging" in contour_layer.color_scheme or z_lo < -1e-6):
-        stops = list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
-    else:
-        stops = list(ot.PSEUDOCOLOR_ZERO_WHITE_STOPS)
     pal_file = pal_tmp_dir / f"{gp.name}_2d.pal"
-    ot.write_continuous_riff_pal(pal_file, stops, n_colors=256)
-    p_c.colormap = str(pal_file)
-    try:
-        tr_cm = p_c.obj.Theme
-        if tr_cm.ColorMap is not None:
-            if not is_heatmap and contour_layer.hide_contour_lines:
-                tr_cm.ColorMap.SetIntValue(0, "MajorLines")
-                tr_cm.ColorMap.SetIntValue(0, "MinorLines")
-                tr_cm.ColorMap.SetIntValue(1, "ColorFillControl")
-            if tr_cm.ColorMap.Details is not None:
-                tr_cm.ColorMap.Details.SetIntValue(ot.hex_to_origin_rgb_int(stops[0]), "BelowColor")
-                tr_cm.ColorMap.Details.SetIntValue(ot.hex_to_origin_rgb_int(stops[-1]), "AboveColor")
-        p_c.obj.Theme = tr_cm
-    except Exception:
-        pass
-    try:
-        zd = p_c.zlevels
-        zd["minors"] = 16
-        lvls_adj = list(maj_levels)
-        lvls_adj[0] = z_lo - 1e-5 * z_span
-        lvls_adj[-1] = z_hi + 1e-5 * z_span
-        zd["levels"] = lvls_adj
-        p_c.zlevels = zd
-    except Exception:
-        pass
+    maj_levels = _apply_2d_mplot_colormap_and_zlevels(p_c, contour_layer, pal_file, z_lo, z_hi)
 
     spec = ob.get_active_spec()
     wb_aux = op.new_book("w", lname=f"{page_lname}_Aux")
@@ -6133,23 +6179,46 @@ def _render_multi_panel_composite_page(
             if ly.mark in ("contour_pseudocolor", "matrix_heatmap"):
                 mat_s = ly.series[0]
                 z_np = np.asarray(mat_s.matrix_z, dtype=float)
+                z_lo_mp, z_hi_mp = _resolve_contour_2d_z_range(z_np, panel, ly)
                 mb = op.new_book("m", lname=f"{page_lname}_{panel.panel_id}_M")
                 ms = mb[0]
-                z_use = _upsample_2d_linear(z_np) if (ly.hide_contour_lines and ly.mark != "matrix_heatmap") else z_np
-                ms.from_np(z_use)
-                xa = mat_s.matrix_x or [1.0, float(z_np.shape[1])]
-                ya = (
+                ms_raw = mb.add_sheet("RawMatrix" if ly.mark == "matrix_heatmap" else "RawField")
+                ms_raw.from_np(z_np)
+                xa = [float(v) for v in mat_s.matrix_x] if mat_s.matrix_x else [1.0, float(z_np.shape[1])]
+                ya_num = (
                     [float(v) for v in mat_s.matrix_y]
-                    if mat_s.matrix_y and all(isinstance(v, (int, float)) for v in mat_s.matrix_y)
-                    else [1.0, float(z_np.shape[0])]
+                    if (mat_s.matrix_y and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in mat_s.matrix_y))
+                    else [float(i + 1) for i in range(z_np.shape[0])]
                 )
-                ms.xymap = (float(xa[0]), float(xa[-1]), float(ya[0]), float(ya[-1]))
+                x1_mp, x2_mp = float(xa[0]), float(xa[-1])
+                y1_mp, y2_mp = float(ya_num[0]), float(ya_num[-1])
+                ms_raw.xymap = (x1_mp, x2_mp, y1_mp, y2_mp)
+                z_clip_mp = np.clip(z_np, z_lo_mp, z_hi_mp)
+                st_lbls_mp = mat_s.meta.get("state_labels") or mat_s.meta.get("matrix_y_labels") or panel.y1_axis.categories
+                has_y_lbls_mp = bool(
+                    ly.mark != "matrix_heatmap"
+                    and st_lbls_mp
+                    and len(st_lbls_mp) == z_np.shape[0]
+                    and np.allclose(ya_num, np.arange(1, z_np.shape[0] + 1, dtype=float))
+                )
+                if ly.mark == "matrix_heatmap":
+                    z_use = np.round(z_clip_mp, 2)
+                    y_lo_mp, y_hi_mp = y1_mp, y2_mp
+                else:
+                    z_use, y_lo_mp, y_hi_mp = _prepare_contour_2d_render_matrix(
+                        z_clip_mp,
+                        has_y_lbls=has_y_lbls_mp,
+                        hide_contour_lines=bool(ly.hide_contour_lines),
+                        y1=y1_mp,
+                        y2=y2_mp,
+                    )
+                ms.from_np(z_use)
+                ms.xymap = (x1_mp, x2_mp, y_lo_mp, y_hi_mp)
                 ob.activate_layer(op, gp, cur_lay_num)
                 pcode = 105 if ly.mark == "matrix_heatmap" else (220 if ly.hide_contour_lines else 226)
                 pc = gl_p.add_mplot(ms, 0, type=pcode)
                 pal_f = pal_tmp_dir / f"{gp.name}_p{p_idx}.pal"
-                ot.write_continuous_riff_pal(pal_f, ly.palette_colors or ot.PSEUDOCOLOR_ZERO_WHITE_STOPS)
-                pc.colormap = str(pal_f)
+                _apply_2d_mplot_colormap_and_zlevels(pc, ly, pal_f, z_lo_mp, z_hi_mp)
             else:
                 for e_y1 in _plot_layer_into_glayer(op, gp, gl_p, cur_lay_num, ly, panel, wb, used_sheets, pal_tmp_dir):
                     leg_p.append((f"{cur_lay_num}.{e_y1[0]}", *e_y1[1:]))

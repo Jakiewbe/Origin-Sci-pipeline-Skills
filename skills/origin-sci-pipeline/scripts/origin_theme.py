@@ -3324,6 +3324,16 @@ def resolve_style_bundle(
         journal_spec=eff_js,
     )
     export_spec = resolve_export_spec(c, journal_spec=eff_js)
+    if export_spec.get("trim_pad_px") is not None:
+        eff_bundle_w_mm = export_spec.get("target_width_mm") or c.get("width_mm") or theme.get("width_mm")
+        if eff_bundle_w_mm is not None and not isinstance(eff_bundle_w_mm, bool) and float(eff_bundle_w_mm) > 0.0:
+            eff_bundle_px = int(round((float(eff_bundle_w_mm) / 25.4) * float(export_spec["dpi"])))
+            if eff_bundle_px <= 2 * int(export_spec["trim_pad_px"]):
+                raise ValueError(
+                    f"ERR_EXPORT_TRIM_PAD_TOO_LARGE: trim_pad_px={export_spec['trim_pad_px']} requires total width > "
+                    f"{2 * int(export_spec['trim_pad_px'])} px (2 * trim_pad_px), got {eff_bundle_px} px "
+                    f"({float(eff_bundle_w_mm):.3g} mm @ {export_spec['dpi']} DPI)."
+                )
     return theme, runtime_spec, export_spec, paper_style_norm
 
 
@@ -3478,6 +3488,38 @@ def resolve_export_spec(
     elif tw_in_pos is not None:
         target_width_mm = round(tw_in_pos * 25.4, 3)
         target_width_in = round(tw_in_pos, 4)
+
+    if trim_pad_px is not None:
+        chk_w_in: Optional[float] = None
+        if tw_mm_pos is not None:
+            chk_w_in = float(tw_mm_pos) / 25.4
+        elif tw_in_pos is not None:
+            chk_w_in = float(tw_in_pos)
+        else:
+            so_dict = c.get("style_overrides") if isinstance(c.get("style_overrides"), dict) else {}
+            so_page = so_dict.get("page") if isinstance(so_dict.get("page"), dict) else {}
+            so_layout = so_dict.get("layout") if isinstance(so_dict.get("layout"), dict) else {}
+            so_w_mm = so_dict.get("width_mm", so_page.get("width_mm", so_layout.get("width_mm")))
+            raw_fb_mm = nested.get("width_mm", c.get("width_mm", so_w_mm))
+            raw_fb_in = nested.get("width_in", c.get("width_in", so_dict.get("width_in", so_page.get("width_in"))))
+            if raw_fb_mm is not None and not isinstance(raw_fb_mm, bool) and math.isfinite(float(raw_fb_mm)) and float(raw_fb_mm) > 0.0:
+                chk_w_in = float(raw_fb_mm) / 25.4
+            elif raw_fb_in is not None and not isinstance(raw_fb_in, bool) and math.isfinite(float(raw_fb_in)) and float(raw_fb_in) > 0.0:
+                chk_w_in = float(raw_fb_in)
+            elif journal_spec and str(journal_spec).strip():
+                js_raw_k = str(journal_spec).strip()
+                js_key = _JOURNAL_SPEC_ALIASES.get(js_raw_k.lower(), js_raw_k)
+                all_js = load_journal_specs()
+                if js_key in all_js and all_js[js_key].get("width_mm") is not None and float(all_js[js_key]["width_mm"]) > 0.0:
+                    chk_w_in = float(all_js[js_key]["width_mm"]) / 25.4
+        if chk_w_in is not None and chk_w_in > 0.0:
+            eff_w_px_chk = int(round(chk_w_in * float(dpi)))
+            if eff_w_px_chk <= 2 * int(trim_pad_px):
+                raise ValueError(
+                    f"ERR_EXPORT_TRIM_PAD_TOO_LARGE: trim_pad_px={trim_pad_px} requires total width > "
+                    f"{2 * int(trim_pad_px)} px (2 * trim_pad_px), got {eff_w_px_chk} px "
+                    f"({chk_w_in * 25.4:.3g} mm @ {dpi} DPI)."
+                )
 
     advisories: List[str] = []
     if target_width_mm is not None and margin_mode in (1, 3):

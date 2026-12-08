@@ -2406,8 +2406,12 @@ def _trim_and_fit_raster_exact_pad(
             bg_threshold=bg_threshold,
         )
 
-    tgt_w = max(1, int(target_width_px))
+    tgt_w = int(target_width_px)
     pad_i = max(0, int(pad_px))
+    if tgt_w <= 2 * pad_i:
+        raise ValueError(
+            f"ERR_EXPORT_TRIM_PAD_TOO_LARGE: trim_pad_px={pad_i} requires target_width_px > {2 * pad_i}, got {tgt_w}."
+        )
     thr_i = max(1, min(255, int(bg_threshold)))
     raw_bytes = p.read_bytes()
     with Image.open(io.BytesIO(raw_bytes)) as im_in:
@@ -2442,8 +2446,8 @@ def _trim_and_fit_raster_exact_pad(
         bx0, by0, bx1, by1 = fg_bbox
         fg_crop = rgb.crop((bx0, by0, bx1, by1))
         fg_w, fg_h = fg_crop.size
-        eff_pad = pad_i if tgt_w > 2 * pad_i else max(0, (tgt_w - 1) // 2)
-        inner_w = max(1, tgt_w - 2 * eff_pad)
+        eff_pad = pad_i
+        inner_w = tgt_w - 2 * eff_pad
         inner_h = max(1, int(round(float(fg_h) * (float(inner_w) / max(float(fg_w), 1.0)))))
         fg_resized = (
             fg_crop.resize((inner_w, inner_h), resample=Image.Resampling.LANCZOS)
@@ -2686,6 +2690,13 @@ def safe_expgraph_tif_and_png(
 
     size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
     dpi_val = int(tif_dpi)
+    if trim_pad_px is not None and req_width_in is not None and req_width_in > 0.0:
+        req_w_px_guard = int(round(float(req_width_in) * float(dpi_val)))
+        if req_w_px_guard <= 2 * max(0, int(trim_pad_px)):
+            raise ValueError(
+                f"ERR_EXPORT_TRIM_PAD_TOO_LARGE: trim_pad_px={int(trim_pad_px)} requires target_width_px > "
+                f"{2 * max(0, int(trim_pad_px))}, got {req_w_px_guard} ({float(req_width_in) * 25.4:.3g} mm @ {dpi_val} DPI)."
+            )
     comp_key = str(tif_compression or "lzw").strip().lower()
     tif_path = out_p / f"{stem}.tif"
     png_path = out_p / f"{stem}.png"
@@ -2707,7 +2718,11 @@ def safe_expgraph_tif_and_png(
             else (page_px_w_3d if is_page_3d else None)
         )
         do_trim_3d = (not is_page_3d) or (trim_pad_px is not None)
-        eff_3d_pad = 36 if trim_pad_px is None else max(0, int(trim_pad_px))
+        eff_3d_pad = (
+            max(0, int(trim_pad_px))
+            if trim_pad_px is not None
+            else (min(36, max(1, int(req_px_w_3d) // 6)) if (has_explicit_w_3d and req_px_w_3d is not None) else 36)
+        )
         if not do_trim_3d:
             capture_px_3d = req_px_w_3d
         elif not has_explicit_w_3d:
@@ -3073,6 +3088,13 @@ def safe_expgraph_pdf(
     margins = _build_expgraph_margin_cascade(margin_mode, c, warn_unsupported_tight_in_page=False)
 
     size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
+    if trim_pad_px is not None and req_width_in is not None and req_width_in > 0.0:
+        req_w_pdf_guard = int(round(float(req_width_in) * 300.0))
+        if req_w_pdf_guard <= 2 * max(0, int(trim_pad_px)):
+            raise ValueError(
+                f"ERR_EXPORT_TRIM_PAD_TOO_LARGE: trim_pad_px={int(trim_pad_px)} requires 300-DPI target_width_px > "
+                f"{2 * max(0, int(trim_pad_px))}, got {req_w_pdf_guard} ({float(req_width_in) * 25.4:.3g} mm)."
+            )
     pdf_p = out_p / f"{stem}.pdf"
 
     if has_3d_opengl_layer(op, gp):
@@ -3085,7 +3107,11 @@ def safe_expgraph_pdf(
         page_px_w_pdf = max(1, int(round(pw_in_pdf * 300.0)))
         target_px_pdf = max(1, int(round(eff_w_in_pdf * 300.0)))
         do_trim_pdf = (not is_page_pdf) or (trim_pad_px is not None)
-        eff_pdf_pad = 36 if trim_pad_px is None else max(0, int(trim_pad_px))
+        eff_pdf_pad = (
+            max(0, int(trim_pad_px))
+            if trim_pad_px is not None
+            else (min(36, max(1, int(target_px_pdf) // 6)) if has_explicit_w_pdf else 36)
+        )
         if not do_trim_pdf:
             wgl_render_px_pdf = max(64, target_px_pdf)
         elif not has_explicit_w_pdf:

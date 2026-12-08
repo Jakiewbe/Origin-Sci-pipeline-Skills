@@ -2720,8 +2720,48 @@ def _compile_universal_chart_grammar(
                 ly.layer_id = lid
                 cats_found = cats_found or ly.categories
                 p_layers.append(ly)
-            elif mark in ("contour_pseudocolor", "contour_2d"):
-                sub_c = _compile_contour_pseudocolor_2d(l_cfg, theme, loaded_tables)
+            elif mark in ("contour_pseudocolor", "contour_2d", "matrix_heatmap", "heatmap"):
+                eff_l_cfg = dict(l_cfg)
+                s0_l = (
+                    eff_l_cfg["series"][0]
+                    if (isinstance(eff_l_cfg.get("series"), list) and eff_l_cfg["series"] and isinstance(eff_l_cfg["series"][0], dict))
+                    else {}
+                )
+                for inh_k in (
+                    "color_scheme",
+                    "colormap",
+                    "palette_colors",
+                    "color_stops",
+                    "center_zero",
+                    "diverging",
+                    "z_limits",
+                    "z_min",
+                    "z_max",
+                    "z_label",
+                    "z_unit",
+                    "matrix_x",
+                    "matrix_y",
+                    "matrix_z",
+                    "x_grid",
+                    "y_grid",
+                    "z_matrix",
+                    "z_grid",
+                    "state_labels",
+                ):
+                    if eff_l_cfg.get(inh_k) is None:
+                        if s0_l.get(inh_k) is not None:
+                            eff_l_cfg[inh_k] = s0_l[inh_k]
+                        elif p_cfg.get(inh_k) is not None:
+                            eff_l_cfg[inh_k] = p_cfg[inh_k]
+                        elif (
+                            inh_k in ("color_scheme", "colormap", "palette_colors", "color_stops", "center_zero", "diverging")
+                            and cfg.get(inh_k) is not None
+                        ):
+                            eff_l_cfg[inh_k] = cfg[inh_k]
+                if mark in ("matrix_heatmap", "heatmap"):
+                    sub_c = _compile_matrix_heatmap_new(eff_l_cfg, theme, loaded_tables)
+                else:
+                    sub_c = _compile_contour_pseudocolor_2d(eff_l_cfg, theme, loaded_tables)
                 sub_pnl_c = next((pn for pn in sub_c.panels if pn.z_axis is not None), sub_c.panels[0])
                 ly = sub_pnl_c.layers[0]
                 ly.y_axis = ya
@@ -2787,7 +2827,26 @@ def _compile_universal_chart_grammar(
             breaks=y1_cfg.get("breaks", p_cfg.get("y_breaks", [])),
         )
         z_cfg = p_cfg.get("z_axis")
-        z_ax = AxisSpec.from_dict({**z_cfg, "which": "z"}) if isinstance(z_cfg, dict) else sub_z_ax
+        if isinstance(z_cfg, dict):
+            merged_z_cfg = sub_z_ax.to_dict() if sub_z_ax is not None else {}
+            for zk, zv in z_cfg.items():
+                if zv is not None:
+                    merged_z_cfg[zk] = zv
+            if merged_z_cfg.get("limits") is None and p_cfg.get("z_limits") is not None:
+                merged_z_cfg["limits"] = tuple(p_cfg["z_limits"])
+            merged_z_cfg["which"] = "z"
+            z_ax = AxisSpec.from_dict(merged_z_cfg)
+        elif sub_z_ax is not None:
+            z_ax = sub_z_ax
+        elif p_cfg.get("z_limits") is not None or p_cfg.get("z_label") is not None:
+            z_ax = AxisSpec(
+                which="z",
+                label=str(p_cfg.get("z_label", "")),
+                unit=p_cfg.get("z_unit"),
+                limits=tuple(p_cfg["z_limits"]) if p_cfg.get("z_limits") is not None else None,
+            )
+        else:
+            z_ax = None
         y2_ax = None
         if has_y2 or y2_cfg is not None:
             y2_d = y2_cfg or {}
