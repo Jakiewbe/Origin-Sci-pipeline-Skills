@@ -1,9 +1,9 @@
 ---
 name: origin-sci-pipeline
-description: OriginPro-native scientific plotting, template reuse, and cross-OPJU composition pipeline (v9.2). Use for plotting CSV/Excel data, exporting editable OriginPro .opju/.opj or journal TIFF/PDF (Nature/Science/Cell/ACS/IEEE), reusing .otpu/.oth templates, safely updating .opju, composing multi-panel figures across OPJUs, or offline previews on macOS/Linux/cloud agents. 触发词：科研绘图、论文出图、OriginPro、.opju、跨OPJU组图、拼版、模板复用、统计显著性、XPS/Raman/XRD/FTIR/EIS/生存曲线/火山图。
+description: OriginPro-native scientific plotting, template reuse, and cross-OPJU composition pipeline (v9.3). Use for plotting CSV/Excel data, exporting editable OriginPro .opju/.opj or journal TIFF/PDF (Nature/Science/Cell/ACS/IEEE), reusing .otpu/.oth templates, safely updating .opju, composing multi-panel figures across OPJUs, or offline previews on macOS/Linux/cloud agents. 触发词：科研绘图、论文出图、OriginPro、.opju、跨OPJU组图、拼版、模板复用、统计显著性、XPS/Raman/XRD/FTIR/EIS/生存曲线/火山图。
 ---
 
-# SciOrigin v9.2
+# SciOrigin v9.3
 
 - **Entry** (`<SKILL_DIR>` = directory of this file):
   - Windows native: `powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>/scripts/invoke_sciorigin.ps1" <subcmd>`
@@ -13,6 +13,10 @@ description: OriginPro-native scientific plotting, template reuse, and cross-OPJ
   - **Discover & Inspect**: `doctor` reports `user_files_dir` and `user_asset_counts`; run `list-templates [-q <kw>]` to find existing Origin `User Files` `.otpu`/`.otp`/`.oth`/`.pal` assets without launching Origin, then `inspect <asset>` (supports `.otpu`, `.otp`, `.oth`, `.pal`, `.opju`).
   - **Path A (Apply personal style across all 44 modes)**: `extract-style <tpl_or_theme_or_opju...> -o custom_style.json [--paper-style-out paper_style.json]` extracts font/weight/pt, `box`/`open_l` frame, `in`/`out` ticks, stroke widths, legend box/horizontal layout, and color palette; reference `"style_preset": "./custom_style.json"` (or `--paper-style ./paper_style.json`).
   - **Path B (Direct 1:1 structural reuse)**: `init-template render_template --from <tpl.otpu|theme.oth> [--data <table.csv>] -o task_config.json` (or `init-template update_existing --from <old.opju> [--data <new.csv>] -o task_config.json`) auto-scaffolds exact layer/plot/column `bindings`.
+- **v9.3 3-Way Routing & Safe Batch Gate**:
+  - **New figure w/ personal style**: `extract-style <ref.opju|.otpu|.oth> -o custom_style.json` (extracts plot-area occupancy, margins, stroke ratios, legend mode & palette) -> `run` (fresh/untouched pipeline `output_dir` writes directly; pre-existing/GUI-edited files auto-block with `ERR_TARGET_EXISTS_PROTECTED`).
+  - **Existing `.opju` triage & upgrade**: `audit-opju [--strict] <dir_or_file.opju>` triages `native_clean` / `manual_preserve` (3D/custom vector/micrograph inset) / `surgical_update` / `safe_redraw` / `open_error`.
+  - **Batch / overwrite safety (3-figure sample gate)**: test 3 representative figures first via `run <cfg.json> --stage --batch-id <id>` -> inspect `_qa_previews/*_diff_1to1.jpg` & `quality_audit.json` (pixel collision/overlap/overflow/shrinkage gates; opt-in `export.trim_pad_px: 24` on `tight_in_page`) -> `deploy <dir> --batch-id <id>` (atomic backup + promotion) or `rollback <dir> --batch-id <id>`.
 - **Key Domain & Delivery Contracts**:
   - **Journal column width**: When a fixed column width (`nature_single_89mm`, `nature_double_183mm`, etc.) requires exact outer width on exported raster/PDF, set `export.crop: "page"` (`tight_in_page` trims outer margins).
   - **XRD / Spectroscopy waterfall**: Use `mode: "waterfall"`, `x_window: [lo, hi]`, and top-level `reference_sticks: [{"name": "...", "peaks": [...]}]`.

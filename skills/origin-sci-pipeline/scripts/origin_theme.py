@@ -3793,10 +3793,16 @@ def synthesize_style_profile(
     canvas_locked = False
     curve_locked = False
     legend_locked = False
+    marker_size_explicit = False
+    tick_label_explicit = False
     chosen_palette: Optional[List[str]] = None
     palette_source_name: Optional[str] = None
     bar_extracted: Optional[Dict[str, Any]] = None
     deconv_extracted: Optional[Dict[str, Any]] = None
+    geom_extracted: Optional[Dict[str, Any]] = None
+    stroke_ratios_extracted: Optional[Dict[str, Any]] = None
+    leg_bg_mode_extracted: Optional[str] = None
+    fidelity_summary_extracted: Optional[Any] = None
 
     for idx_s, src in enumerate(inspected_sources):
         s_kind = str(src.get("kind") or "")
@@ -3829,6 +3835,15 @@ def synthesize_style_profile(
             if im_s not in inferred_mappings:
                 inferred_mappings.append(im_s)
 
+        if geom_extracted is None and isinstance(style_blk.get("geometry_metrics"), dict):
+            geom_extracted = {"source": s_name, **style_blk["geometry_metrics"]}
+        if stroke_ratios_extracted is None and isinstance(style_blk.get("stroke_ratios"), dict):
+            stroke_ratios_extracted = {"source": s_name, **style_blk["stroke_ratios"]}
+        if leg_bg_mode_extracted is None and style_blk.get("legend_background_mode"):
+            leg_bg_mode_extracted = str(style_blk["legend_background_mode"]).strip()
+        if fidelity_summary_extracted is None and style_blk.get("style_fidelity_summary") is not None:
+            fidelity_summary_extracted = style_blk["style_fidelity_summary"]
+
         # 2. Typography
         if not typo_locked and style_blk.get("font_family"):
             fam = str(style_blk["font_family"]).strip()
@@ -3843,12 +3858,22 @@ def synthesize_style_profile(
                 base_theme["axis_label_size"] = ax_pt
                 on_d["axis_title_pt"] = ax_pt
                 on_d["dual_y_axis_title_pt"] = ax_pt
+            sr_blk = style_blk.get("stroke_ratios") if isinstance(style_blk.get("stroke_ratios"), dict) else {}
             if style_blk.get("tick_label_pt"):
                 tk_pt = round(float(style_blk["tick_label_pt"]), 2)
                 base_theme["tick_label_size"] = tk_pt
                 on_d["tick_label_pt"] = tk_pt
                 on_d["inset_tick_label_pt"] = round(max(6.0, tk_pt * 0.72), 2)
                 on_d["inset_title_pt"] = round(max(6.5, tk_pt * 0.78), 2)
+                tick_label_explicit = True
+            elif style_blk.get("axis_title_pt") and sr_blk.get("tick_to_title_font_ratio"):
+                tt_r = float(sr_blk["tick_to_title_font_ratio"])
+                if 0.25 <= tt_r <= 2.0:
+                    tk_pt = round(float(base_theme["axis_label_size"]) * tt_r, 2)
+                    base_theme["tick_label_size"] = tk_pt
+                    on_d["tick_label_pt"] = tk_pt
+                    on_d["inset_tick_label_pt"] = round(max(6.0, tk_pt * 0.72), 2)
+                    on_d["inset_title_pt"] = round(max(6.5, tk_pt * 0.78), 2)
             if style_blk.get("legend_pt"):
                 lg_pt = round(float(style_blk["legend_pt"]), 2)
                 base_theme["title_annot_size"] = lg_pt
@@ -3959,6 +3984,47 @@ def synthesize_style_profile(
                         f"[{s_name}] Wide/non-standard canvas ({pw:.2f}x{ph:.2f} in, box aspect {aspect:.2f}) "
                         "not forced onto general single-panel preset; kept balanced 4:3 canvas."
                     )
+        elif not canvas_locked:
+            gm_cand = style_blk.get("geometry_metrics") if isinstance(style_blk.get("geometry_metrics"), dict) else {}
+            mp_cand = gm_cand.get("margins_pct") if isinstance(gm_cand.get("margins_pct"), dict) else (
+                style_blk.get("margins_pct") if isinstance(style_blk.get("margins_pct"), dict) else None
+            )
+            if isinstance(mp_cand, dict) and all(k_m in mp_cand and mp_cand[k_m] is not None for k_m in ("left", "right", "top", "bottom")):
+                try:
+                    ml = float(mp_cand["left"])
+                    mr = float(mp_cand["right"])
+                    mt = float(mp_cand["top"])
+                    mb = float(mp_cand["bottom"])
+                except Exception:
+                    ml, mr, mt, mb = -1.0, -1.0, -1.0, -1.0
+                w_pct_m = 100.0 - ml - mr
+                h_pct_m = 100.0 - mt - mb
+                if ml >= 0.0 and mr >= 0.0 and mt >= 0.0 and mb >= 0.0 and w_pct_m >= 20.0 and h_pct_m >= 20.0:
+                    on_d = base_theme.setdefault("origin_native", {})
+                    pw = float(on_d.get("page_rect_w_in") or 8.0)
+                    ph = float(on_d.get("page_rect_h_in") or 6.0)
+                    bl = pw * (ml / 100.0)
+                    bt = ph * (mt / 100.0)
+                    bw = pw * (w_pct_m / 100.0)
+                    bh = ph * (h_pct_m / 100.0)
+                    aspect = bw / max(bh, 1e-6)
+                    if 0.35 <= aspect <= 3.0:
+                        on_d["box_rect_left_in"] = round(bl, 4)
+                        on_d["box_rect_top_in"] = round(bt, 4)
+                        on_d["box_rect_w_in"] = round(bw, 4)
+                        on_d["box_rect_h_in"] = round(bh, 4)
+                        sq_side = round(min(bw, bh), 4)
+                        on_d["box_sq_left_in"] = round(bl + 0.5 * max(0.0, bw - sq_side), 4)
+                        on_d["box_sq_top_in"] = round(bt, 4)
+                        on_d["box_sq_side_in"] = sq_side
+                        on_d["margins_pct"] = {
+                            "left": round(ml, 2),
+                            "right": round(mr, 2),
+                            "top": round(mt, 2),
+                            "bottom": round(mb, 2),
+                        }
+                        extracted_facts["margins_pct"] = {"source": s_name, **on_d["margins_pct"]}
+                        canvas_locked = True
 
         # 5. Curve / Symbol Stroke
         if not curve_locked and style_blk.get("curve_lw_pt"):
@@ -3977,6 +4043,7 @@ def synthesize_style_profile(
                 msz = round(float(style_blk["marker_size_pt"]), 2)
                 on_d["marker_size_pt"] = msz
                 on_d["inset_marker_size_pt"] = round(max(3.0, msz * 0.67), 2)
+                marker_size_explicit = True
             extracted_facts["curves"] = {
                 "source": s_name,
                 "curve_lw_pt": clw,
@@ -3985,8 +4052,14 @@ def synthesize_style_profile(
             curve_locked = True
 
         # 6. Legend Frame & Layout
-        if not legend_locked and ("legend_box" in style_blk or "legend_layout" in style_blk):
-            lbox = bool(style_blk.get("legend_box", False))
+        if not legend_locked and (
+            "legend_box" in style_blk or "legend_layout" in style_blk or "legend_background_mode" in style_blk
+        ):
+            if "legend_box" in style_blk:
+                lbox = bool(style_blk.get("legend_box", False))
+            else:
+                lbgm = str(style_blk.get("legend_background_mode") or "transparent").strip().lower()
+                lbox = lbgm in ("framed_box", "opaque_box", "box", "framed")
             llay = str(style_blk.get("legend_layout") or "auto").strip().lower()
             if llay not in VALID_LEGEND_LAYOUTS:
                 llay = "auto"
@@ -4020,6 +4093,47 @@ def synthesize_style_profile(
             bar_extracted = {"source": s_name, **style_blk["bar_style"]}
         if isinstance(style_blk.get("deconv_colors"), dict) and deconv_extracted is None:
             deconv_extracted = {"source": s_name, **style_blk["deconv_colors"]}
+
+    # Honor stroke_ratios when curve_lw_pt or marker_size_pt were not explicitly bound on plots
+    if stroke_ratios_extracted is not None:
+        on_sr = base_theme.setdefault("origin_native", {})
+        if not curve_locked and stroke_ratios_extracted.get("line_to_box_ratio") is not None:
+            try:
+                l2b_val = float(stroke_ratios_extracted["line_to_box_ratio"])
+            except Exception:
+                l2b_val = 0.0
+            if 0.25 <= l2b_val <= 8.0:
+                clw = round(max(0.4, float(base_theme["figure_box_linewidth"]) * l2b_val), 2)
+                slw = round(max(0.5, clw * 0.56), 2)
+                base_theme["curve_linewidth"] = clw
+                base_theme["guide_linewidth"] = slw
+                base_theme["callout_leader_linewidth"] = slw
+                on_sr["curve_w"] = int(round(clw * 500.0))
+                on_sr["fit_envelope_w"] = int(round(clw * 500.0))
+                on_sr["component_w"] = int(round(slw * 500.0))
+                on_sr["baseline_w"] = int(round(slw * 460.0))
+                on_sr["guide_w"] = int(round(slw * 500.0))
+                curve_locked = True
+        if not marker_size_explicit and stroke_ratios_extracted.get("symbol_to_line_ratio") is not None:
+            try:
+                s2l_val = float(stroke_ratios_extracted["symbol_to_line_ratio"])
+            except Exception:
+                s2l_val = 0.0
+            if 0.4 <= s2l_val <= 12.0:
+                msz = round(max(2.0, float(base_theme["curve_linewidth"]) * s2l_val), 2)
+                on_sr["marker_size_pt"] = msz
+                on_sr["inset_marker_size_pt"] = round(max(3.0, msz * 0.67), 2)
+        if not tick_label_explicit and stroke_ratios_extracted.get("tick_to_title_font_ratio") is not None:
+            try:
+                tt_val = float(stroke_ratios_extracted["tick_to_title_font_ratio"])
+            except Exception:
+                tt_val = 0.0
+            if 0.25 <= tt_val <= 2.0:
+                tk_pt = round(float(base_theme["axis_label_size"]) * tt_val, 2)
+                base_theme["tick_label_size"] = tk_pt
+                on_sr["tick_label_pt"] = tk_pt
+                on_sr["inset_tick_label_pt"] = round(max(6.0, tk_pt * 0.72), 2)
+                on_sr["inset_title_pt"] = round(max(6.5, tk_pt * 0.78), 2)
 
     if chosen_palette:
         base_theme["series_palette"] = list(chosen_palette)
@@ -4064,6 +4178,95 @@ def synthesize_style_profile(
 
     eff_pal = list(base_theme.get("series_palette") or _PAIRED_INTERLEAVED)
     on_final = base_theme.get("origin_native") or {}
+
+    pw_fin = max(float(on_final.get("page_rect_w_in") or 8.0), 1e-6)
+    ph_fin = max(float(on_final.get("page_rect_h_in") or 6.0), 1e-6)
+    bl_fin = float(on_final.get("box_rect_left_in") or 1.40)
+    bt_fin = float(on_final.get("box_rect_top_in") or 0.66)
+    bw_fin = float(on_final.get("box_rect_w_in") or 6.08)
+    bh_fin = float(on_final.get("box_rect_h_in") or 4.44)
+    def_margins_pct = {
+        "left": round(max(0.0, (bl_fin / pw_fin) * 100.0), 2),
+        "right": round(max(0.0, ((pw_fin - bl_fin - bw_fin) / pw_fin) * 100.0), 2),
+        "top": round(max(0.0, (bt_fin / ph_fin) * 100.0), 2),
+        "bottom": round(max(0.0, ((ph_fin - bt_fin - bh_fin) / ph_fin) * 100.0), 2),
+    }
+    def_plot_area_ratio = round(max(0.0, min(1.0, (bw_fin * bh_fin) / (pw_fin * ph_fin))), 4)
+    def_frame_aspect = round(bw_fin / max(bh_fin, 1e-6), 4)
+
+    raw_gm = geom_extracted if isinstance(geom_extracted, dict) else {}
+    raw_mp = raw_gm.get("margins_pct") if isinstance(raw_gm.get("margins_pct"), dict) else {}
+    final_margins_pct = {
+        "left": round(float(raw_mp.get("left", def_margins_pct["left"])), 2),
+        "right": round(float(raw_mp.get("right", def_margins_pct["right"])), 2),
+        "top": round(float(raw_mp.get("top", def_margins_pct["top"])), 2),
+        "bottom": round(float(raw_mp.get("bottom", def_margins_pct["bottom"])), 2),
+    }
+    final_geometry_metrics: Dict[str, Any] = {
+        "plot_area_ratio": round(
+            float(raw_gm["plot_area_ratio"]) if raw_gm.get("plot_area_ratio") is not None else def_plot_area_ratio,
+            4,
+        ),
+        "margins_pct": final_margins_pct,
+        "frame_aspect_ratio": round(
+            float(raw_gm["frame_aspect_ratio"]) if raw_gm.get("frame_aspect_ratio") is not None else def_frame_aspect,
+            4,
+        ),
+    }
+
+    box_lw_fin = max(float(base_theme.get("figure_box_linewidth") or 1.2), 1e-6)
+    curve_lw_fin = max(float(base_theme.get("curve_linewidth") or 2.2), 1e-6)
+    marker_sz_fin = float(on_final.get("marker_size_pt", 7.5))
+    ax_pt_fin = max(float(base_theme.get("axis_label_size") or 22.0), 1e-6)
+    tk_pt_fin = float(base_theme.get("tick_label_size") or 19.0)
+
+    raw_sr = stroke_ratios_extracted if isinstance(stroke_ratios_extracted, dict) else {}
+    final_stroke_ratios: Dict[str, float] = {
+        "line_to_box_ratio": round(
+            float(raw_sr["line_to_box_ratio"])
+            if raw_sr.get("line_to_box_ratio") is not None
+            else (curve_lw_fin / box_lw_fin),
+            4,
+        ),
+        "symbol_to_line_ratio": round(
+            float(raw_sr["symbol_to_line_ratio"])
+            if raw_sr.get("symbol_to_line_ratio") is not None
+            else (marker_sz_fin / curve_lw_fin),
+            4,
+        ),
+        "tick_to_title_font_ratio": round(
+            float(raw_sr["tick_to_title_font_ratio"])
+            if raw_sr.get("tick_to_title_font_ratio") is not None
+            else (tk_pt_fin / ax_pt_fin),
+            4,
+        ),
+    }
+
+    final_legend_bg_mode = str(
+        leg_bg_mode_extracted
+        if leg_bg_mode_extracted
+        else ("framed_box" if bool(base_theme.get("legend_box", False)) else "transparent")
+    )
+    if fidelity_summary_extracted is not None:
+        final_fidelity_summary: Any = fidelity_summary_extracted
+    else:
+        final_fidelity_summary = (
+            f"{base_theme.get('axis_frame', 'box')} frame ({box_lw_fin:.2f} pt), "
+            f"line/box={final_stroke_ratios['line_to_box_ratio']:.2f}, "
+            f"plot_area_ratio={final_geometry_metrics['plot_area_ratio']:.3f}, "
+            f"{final_legend_bg_mode} legend"
+        )
+
+    base_theme["geometry_metrics"] = final_geometry_metrics
+    base_theme["stroke_ratios"] = final_stroke_ratios
+    base_theme["legend_background_mode"] = final_legend_bg_mode
+    base_theme["style_fidelity_summary"] = final_fidelity_summary
+
+    extracted_facts["geometry_metrics"] = final_geometry_metrics
+    extracted_facts["stroke_ratios"] = final_stroke_ratios
+    extracted_facts["legend_background_mode"] = final_legend_bg_mode
+    extracted_facts["style_fidelity_summary"] = final_fidelity_summary
+
     paper_so: Dict[str, Any] = {
         "typography": {
             "font_family": base_theme["font_family"],
@@ -4113,6 +4316,10 @@ def synthesize_style_profile(
         "preset_id": eff_preset_id,
         "paper_id": eff_paper_id,
         "sources": sources_meta,
+        "geometry_metrics": final_geometry_metrics,
+        "stroke_ratios": final_stroke_ratios,
+        "legend_background_mode": final_legend_bg_mode,
+        "style_fidelity_summary": final_fidelity_summary,
         "extracted_facts": extracted_facts,
         "inferred_mappings": inferred_mappings,
         "unmapped_template_features": unmapped_features,

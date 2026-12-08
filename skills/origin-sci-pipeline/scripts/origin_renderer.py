@@ -25,8 +25,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import chart_grammar as cg
+import layout_solver as ls
 import origin_builder as ob
 import origin_compat as oc
+import origin_domain_builders as _odb
 import origin_project_io as pio
 import origin_theme as ot
 import tabular_core as tc
@@ -280,6 +282,12 @@ def _infer_panel_xy_bounds(
     panel: cg.PanelSpec,
     y_axis_filter: str = "y1",
     reserve_top_legend_space: bool = False,
+    *,
+    rect_pct: Optional[Tuple[float, float, float, float]] = None,
+    page_w_in: Optional[float] = None,
+    page_h_in: Optional[float] = None,
+    base_legend_pt: Optional[float] = None,
+    all_leg: Optional[Sequence[Tuple[Any, ...]]] = None,
 ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
     xs: List[float] = []
     ys: List[float] = []
@@ -555,6 +563,22 @@ def _infer_panel_xy_bounds(
             top_legend_headroom=reserve_top_legend_space,
         )
         y_bounds = (float(ry_100["from"]), float(ry_100["to"]))
+        if reserve_top_legend_space:
+            est_100_blk = _estimate_panel_legend_block(
+                panel,
+                rect_pct=rect_pct,
+                page_w_in=page_w_in,
+                page_h_in=page_h_in,
+                base_legend_pt=base_legend_pt,
+                horizontal=True,
+                all_leg=all_leg,
+            )
+            leg_h_100 = float(est_100_blk.get("box_h_frac") or 0.0)
+            if leg_h_100 > 0.0:
+                req_clear_100 = min(0.46, max(0.22, leg_h_100 + 0.07))
+                req_top_100 = 100.0 / max(0.48, 1.0 - req_clear_100)
+                if y_bounds[1] < req_top_100:
+                    y_bounds = (0.0, float(math.ceil(req_top_100 / 5.0) * 5.0))
     elif ys:
         y_lo, y_hi = min(ys), max(ys)
         if y_hi <= y_lo:
@@ -586,30 +610,87 @@ def _infer_panel_xy_bounds(
                 if ly.y_axis == y_axis_filter
             )
             has_lbl = any(
-                (ly.show_value_labels or any(s.show_value_labels for s in ly.series))
+                (
+                    ly.show_value_labels
+                    or ly.label_placement is not None
+                    or any(s.show_value_labels or s.label_placement is not None for s in ly.series)
+                )
                 for ly in panel.layers
                 if ly.y_axis == y_axis_filter
+            )
+            has_below_lbl = any(
+                (
+                    (s.show_value_labels or ly.show_value_labels or s.label_placement is not None or ly.label_placement is not None)
+                    and str(s.label_placement or ly.label_placement or "").strip().lower() == "below"
+                )
+                for ly in panel.layers
+                if ly.y_axis == y_axis_filter
+                for s in ly.series
+            )
+            has_above_lbl = any(
+                (
+                    (s.show_value_labels or ly.show_value_labels or s.label_placement is not None or ly.label_placement is not None)
+                    and str(s.label_placement or ly.label_placement or "above").strip().lower() in ("above", "outside_top", "auto")
+                )
+                for ly in panel.layers
+                if ly.y_axis == y_axis_filter
+                for s in ly.series
             )
             zero_anchor_y = bool(panel.align_zero or ((y_lo >= 0.0 or y_hi <= 0.0) and has_bar_mark))
             touches_zero = (not has_bar_mark) and (not panel.align_zero) and (y_lo >= 0.0) and (y_lo <= 0.05 * span)
             y_lo_eff = y_lo
             y_hi_eff = y_hi
+            zero_anchor_below = False
             if has_bar_mark and y_lo < 0.0:
                 bar_full_sp = max(max(0.0, y_hi) - y_lo, 1e-6)
                 y_lo_eff = y_lo - (0.24 if has_lbl else 0.10) * bar_full_sp
                 y_hi_eff = max(0.0, y_hi)
+            elif has_below_lbl and not has_bar_mark:
+                y_lo_pad_b = y_lo - 0.12 * span
+                if y_lo >= 0.08 * span:
+                    y_lo_eff = max(0.0, y_lo_pad_b)
+                    zero_anchor_below = (y_lo_eff == 0.0)
+                else:
+                    y_lo_eff = y_lo_pad_b
+                touches_zero = False
             elif has_yerr_nonbar and not zero_anchor_y and not touches_zero:
                 y_lo_pad = y_lo - 0.06 * span
                 y_lo_eff = max(0.0, y_lo_pad) if y_lo > 0.0 else y_lo_pad
+            if has_above_lbl and not has_bar_mark and not reserve_top_legend_space:
+                y_hi_eff = max(y_hi_eff, y_hi + 0.075 * span)
             ry = ot.compute_nice_axis_range(
                 y_lo_eff,
                 y_hi_eff,
                 axis_kind="quantitative",
-                zero_anchor=bool(zero_anchor_y or touches_zero),
+                zero_anchor=bool(((zero_anchor_y or touches_zero) and not has_below_lbl) or zero_anchor_below),
                 zero_breath_frac=(0.05 if touches_zero else 0.0),
-                top_legend_headroom=bool(reserve_top_legend_space or (has_lbl and y_hi > 0.0)),
+                top_legend_headroom=bool(reserve_top_legend_space or (has_bar_mark and has_lbl and y_hi > 0.0)),
             )
             y_bounds = (float(ry["from"]), float(ry["to"]))
+            if reserve_top_legend_space and y_axis_filter == "y1" and target_ax.limits is None and target_ax.scale != "log10":
+                est_top_blk = _estimate_panel_legend_block(
+                    panel,
+                    rect_pct=rect_pct,
+                    page_w_in=page_w_in,
+                    page_h_in=page_h_in,
+                    base_legend_pt=base_legend_pt,
+                    horizontal=True,
+                    all_leg=all_leg,
+                )
+                leg_h_frac = float(est_top_blk.get("box_h_frac") or 0.0)
+                if leg_h_frac > 0.0:
+                    req_clear_frac = min(0.46, max(0.22, leg_h_frac + (0.11 if has_above_lbl else 0.05)))
+                    req_top_leg = y_bounds[0] + max(y_hi - y_bounds[0], 1e-6) / max(0.48, 1.0 - req_clear_frac)
+                    if y_bounds[1] < req_top_leg:
+                        ry_tl = ot.compute_nice_axis_range(
+                            y_bounds[0],
+                            req_top_leg,
+                            axis_kind="quantitative",
+                            zero_anchor=(y_bounds[0] == 0.0),
+                            zero_breath_frac=0.0,
+                            top_legend_headroom=False,
+                        )
+                        y_bounds = (y_bounds[0], max(float(ry_tl["to"]), req_top_leg))
             if reserve_top_legend_space and has_bar_mark and target_ax.limits is None and target_ax.scale != "log10":
                 tot_bar_s = sum(len(ly.series) for ly in panel.layers if ly.y_axis == y_axis_filter and "bar" in ly.mark)
                 has_other_y_curve = (
@@ -635,6 +716,28 @@ def _infer_panel_xy_bounds(
     else:
         y_bounds = (0.0, 1.0)
 
+    # Hard post-guard for XPS / spectral `peak_callout` bent arrows + legend headroom
+    has_peak_callouts_y = y_axis_filter == "y1" and any(g.kind == "peak_callout" for g in panel.guides)
+    if has_peak_callouts_y and target_ax.limits is None and target_ax.scale != "log10" and ys:
+        pk_max_y = max(
+            [max(ys)]
+            + [float(g.y) for g in panel.guides if g.kind == "peak_callout" and g.y is not None]
+        )
+        cur_pk_span = max(pk_max_y - y_bounds[0], y_bounds[1] - y_bounds[0], 1e-6)
+        n_pk_g = sum(1 for g in panel.guides if g.kind == "peak_callout")
+        pk_pad = (0.58 if n_pk_g >= 3 else 0.44) if reserve_top_legend_space else 0.32
+        req_pk_top = pk_max_y + pk_pad * cur_pk_span
+        if y_bounds[1] < req_pk_top:
+            ry_pk = ot.compute_nice_axis_range(
+                y_bounds[0],
+                req_pk_top,
+                axis_kind="quantitative",
+                zero_anchor=(y_bounds[0] == 0.0),
+                zero_breath_frac=0.0,
+                top_legend_headroom=False,
+            )
+            y_bounds = (y_bounds[0], max(float(ry_pk["to"]), req_pk_top))
+
     # Hard post-guard: ensure highest sig_bracket + star always has >=15% headroom (or >=26% with interior top legend)
     if sig_bracket_ys and target_ax.limits is None and target_ax.scale != "log10":
         max_sig_y = max(sig_bracket_ys)
@@ -655,10 +758,10 @@ def _infer_panel_xy_bounds(
 
 
 def _resolve_clean_origin_template(panel_layers: Sequence[cg.LayerSpec]) -> Optional[str]:
-    """Use `STACKCOLUMN` instead of `StackColP` when built-in clutter labels/ribbon links are disabled."""
+    """Use `STACKCOLUMN` instead of `StackColP` when built-in ribbon links are disabled."""
     for ly in panel_layers:
         if ly.mark in ("bar_stacked", "bar_stacked_100pct"):
-            if ly.mark == "bar_stacked_100pct" and (ly.show_value_labels or ly.show_ribbon_links):
+            if ly.mark == "bar_stacked_100pct" and ly.show_ribbon_links:
                 return "StackColP"
             return "STACKCOLUMN"
         if ly.mark == "violin_box":
@@ -679,26 +782,389 @@ def _should_use_interior_top_legend(
     """
     Canonical interior-top horizontal legend policy shared across single-panel and regression/fit pages.
     Honors explicit `panel.legend_style == "interior_top"` everywhere while preserving automatic
-    mark-driven top-band layout for stacked/grouped bars, volcano callouts, and compact distributions.
+    mark-driven top-band layout for stacked/grouped bars, XPS peak callouts, volcano callouts, and compact distributions.
     """
-    if n_leg <= 0 or (panel.legend_style or "").strip().lower() == "none":
+    leg_st = (panel.legend_style or "").strip().lower()
+    if n_leg <= 0 or leg_st == "none":
         return False
-    if (panel.legend_style or "").strip().lower() == "interior_top":
+    if leg_st == "interior_top":
         return True
+    if bool(panel.meta.get("explicit_legend_style")) and leg_st.startswith("corner_"):
+        return False
     if not allow_mark_auto:
         return False
     has_stacked = any(ly.mark in ("bar_stacked", "bar_stacked_100pct") for ly in panel.layers)
     has_grouped_bar = any(ly.mark in ("bar_grouped_gradient", "bar_dot_error") and len(ly.series) >= 2 for ly in panel.layers)
     has_stat = any(ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box") for ly in panel.layers)
     has_volcano = any(ly.layer_id == "volcano_main" for ly in panel.layers) or bool(panel.meta.get("point_callouts"))
+    has_deconv_peaks = any(ly.mark == "deconv_envelope" for ly in panel.layers) or any(
+        g.kind == "peak_callout" for g in panel.guides
+    )
     has_dense_guides = sum(1 for g in panel.guides if g.kind in ("hline", "span_v")) >= 3
     return bool(
         has_stacked
         or has_grouped_bar
         or has_volcano
+        or has_deconv_peaks
         or (has_stat and n_leg <= 7)
         or (has_dense_guides and n_leg <= 4 and not panel.insets)
     )
+
+
+def _collect_panel_legend_labels(
+    panel: cg.PanelSpec,
+    all_leg: Optional[Sequence[Tuple[Any, ...]]] = None,
+) -> Tuple[List[str], bool]:
+    if all_leg is not None:
+        lbls = [str(ent[1]) for ent in all_leg if len(ent) >= 2 and str(ent[1] or "").strip()]
+        has_box = any(len(ent) >= 4 and str(ent[3]) in ("bar", "box") for ent in all_leg)
+        return lbls, has_box
+    lbls_out: List[str] = []
+    has_box_out = False
+    for ly in panel.layers:
+        if ly.mark in ("contour_pseudocolor", "matrix_heatmap", "pie", "pie_2d", "pie_3d"):
+            continue
+        if ly.mark == "bar_grouped_gradient" and len(ly.series) == 1 and panel.y2_axis is None:
+            continue
+        if "bar" in ly.mark:
+            has_box_out = True
+        has_base_fill_ly = any(sr.fill_to_baseline for sr in ly.series)
+        for s in ly.series:
+            if s.meta.get("skip_legend"):
+                continue
+            if has_base_fill_ly and str(s.role or "").strip().lower() == "baseline" and not s.meta.get("include_in_legend"):
+                continue
+            if str(s.name or "").strip():
+                lbls_out.append(str(s.name))
+    return lbls_out, has_box_out
+
+
+def _estimate_panel_legend_block(
+    panel: cg.PanelSpec,
+    *,
+    rect_pct: Optional[Tuple[float, float, float, float]] = None,
+    page_w_in: Optional[float] = None,
+    page_h_in: Optional[float] = None,
+    base_legend_pt: Optional[float] = None,
+    horizontal: bool = False,
+    all_leg: Optional[Sequence[Tuple[Any, ...]]] = None,
+) -> Dict[str, float]:
+    lbls, has_box = _collect_panel_legend_labels(panel, all_leg)
+    if not lbls:
+        return {"width_pct": 0.0, "height_pct": 0.0, "box_w_frac": 0.0, "box_h_frac": 0.0, "n_rows": 0.0}
+    spec = ob.get_active_spec()
+    pw_in = float(page_w_in) if (page_w_in is not None and page_w_in > 0) else float(spec.get("page_rect_w_in", 8.0))
+    ph_in = float(page_h_in) if (page_h_in is not None and page_h_in > 0) else float(spec.get("page_rect_h_in", 6.0))
+    upi = float(ob._origin_units_per_inch(spec))
+    w_pct = float(rect_pct[2]) if (rect_pct is not None and len(rect_pct) >= 4) else (
+        (float(spec.get("box_rect_w_in", 6.4)) / max(pw_in, 1e-6)) * 100.0
+    )
+    h_pct = float(rect_pct[3]) if (rect_pct is not None and len(rect_pct) >= 4) else (
+        (float(spec.get("box_rect_h_in", 4.8)) / max(ph_in, 1e-6)) * 100.0
+    )
+    fs_pt = float(base_legend_pt) if (base_legend_pt is not None and base_legend_pt > 0) else float(spec.get("legend_pt", 20.0))
+    is_slide = bool(float(spec.get("axis_title_pt", 26.0)) >= 20.0 and pw_in >= 6.5)
+    est_fn = getattr(ls, "estimate_legend_block_pct", None)
+    if callable(est_fn):
+        return est_fn(
+            lbls,
+            fs_pt,
+            pw_in=pw_in,
+            ph_in=ph_in,
+            units_per_in=upi,
+            w_pct=w_pct,
+            h_pct=h_pct,
+            horizontal=horizontal,
+            has_box_swatch=has_box,
+            is_slide_scale=is_slide,
+        )
+    # Pure-Python fallback using layout_solver swatch/em primitives
+    m = ls.compute_legend_swatch_metrics_pct(
+        fs_pt,
+        pw_in=pw_in,
+        ph_in=ph_in,
+        units_per_in=upi,
+        w_pct=w_pct,
+        h_pct=h_pct,
+        has_box_swatch=has_box,
+        is_slide_scale=is_slide,
+    )
+    max_em = max((ls.estimate_origin_rich_text_em(lb) for lb in lbls), default=3.0)
+    w_est = m["sw_w"] + m["txt_gap"] + (max_em + 0.35) * fs_pt * m["unit_to_pct_w"]
+    n_rows = 1.0 if horizontal else float(len(lbls))
+    h_est = n_rows * m["row_step"] + 1.2
+    return {
+        "width_pct": w_est,
+        "height_pct": h_est,
+        "box_w_frac": min(0.92, w_est / max(w_pct, 1.0)),
+        "box_h_frac": min(0.85, h_est / max(h_pct, 1.0)),
+        "n_rows": n_rows,
+    }
+
+
+def _build_panel_corner_scoring_inputs(
+    panel: cg.PanelSpec,
+    x_bounds: Tuple[float, float],
+    y_bounds: Tuple[float, float],
+) -> Tuple[List[Dict[str, Any]], List[Tuple[float, float]]]:
+    x_lo, x_hi = min(x_bounds), max(x_bounds)
+    y_lo, y_hi = min(y_bounds), max(y_bounds)
+    inv_x = bool(panel.x_axis.invert)
+    inv_y = bool(panel.y1_axis.invert)
+    is_log_x = panel.x_axis.scale == "log10"
+    is_log_y = panel.y1_axis.scale == "log10"
+
+    series_xy: List[Dict[str, Any]] = []
+    for ly in panel.layers:
+        is_bar_ly = "bar" in ly.mark
+        if ly.mark in ("bar_stacked", "bar_stacked_100pct"):
+            m_len = max((len(s.y or []) for s in ly.series), default=0)
+            if m_len > 0:
+                s_ref = ly.series[0]
+                if (
+                    s_ref.x
+                    and len(s_ref.x) == m_len
+                    and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in s_ref.x)
+                ):
+                    x_st = [float(v) for v in s_ref.x]
+                else:
+                    x_st = [float(k + 1) for k in range(m_len)]
+                is_100_ly = ly.mark == "bar_stacked_100pct" or bool(getattr(ly, "normalize_100", False))
+                cum_pos: List[float] = []
+                cum_neg: List[float] = []
+                for k_st in range(m_len):
+                    pos_k = 0.0
+                    neg_k = 0.0
+                    for s_st in ly.series:
+                        if s_st.y and k_st < len(s_st.y):
+                            v_st = s_st.y[k_st]
+                            if isinstance(v_st, (int, float)) and math.isfinite(float(v_st)):
+                                fv = float(v_st)
+                                if fv >= 0.0:
+                                    pos_k += fv
+                                else:
+                                    neg_k += fv
+                    cum_pos.append((100.0 if pos_k > 0.0 else 0.0) if is_100_ly else pos_k)
+                    cum_neg.append(0.0 if is_100_ly else neg_k)
+                series_xy.append({"x": x_st, "y": cum_pos, "is_bar": True, "bar_baseline": 0.0})
+                if any(v < 0.0 for v in cum_neg):
+                    series_xy.append({"x": x_st, "y": cum_neg, "is_bar": True, "bar_baseline": 0.0})
+            continue
+        for s in ly.series:
+            if not s.y:
+                continue
+            y_num = [float(v) for v in s.y if isinstance(v, (int, float)) and math.isfinite(float(v))]
+            if not y_num:
+                continue
+            y_err_clean = (
+                [float(e) if (e is not None and math.isfinite(float(e))) else 0.0 for e in s.y_err]
+                if (s.y_err is not None and len(s.y_err) == len(y_num))
+                else None
+            )
+            if s.x and len(s.x) == len(s.y) and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in s.x):
+                x_num = [float(v) for v in s.x]
+                if len(x_num) <= 16 and len(x_num) >= 2 and not is_bar_ly:
+                    xd: List[float] = []
+                    yd: List[float] = []
+                    for i_seg in range(len(x_num) - 1):
+                        ts = np.linspace(0.0, 1.0, 16)
+                        xd.extend((x_num[i_seg] + ts * (x_num[i_seg + 1] - x_num[i_seg])).tolist())
+                        yd.extend((y_num[i_seg] + ts * (y_num[i_seg + 1] - y_num[i_seg])).tolist())
+                    series_xy.append(
+                        {
+                            "x": np.asarray(xd, dtype=float),
+                            "y": np.asarray(yd, dtype=float),
+                            "is_bar": False,
+                            "bar_baseline": 0.0,
+                        }
+                    )
+                    if y_err_clean is not None:
+                        series_xy.append(
+                            {
+                                "x": x_num,
+                                "y": y_num,
+                                "y_err": y_err_clean,
+                                "is_bar": False,
+                                "bar_baseline": 0.0,
+                            }
+                        )
+                else:
+                    series_xy.append(
+                        {
+                            "x": x_num,
+                            "y": y_num,
+                            "y_err": y_err_clean,
+                            "is_bar": is_bar_ly,
+                            "bar_baseline": 0.0,
+                        }
+                    )
+            else:
+                series_xy.append(
+                    {
+                        "x": [float(k + 1) for k in range(len(y_num))],
+                        "y": y_num,
+                        "y_err": y_err_clean,
+                        "is_bar": is_bar_ly,
+                        "bar_baseline": 0.0,
+                    }
+                )
+
+    guide_pts_frac: List[Tuple[float, float]] = []
+    for ly in panel.layers:
+        if "bar" in ly.mark:
+            continue
+        for s in ly.series:
+            if not s.y or not (ly.show_value_labels or s.show_value_labels):
+                continue
+            plc_s = str(s.label_placement or ly.label_placement or "above").strip().lower()
+            dy_lbl = -0.075 if plc_s == "below" else (0.075 if plc_s in ("above", "outside_top", "auto") else 0.0)
+            if dy_lbl == 0.0:
+                continue
+            y_ns = [float(v) for v in s.y if isinstance(v, (int, float)) and math.isfinite(float(v))]
+            if s.x and len(s.x) == len(s.y) and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in s.x):
+                x_ns = [float(v) for v in s.x]
+            else:
+                x_ns = [float(k + 1) for k in range(len(y_ns))]
+            for xv_l, yv_l in zip(x_ns, y_ns):
+                fx_l = ls.axis_data_to_frac(xv_l, x_lo, x_hi, invert=inv_x, is_log=is_log_x)
+                fy_lr = ls.axis_data_to_frac(yv_l, y_lo, y_hi, invert=False, is_log=is_log_y)
+                fy_l = (1.0 - fy_lr) if inv_y else fy_lr
+                guide_pts_frac.append((max(0.0, min(1.0, fx_l)), max(0.0, min(1.0, fy_l + dy_lbl))))
+    for g in panel.guides:
+        if g.kind == "equiv_circuit":
+            gx_raw = float(g.x if g.x is not None else 0.56)
+            gy_raw = float(g.y if g.y is not None else 0.80)
+            if str(g.meta.get("coord") or "").lower() == "data" or gx_raw > 1.5 or gy_raw > 1.5:
+                fx = ls.axis_data_to_frac(gx_raw, x_lo, x_hi, invert=inv_x, is_log=is_log_x)
+                fy_r = ls.axis_data_to_frac(gy_raw, y_lo, y_hi, invert=False, is_log=is_log_y)
+                fy = (1.0 - fy_r) if inv_y else fy_r
+            else:
+                fx, fy = gx_raw, gy_raw
+            guide_pts_frac.append((max(0.0, min(1.0, fx)), max(0.0, min(1.0, fy))))
+        elif g.kind in ("peak_callout", "peak_tag", "text") and (g.x is not None or g.value is not None):
+            gx_v = float(g.x if g.x is not None else g.value)
+            gy_v = float(g.y if g.y is not None else (y_lo + float(g.shoulder_y_frac or 0.77) * max(y_hi - y_lo, 1e-6)))
+            fx = ls.axis_data_to_frac(gx_v, x_lo, x_hi, invert=inv_x, is_log=is_log_x)
+            fy_r = ls.axis_data_to_frac(gy_v, y_lo, y_hi, invert=False, is_log=is_log_y)
+            fy = (1.0 - fy_r) if inv_y else fy_r
+            guide_pts_frac.append((max(0.0, min(1.0, fx)), max(0.0, min(1.0, fy))))
+        elif g.kind == "sig_bracket" and g.value is not None and g.x is not None and g.x2 is not None:
+            fx = ls.axis_data_to_frac(0.5 * (float(g.x) + float(g.x2)), x_lo, x_hi, invert=inv_x, is_log=is_log_x)
+            fy_r = ls.axis_data_to_frac(float(g.value), y_lo, y_hi, invert=False, is_log=is_log_y)
+            fy = (1.0 - fy_r) if inv_y else fy_r
+            guide_pts_frac.append((max(0.0, min(1.0, fx)), max(0.0, min(1.0, fy))))
+
+    pt_callouts = panel.meta.get("point_callouts")
+    if isinstance(pt_callouts, list):
+        for pc in pt_callouts:
+            if isinstance(pc, dict) and pc.get("x") is not None and pc.get("y") is not None:
+                fx = ls.axis_data_to_frac(float(pc["x"]), x_lo, x_hi, invert=inv_x, is_log=is_log_x)
+                fy_r = ls.axis_data_to_frac(float(pc["y"]), y_lo, y_hi, invert=False, is_log=is_log_y)
+                fy = (1.0 - fy_r) if inv_y else fy_r
+                guide_pts_frac.append((max(0.0, min(1.0, fx)), max(0.0, min(1.0, fy))))
+
+    return series_xy, guide_pts_frac
+
+
+def _score_panel_legend_corners(
+    panel: cg.PanelSpec,
+    x_bounds: Tuple[float, float],
+    y_bounds: Tuple[float, float],
+    *,
+    rect_pct: Optional[Tuple[float, float, float, float]] = None,
+    page_w_in: Optional[float] = None,
+    page_h_in: Optional[float] = None,
+    base_legend_pt: Optional[float] = None,
+    all_leg: Optional[Sequence[Tuple[Any, ...]]] = None,
+) -> Tuple[str, Dict[str, float]]:
+    style = (panel.legend_style or "").strip().lower()
+    explicit_corner: Optional[str] = None
+    if "lower_left" in style or "bottom_left" in style:
+        explicit_corner = "corner_lower_left"
+    elif "lower_right" in style or "bottom_right" in style:
+        explicit_corner = "corner_lower_right"
+    elif "right" in style:
+        explicit_corner = "corner_upper_right"
+    elif bool(panel.meta.get("explicit_legend_style")) and ("upper_left" in style or "top_left" in style):
+        explicit_corner = "corner_upper_left"
+
+    est = _estimate_panel_legend_block(
+        panel,
+        rect_pct=rect_pct,
+        page_w_in=page_w_in,
+        page_h_in=page_h_in,
+        base_legend_pt=base_legend_pt,
+        horizontal=False,
+        all_leg=all_leg,
+    )
+    box_w_frac = min(0.86, max(0.18, float(est.get("box_w_frac") or 0.36)))
+    box_h_frac = min(0.76, max(0.14, float(est.get("box_h_frac") or 0.24)))
+    series_xy, guide_pts_frac = _build_panel_corner_scoring_inputs(panel, x_bounds, y_bounds)
+
+    common_kw: Dict[str, Any] = {
+        "invert_x": bool(panel.x_axis.invert),
+        "box_w_frac": box_w_frac,
+        "box_h_frac": box_h_frac,
+        "invert_y": bool(panel.y1_axis.invert),
+        "log_x": (panel.x_axis.scale == "log10"),
+        "log_y": (panel.y1_axis.scale == "log10"),
+        "obstacle_rects_pct": [ins.bbox_pct for ins in panel.insets],
+        "hline_ys": [float(g.value) for g in panel.guides if g.kind == "hline" and g.value is not None],
+        "explicit_corner": explicit_corner,
+        "corner_priors": {
+            "corner_upper_left": 0.0,
+            "corner_upper_right": 0.1,
+            "corner_lower_left": 0.25,
+            "corner_lower_right": 0.35,
+        },
+        "max_points_per_series": 120,
+    }
+    score_fn = getattr(ob, "score_box_corners", None)
+    if callable(score_fn):
+        return score_fn(
+            series_xy,
+            x_bounds,
+            y_bounds,
+            guide_points_frac=guide_pts_frac,
+            **common_kw,
+        )
+    best_c = ob.pick_cleanest_box_corner(series_xy, x_bounds, y_bounds, **common_kw)
+    return best_c, {best_c: 0.0}
+
+
+def _should_auto_promote_crowded_interior_top(
+    panel: cg.PanelSpec,
+    *,
+    rect_pct: Optional[Tuple[float, float, float, float]] = None,
+    page_w_in: Optional[float] = None,
+    page_h_in: Optional[float] = None,
+    base_legend_pt: Optional[float] = None,
+    all_leg: Optional[Sequence[Tuple[Any, ...]]] = None,
+) -> bool:
+    """
+    Auto-promote crowded 4-corner panels (`min_score >= 4.0`) to `interior_top` BEFORE
+    `_infer_panel_xy_bounds` when `panel.y1_axis.limits is None` and `legend_style` was not explicit.
+    """
+    leg_st = (panel.legend_style or "").strip().lower()
+    if leg_st in ("none", "above_frame", "outside_right", "interior_top", "interior_top_dual"):
+        return False
+    if panel.y1_axis.limits is not None or bool(panel.meta.get("explicit_legend_style")) or panel.equal_aspect:
+        return False
+    lbls, _ = _collect_panel_legend_labels(panel, all_leg)
+    if not lbls:
+        return False
+    x_pre, y_pre = _infer_panel_xy_bounds(panel, y_axis_filter="y1", reserve_top_legend_space=False)
+    _best_c, c_scores = _score_panel_legend_corners(
+        panel,
+        x_pre,
+        y_pre,
+        rect_pct=rect_pct,
+        page_w_in=page_w_in,
+        page_h_in=page_h_in,
+        base_legend_pt=base_legend_pt,
+        all_leg=all_leg,
+    )
+    return bool(len(c_scores) >= 4 and min(float(v) for v in c_scores.values()) >= 4.0)
 
 
 def _configure_panel_main_legend(
@@ -736,7 +1202,15 @@ def _configure_panel_main_legend(
             layer_num_1based=1,
         )
         return "interior_top"
-    pos_m = _pick_cleanest_legend_corner(panel, x_bounds, y_bounds)
+    pos_m = _pick_cleanest_legend_corner(
+        panel,
+        x_bounds,
+        y_bounds,
+        rect_pct=rect_pct,
+        page_h_in=page_h_in,
+        base_legend_pt=base_legend_pt,
+        all_leg=all_leg,
+    )
     ob.configure_custom_legend(
         gl,
         all_leg,
@@ -755,62 +1229,64 @@ def _pick_cleanest_legend_corner(
     panel: cg.PanelSpec,
     x_bounds: Tuple[float, float],
     y_bounds: Tuple[float, float],
+    *,
+    rect_pct: Optional[Tuple[float, float, float, float]] = None,
+    page_w_in: Optional[float] = None,
+    page_h_in: Optional[float] = None,
+    base_legend_pt: Optional[float] = None,
+    all_leg: Optional[Sequence[Tuple[Any, ...]]] = None,
 ) -> str:
-    """Choose the interior corner (`corner_upper_left/right` or `corner_lower_left/right`) via unified `ob.pick_cleanest_box_corner`."""
-    style = (panel.legend_style or "").strip().lower()
-    explicit_corner: Optional[str] = None
-    if "lower_left" in style or "bottom_left" in style:
-        explicit_corner = "corner_lower_left"
-    elif "lower_right" in style or "bottom_right" in style:
-        explicit_corner = "corner_lower_right"
-    elif "right" in style:
-        explicit_corner = "corner_upper_right"
-    elif bool(panel.meta.get("explicit_legend_style")) and ("upper_left" in style or "top_left" in style):
-        explicit_corner = "corner_upper_left"
-
-    series_xy: List[Dict[str, Any]] = []
-    for ly in panel.layers:
-        for s in ly.series:
-            if not s.y:
-                continue
-            y_num = [float(v) for v in s.y if isinstance(v, (int, float)) and math.isfinite(float(v))]
-            if not y_num:
-                continue
-            if s.x and len(s.x) == len(s.y) and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in s.x):
-                x_num = [float(v) for v in s.x]
-                if len(x_num) <= 16 and len(x_num) >= 2 and "bar" not in ly.mark:
-                    xd: List[float] = []
-                    yd: List[float] = []
-                    for i_seg in range(len(x_num) - 1):
-                        ts = np.linspace(0.0, 1.0, 16)
-                        xd.extend((x_num[i_seg] + ts * (x_num[i_seg + 1] - x_num[i_seg])).tolist())
-                        yd.extend((y_num[i_seg] + ts * (y_num[i_seg + 1] - y_num[i_seg])).tolist())
-                    series_xy.append({"x": np.asarray(xd, dtype=float), "y": np.asarray(yd, dtype=float)})
-                else:
-                    series_xy.append({"x": x_num, "y": y_num})
-            else:
-                series_xy.append({"x": [float(k + 1) for k in range(len(y_num))], "y": y_num})
-    return ob.pick_cleanest_box_corner(
-        series_xy,
+    """Choose the interior corner (`corner_upper_left/right` or `corner_lower_left/right`) via physical `ob.score_box_corners`."""
+    best_corner, _scores = _score_panel_legend_corners(
+        panel,
         x_bounds,
         y_bounds,
-        invert_x=bool(panel.x_axis.invert),
-        box_w_frac=0.38,
-        box_h_frac=0.28,
-        invert_y=bool(panel.y1_axis.invert),
-        log_x=(panel.x_axis.scale == "log10"),
-        log_y=(panel.y1_axis.scale == "log10"),
-        obstacle_rects_pct=[ins.bbox_pct for ins in panel.insets],
-        hline_ys=[float(g.value) for g in panel.guides if g.kind == "hline" and g.value is not None],
-        explicit_corner=explicit_corner,
-        corner_priors={
-            "corner_upper_left": 0.0,
-            "corner_upper_right": 0.1,
-            "corner_lower_left": 0.25,
-            "corner_lower_right": 0.35,
-        },
-        max_points_per_series=120,
+        rect_pct=rect_pct,
+        page_w_in=page_w_in,
+        page_h_in=page_h_in,
+        base_legend_pt=base_legend_pt,
+        all_leg=all_leg,
     )
+    return best_corner
+
+
+def _resolve_series_twopass_label_color_int(
+    s: cg.SeriesSpec,
+    layer: cg.LayerSpec,
+    series_hex: str,
+    *,
+    default_hex: str = "#222222",
+) -> int:
+    s_col = getattr(s, "label_color", None)
+    ly_col = getattr(layer, "label_color", None)
+    if s_col == "auto_contrast" or (not s.meta.get("_explicit_label_color") and ly_col == "auto_contrast"):
+        return -9
+    if s_col == "series" or (not s.meta.get("_explicit_label_color") and ly_col == "series"):
+        return ot.hex_to_origin_rgb_int(series_hex)
+    if s.meta.get("_explicit_label_color") and s_col:
+        return ot.hex_to_origin_rgb_int(s_col)
+    if ly_col and ly_col not in ("series", "auto_contrast"):
+        return ot.hex_to_origin_rgb_int(ly_col)
+    if s_col and s_col not in ("series", "auto_contrast"):
+        return ot.hex_to_origin_rgb_int(s_col)
+    return ot.hex_to_origin_rgb_int(default_hex)
+
+
+def _format_python_value_safe(val: float, fmt_spec: str, *, is_pct: bool = False) -> str:
+    raw = str(fmt_spec or "").strip()
+    if not raw:
+        return f"{val:.1f}%" if is_pct else f"{val:.2f}"
+    try:
+        if "{" in raw:
+            out = raw.format(val)
+        else:
+            clean_f = raw.lstrip(":")
+            out = format(val, clean_f)
+    except Exception:
+        out = f"{val:.1f}" if is_pct else f"{val:.2f}"
+    if is_pct and "%" not in out:
+        out += "%"
+    return out
 
 
 def _plot_layer_into_glayer(
@@ -825,6 +1301,8 @@ def _plot_layer_into_glayer(
     pal_tmp_dir: Path,
     *,
     categorical_linked_x: bool = False,
+    is_inset_layer: bool = False,
+    inset_scale: float = 1.0,
 ) -> List[Tuple[Any, ...]]:
     ob.activate_layer(op, gp, layer_num_1based)
     tnr_dword = ob.get_tnr_face_dword(op)
@@ -837,13 +1315,18 @@ def _plot_layer_into_glayer(
     spec = ob.get_active_spec()
     bdr_lw = float(spec["bar_border_lw_pt"])
     sub_w_u = int(spec["sub_w_units"])
-    comp_val_pt = ot.compensate_origin_layer_pt(
-        float(spec["callout_pt"]),
-        float(spec["box_rect_w_in"]),
-        float(spec["box_rect_h_in"]),
-        float(spec["page_rect_w_in"]),
-        float(spec["page_rect_h_in"]),
-    )
+    base_callout_pt = float(spec["callout_pt"])
+    if is_inset_layer:
+        comp_val_pt = (base_callout_pt * 0.86) / max(float(inset_scale), 0.18)
+    else:
+        comp_val_pt = ot.compensate_origin_layer_pt(
+            base_callout_pt,
+            float(spec["box_rect_w_in"]),
+            float(spec["box_rect_h_in"]),
+            float(spec["page_rect_w_in"]),
+            float(spec["page_rect_h_in"]),
+        )
+    comp_ratio = comp_val_pt / max(base_callout_pt, 1.0)
 
     # 1. Grouped Bars (Unified Pastel Solid Fill + Crisp Matching Deep Border)
     if layer.mark == "bar_grouped_gradient":
@@ -872,10 +1355,23 @@ def _plot_layer_into_glayer(
             bar_cols = s0.meta.get("bar_colors") or ot.resolve_series_colors(
                 N, scheme=("sequential_blue_red" if N > 6 else layer.color_scheme)
             )
-            show_lbl = bool(s0.show_value_labels or layer.show_value_labels)
-            lbl_fmt = _python_fmt_to_origin_fmt(s0.value_format)
-            lbl_sz = comp_val_pt * (0.85 if N >= 8 else 1.0)
+            show_lbl = bool(
+                s0.show_value_labels
+                or layer.show_value_labels
+                or s0.label_placement is not None
+                or layer.label_placement is not None
+            )
+            raw_fmt_s0 = s0.label_format or layer.label_format or s0.value_format
+            lbl_fmt = _python_fmt_to_origin_fmt(raw_fmt_s0)
+            req_s0_pt = s0.label_fontsize_pt or layer.label_fontsize_pt
+            lbl_sz = (float(req_s0_pt) * comp_ratio) if req_s0_pt is not None else (comp_val_pt * (0.85 if N >= 8 else 1.0))
             err_ink = ot.hex_to_origin_rgb_int("#222222")
+            use_two_step_grad = bool(
+                is_inset_layer
+                or layer.style_overrides.get("shading_mode") == 2
+                or layer.style_overrides.get("use_two_step_gradient")
+                or s0.meta.get("shading_mode") == 2
+            )
 
             def _opt_gap_single(n: int) -> int:
                 if n <= 2:
@@ -903,18 +1399,34 @@ def _plot_layer_into_glayer(
                 if after_cnt >= before_cnt + 2:
                     gl.lt_exec(f"range re = !{after_cnt}; set re -w {sub_w_u}; set re -c {err_ink};")
 
+                b_col_i = ot.normalize_hex(bar_cols[i % len(bar_cols)])
                 pb = ot.compute_pastel_fill_and_border(
-                    bar_cols[i % len(bar_cols)],
+                    b_col_i,
                     pastel_weight=spec.get("pastel_fill_weight"),
                 )
-                c_fill = ot.hex_to_origin_rgb_int(pb["fill_hex"])
-                c_bdr = ot.hex_to_origin_rgb_int(pb["border_hex"])
-                c_lbl = ot.hex_to_origin_rgb_int(pb["label_hex"]) if show_lbl else None
+                if use_two_step_grad:
+                    gi_bar = ot.compute_gradient_pair_and_label_color(b_col_i)
+                    c_fill = ot.hex_to_origin_rgb_int(gi_bar.top_hex)
+                    c_bot_opt: Optional[int] = ot.hex_to_origin_rgb_int(gi_bar.bottom_hex)
+                    sh_mode_use = 2
+                    c_bdr = ot.hex_to_origin_rgb_int(gi_bar.label_hex)
+                else:
+                    c_fill = ot.hex_to_origin_rgb_int(pb["fill_hex"])
+                    c_bot_opt = None
+                    sh_mode_use = 0
+                    c_bdr = ot.hex_to_origin_rgb_int(pb["border_hex"])
+
+                c_lbl = (
+                    _resolve_series_twopass_label_color_int(s0, layer, b_col_i, default_hex=pb["label_hex"])
+                    if show_lbl
+                    else None
+                )
+                y_off_single = s0.label_offset_y if s0.label_offset_y is not None else layer.label_offset_y
                 apply_origin_bar_gradient_and_label(
                     p_i,
                     c_fill,
-                    None,
-                    shading_mode=0,
+                    c_bot_opt,
+                    shading_mode=sh_mode_use,
                     gap=opt_gap,
                     border_color=c_bdr,
                     border_width=bdr_lw,
@@ -922,10 +1434,29 @@ def _plot_layer_into_glayer(
                     label_size=lbl_sz,
                     label_fmt=lbl_fmt,
                     has_yerr=has_err_i,
+                    label_y_offset=y_off_single,
                     gl=gl,
                     plot_idx_1based=bar_p_idx,
                     tnr_face_dword=tnr_dword,
                 )
+                if show_lbl and c_lbl is not None:
+                    pl_place = str(s0.label_placement or layer.label_placement or "outside_top").strip().lower()
+                    pos_b_i = 0 if pl_place == "inside" else 3
+                    oc.apply_dataplot_label_twopass(
+                        p_i,
+                        form=1,
+                        format_string=lbl_fmt,
+                        font_face_dword=tnr_dword,
+                        size_pt=lbl_sz,
+                        bold=int(spec["bold_int"]),
+                        color_int=c_lbl,
+                        pos_bar=pos_b_i,
+                        y_offset=(int(y_off_single) if y_off_single is not None else (24 if has_err_i else 14)),
+                        op=op,
+                        graph_name=gp.name,
+                        layer_idx_0based=layer_num_1based - 1,
+                        plot_idx_0based=max(0, bar_p_idx - 1),
+                    )
             if panel.y2_axis is not None and s0.name and N >= 1:
                 return [(1, str(s0.name), bar_cols[0], "box")]
             return []
@@ -980,7 +1511,11 @@ def _plot_layer_into_glayer(
         pal_file = pal_tmp_dir / f"{gp.name}_L{layer_num_1based}_grp.pal"
         ot.write_discrete_riff_pal(pal_file, pastel_fills)
 
-        show_lbl = bool(layer.show_value_labels or any(s.show_value_labels for s in layer.series))
+        show_lbl = bool(
+            layer.show_value_labels
+            or layer.label_placement is not None
+            or any(s.show_value_labels or s.label_placement is not None for s in layer.series)
+        )
         all_y_grp = [float(v) for _, _, sp_item in series_col_plan for v in (sp_item.y or []) if v is not None and math.isfinite(float(v))]
         all_err_grp = [abs(float(v)) for _, ec_i, sp_item in series_col_plan if ec_i >= 0 and sp_item.y_err for v in sp_item.y_err if v is not None and math.isfinite(float(v))]
 
@@ -993,9 +1528,10 @@ def _plot_layer_into_glayer(
                 return ".1"
             return ".2"
 
-        lbl_fmt = _resolve_bar_lbl_fmt(s_first.value_format, all_y_grp)
+        lbl_fmt = _resolve_bar_lbl_fmt(s_first.label_format or layer.label_format or s_first.value_format, all_y_grp)
         lbl_col_int = ot.hex_to_origin_rgb_int("#222222") if show_lbl else None
         bdr_grp_int = ot.hex_to_origin_rgb_int("#2B3440")
+        use_grp_grad = bool(is_inset_layer or layer.style_overrides.get("shading_mode") == 2)
         K_grp = len(layer.series)
         grp_gap = 20 if K_grp >= 5 else (28 if K_grp == 4 else (38 if K_grp == 3 else 50))
         err_ink = ot.hex_to_origin_rgb_int("#111111")
@@ -1140,33 +1676,147 @@ def _plot_layer_into_glayer(
             bar_plot_nums = list(range(first_bar_num, first_bar_num + K_grp))
 
         grp_head_num = bar_plot_nums[0]
-        gl.set_str(f"plot{grp_head_num}.colorlist", str(pal_file))
-        gl.set_int(f"plot{grp_head_num}.cmap.stretchpal", 0)
-        gl.set_int(f"plot{grp_head_num}.colorinc", 1)
+        if not use_grp_grad:
+            gl.set_str(f"plot{grp_head_num}.colorlist", str(pal_file))
+            gl.set_int(f"plot{grp_head_num}.cmap.stretchpal", 0)
+            gl.set_int(f"plot{grp_head_num}.colorinc", 1)
 
+        plist_grp_after = gl.plot_list()
         for s_idx, bar_num in enumerate(bar_plot_nums):
+            s_cur = layer.series[s_idx]
             gl.lt_exec(f"range rb = !{bar_num}; set rb -pbc {bdr_grp_int}; set rb -pbw {bdr_lw};")
-            leg_entries.append((bar_num, layer.series[s_idx].name, s_colors[s_idx], "bar"))
+            if use_grp_grad and (bar_num - 1) < len(plist_grp_after):
+                gi_g = ot.compute_gradient_pair_and_label_color(s_colors[s_idx])
+                apply_origin_bar_gradient_and_label(
+                    plist_grp_after[bar_num - 1],
+                    ot.hex_to_origin_rgb_int(s_cur.gradient_top_color or gi_g.top_hex),
+                    ot.hex_to_origin_rgb_int(s_cur.gradient_bottom_color or gi_g.bottom_hex),
+                    shading_mode=2,
+                    gap=grp_gap,
+                    border_color=ot.hex_to_origin_rgb_int(gi_g.label_hex),
+                    border_width=bdr_lw,
+                    label_color=None,
+                    tnr_face_dword=tnr_dword,
+                )
+            want_s_lbl = bool(
+                layer.show_value_labels
+                or s_cur.show_value_labels
+                or layer.label_placement is not None
+                or s_cur.label_placement is not None
+            )
+            if want_s_lbl and (bar_num - 1) < len(plist_grp_after):
+                s_vals_cur = [float(v) for v in (s_cur.y or []) if v is not None and math.isfinite(float(v))]
+                s_fmt_cur = _resolve_bar_lbl_fmt(
+                    s_cur.label_format or layer.label_format or s_cur.value_format,
+                    s_vals_cur,
+                )
+                s_lcol_cur = _resolve_series_twopass_label_color_int(
+                    s_cur,
+                    layer,
+                    s_colors[s_idx],
+                    default_hex="#222222",
+                )
+                req_g_fs = s_cur.label_fontsize_pt or layer.label_fontsize_pt
+                s_sz_cur = (float(req_g_fs) * comp_ratio) if req_g_fs is not None else grp_lbl_sz
+                s_place_cur = str(s_cur.label_placement or layer.label_placement or "outside_top").strip().lower()
+                pos_b_cur = 0 if s_place_cur == "inside" else 3
+                err_c_cur = series_col_plan[s_idx][1]
+                if s_cur.label_offset_y is not None or layer.label_offset_y is not None:
+                    y_off_cur = int(s_cur.label_offset_y if s_cur.label_offset_y is not None else layer.label_offset_y)
+                elif err_c_cur >= 0 and s_cur.y_err:
+                    max_ec = max((abs(float(v)) for v in s_cur.y_err if v is not None and math.isfinite(float(v))), default=0.0)
+                    err_pt_hc = (max_ec / y_span_est) * max(box_h_est, 1.5) * 72.0
+                    y_off_cur = min(320, max(32, int(round((err_pt_hc / max(eff_phys_pt, 8.0)) * 100.0 + 36.0))))
+                else:
+                    y_off_cur = 0 if pos_b_cur == 0 else 18
+                oc.apply_dataplot_label_twopass(
+                    plist_grp_after[bar_num - 1],
+                    form=1,
+                    format_string=s_fmt_cur,
+                    font_face_dword=tnr_dword,
+                    size_pt=s_sz_cur,
+                    bold=int(spec["bold_int"]),
+                    color_int=s_lcol_cur,
+                    pos_bar=pos_b_cur,
+                    y_offset=y_off_cur,
+                    angle_deg=lbl_angle_grp,
+                    op=op,
+                    graph_name=gp.name,
+                    layer_idx_0based=layer_num_1based - 1,
+                    plot_idx_0based=bar_num - 1,
+                )
+            leg_entries.append((bar_num, s_cur.name, s_colors[s_idx], "bar"))
 
         for err_num in err_plot_nums:
             gl.lt_exec(f"range re = !{err_num}; set re -w {sub_w_u}; set re -c {err_ink};")
         return leg_entries
 
-    # 2. Stacked Bars (`bar_stacked` / `bar_stacked_100pct` — Unified Pastel Fill + Crisp Solid Border)
+    # 2. Stacked Bars (`bar_stacked` / `bar_stacked_100pct` — Unified Pastel Fill + Crisp Solid Border + Two-Pass Form=4 Labels)
     if layer.mark in ("bar_stacked", "bar_stacked_100pct"):
         K = len(layer.series)
         n_rows = len(layer.series[0].y or [])
         cats = list(layer.categories or [str(v) for v in (layer.series[0].x or [f"S{i+1}" for i in range(n_rows)])])
-        st_cols: Dict[str, Any] = {"Category": cats}
-        for s in layer.series:
-            st_cols[s.name] = list(s.y or [])
-        wks.from_df(pd.DataFrame(st_cols))
-        wks.set_label(0, panel.x_axis.label or "Category", "L")
+        want_st_labels = bool(
+            layer.show_value_labels
+            or layer.label_placement is not None
+            or any(s.show_value_labels or s.label_placement is not None for s in layer.series)
+        )
+        stack_totals = [
+            sum(abs(float((s_it.y or [0.0])[r_i])) for s_it in layer.series if r_i < len(s_it.y or []))
+            for r_i in range(n_rows)
+        ]
+
+        wks.cols = 1 + K + (K if want_st_labels else 0)
+        wks.from_list(0, cats, lname=(panel.x_axis.label or "Category"), axis="X")
         for idx, s in enumerate(layer.series, start=1):
-            wks.set_label(idx, s.name, "L")
-            if s.y_unit:
-                wks.set_label(idx, s.y_unit, "U")
-        wks.cols_axis("X" + "Y" * K)
+            wks.from_list(
+                idx,
+                [float(v) for v in (s.y or [])],
+                lname=s.name,
+                units=(str(s.y_unit) if s.y_unit else ""),
+                axis="Y",
+            )
+        st_lbl_col_1based: List[int] = []
+        st_lbl_short_names: List[str] = []
+        if want_st_labels:
+            for k_idx, s in enumerate(layer.series):
+                c_0based = 1 + K + k_idx
+                c_1based = c_0based + 1
+                fmt_spec_st = s.label_format or layer.label_format or s.value_format or ("{:.1f}%" if layer.normalize_100 else "{:.2f}")
+                lbl_col_vals: List[str] = []
+                s_y_vals = list(s.y or [])
+                for r_i in range(n_rows):
+                    v_rk = float(s_y_vals[r_i]) if r_i < len(s_y_vals) else 0.0
+                    tot_r = max(stack_totals[r_i], 1e-12)
+                    # Suppress thin stacked segments (< 4.5% of stack height) to prevent vertical overlap
+                    if (abs(v_rk) / tot_r) < 0.045 or not (
+                        layer.show_value_labels
+                        or s.show_value_labels
+                        or layer.label_placement is not None
+                        or s.label_placement is not None
+                    ):
+                        lbl_col_vals.append("")
+                    else:
+                        lbl_col_vals.append(
+                            _format_python_value_safe(v_rk, fmt_spec_st, is_pct=bool(layer.normalize_100))
+                        )
+                try:
+                    wks.obj[c_0based].DataFormat = 1
+                except Exception:
+                    pass
+                wks.from_list(c_0based, lbl_col_vals, lname=f"{s.name}_Lbl", axis="N")
+                try:
+                    wks.obj[c_0based].DataFormat = 1
+                except Exception:
+                    pass
+                st_lbl_col_1based.append(c_1based)
+                short_nm = ""
+                try:
+                    short_nm = str(wks.obj[c_0based].Name or "")
+                except Exception:
+                    short_nm = ""
+                st_lbl_short_names.append(short_nm)
+        wks.cols_axis("X" + "Y" * K + ("N" * K if want_st_labels else ""))
 
         op.lt_exec(
             f"plotxy iy:={wks.lt_range(False)}!(1,2:{1 + K}) plot:=213 ogl:=[{gp.name}]{layer_num_1based}!;"
@@ -1195,11 +1845,56 @@ def _plot_layer_into_glayer(
                 tr.Pattern.Border.SetDoubleValue(div_w, "Width")
             if tr.Spacing is not None:
                 tr.Spacing.SetIntValue(26, "Gap")
-            if not layer.show_value_labels and tr.Label is not None:
+            if not want_st_labels and tr.Label is not None:
                 tr.Label.SetIntValue(0, "Enable")
             dp0.Theme = tr
         except Exception:
             pass
+
+        if want_st_labels:
+            plist_st = gl.plot_list()
+            for k_idx, s in enumerate(layer.series):
+                if k_idx >= len(plist_st):
+                    break
+                pl_st = str(s.label_placement or layer.label_placement or "inside").strip().lower()
+                pos_st_col = 3 if pl_st in ("outside_top", "above") else 0
+                st_lcol = _resolve_series_twopass_label_color_int(
+                    s,
+                    layer,
+                    st_colors[k_idx],
+                    default_hex="#141A22",
+                )
+                req_st_fs = s.label_fontsize_pt or layer.label_fontsize_pt
+                base_st_fs = float(req_st_fs) if req_st_fs is not None else min(17.5, base_callout_pt * 0.85)
+                comp_st_fs = ob._compute_compensated_layer_pt(op, gp, layer_num_1based, base_st_fs)
+                y_off_st = (
+                    int(s.label_offset_y if s.label_offset_y is not None else layer.label_offset_y)
+                    if (s.label_offset_y is not None or layer.label_offset_y is not None)
+                    else (14 if pos_st_col == 3 else 0)
+                )
+                wb_nm_st = str(getattr(wb, "name", "") or "")
+                wks_nm_st = str(getattr(wks, "name", "") or "")
+                st_fmt_expr = (
+                    f"%([{wb_nm_st}]{wks_nm_st}, {st_lbl_col_1based[k_idx]}, i)"
+                    if (wb_nm_st and wks_nm_st)
+                    else f"%(col({st_lbl_col_1based[k_idx]})[i])"
+                )
+                oc.apply_dataplot_label_twopass(
+                    plist_st[k_idx],
+                    form=4,
+                    format_string=st_fmt_expr,
+                    custom_col_name=(st_lbl_short_names[k_idx] or None),
+                    font_face_dword=tnr_dword,
+                    size_pt=comp_st_fs,
+                    bold=int(spec["bold_int"]),
+                    color_int=st_lcol,
+                    pos_bar=pos_st_col,
+                    y_offset=y_off_st,
+                    op=op,
+                    graph_name=gp.name,
+                    layer_idx_0based=layer_num_1based - 1,
+                    plot_idx_0based=k_idx,
+                )
 
         return leg_entries
 
@@ -1921,11 +2616,19 @@ def _plot_layer_into_glayer(
     wks.cols_axis("".join(cs[0] for cs in col_specs))
 
     err_ink = ot.hex_to_origin_rgb_int("#111111")
+    baseline_col_xy: Optional[Tuple[int, int]] = None
+    has_any_baseline_fill = any(bool(getattr(sr, "fill_to_baseline", False)) for sr in layer.series)
+    for sr_b, cm_b in zip(layer.series, series_col_map):
+        if str(sr_b.role or "").strip().lower() == "baseline":
+            baseline_col_xy = (int(cm_b["x"]), int(cm_b["y"]))  # type: ignore[arg-type]
+            break
+
     for s, c_map in zip(layer.series, series_col_map):
         c_hex = ot.normalize_hex(s.color or "#3E86DE")
         c_color = ob._hex_to_origin_color(op, c_hex)
         col_x = int(c_map["x"])  # type: ignore[arg-type]
         col_y = int(c_map["y"])  # type: ignore[arg-type]
+        is_baseline_role = str(s.role or "").strip().lower() == "baseline"
 
         line_conn = str(s.meta.get("line_connect") or s.meta.get("connect") or "").strip().lower()
         is_step_mark = layer.mark == "step_line" or line_conn in ("step", "step_horz")
@@ -1989,7 +2692,22 @@ def _plot_layer_into_glayer(
             cmd_parts.append(f"set rm -w {w_units}; set rm -d {d_code};")
         if has_marker and m_shape == 20:
             cmd_parts.append("set rm -k 20;")
-        if c_map["up"] is None and s.fill_alpha is not None and s.fill_alpha > 0 and has_line:
+
+        want_fill_base = bool(getattr(s, "fill_to_baseline", False)) and (not is_baseline_role) and has_line
+        if c_map["up"] is None and want_fill_base:
+            eff_alpha_b = float(s.fill_alpha if s.fill_alpha is not None else 0.28)
+            trans_b = int(round((1.0 - max(0.02, min(0.95, eff_alpha_b))) * 100.0))
+            if baseline_col_xy is not None:
+                p_bg_anch = gl.add_plot(wks, coly=baseline_col_xy[1], colx=baseline_col_xy[0], type="l")
+                bg_anch_idx = len(gl.plot_list())
+                p_bg_anch.color = c_color
+                p_bg_anch.transparency = 100
+                gl.lt_exec(f"range rba = !{bg_anch_idx}; set rba -w 0;")
+                p_main.set_fill_area(above=c_color, type=9, below=c_color)
+            else:
+                p_main.set_fill_area(above=c_color, type=1, below=c_color)
+            p_main.transparency = trans_b
+        elif c_map["up"] is None and s.fill_alpha is not None and s.fill_alpha > 0 and has_line:
             p_main.set_fill_area(above=c_color, type=1, below=c_color)
             p_main.transparency = int(round((1.0 - float(s.fill_alpha)) * 100.0))
 
@@ -2018,8 +2736,59 @@ def _plot_layer_into_glayer(
         if after_cnt >= before_cnt + 2:
             gl.lt_exec(f"range re = !{after_cnt}; set re -w {sub_w_u}; set re -c {err_ink};")
 
+        want_ls_lbl = (
+            not is_baseline_role
+            and layer.mark != "forest_ci"
+            and bool(
+                s.show_value_labels
+                or layer.show_value_labels
+                or s.label_placement is not None
+                or layer.label_placement is not None
+            )
+        )
+        if want_ls_lbl:
+            ls_place = str(s.label_placement or layer.label_placement or "above").strip().lower()
+            raw_yo = s.label_offset_y if s.label_offset_y is not None else layer.label_offset_y
+            if ls_place == "below":
+                yo_use = -abs(int(raw_yo)) if raw_yo is not None else (-82 if has_marker else -38)
+            elif ls_place == "inside":
+                yo_use = int(raw_yo) if raw_yo is not None else 0
+            else:
+                yo_use = abs(int(raw_yo)) if raw_yo is not None else (78 if has_marker else 32)
+            ls_fmt_str = _python_fmt_to_origin_fmt(
+                s.label_format or layer.label_format or s.value_format or "{:.2f}"
+            )
+            ls_lcol_int = _resolve_series_twopass_label_color_int(
+                s,
+                layer,
+                c_hex,
+                default_hex=c_hex,
+            )
+            req_ls_fs = s.label_fontsize_pt or layer.label_fontsize_pt
+            base_ls_fs = float(req_ls_fs) if req_ls_fs is not None else min(19.0, base_callout_pt * 0.90)
+            comp_ls_fs = (base_ls_fs * comp_ratio) if is_inset_layer else ob._compute_compensated_layer_pt(
+                op, gp, layer_num_1based, base_ls_fs
+            )
+            oc.apply_dataplot_label_twopass(
+                p_main,
+                form=1,
+                format_string=ls_fmt_str,
+                font_face_dword=tnr_dword,
+                size_pt=comp_ls_fs,
+                bold=int(spec["bold_int"]),
+                color_int=ls_lcol_int,
+                pos_scatter=0,
+                y_offset=yo_use,
+                op=op,
+                graph_name=gp.name,
+                layer_idx_0based=layer_num_1based - 1,
+                plot_idx_0based=max(0, main_idx - 1),
+            )
+
         if has_line and has_marker:
             sw_kind = "open_circle" if m_int == 2 else "line_sphere"
+        elif want_fill_base:
+            sw_kind = "bar"
         elif has_marker:
             sw_kind = "scatter_open" if m_int == 2 else "scatter"
         elif d_code == 1:
@@ -2027,10 +2796,223 @@ def _plot_layer_into_glayer(
         else:
             sw_kind = "line"
 
-        if not s.meta.get("skip_legend"):
+        skip_leg_s = bool(
+            s.meta.get("skip_legend")
+            or (has_any_baseline_fill and is_baseline_role and not s.meta.get("include_in_legend"))
+        )
+        if not skip_leg_s:
             leg_entries.append((main_idx, s.name, c_hex, sw_kind))
 
     return leg_entries
+
+
+def _render_equiv_circuit_guide(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    layer_num_1based: int,
+    guide_idx: int,
+    g: cg.GuideSpec,
+    x_bounds: Tuple[float, float],
+    y_bounds: Tuple[float, float],
+    rect_pct: Tuple[float, float, float, float],
+    *,
+    invert_x: bool = False,
+    invert_y: bool = False,
+    log_x: bool = False,
+    log_y: bool = False,
+) -> None:
+    """
+    Render native relative-coordinate vector EIS equivalent circuit macros (`randles_warburg`,
+    `randles_cpe`, `two_rc_cpe`) as `Circ_*` vector `GraphObject`s + `CircLbl_*` symbol labels.
+    """
+    spec = ob.get_active_spec()
+    ob.activate_layer(op, gp, layer_num_1based)
+    preset = str(g.meta.get("preset") or "randles_warburg").strip().lower()
+    sc = max(0.35, min(2.0, float(g.meta.get("scale", 1.0))))
+    c_hex = ot.normalize_hex(g.color or "#141A22")
+    r_c, g_c, b_c = int(c_hex[1:3], 16), int(c_hex[3:5], 16), int(c_hex[5:7], 16)
+    lt_col = f"color({r_c},{g_c},{b_c})"
+    c_int = ot.hex_to_origin_rgb_int(c_hex)
+    s_stroke = max(0.35, min(1.15, float(spec.get("axis_title_pt", 26.0)) / 26.0))
+    lw_pt = max(0.60, round(float(g.line_width_pt or 1.6) * s_stroke, 2))
+    lbl_fs = max(4.8, round(min(float(spec.get("callout_pt", 18.0)), 15.0) * 0.85, 2))
+    lbl_map = dict(g.meta.get("labels") or {}) if isinstance(g.meta.get("labels"), dict) else {}
+
+    x_lo, x_hi = float(min(x_bounds)), float(max(x_bounds))
+    y_lo, y_hi = float(min(y_bounds)), float(max(y_bounds))
+    l_p, t_p, w_p, h_p = [float(v) for v in rect_pct]
+
+    gx_raw = float(g.x if g.x is not None else 0.56)
+    gy_raw = float(g.y if g.y is not None else 0.78)
+    if str(g.meta.get("coord") or "").lower() == "data" or gx_raw > 1.5 or gy_raw > 1.5:
+        fx0 = ls.axis_data_to_frac(gx_raw, x_lo, x_hi, invert=invert_x, is_log=log_x)
+        fy0_r = ls.axis_data_to_frac(gy_raw, y_lo, y_hi, invert=False, is_log=log_y)
+        fy_top = (1.0 - fy0_r) if invert_y else fy0_r
+    else:
+        fx0, fy_top = gx_raw, gy_raw
+
+    tot_w = (0.40 if preset == "two_rc_cpe" else (0.35 if preset == "randles_warburg" else 0.30)) * sc
+    loop_h = 0.13 * sc
+    fx0 = max(0.05, min(0.95 - tot_w, fx0))
+    fy_top = max(0.10 + loop_h, min(0.90, fy_top))
+    fy_bot = fy_top - loop_h
+    amp_y = 0.024 * sc
+    cpe_hh = 0.034 * sc
+    seg_seq = [0]
+    base_nm = f"Circ_{layer_num_1based}_{guide_idx + 1}"
+
+    def _frac_to_data(fx: float, fy_scr: float) -> Tuple[float, float]:
+        fy_d = (1.0 - fy_scr) if invert_y else fy_scr
+        dx_d = ls.frac_to_axis_data(fx, x_lo, x_hi, invert=invert_x, is_log=log_x)
+        dy_d = ls.frac_to_axis_data(fy_d, y_lo, y_hi, invert=False, is_log=log_y)
+        return dx_d, dy_d
+
+    def _seg(fx1: float, fy1: float, fx2: float, fy2: float) -> None:
+        seg_seq[0] += 1
+        nm = f"{base_nm}_{seg_seq[0]}"
+        x1d, y1d = _frac_to_data(fx1, fy1)
+        x2d, y2d = _frac_to_data(fx2, fy2)
+        gl.lt_exec(
+            f"draw -n {nm} -l {{{x1d:.12g},{y1d:.12g},{x2d:.12g},{y2d:.12g}}}; "
+            f"{nm}.color={lt_col}; {nm}.linewidth={lw_pt:.2f};"
+        )
+
+    def _resistor(fx_a: float, fx_b: float, fy_c: float, n_peaks: int = 5) -> None:
+        pts_r = [(fx_a, fy_c)]
+        dfx = (fx_b - fx_a) / float(n_peaks + 1)
+        for k_p in range(1, n_peaks + 1):
+            pts_r.append((fx_a + k_p * dfx, fy_c + (amp_y if k_p % 2 == 1 else -amp_y)))
+        pts_r.append((fx_b, fy_c))
+        for k_p in range(len(pts_r) - 1):
+            _seg(pts_r[k_p][0], pts_r[k_p][1], pts_r[k_p + 1][0], pts_r[k_p + 1][1])
+
+    def _cpe(fx_mid: float, fy_c: float) -> Tuple[float, float]:
+        hw = 0.011 * sc
+        gap = 0.014 * sc
+        x_l = fx_mid - 0.5 * gap
+        x_r = fx_mid + 0.5 * gap
+        _seg(x_l + hw, fy_c + cpe_hh, x_l, fy_c)
+        _seg(x_l, fy_c, x_l + hw, fy_c - cpe_hh)
+        _seg(x_r + hw, fy_c + cpe_hh, x_r, fy_c)
+        _seg(x_r, fy_c, x_r + hw, fy_c - cpe_hh)
+        return x_l, x_r + 0.35 * hw
+
+    def _warburg(fx_a: float, fx_b: float, fy_c: float) -> None:
+        dfx = (fx_b - fx_a) / 4.0
+        pts_w = [
+            (fx_a, fy_c),
+            (fx_a + dfx, fy_c - 1.15 * amp_y),
+            (fx_a + 2.0 * dfx, fy_c + 1.15 * amp_y),
+            (fx_a + 3.0 * dfx, fy_c - 1.15 * amp_y),
+            (fx_b, fy_c),
+        ]
+        for k_w in range(4):
+            _seg(pts_w[k_w][0], pts_w[k_w][1], pts_w[k_w + 1][0], pts_w[k_w + 1][1])
+
+    def _lbl(tag_id: str, default_rich: str, fx_c: float, fy_c: float) -> None:
+        txt_use = str(lbl_map.get(tag_id, default_rich)).strip()
+        if not txt_use:
+            return
+        xp = l_p + fx_c * w_p
+        yp = t_p + (1.0 - fy_c) * h_p
+        ob.add_page_text_label(
+            op,
+            gp,
+            gl,
+            layer_num_1based,
+            f"CircLbl_{layer_num_1based}_{guide_idx + 1}_{tag_id}",
+            txt_use,
+            xp,
+            yp,
+            fontsize=lbl_fs,
+            color_int=c_int,
+            pos_scatter=0,
+            format_math=False,
+        )
+
+    lbl_up = 0.055 * sc
+    if preset == "randles_warburg":
+        x_rs0 = fx0 + 0.025 * sc
+        x_rs1 = fx0 + 0.085 * sc
+        x_sp = fx0 + 0.115 * sc
+        x_rj = fx0 + 0.325 * sc
+        x_end = fx0 + 0.350 * sc
+        _seg(fx0, fy_top, x_rs0, fy_top)
+        _resistor(x_rs0, x_rs1, fy_top)
+        _lbl("Rs", "\\i(\\b(R))\\-(\\b(s))", 0.5 * (x_rs0 + x_rs1), fy_top + lbl_up)
+        _seg(x_rs1, fy_top, x_sp, fy_top)
+        cpe_mid = 0.5 * (x_sp + x_rj)
+        cl, cr = _cpe(cpe_mid, fy_top)
+        _seg(x_sp, fy_top, cl, fy_top)
+        _seg(cr, fy_top, x_rj, fy_top)
+        _lbl("CPE", "\\b(CPE)", cpe_mid, fy_top + lbl_up)
+        _seg(x_sp, fy_top, x_sp, fy_bot)
+        x_rct0 = x_sp + 0.022 * sc
+        x_rct1 = x_sp + 0.088 * sc
+        x_w0 = x_sp + 0.118 * sc
+        x_w1 = x_sp + 0.188 * sc
+        _seg(x_sp, fy_bot, x_rct0, fy_bot)
+        _resistor(x_rct0, x_rct1, fy_bot)
+        _lbl("Rct", "\\i(\\b(R))\\-(\\b(ct))", 0.5 * (x_rct0 + x_rct1), fy_bot + lbl_up)
+        _seg(x_rct1, fy_bot, x_w0, fy_bot)
+        _warburg(x_w0, x_w1, fy_bot)
+        _lbl("Zw", "\\i(\\b(Z))\\-(\\b(w))", 0.5 * (x_w0 + x_w1), fy_bot + lbl_up)
+        _seg(x_w1, fy_bot, x_rj, fy_bot)
+        _seg(x_rj, fy_bot, x_rj, fy_top)
+        _seg(x_rj, fy_top, x_end, fy_top)
+    elif preset == "randles_cpe":
+        x_rs0 = fx0 + 0.025 * sc
+        x_rs1 = fx0 + 0.085 * sc
+        x_sp = fx0 + 0.115 * sc
+        x_rj = fx0 + 0.275 * sc
+        x_end = fx0 + 0.300 * sc
+        _seg(fx0, fy_top, x_rs0, fy_top)
+        _resistor(x_rs0, x_rs1, fy_top)
+        _lbl("Rs", "\\i(\\b(R))\\-(\\b(s))", 0.5 * (x_rs0 + x_rs1), fy_top + lbl_up)
+        _seg(x_rs1, fy_top, x_sp, fy_top)
+        cpe_mid = 0.5 * (x_sp + x_rj)
+        cl, cr = _cpe(cpe_mid, fy_top)
+        _seg(x_sp, fy_top, cl, fy_top)
+        _seg(cr, fy_top, x_rj, fy_top)
+        _lbl("CPE", "\\b(CPE)", cpe_mid, fy_top + lbl_up)
+        _seg(x_sp, fy_top, x_sp, fy_bot)
+        x_rct0 = x_sp + 0.035 * sc
+        x_rct1 = x_rj - 0.035 * sc
+        _seg(x_sp, fy_bot, x_rct0, fy_bot)
+        _resistor(x_rct0, x_rct1, fy_bot)
+        _lbl("Rct", "\\i(\\b(R))\\-(\\b(ct))", 0.5 * (x_rct0 + x_rct1), fy_bot + lbl_up)
+        _seg(x_rct1, fy_bot, x_rj, fy_bot)
+        _seg(x_rj, fy_bot, x_rj, fy_top)
+        _seg(x_rj, fy_top, x_end, fy_top)
+    else:  # two_rc_cpe
+        x_rs0 = fx0 + 0.020 * sc
+        x_rs1 = fx0 + 0.072 * sc
+        x_sp1 = fx0 + 0.096 * sc
+        x_rj1 = fx0 + 0.222 * sc
+        x_sp2 = fx0 + 0.250 * sc
+        x_rj2 = fx0 + 0.376 * sc
+        x_end = fx0 + 0.400 * sc
+        _seg(fx0, fy_top, x_rs0, fy_top)
+        _resistor(x_rs0, x_rs1, fy_top)
+        _lbl("Rs", "\\i(\\b(R))\\-(\\b(s))", 0.5 * (x_rs0 + x_rs1), fy_top + lbl_up)
+        _seg(x_rs1, fy_top, x_sp1, fy_top)
+        for lp_i, (xa_l, xb_l) in enumerate(((x_sp1, x_rj1), (x_sp2, x_rj2)), start=1):
+            cm_l = 0.5 * (xa_l + xb_l)
+            cl, cr = _cpe(cm_l, fy_top)
+            _seg(xa_l, fy_top, cl, fy_top)
+            _seg(cr, fy_top, xb_l, fy_top)
+            _lbl(f"CPE{lp_i}", f"\\b(CPE\\-({lp_i}))", cm_l, fy_top + lbl_up)
+            _seg(xa_l, fy_top, xa_l, fy_bot)
+            xr0 = xa_l + 0.025 * sc
+            xr1 = xb_l - 0.025 * sc
+            _seg(xa_l, fy_bot, xr0, fy_bot)
+            _resistor(xr0, xr1, fy_bot)
+            _lbl(f"R{lp_i}", f"\\i(\\b(R))\\-(\\b({lp_i}))", cm_l, fy_bot + lbl_up)
+            _seg(xr1, fy_bot, xb_l, fy_bot)
+            _seg(xb_l, fy_bot, xb_l, fy_top)
+        _seg(x_rj1, fy_top, x_sp2, fy_top)
+        _seg(x_rj2, fy_top, x_end, fy_top)
 
 
 def _render_guides_into_glayer(
@@ -2049,6 +3031,7 @@ def _render_guides_into_glayer(
     invert_y: bool = False,
     log_x: bool = False,
     log_y: bool = False,
+    top_reserved_pct: float = 10.5,
 ) -> None:
     if not guides:
         return
@@ -2263,6 +3246,50 @@ def _render_guides_into_glayer(
             tx = float(g.x if g.x is not None else (g.value if g.value is not None else x_lo + 0.5 * x_span))
             ty = float(g.y if g.y is not None else (y_lo + float(g.shoulder_y_frac or 0.77) * y_span))
             callouts.append((tx, ty, rich_lbl, c_int, fs, 0, 0.0, 0.0, False))
+
+        elif g.kind == "equiv_circuit":
+            _render_equiv_circuit_guide(
+                op,
+                gp,
+                gl,
+                layer_num_1based,
+                idx,
+                g,
+                x_bounds,
+                y_bounds,
+                (l_p, t_p, w_p, h_p),
+                invert_x=invert_x,
+                invert_y=invert_y,
+                log_x=log_x,
+                log_y=log_y,
+            )
+
+    peak_callout_items = [
+        {
+            "x": float(g.x if g.x is not None else g.value),
+            "y": g.y,
+            "label": g.label,
+            "color": g.color or "#3E86DE",
+        }
+        for g in guides
+        if g.kind == "peak_callout" and (g.x is not None or g.value is not None) and str(g.label or "").strip()
+    ]
+    if peak_callout_items:
+        _odb.solve_and_render_repulsive_peak_arrows(
+            op,
+            gp,
+            gl,
+            layer_num_1based,
+            peak_callout_items,
+            x_bounds,
+            y_bounds,
+            (l_p, t_p, w_p, h_p),
+            invert_x=invert_x,
+            invert_y=invert_y,
+            log_x=log_x,
+            log_y=log_y,
+            top_reserved_pct=top_reserved_pct,
+        )
 
     if seg_cols:
         g_sh_name = ob.unique_origin_short_name(f"GuidesL{layer_num_1based}", used_sheets, default="Guides")
@@ -2608,8 +3635,8 @@ def _validate_layout_coord_compatibility(fig_spec: cg.FigureSpec) -> None:
     share_y = str(getattr(lay, "share_y", "none") or "none").strip().lower()
     for pnl in fig_spec.panels:
         coord = str(getattr(pnl, "coord", "cartesian") or "cartesian").strip().lower()
-        has_non_cart_mark = any(ly.mark in ("ternary_scatter", "polar_line") for ly in pnl.layers)
-        if coord in ("ternary", "polar", "radar") or has_non_cart_mark:
+        has_non_cart_mark = any(ly.mark in ("ternary_scatter", "polar_line", "pie", "pie_2d", "pie_3d") for ly in pnl.layers)
+        if coord in ("ternary", "polar", "radar", "pie") or has_non_cart_mark:
             if (
                 share_x != "none"
                 or share_y != "none"
@@ -3329,7 +4356,7 @@ def _apply_single_axis_layer_style(
 
 def _resolve_inset_bbox_pct(ins: cg.InsetSpec, panel: cg.PanelSpec) -> Tuple[float, float, float, float]:
     l_p, t_p, w_p, h_p = [float(v) for v in ins.bbox_pct]
-    show_ins_titles = ins.mode in ("subchart", "subpanel")
+    show_ins_titles = ins.mode in ("subchart", "subpanel", "custom")
     if panel.equal_aspect or ins.equal_aspect:
         if show_ins_titles:
             l_p = max(l_p, 48.0)
@@ -3422,6 +4449,48 @@ def _render_insets_for_panel(
 
     for ins_idx, ins in enumerate(panel.insets, start=1):
         ix_lim_res, iy_lim_res = _resolve_inset_xy_bounds(ins, panel, par_w_in, par_h_in)
+        if ix_lim_res is None and ins.x_axis.limits is not None:
+            ix_lim_res = (float(ins.x_axis.limits[0]), float(ins.x_axis.limits[1]))
+        if iy_lim_res is None and ins.y_axis.limits is not None:
+            iy_lim_res = (float(ins.y_axis.limits[0]), float(ins.y_axis.limits[1]))
+
+        ins_cats: List[str] = list(ins.x_axis.categories or [])
+        has_ins_bar = any("bar" in sub_ly.mark for sub_ly in ins.layers)
+        if not ins_cats:
+            for sub_ly in ins.layers:
+                if sub_ly.categories:
+                    ins_cats = [str(c) for c in sub_ly.categories]
+                    break
+                if has_ins_bar and sub_ly.series and sub_ly.series[0].x:
+                    if any(isinstance(v, str) for v in sub_ly.series[0].x):
+                        ins_cats = [str(v) for v in sub_ly.series[0].x]
+                        break
+        if ix_lim_res is None and (has_ins_bar or ins_cats):
+            n_ic = len(ins_cats) or max((len(s.y or []) for ly_i in ins.layers for s in ly_i.series), default=2)
+            ix_lim_res = (0.4, float(max(1, n_ic)) + 0.6)
+        if iy_lim_res is None and ins.layers:
+            ins_ys = [
+                float(v) + (abs(float(e)) if e is not None else 0.0)
+                for ly_i in ins.layers
+                for s_i in ly_i.series
+                for v, e in zip(s_i.y or [], (s_i.y_err or [0.0] * len(s_i.y or [])))
+                if isinstance(v, (int, float)) and math.isfinite(float(v))
+            ]
+            ins_ys_lo = [
+                float(v) - (abs(float(e)) if e is not None else 0.0)
+                for ly_i in ins.layers
+                for s_i in ly_i.series
+                for v, e in zip(s_i.y or [], (s_i.y_err or [0.0] * len(s_i.y or [])))
+                if isinstance(v, (int, float)) and math.isfinite(float(v))
+            ]
+            if ins_ys:
+                if has_ins_bar and min(ins_ys_lo) >= 0.0:
+                    iy_lim_res = (0.0, round(max(ins_ys) * 1.30, 6) if max(ins_ys) > 0 else 1.0)
+                elif ins.mode in ("subchart", "subpanel", "custom"):
+                    lo_i, hi_i = min(ins_ys_lo), max(ins_ys)
+                    sp_i = max(hi_i - lo_i, 1e-6)
+                    iy_lim_res = (lo_i - 0.08 * sp_i, hi_i + 0.16 * sp_i)
+
         if ins.show_zoom_box and ix_lim_res is not None and iy_lim_res is not None:
             ob.activate_layer(op, gp, main_layer_num_1based)
             zx0, zx1 = float(ix_lim_res[0]), float(ix_lim_res[1])
@@ -3477,7 +4546,17 @@ def _render_insets_for_panel(
                 sub_s.marker_size_pt = ins_target_mk
             try:
                 _plot_layer_into_glayer(
-                    op, gp, gl_in, ins_lay_num, sub_ly, panel, wb, used_sheets, pal_tmp_dir
+                    op,
+                    gp,
+                    gl_in,
+                    ins_lay_num,
+                    sub_ly,
+                    panel,
+                    wb,
+                    used_sheets,
+                    pal_tmp_dir,
+                    is_inset_layer=True,
+                    inset_scale=ins_scale,
                 )
             finally:
                 for sub_s, orig_lw, orig_mk in saved_styles:
@@ -3493,11 +4572,17 @@ def _render_insets_for_panel(
 
         white_int = ot.hex_to_origin_rgb_int(ins.background_color or "#FFFFFF")
         ink_int = ot.hex_to_origin_rgb_int("#111111")
-        ins_bt = float(spec["inset_box_lw_pt"])
+        base_ins_lw = (
+            float(ins.box_linewidth_pt)
+            if (getattr(ins, "box_linewidth_pt", None) is not None and float(ins.box_linewidth_pt) > 0.0)
+            else float(panel.box_linewidth_pt or spec["inset_box_lw_pt"])
+        )
+        # Damped equal-weight border compensation so shrunk inset frame visually matches parent spine weight
+        ins_bt = round(min(6.2, max(base_ins_lw, base_ins_lw / (max(float(ins_scale), 0.18) ** 0.58))), 3)
         ins_comp_pt = ot.compensate_origin_layer_pt(float(spec["inset_tick_pt"]), ins_w_in, ins_h_in, pw_in, ph_in)
         x_log = 1 if ins.x_axis.scale == "log10" else 0
         y_log = 1 if ins.y_axis.scale == "log10" else 0
-        ins_xt = 5 if x_log else 1
+        ins_xt = 0 if (ins_cats or has_ins_bar) else (5 if x_log else 1)
         ins_yt = 5 if y_log else 1
 
         caps_ins = oc.get_session_capabilities()
@@ -3560,17 +4645,30 @@ def _render_insets_for_panel(
                 if (ins.y_axis.major_step is not None and ins.y_axis.major_step > 0)
                 else ob.compute_nice_linear_step(float(iy_lim_res[0]), float(iy_lim_res[1]), max_ticks=4)
             )
-            if inc_x and inc_x > 0:
+            if inc_x and inc_x > 0 and not ins_cats:
                 gl_in.lt_exec(f"layer.x.inc={inc_x};")
             if inc_y and inc_y > 0:
                 gl_in.lt_exec(f"layer.y.inc={inc_y};")
 
-        show_ins_titles = ins.mode in ("subchart", "subpanel")
+        if ins_cats and not x_log:
+            ic_sh = ob.unique_origin_short_name(f"InsCat{ins_idx}", used_sheets, default="ICat")
+            wks_ic = wb.add_sheet(ic_sh)
+            wks_ic.cols = 1
+            wks_ic.from_list(0, [_format_origin_cat_tick_text(str(c)) for c in ins_cats], lname="InsCatX", axis="N")
+            rng_ic = f"[{wb.name}]{wks_ic.name}!A"
+            gl_in.lt_exec(
+                f'layer.x.showLabels=1; layer.x.ticks=0; layer.x2.ticks=0; layer.x.minorTicks=0; '
+                f'layer.x.showMinorTicks=0; layer.x.inc=1; layer.x.label.type=2; layer.x.label.dataset$="{rng_ic}"; '
+                f"layer.x.thickness={ins_bt}; layer.x2.thickness={ins_bt}; layer.y.thickness={ins_bt}; layer.y2.thickness={ins_bt};"
+            )
+
+        show_ins_titles = ins.mode in ("subchart", "subpanel", "custom")
+        ins_ax_fs = min(15.5, max(5.0, float(spec["axis_title_pt"]) * 0.68))
         ob.style_origin_native_axis_title(
             gl_in,
             "XB",
             (ins.x_axis.label or "") if show_ins_titles else "",
-            fontsize=15.5,
+            fontsize=ins_ax_fs,
             color_int=ink_int,
             op=op,
             gp=gp,
@@ -3580,7 +4678,7 @@ def _render_insets_for_panel(
             gl_in,
             "YL",
             (ins.y_axis.label or "") if show_ins_titles else "",
-            fontsize=15.5,
+            fontsize=ins_ax_fs,
             color_int=ink_int,
             op=op,
             gp=gp,
@@ -4394,10 +5492,10 @@ def _render_contour_2d_page(
                             fontsize=tag_pt_lp, pos_scatter=0, format_math=False,
                         )
 
-        cb_gap = max(0.06, 0.16 * s_font_2d)
+        cb_gap = 0.012 * page_w
         cb_w = max(0.09, 0.22 * s_font_2d)
-        cb_left = min(page_w - cb_w - max(0.18, 0.42 * s_font_2d), rightmost_edge_in + cb_gap)
-        cb_left = max(rightmost_edge_in + 0.04, cb_left)
+        cb_left = min(page_w - cb_w - max(0.16, 0.36 * s_font_2d), rightmost_edge_in + cb_gap)
+        cb_left = max(rightmost_edge_in + 0.008 * page_w, cb_left)
         cb_box_in: Optional[Tuple[float, float, float, float]] = (cb_left, c_box_in[1], cb_w, c_box_in[3])
         spec_x_pct, spec_top_pct, bar_w_pct, spec_h_pct = ot.rect_in_to_page_pct(*cb_box_in, page_w, page_h)
     elif side_panel is None:
@@ -4441,7 +5539,8 @@ def _render_contour_2d_page(
         gl_c.lt_exec("label -r Legend;")
         c_rect_pct = ot.rect_in_to_page_pct(*sq_box_in, page_w, page_h)
         y_lbl_rect_pct = c_rect_pct
-        cb_box_in = (sq_left + sq_side + 0.24, sq_top, 0.24, sq_side)
+        cb_gap_sq_in = 0.012 * page_w
+        cb_box_in = (sq_left + sq_side + cb_gap_sq_in, sq_top, 0.24, sq_side)
         spec_x_pct, spec_top_pct, bar_w_pct, spec_h_pct = ot.rect_in_to_page_pct(*cb_box_in, page_w, page_h)
     else:
         page_w, page_h = 11.4, 6.9
@@ -4450,11 +5549,11 @@ def _render_contour_2d_page(
         if side_on_left:
             s_rect = (15.5 if has_long_state_y else 11.5, 10.5, 20.0, 68.0)
             c_rect = (38.5 if has_long_state_y else 35.0, 10.5, 41.0, 68.0)
-            spec_x_pct = 82.0
+            spec_x_pct = c_rect[0] + c_rect[2] + 1.2
         else:
             c_rect = (17.5 if has_long_state_y else 12.5, 10.5, 42.0, 68.0)
             s_rect = (62.0, 10.5, 19.0, 68.0)
-            spec_x_pct = 83.5
+            spec_x_pct = s_rect[0] + s_rect[2] + 1.2
         spec_top_pct = 10.5
         spec_h_pct = 68.0
         bar_w_pct = 2.4
@@ -4573,26 +5672,41 @@ def _render_contour_2d_page(
         )
         ob.register_categorical_x_layer(gp, 1, tilted=(rot_deg > 0))
 
-    # Native `Heat_Map_With_Labels` (`type=105`) cell labels via `p_c.obj.Theme.Label` (`Color=-9` auto-contrast!)
+    # Native `Heat_Map_With_Labels` (`type=105`) cell labels via two-pass `oc.apply_dataplot_label_twopass` (`Color=-9` auto-contrast!)
     if want_hm_labels:
-        cell_fs = 12.5 if max(nx, ny) >= 9 else (15.0 if max(nx, ny) >= 7 else float(spec["callout_pt"]))
+        req_hm_fs = mat_s.label_fontsize_pt or contour_layer.label_fontsize_pt
+        if req_hm_fs is not None:
+            cell_fs = float(req_hm_fs)
+        elif max(nx, ny) >= 9:
+            cell_fs = 12.5
+        elif max(nx, ny) >= 7:
+            cell_fs = 15.0
+        else:
+            base_hm_target = max(20.0, min(22.0, float(contour_layer.value_label_size_pt or 20.5)))
+            cell_fs = min(base_hm_target, float(spec["callout_pt"])) if page_w < 5.5 else base_hm_target
         comp_cell_fs = ob._compute_compensated_layer_pt(op, gp, 1, cell_fs)
-        v_fmt = mat_s.value_format or "{:.2f}"
+        v_fmt = mat_s.label_format or contour_layer.label_format or mat_s.value_format or "{:.2f}"
+        raw_hm_col = mat_s.label_color or contour_layer.label_color or "auto_contrast"
+        if raw_hm_col == "auto_contrast":
+            hm_col_int = -9
+        elif raw_hm_col == "series":
+            hm_col_int = ot.hex_to_origin_rgb_int(mat_s.color or "#3E86DE")
+        else:
+            hm_col_int = ot.hex_to_origin_rgb_int(raw_hm_col)
         ob.activate_layer(op, gp, 1)
-        try:
-            tr_lbl_hm = p_c.obj.Theme
-            if tr_lbl_hm is not None and getattr(tr_lbl_hm, "Label", None) is not None:
-                tr_lbl_hm.Label.SetIntValue(1, "Enable")
-                if face_dw_2d != 0:
-                    tr_lbl_hm.Label.SetIntValue(face_dw_2d, "Face")
-                tr_lbl_hm.Label.SetDoubleValue(float(comp_cell_fs), "Size")
-                tr_lbl_hm.Label.SetIntValue(bold_2d, "Bold")
-                tr_lbl_hm.Label.SetIntValue(-9, "Color")
-                tr_lbl_hm.Label.SetIntValue(0, "FrameType")
-                tr_lbl_hm.Label.SetStrValue(_python_fmt_to_origin_fmt(v_fmt), "FormatString")
-                p_c.obj.Theme = tr_lbl_hm
-        except Exception:
-            pass
+        oc.apply_dataplot_label_twopass(
+            p_c,
+            form=1,
+            format_string=_python_fmt_to_origin_fmt(v_fmt),
+            font_face_dword=face_dw_2d,
+            size_pt=float(comp_cell_fs),
+            bold=bold_2d,
+            color_int=hm_col_int,
+            op=op,
+            graph_name=gp.name,
+            layer_idx_0based=0,
+            plot_idx_0based=0,
+        )
 
     # Re-apply exact `zlevels` + `colormap` AFTER `gl_c.rescale()` inside `_apply_single_axis_layer_style`
     # so `gl_c.rescale()` never resets `SPECTRUM1` levels back to raw `[matrix_min .. matrix_max]`.
@@ -4610,11 +5724,12 @@ def _render_contour_2d_page(
     except Exception:
         pass
 
-    # Style genuine native `SPECTRUM1` (`ColorScale`) on Layer 1 (`Units=6` % of Linked Layer)
+    # Style genuine native `SPECTRUM1` (`ColorScale`) on Layer 1 (`Units=6` % of Linked Layer, tight `+1.2%` gap)
     cb_bt = float(spec["inset_box_lw_pt"])
     c_w_pct_use = max(float(c_rect_pct[2]), 1e-6)
     c_h_pct_use = max(float(c_rect_pct[3]), 1e-6)
-    cs_left_pct = max(103.5, ((float(spec_x_pct) - float(c_rect_pct[0])) / c_w_pct_use) * 100.0)
+    min_tight_left_pct = 100.0 + (1.2 / c_w_pct_use) * 100.0
+    cs_left_pct = max(min_tight_left_pct, ((float(spec_x_pct) - float(c_rect_pct[0])) / c_w_pct_use) * 100.0)
     cs_top_pct = ((float(spec_top_pct) - float(c_rect_pct[1])) / c_h_pct_use) * 100.0
     cs_h_pct = (float(spec_h_pct) / c_h_pct_use) * 100.0
     if abs(z_span) >= 10.0 and all(abs(lv - round(lv)) < 1e-4 for lv in maj_levels):
@@ -5677,6 +6792,298 @@ def _render_multi_track_page(
     return gp
 
 
+def _render_pie_page(
+    op: Any,
+    panel: cg.PanelSpec,
+    page_lname: str,
+    pal_tmp_dir: Path,
+) -> Any:
+    """
+    Render native single-layer 2D/3D Color Pie (`plotxy iy:=[Book]1!2 plot:=225 ogl:=<new template:=PIE>`)
+    with discrete RIFF `.pal` + `0x20000000` color-index mode, repulsive bent leader callouts,
+    and optional `corner_note` (e.g. `'F/C = 1.23'`).
+    """
+    spec = ob.get_active_spec()
+    pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
+    upi = float(ob._origin_units_per_inch(spec))
+    unit_w_pct = 100.0 / max(pw * upi, 1.0)
+    unit_h_pct = 100.0 / max(ph * upi, 1.0)
+    s_stroke = max(0.35, min(1.15, float(spec.get("axis_title_pt", 26.0)) / 26.0))
+
+    ly = panel.layers[0]
+    s0 = ly.series[0]
+    cats = [str(c) for c in (ly.categories or s0.x or [])]
+    vals = [float(v) for v in (s0.y or [])]
+    if not cats:
+        cats = [f"Slice {i + 1}" for i in range(len(vals))]
+    is_3d = bool(
+        ly.style_overrides.get(
+            "pie_3d",
+            panel.meta.get("pie_3d", (ly.origin_plot_type == 225) or (ly.mark == "pie_3d")),
+        )
+    )
+    raw_scols = s0.meta.get("slice_colors") or ly.palette_colors or ot.resolve_series_colors(
+        max(1, len(vals)), scheme=ly.color_scheme
+    )
+    slice_colors = [ot.normalize_hex(raw_scols[i % len(raw_scols)]) for i in range(len(vals))]
+
+    wb = op.new_book("w", lname=f"{page_lname}_Book")
+    wks = wb[0]
+    wks.name = "PieData"
+    wks.cols = 2
+    wks.from_list(0, cats, lname="Species", axis="X")
+    wks.from_list(1, vals, lname=str(s0.name or "Content (%)"), units=str(s0.y_unit or "%"), axis="Y")
+    wks.cols_axis("XY")
+
+    plot_code = 225 if is_3d else 196
+    existing_g = {g_it.name for g_it in op.pages("g")}
+    op.lt_exec(f"plotxy iy:=[{wb.name}]1!2 plot:={plot_code} ogl:=<new template:=PIE>;")
+    gp = None
+    for g_cand in op.pages("g"):
+        if g_cand.name not in existing_g:
+            gp = g_cand
+            break
+    if gp is None:
+        gp = op.find_graph()
+    gp.lname = page_lname
+    ob.set_graph_page_inches(gp, pw, ph)
+    gl = gp[0]
+    ob.activate_layer(op, gp, 1)
+
+    l_in = round(0.10 * pw, 4)
+    t_in = round(0.11 * ph, 4)
+    w_in = round(0.80 * pw, 4)
+    h_in = round(0.78 * ph, 4)
+    gl.lt_exec(f"layer.unit=2; layer.left={l_in}; layer.top={t_in}; layer.width={w_in}; layer.height={h_in};")
+    box_pct = ot.rect_in_to_page_pct(l_in, t_in, w_in, h_in, pw, ph)
+    bl, bt, bw, bh = box_pct
+
+    # Suppress built-in overlapping template labels (`tr_p.Labels`) & compact pie radius so leader callouts have crisp white margin
+    def _scrub_builtin_pie_labels() -> None:
+        try:
+            dp0 = gl.obj.DataPlots[0]
+            tr_p = dp0.Theme
+            lbs_p = getattr(tr_p, "Labels", None)
+            if lbs_p is not None:
+                for lb_k, lb_v in (
+                    ("HideLabels", 1),
+                    ("Percentages", 0),
+                    ("Values", 0),
+                    ("Categories", 0),
+                    ("Connect", 0),
+                    ("DrawArrows", 0),
+                ):
+                    try:
+                        lbs_p.SetIntValue(lb_v, lb_k)
+                    except Exception:
+                        pass
+            if getattr(tr_p, "Label", None) is not None:
+                try:
+                    tr_p.Label.SetIntValue(0, "Enable")
+                except Exception:
+                    pass
+            for geo_attr in ("Geometry", "Pie"):
+                geo_node = getattr(tr_p, geo_attr, None)
+                if geo_node is not None:
+                    for pk_k, pk_v in (("ShowLabels", 0), ("Radius", 52)):
+                        try:
+                            geo_node.SetIntValue(pk_v, pk_k)
+                        except Exception:
+                            pass
+            dp0.Theme = tr_p
+        except Exception:
+            pass
+        oc.destroy_layer_graph_objects(
+            gl,
+            names=("Legend", "XB", "YL", "YR", "XT"),
+            prefixes=("PIE_",),
+            keep_names=("3D", "__FRAMESRCDATAINFOS", "__BCO2"),
+        )
+
+    _scrub_builtin_pie_labels()
+
+    pal_p = pal_tmp_dir / f"{gp.name}_pie.pal"
+    ot.write_discrete_riff_pal(pal_p, slice_colors)
+    gl.set_str("plot1.colorlist", str(pal_p))
+    gl.set_int("plot1.cmap.stretchpal", 0)
+    gl.set_int("plot1.colorinc", 1)
+    gl.set_int("plot1.color", 0x20000000)
+
+    ink_int = ot.hex_to_origin_rgb_int("#141A22")
+    title_fs = min(20.5, float(spec["axis_title_pt"]) * 0.88)
+    call_fs = min(18.5, float(spec["callout_pt"]) * 0.90)
+    note_fs = min(15.5, float(spec["callout_pt"]) * 0.78)
+    ldr_lw = max(0.65, round(1.65 * s_stroke, 2))
+
+    obs_boxes: List[Tuple[float, float, float, float]] = []
+    pie_title_txt = str(panel.meta.get("pie_title") or "").strip()
+    if pie_title_txt:
+        rich_pt = f"\\b({pie_title_txt})" if "\\b(" not in pie_title_txt else pie_title_txt
+        pt_w = (ls.estimate_origin_rich_text_em(rich_pt) + 0.6) * title_fs * unit_w_pct
+        pt_h = 1.38 * title_fs * unit_h_pct
+        pt_x = max(3.0, bl - 3.0)
+        pt_y = max(3.0, bt - 4.0)
+        ob.add_page_text_label(
+            op, gp, gl, 1, "PnlTitle_Pie", rich_pt, pt_x, pt_y,
+            fontsize=title_fs, color_int=ink_int, pos_scatter=2, format_math=False,
+        )
+        obs_boxes.append((pt_x - 1.0, pt_y - 1.0, pt_x + pt_w + 1.5, pt_y + pt_h + 1.5))
+
+    corner_note_raw = str(panel.meta.get("corner_note") or "").strip()
+    if corner_note_raw:
+        note_lines = [ln.strip() for ln in corner_note_raw.replace("\r\n", "\n").split("\n") if ln.strip()]
+        rich_note = "\r\n".join((f"\\b({ln})" if "\\b(" not in ln else ln) for ln in note_lines)
+        max_n_em = max((ls.estimate_origin_rich_text_em(ln) for ln in note_lines), default=4.0)
+        nt_w = (max_n_em + 0.6) * note_fs * unit_w_pct
+        nt_h = len(note_lines) * 1.36 * note_fs * unit_h_pct
+        nt_x = min(96.0, bl + bw + 3.0)
+        nt_y = min(96.0 - nt_h, bt + bh - nt_h + 3.0)
+        ob.add_page_text_label(
+            op, gp, gl, 1, "Note_PieCorner", rich_note, nt_x, nt_y,
+            fontsize=note_fs, color_int=ink_int, pos_scatter=1, format_math=False,
+        )
+        obs_boxes.append((nt_x - nt_w - 1.5, nt_y - 1.0, nt_x + 1.0, nt_y + nt_h + 1.0))
+
+    # Build repulsive bent leader callouts around the pie ellipse (default ON unless explicitly disabled)
+    want_callouts = not (
+        ly.style_overrides.get("show_slice_callouts") is False
+        or panel.meta.get("show_slice_callouts") is False
+    )
+    tot_val = max(sum(vals), 1e-12)
+    if want_callouts and vals:
+        _lx0_r = float(oc.lt_float_safe(op, "layer.x.from"))
+        _lx1_r = float(oc.lt_float_safe(op, "layer.x.to"))
+        _ly0_r = float(oc.lt_float_safe(op, "layer.y.from"))
+        _ly1_r = float(oc.lt_float_safe(op, "layer.y.to"))
+        lx0 = _lx0_r if math.isfinite(_lx0_r) else 0.0
+        lx1 = _lx1_r if math.isfinite(_lx1_r) else 1.0
+        ly0 = _ly0_r if math.isfinite(_ly0_r) else 0.0
+        ly1 = _ly1_r if math.isfinite(_ly1_r) else 1.0
+        if abs(lx1 - lx0) < 1e-9:
+            lx0, lx1 = 0.0, 1.0
+        if abs(ly1 - ly0) < 1e-9:
+            ly0, ly1 = 0.0, 1.0
+
+        def _emit_pie_polyline(nm_base: str, pts_page_pct: Sequence[Tuple[float, float]], hcol: str) -> None:
+            rc, gc, bc = int(hcol[1:3], 16), int(hcol[3:5], 16), int(hcol[5:7], 16)
+            lt_c = f"color({rc},{gc},{bc})"
+            for k_seg in range(len(pts_page_pct) - 1):
+                px1, py1 = pts_page_pct[k_seg]
+                px2, py2 = pts_page_pct[k_seg + 1]
+                fx1 = (px1 - bl) / max(bw, 1e-6)
+                fx2 = (px2 - bl) / max(bw, 1e-6)
+                fy1 = (py1 - bt) / max(bh, 1e-6)
+                fy2 = (py2 - bt) / max(bh, 1e-6)
+                x1d = lx0 + fx1 * (lx1 - lx0)
+                x2d = lx0 + fx2 * (lx1 - lx0)
+                y1d = ly1 - fy1 * (ly1 - ly0)
+                y2d = ly1 - fy2 * (ly1 - ly0)
+                snm = f"{nm_base}_{k_seg + 1}"
+                gl.lt_exec(
+                    f"draw -n {snm} -l {{{x1d:.6f},{y1d:.6f},{x2d:.6f},{y2d:.6f}}}; "
+                    f"{snm}.color={lt_c}; {snm}.linewidth={ldr_lw:.2f};"
+                )
+
+        # Origin 3D/2D Pie starts counterclockwise from ~0 rad (3 o'clock) or tilted ellipse; place callouts around mid-angles
+        cx_p = bl + 0.50 * bw
+        cy_p = bt + (0.48 if is_3d else 0.50) * bh
+        rx_rim = 0.25 * bw
+        ry_rim = (0.19 if is_3d else 0.25) * bh
+        rx_lbl = 0.37 * bw
+        ry_lbl = (0.31 if is_3d else 0.36) * bh
+
+        cum_frac = 0.0
+        call_nodes: List[Dict[str, Any]] = []
+        for idx_s, (cat_s, val_s, col_s) in enumerate(zip(cats, vals, slice_colors)):
+            frac_s = val_s / tot_val
+            mid_f = cum_frac + 0.5 * frac_s
+            cum_frac += frac_s
+            # Skip trace slice callout ONLY if < 1.5% AND already explicitly reported in corner_note
+            if frac_s < 0.015 and corner_note_raw and cat_s in corner_note_raw:
+                continue
+            ang = 2.0 * math.pi * mid_f
+            rim_x = cx_p + rx_rim * math.cos(ang)
+            rim_y = cy_p - ry_rim * math.sin(ang)
+            pct_val = frac_s * 100.0
+            cat_rich = _odb._format_peak_callout_rich_text(cat_s)
+            txt_1line = f"{cat_rich} ({pct_val:.1f}%)"
+            em_c = max(2.2, ls.estimate_origin_rich_text_em(txt_1line))
+            w_c = (em_c + 0.65) * call_fs * unit_w_pct
+            h_c = 1.40 * call_fs * unit_h_pct
+            on_right = math.cos(ang) >= 0.0
+            raw_lx = cx_p + rx_lbl * math.cos(ang) + (0.5 * w_c if on_right else -0.5 * w_c)
+            raw_ly = cy_p - ry_lbl * math.sin(ang) - 0.5 * h_c
+            cx_clamped = max(3.5 + 0.5 * w_c, min(96.5 - 0.5 * w_c, raw_lx))
+            ty_clamped = max(4.0, min(95.0 - h_c, raw_ly))
+            call_nodes.append(
+                {
+                    "idx": idx_s + 1,
+                    "rich": txt_1line,
+                    "color": ot.compute_gradient_pair_and_label_color(col_s).label_hex,
+                    "rim_x": rim_x,
+                    "rim_y": rim_y,
+                    "cx": cx_clamped,
+                    "ty": ty_clamped,
+                    "w": w_c,
+                    "h": h_c,
+                    "on_right": on_right,
+                }
+            )
+
+        # Repel pie callout labels from each other and from PnlTitle_Pie / Note_PieCorner
+        for _it in range(36):
+            for i_a in range(len(call_nodes)):
+                na = call_nodes[i_a]
+                hwa = 0.5 * na["w"]
+                for i_b in range(i_a + 1, len(call_nodes)):
+                    nb = call_nodes[i_b]
+                    hwb = 0.5 * nb["w"]
+                    ovx = (hwa + hwb + 1.8) - abs(nb["cx"] - na["cx"])
+                    ovy = (0.5 * (na["h"] + nb["h"]) + 1.8) - abs((nb["ty"] + 0.5 * nb["h"]) - (na["ty"] + 0.5 * na["h"]))
+                    if ovx > 0.0 and ovy > 0.0:
+                        sgn_y = 1.0 if nb["ty"] >= na["ty"] else -1.0
+                        na["ty"] = max(4.0, min(95.0 - na["h"], na["ty"] - 0.55 * ovy * sgn_y))
+                        nb["ty"] = max(4.0, min(95.0 - nb["h"], nb["ty"] + 0.55 * ovy * sgn_y))
+                for ox0, oy0, ox1, oy1 in obs_boxes:
+                    if min(na["cx"] + hwa, ox1 + 1.2) > max(na["cx"] - hwa, ox0 - 1.2) and min(
+                        na["ty"] + na["h"], oy1 + 1.2
+                    ) > max(na["ty"], oy0 - 1.2):
+                        if oy0 < 40.0:
+                            na["ty"] = min(95.0 - na["h"], oy1 + 1.6)
+                        else:
+                            na["ty"] = max(4.0, oy0 - na["h"] - 1.6)
+
+        for cn in call_nodes:
+            c_int_s = ot.hex_to_origin_rgb_int(cn["color"])
+            ty_mid = cn["ty"] + 0.5 * cn["h"]
+            edge_x = (cn["cx"] - 0.5 * cn["w"] - 0.8) if cn["cx"] >= cx_p else (cn["cx"] + 0.5 * cn["w"] + 0.8)
+            knee_x = edge_x - 2.2 if cn["cx"] >= cx_p else edge_x + 2.2
+            _emit_pie_polyline(
+                f"CalloutLine_{cn['idx']}",
+                [(cn["rim_x"], cn["rim_y"]), (knee_x, ty_mid), (edge_x, ty_mid)],
+                cn["color"],
+            )
+            ob.add_page_text_label(
+                op,
+                gp,
+                gl,
+                1,
+                f"CalloutText_{cn['idx']}",
+                cn["rich"],
+                cn["cx"],
+                cn["ty"],
+                fontsize=call_fs,
+                color_int=c_int_s,
+                pos_scatter=0,
+                format_math=False,
+            )
+
+    op.lt_exec("doc -uw;")
+    _scrub_builtin_pie_labels()
+    _record_graph_render_meta(gp.name, {panel.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None}}, [])
+    return gp
+
+
 def _render_single_panel_page(
     op: Any,
     panel: cg.PanelSpec,
@@ -5684,6 +7091,8 @@ def _render_single_panel_page(
     pal_tmp_dir: Path,
 ) -> Any:
     coord_mode = str(getattr(panel, "coord", "cartesian") or "cartesian").strip().lower()
+    if coord_mode == "pie" or any(ly.mark in ("pie", "pie_2d", "pie_3d") for ly in panel.layers):
+        return _render_pie_page(op, panel, page_lname, pal_tmp_dir)
     if coord_mode == "ternary" or any(ly.mark == "ternary_scatter" for ly in panel.layers):
         return _render_ternary_page(op, panel, page_lname, pal_tmp_dir)
     if coord_mode in ("polar", "radar") or any(ly.mark == "polar_line" for ly in panel.layers):
@@ -5784,7 +7193,17 @@ def _render_single_panel_page(
     has_stat = any(ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box") for ly in panel.layers)
     n_leg = len(all_leg)
     want_leg = (panel.legend_style != "none") and bool(all_leg)
-    use_interior_top_leg = _should_use_interior_top_legend(panel, n_leg, allow_mark_auto=True)
+    use_interior_top_leg = _should_use_interior_top_legend(panel, n_leg, allow_mark_auto=True) or (
+        want_leg
+        and _should_auto_promote_crowded_interior_top(
+            panel,
+            rect_pct=rect_for_leg,
+            page_w_in=pw,
+            page_h_in=ph,
+            base_legend_pt=float(spec["legend_pt"]),
+            all_leg=all_leg,
+        )
+    )
 
     x_bounds, y_bounds = _apply_single_axis_layer_style(
         op,
@@ -5824,6 +7243,19 @@ def _render_single_panel_page(
         )
         y_bounds = (0.0, eff_100)
 
+    top_leg_res_pct = 4.2
+    if use_interior_top_leg and want_leg:
+        est_top_sp = _estimate_panel_legend_block(
+            panel,
+            rect_pct=rect_for_leg,
+            page_w_in=pw,
+            page_h_in=ph,
+            base_legend_pt=float(spec["legend_pt"]),
+            horizontal=True,
+            all_leg=all_leg,
+        )
+        top_leg_res_pct = max(9.5, float(est_top_sp.get("height_pct") or 8.0) + 3.6)
+
     if panel.guides:
         _render_guides_into_glayer(
             op,
@@ -5840,6 +7272,7 @@ def _render_single_panel_page(
             invert_y=panel.y1_axis.invert,
             log_x=(panel.x_axis.scale == "log10"),
             log_y=(panel.y1_axis.scale == "log10"),
+            top_reserved_pct=top_leg_res_pct,
         )
 
     pt_callouts = panel.meta.get("point_callouts")
@@ -6175,6 +7608,7 @@ def _render_multi_panel_composite_page(
         y1_layers = [ly for ly in panel.layers if ly.y_axis == "y1"] or [ly for ly in panel.layers if ly.y_axis != "y2"] or panel.layers
         has_dual_y = bool(layout_plan is not None and panel.y2_axis is not None and y2_layers)
 
+        mplot_2d_post: List[Tuple[Any, cg.LayerSpec, cg.SeriesSpec, Path, float, float, float, float, float, float]] = []
         for ly in y1_layers:
             if ly.mark in ("contour_pseudocolor", "matrix_heatmap"):
                 mat_s = ly.series[0]
@@ -6219,9 +7653,56 @@ def _render_multi_panel_composite_page(
                 pc = gl_p.add_mplot(ms, 0, type=pcode)
                 pal_f = pal_tmp_dir / f"{gp.name}_p{p_idx}.pal"
                 _apply_2d_mplot_colormap_and_zlevels(pc, ly, pal_f, z_lo_mp, z_hi_mp)
+                mplot_2d_post.append((pc, ly, mat_s, pal_f, z_lo_mp, z_hi_mp, x1_mp, x2_mp, y1_mp, y2_mp))
             else:
                 for e_y1 in _plot_layer_into_glayer(op, gp, gl_p, cur_lay_num, ly, panel, wb, used_sheets, pal_tmp_dir):
                     leg_p.append((f"{cur_lay_num}.{e_y1[0]}", *e_y1[1:]))
+
+        can_auto_top_mp = (
+            legend_mode not in ("shared_top", "shared_bottom", "none")
+            and panel.legend_style != "none"
+            and bool(leg_p)
+            and (pl is None or pl.y1_plan.share_group is None)
+        )
+        auto_itop_mp = bool(
+            can_auto_top_mp
+            and (
+                _should_use_interior_top_legend(
+                    panel,
+                    len(leg_p),
+                    allow_mark_auto=bool(panel.y1_axis.limits is None),
+                )
+                or _should_auto_promote_crowded_interior_top(
+                    panel,
+                    rect_pct=rect,
+                    page_w_in=page_w,
+                    page_h_in=page_h,
+                    base_legend_pt=leg_pt_use,
+                    all_leg=leg_p,
+                )
+            )
+        )
+        y1_plan_eff = pl.y1_plan if pl is not None else None
+        if auto_itop_mp and y1_plan_eff is not None and panel.y1_axis.limits is None:
+            _, y_itop_b = _infer_panel_xy_bounds(
+                panel,
+                y_axis_filter="y1",
+                reserve_top_legend_space=True,
+                rect_pct=rect,
+                page_w_in=page_w,
+                page_h_in=page_h,
+                base_legend_pt=leg_pt_use,
+                all_leg=leg_p,
+            )
+            y1_plan_eff = ls.AxisPlan(
+                share_group=y1_plan_eff.share_group,
+                limits=y_itop_b,
+                major_step=ob.compute_nice_linear_step(y_itop_b[0], y_itop_b[1], max_ticks=5),
+                invert=y1_plan_eff.invert,
+                scale=y1_plan_eff.scale,
+                label_mode=y1_plan_eff.label_mode,
+                show_title=y1_plan_eff.show_title,
+            )
 
         x_b, y_b = _apply_single_axis_layer_style(
             op,
@@ -6234,7 +7715,8 @@ def _render_multi_panel_composite_page(
             axis_title_pt=ax_pt_use,
             tick_label_pt=tk_pt_use,
             x_plan=(pl.x_plan if pl is not None else None),
-            y1_plan=(pl.y1_plan if pl is not None else None),
+            y1_plan=y1_plan_eff,
+            reserve_top_legend_space=auto_itop_mp,
             show_x_title=(not bool(shared_x_title)),
             show_y_title=(not bool(shared_y_title)),
             yl_align_group=(pl.yl_align_group if pl is not None else None),
@@ -6247,6 +7729,83 @@ def _render_multi_panel_composite_page(
             wb=wb,
             used_sheets=used_sheets,
         )
+
+        # Finalize multi-panel 2D heatmap / contour bounds, two-pass auto-contrast cell labels (`Color=-9`), & tight `SPECTRUM1`
+        for pc_m, ly_m, mat_sm, pal_fm, zlo_m, zhi_m, x1m, x2m, y1m, y2m in mplot_2d_post:
+            ob.activate_layer(op, gp, cur_lay_num)
+            if ly_m.mark == "matrix_heatmap":
+                gl_p.set_xlim(x1m - 0.5, x2m + 0.5)
+                gl_p.set_ylim(y2m + 0.5, y1m - 0.5)
+                gl_p.lt_exec(
+                    "layer.x.inc=1; layer.x.ticks=0; layer.x2.ticks=0; layer.x.minorTicks=0; layer.x.showMinorTicks=0; "
+                    "layer.y.inc=-1; layer.y.ticks=0; layer.y2.ticks=0; layer.y.minorTicks=0; layer.y.showMinorTicks=0; "
+                    "label -r Legend;"
+                )
+            _apply_2d_mplot_colormap_and_zlevels(pc_m, ly_m, pal_fm, zlo_m, zhi_m)
+            face_dw_mp = int(ob.get_font_face_dword(op, str(spec.get("font_family") or "Times New Roman")))
+            if ly_m.mark == "matrix_heatmap" and (ly_m.show_value_labels or mat_sm.show_value_labels):
+                raw_hm_c_mp = mat_sm.label_color or ly_m.label_color or "auto_contrast"
+                if raw_hm_c_mp == "auto_contrast":
+                    hm_c_int_mp = -9
+                elif raw_hm_c_mp == "series":
+                    hm_c_int_mp = ot.hex_to_origin_rgb_int(mat_sm.color or "#3E86DE")
+                else:
+                    hm_c_int_mp = ot.hex_to_origin_rgb_int(raw_hm_c_mp)
+                req_hm_fs_mp = mat_sm.label_fontsize_pt or ly_m.label_fontsize_pt
+                base_hm_fs_mp = float(req_hm_fs_mp) if req_hm_fs_mp is not None else min(20.5, max(6.5, tk_pt_use * 0.92))
+                comp_hm_fs_mp = base_hm_fs_mp if (layout_plan is not None) else ob._compute_compensated_layer_pt(
+                    op, gp, cur_lay_num, base_hm_fs_mp
+                )
+                v_fmt_mp = mat_sm.label_format or ly_m.label_format or mat_sm.value_format or "{:.2f}"
+                oc.apply_dataplot_label_twopass(
+                    pc_m,
+                    form=1,
+                    format_string=_python_fmt_to_origin_fmt(v_fmt_mp),
+                    font_face_dword=face_dw_mp,
+                    size_pt=float(comp_hm_fs_mp),
+                    bold=bold_i,
+                    color_int=hm_c_int_mp,
+                    op=op,
+                    graph_name=gp.name,
+                    layer_idx_0based=cur_lay_num - 1,
+                    plot_idx_0based=0,
+                )
+            avail_r_pct = 100.0 - (float(rect[0]) + float(rect[2]))
+            if avail_r_pct >= 4.0:
+                gap_mp_pct = min(1.2, max(0.5, 0.22 * avail_r_pct))
+                cs_left_mp = 100.0 + (gap_mp_pct / max(float(rect[2]), 1e-6)) * 100.0
+                cb_tk_mp = max(5.0, tk_pt_use * 0.82) if (layout_plan is not None) else ob._compute_compensated_layer_pt(
+                    op, gp, cur_lay_num, max(6.0, tk_pt_use * 0.85)
+                )
+                cb_tit_mp = max(5.5, ax_pt_use * 0.82) if (layout_plan is not None) else ob._compute_compensated_layer_pt(
+                    op, gp, cur_lay_num, max(6.5, ax_pt_use * 0.85)
+                )
+                z_rich_mp = (
+                    ob.prepare_plot_label_rich_text(panel.z_axis.label, format_math=True)
+                    if (panel.z_axis is not None and panel.z_axis.label and avail_r_pct >= 7.5)
+                    else ""
+                )
+                oc.style_native_colorscale(
+                    op,
+                    gp.name,
+                    cur_lay_num - 1,
+                    left_pct_of_layer=cs_left_mp,
+                    top_pct_of_layer=0.0,
+                    height_pct_of_layer=100.0,
+                    bar_thickness_pct=(46.0 if avail_r_pct < 7.5 else 68.0),
+                    tick_pt=cb_tk_mp,
+                    title_pt=cb_tit_mp,
+                    face_dword=face_dw_mp,
+                    font_id=f_id,
+                    bold_int=bold_i,
+                    ink_int=ot.hex_to_origin_rgb_int("#111111"),
+                    border_width=float(spec["inset_box_lw_pt"]),
+                    title_rich=z_rich_mp,
+                    dec_places=2,
+                    gl_fallback=gl_p,
+                )
+            else:
+                oc.destroy_layer_graph_objects(gl_p, names=("SPECTRUM1", "COLORSCALE"), keep_names=())
 
         # Dual-Y twin layer inside a LayoutPlan cell at identical physical `rect_in` (`layer.unit=2`)
         y2_lay_num_opt: Optional[int] = None
@@ -6382,8 +7941,8 @@ def _render_multi_panel_composite_page(
             else (None if panel.equal_aspect else panel.x_axis.limits)
         )
         _cy_lim = (
-            pl.y1_plan.limits
-            if (pl is not None and pl.y1_plan.limits is not None)
+            y1_plan_eff.limits
+            if (y1_plan_eff is not None and y1_plan_eff.limits is not None)
             else (None if panel.equal_aspect else panel.y1_axis.limits)
         )
         comp_axis_targets.extend(
@@ -6449,12 +8008,29 @@ def _render_multi_panel_composite_page(
             ob.activate_layer(op, gp, cur_lay_num)
             gl_p.lt_exec("label -r Legend;")
         else:
-            pos_m = "above_frame" if has_st else _pick_cleanest_legend_corner(panel, x_b, y_b)
+            if auto_itop_mp:
+                pos_m = "interior_top"
+                horiz_mp = True
+            elif has_st:
+                pos_m = "above_frame"
+                horiz_mp = True
+            else:
+                pos_m = _pick_cleanest_legend_corner(
+                    panel,
+                    x_b,
+                    y_b,
+                    rect_pct=rect,
+                    page_w_in=page_w,
+                    page_h_in=page_h,
+                    base_legend_pt=leg_pt_use,
+                    all_leg=leg_p,
+                )
+                horiz_mp = False
             ob.configure_custom_legend(
                 gl_p,
                 leg_p,
                 fontsize=leg_pt_use,
-                horizontal=has_st,
+                horizontal=horiz_mp,
                 pos_mode=pos_m,
                 layer_rect_pct=rect,
                 op=op,
@@ -6705,6 +8281,17 @@ def _render_xy_fit_and_band_page(
         all_leg = raw_leg
 
     is_4pl = any(isinstance(cf, dict) and cf.get("model") == "dose_response_4pl" for cf in curve_fits)
+    use_xyf_itop = _should_use_interior_top_legend(panel, len(all_leg), allow_mark_auto=False) or (
+        bool(all_leg)
+        and _should_auto_promote_crowded_interior_top(
+            panel,
+            rect_pct=rect_use,
+            page_w_in=pw,
+            page_h_in=ph,
+            base_legend_pt=float(spec["legend_pt"]),
+            all_leg=all_leg,
+        )
+    )
     x_bounds, y_bounds = _apply_single_axis_layer_style(
         op,
         gp,
@@ -6715,12 +8302,12 @@ def _render_xy_fit_and_band_page(
         rect_in=box_in,
         axis_title_pt=float(spec["axis_title_pt"]),
         tick_label_pt=float(spec["tick_label_pt"]),
-        reserve_top_legend_space=(not is_4pl),
+        reserve_top_legend_space=bool((not is_4pl) or use_xyf_itop),
         compose_unit_in_title=(panel.y2_axis is None and panel.x_axis.linked_top is None),
         wb=wb,
         used_sheets=used_sheets,
     )
-    if is_4pl and panel.y1_axis.limits is None:
+    if is_4pl and panel.y1_axis.limits is None and not use_xyf_itop:
         # Clean 0..115% (or min..max*1.12) bounds for 4PL sigmoid curves so upper 100% plateau has neat room without jumping to 140%
         y_hi_4pl = max(108.0, min(118.0, y_bounds[1])) if (y_bounds[1] >= 95.0 and y_bounds[0] >= -15.0) else y_bounds[1]
         y_lo_4pl = min(0.0, y_bounds[0]) if y_bounds[0] >= -5.0 else y_bounds[0]
@@ -6747,7 +8334,6 @@ def _render_xy_fit_and_band_page(
             log_y=(panel.y1_axis.scale == "log10"),
         )
 
-    use_xyf_itop = _should_use_interior_top_legend(panel, len(all_leg), allow_mark_auto=False)
     leg_corner = _configure_panel_main_legend(
         op,
         gp,
@@ -7404,7 +8990,12 @@ def render_figure_spec_origin(
 
             elif len(spec.panels) == 1:
                 p0 = spec.panels[0]
-                is_non_cart_1 = str(getattr(p0, "coord", "cartesian") or "cartesian").strip().lower() in ("ternary", "polar", "radar")
+                is_non_cart_1 = str(getattr(p0, "coord", "cartesian") or "cartesian").strip().lower() in (
+                    "ternary",
+                    "polar",
+                    "radar",
+                    "pie",
+                ) or any(ly.mark in ("pie", "pie_2d", "pie_3d") for ly in p0.layers)
                 has_2d_1 = any(ly.mark in ("contour_pseudocolor", "matrix_heatmap") for ly in p0.layers)
                 if layout_plan is not None and has_2d_1:
                     gp_main = _render_contour_2d_page(

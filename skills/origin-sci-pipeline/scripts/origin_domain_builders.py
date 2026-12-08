@@ -27,6 +27,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import layout_solver as ls
 import origin_compat as oc
 import origin_theme as ot
 
@@ -55,6 +56,297 @@ _ob = _BuilderNamespaceProxy()
 def bind_builder_namespace(mod: Any) -> None:
     """Bind the live `origin_builder` module namespace (ADR-3 downward callback injection)."""
     _ob.bind(mod)
+
+
+def _format_peak_callout_rich_text(raw_text: str) -> str:
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return ""
+    # Convert plain chemical/subscript tokens like `C-F_2` or `CF_x` to Origin `\-(...)` before escaping
+    txt = re.sub(r"_\{([^{}]+)\}", r"\\-(\1)", txt)
+    txt = re.sub(r"_([A-Za-z0-9+-]+)", r"\\-(\1)", txt)
+    if "\\b(" in txt or "\\i(" in txt:
+        return txt
+    return f"\\b({txt})"
+
+
+def solve_and_render_repulsive_peak_arrows(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    layer_num_1based: int,
+    peak_items: Sequence[Dict[str, Any]],
+    x_bounds: Tuple[float, float],
+    y_bounds: Tuple[float, float],
+    rect_pct: Tuple[float, float, float, float],
+    *,
+    invert_x: bool = False,
+    invert_y: bool = False,
+    log_x: bool = False,
+    log_y: bool = False,
+    top_reserved_pct: float = 10.5,
+    obstacle_boxes_pct: Sequence[Tuple[float, float, float, float]] = (),
+    fontsize_pt: Optional[float] = None,
+    arrow_lw_pt: Optional[float] = None,
+    id_prefix: str = "Peak",
+) -> List[Dict[str, Any]]:
+    """
+    Solve 1D/2D label repulsion in Page-% coordinates and render component-colored bent polyline
+    peak-pointing leader arrows (`PeakArr_*` via native LabTalk `draw -n ... -l {x1,y1,x2,y2}`)
+    paired with non-overlapping text labels (`PeakLbl_*`).
+    """
+    if not peak_items:
+        return []
+
+    spec = _ob.get_active_spec()
+    _ob.activate_layer(op, gp, layer_num_1based)
+    pw_in, ph_in = _ob._PAGE_TARGET_INCHES.get(
+        gp.name,
+        (float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])),
+    )
+    upi = _ob._origin_units_per_inch(spec)
+    unit_w_pct = 100.0 / max(pw_in * upi, 1.0)
+    unit_h_pct = 100.0 / max(ph_in * upi, 1.0)
+
+    l_p, t_p, w_p, h_p = [float(v) for v in rect_pct]
+    x_lo, x_hi = float(min(x_bounds)), float(max(x_bounds))
+    y_lo, y_hi = float(min(y_bounds)), float(max(y_bounds))
+
+    base_fs = float(fontsize_pt) if fontsize_pt is not None else min(float(spec["callout_pt"]), 18.0)
+    if len(peak_items) >= 4:
+        base_fs *= 0.90
+    elif len(peak_items) == 3 and pw_in < 4.5:
+        base_fs *= 0.92
+    fs_use = max(5.2 if pw_in < 4.5 else 11.5, base_fs)
+    s_stroke = max(0.35, min(1.15, float(spec.get("axis_title_pt", 26.0)) / 26.0))
+    eff_arr_lw = float(arrow_lw_pt) if arrow_lw_pt is not None else max(0.65, round(1.55 * s_stroke, 2))
+
+    nodes: List[Dict[str, Any]] = []
+    for idx_in, item in enumerate(peak_items):
+        if item.get("x") is None:
+            continue
+        raw_lbl = str(item.get("label") or "").strip()
+        if not raw_lbl:
+            continue
+        xv = float(item["x"])
+        yv = float(item["y"]) if item.get("y") is not None else (y_lo + 0.62 * max(y_hi - y_lo, 1e-6))
+        c_hex = ot.normalize_hex(str(item.get("color") or "#3E86DE"))
+        rich_lbl = _format_peak_callout_rich_text(raw_lbl)
+        em = max(1.8, ls.estimate_origin_rich_text_em(rich_lbl))
+        w_lbl = min(w_p * 0.72, (em + 0.65) * fs_use * unit_w_pct)
+        h_lbl = max(3.2, 1.38 * fs_use * unit_h_pct)
+
+        xf = max(0.02, min(0.98, ls.axis_data_to_frac(xv, x_lo, x_hi, invert=invert_x, is_log=log_x)))
+        yf_raw = max(0.02, min(0.98, ls.axis_data_to_frac(yv, y_lo, y_hi, invert=False, is_log=log_y)))
+        yf = (1.0 - yf_raw) if invert_y else yf_raw
+        px = l_p + xf * w_p
+        py = t_p + (1.0 - yf) * h_p
+        nodes.append(
+            {
+                "orig_idx": idx_in,
+                "xv": xv,
+                "yv": yv,
+                "color": c_hex,
+                "rich_lbl": rich_lbl,
+                "px": px,
+                "py": py,
+                "w": w_lbl,
+                "h": h_lbl,
+            }
+        )
+
+    if not nodes:
+        return []
+
+    nodes.sort(key=lambda d: d["px"])
+    x_min_box = l_p + 1.8
+    x_max_box = l_p + w_p - 1.8
+    y_min_box = t_p + max(3.6, float(top_reserved_pct))
+    max_h_lbl = max(nd["h"] for nd in nodes)
+    y_max_box = max(y_min_box + max_h_lbl + 1.0, t_p + h_p - max(6.5, max_h_lbl + 2.5))
+
+    n_nd = len(nodes)
+    for rank, nd in enumerate(nodes):
+        half_w = 0.5 * nd["w"]
+        lo_cx = min(x_min_box + half_w, 0.5 * (x_min_box + x_max_box))
+        hi_cx = max(x_max_box - half_w, lo_cx)
+        nudge_x = 0.0
+        if n_nd >= 2:
+            if rank == 0 and (nodes[1]["px"] - nd["px"]) < 0.75 * (nd["w"] + nodes[1]["w"]):
+                nudge_x = -0.28 * nd["w"]
+            elif rank == n_nd - 1 and (nd["px"] - nodes[-2]["px"]) < 0.75 * (nd["w"] + nodes[-2]["w"]):
+                nudge_x = +0.28 * nd["w"]
+        nd["cx"] = max(lo_cx, min(hi_cx, nd["px"] + nudge_x))
+        desired_ty = nd["py"] - max(7.2, 1.75 * nd["h"]) - (rank % 2) * (0.45 * nd["h"])
+        if desired_ty < y_min_box:
+            # Peak apex reaches near top headroom: place label in an adjacent open horizontal wing
+            go_right = (nd["px"] - l_p) < 0.52 * w_p
+            side_shift = (0.62 * nd["w"] + 4.2) if go_right else -(0.62 * nd["w"] + 4.2)
+            alt_cx = nd["px"] + side_shift
+            if not (lo_cx <= alt_cx <= hi_cx):
+                alt_cx = nd["px"] - side_shift
+            nd["cx"] = max(lo_cx, min(hi_cx, alt_cx))
+            desired_ty = max(y_min_box, min(y_max_box - nd["h"], nd["py"] - 0.35 * nd["h"]))
+        nd["ty"] = max(y_min_box, min(y_max_box - nd["h"], desired_ty))
+
+    pad_x = 1.6
+    pad_y = 1.6
+    for _it in range(40):
+        moved = False
+        for i in range(n_nd):
+            ni = nodes[i]
+            hwi = 0.5 * ni["w"]
+            lo_cxi = min(x_min_box + hwi, 0.5 * (x_min_box + x_max_box))
+            hi_cxi = max(x_max_box - hwi, lo_cxi)
+            for j in range(i + 1, n_nd):
+                nj = nodes[j]
+                hwj = 0.5 * nj["w"]
+                lo_cxj = min(x_min_box + hwj, 0.5 * (x_min_box + x_max_box))
+                hi_cxj = max(x_max_box - hwj, lo_cxj)
+                ov_x = (hwi + hwj + pad_x) - abs(nj["cx"] - ni["cx"])
+                y_ci = ni["ty"] + 0.5 * ni["h"]
+                y_cj = nj["ty"] + 0.5 * nj["h"]
+                ov_y = (0.5 * (ni["h"] + nj["h"]) + pad_y) - abs(y_cj - y_ci)
+                if ov_x > 0.0 and ov_y > 0.0:
+                    moved = True
+                    dx_sgn = 1.0 if nj["cx"] >= ni["cx"] else -1.0
+                    ni["cx"] = max(lo_cxi, min(hi_cxi, ni["cx"] - 0.35 * ov_x * dx_sgn))
+                    nj["cx"] = max(lo_cxj, min(hi_cxj, nj["cx"] + 0.35 * ov_x * dx_sgn))
+                    dy_sgn = 1.0 if (y_cj > y_ci or (abs(y_cj - y_ci) < 0.2 and j > i)) else -1.0
+                    ni["ty"] = max(y_min_box, min(y_max_box - ni["h"], ni["ty"] - 0.55 * ov_y * dy_sgn))
+                    nj["ty"] = max(y_min_box, min(y_max_box - nj["h"], nj["ty"] + 0.55 * ov_y * dy_sgn))
+
+            # Repel away from explicit obstacle boxes (e.g. Legend / PnlTitle)
+            for obs in obstacle_boxes_pct:
+                if len(obs) < 4:
+                    continue
+                ol0, ot0, or0, ob0 = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3])
+                bl0, bt0, br0, bb0 = ni["cx"] - hwi, ni["ty"], ni["cx"] + hwi, ni["ty"] + ni["h"]
+                if min(br0, or0 + 1.0) > max(bl0, ol0 - 1.0) and min(bb0, ob0 + 1.0) > max(bt0, ot0 - 1.0):
+                    ni["ty"] = max(y_min_box, min(y_max_box - ni["h"], ob0 + 1.4))
+                    moved = True
+
+            # Repel away from peak apices so text never covers a peak tip
+            for pk in nodes:
+                if (ni["cx"] - hwi - 1.0) <= pk["px"] <= (ni["cx"] + hwi + 1.0) and (
+                    ni["ty"] - 1.0
+                ) <= pk["py"] <= (ni["ty"] + ni["h"] + 1.0):
+                    if ni["ty"] - 2.2 >= y_min_box:
+                        ni["ty"] = max(y_min_box, pk["py"] - ni["h"] - 2.2)
+                    else:
+                        shift_s = (hwi + 2.5) if (pk["px"] - l_p) < 0.55 * w_p else -(hwi + 2.5)
+                        ni["cx"] = max(lo_cxi, min(hi_cxi, pk["px"] + shift_s))
+                    moved = True
+        if not moved:
+            break
+
+    # Deterministic post-pass: guarantee strict vertical separation for any pair still sharing X span
+    by_y = sorted(range(n_nd), key=lambda k: (nodes[k]["ty"], k))
+    for pos_a in range(len(by_y)):
+        ia = by_y[pos_a]
+        na = nodes[ia]
+        for pos_b in range(pos_a + 1, len(by_y)):
+            ib = by_y[pos_b]
+            nb = nodes[ib]
+            if abs(nb["cx"] - na["cx"]) < (0.5 * (na["w"] + nb["w"]) + 0.8):
+                min_ty_b = na["ty"] + na["h"] + 1.5
+                if nb["ty"] < min_ty_b:
+                    nb["ty"] = min(y_max_box - nb["h"], min_ty_b)
+
+    def _page_pct_to_data(xp: float, yp: float) -> Tuple[float, float]:
+        fx = (xp - l_p) / max(w_p, 1e-6)
+        fy_scr = 1.0 - (yp - t_p) / max(h_p, 1e-6)
+        fy_dat = (1.0 - fy_scr) if invert_y else fy_scr
+        dx_d = ls.frac_to_axis_data(fx, x_lo, x_hi, invert=invert_x, is_log=log_x)
+        dy_d = ls.frac_to_axis_data(fy_dat, y_lo, y_hi, invert=False, is_log=log_y)
+        return dx_d, dy_d
+
+    def _emit_line_seg(seg_name: str, x1p: float, y1p: float, x2p: float, y2p: float, lt_col: str) -> None:
+        d_x1, d_y1 = _page_pct_to_data(x1p, y1p)
+        d_x2, d_y2 = _page_pct_to_data(x2p, y2p)
+        gl.lt_exec(
+            f"draw -n {seg_name} -l {{{d_x1:.12g},{d_y1:.12g},{d_x2:.12g},{d_y2:.12g}}}; "
+            f"{seg_name}.color={lt_col}; {seg_name}.linewidth={eff_arr_lw:.2f};"
+        )
+
+    placed_records: List[Dict[str, Any]] = []
+    for k_out, nd in enumerate(sorted(nodes, key=lambda d: d["orig_idx"]), start=1):
+        c_hex = nd["color"]
+        r_c, g_c, b_c = int(c_hex[1:3], 16), int(c_hex[3:5], 16), int(c_hex[5:7], 16)
+        lt_col = f"color({r_c},{g_c},{b_c})"
+        c_int = ot.hex_to_origin_rgb_int(c_hex)
+
+        cx_l = nd["cx"]
+        ty_l = nd["ty"]
+        h_l = nd["h"]
+        w_l = nd["w"]
+        px_t = nd["px"]
+        py_t = nd["py"]
+
+        if ty_l + h_l <= py_t - 0.9:
+            ax_p = max(cx_l - 0.32 * w_l, min(cx_l + 0.32 * w_l, px_t + 0.35 * (cx_l - px_t)))
+            ay_p = ty_l + h_l + 0.45
+            tx_p = px_t
+            ty_p = max(ay_p + 1.0, py_t - 0.65)
+        elif cx_l >= px_t:
+            ax_p = cx_l - 0.5 * w_l - 0.55
+            ay_p = ty_l + 0.52 * h_l
+            tx_p = min(ax_p - 0.9, px_t + 0.45)
+            ty_p = py_t
+        else:
+            ax_p = cx_l + 0.5 * w_l + 0.55
+            ay_p = ty_l + 0.52 * h_l
+            tx_p = max(ax_p + 0.9, px_t - 0.45)
+            ty_p = py_t
+
+        arr_base = f"{id_prefix}Arr_{layer_num_1based}_{k_out}"
+        if abs(ax_p - tx_p) >= 1.3 and abs(ty_p - ay_p) >= 1.6:
+            kx_p = tx_p + 0.28 * (ax_p - tx_p)
+            ky_p = ay_p + 0.34 * (ty_p - ay_p)
+            _emit_line_seg(f"{arr_base}_1", ax_p, ay_p, kx_p, ky_p, lt_col)
+            _emit_line_seg(f"{arr_base}_2", kx_p, ky_p, tx_p, ty_p, lt_col)
+            vx_from, vy_from = kx_p, ky_p
+        else:
+            _emit_line_seg(f"{arr_base}_1", ax_p, ay_p, tx_p, ty_p, lt_col)
+            vx_from, vy_from = ax_p, ay_p
+
+        dx_v = tx_p - vx_from
+        dy_v = ty_p - vy_from
+        seg_len = math.hypot(dx_v, dy_v)
+        if seg_len >= 0.8:
+            ux, uy = dx_v / seg_len, dy_v / seg_len
+            wing_len = min(1.35, 0.42 * seg_len)
+            ca, sa = math.cos(0.46), math.sin(0.46)
+            wx1 = tx_p - wing_len * (ux * ca - uy * sa)
+            wy1 = ty_p - wing_len * (ux * sa + uy * ca)
+            wx2 = tx_p - wing_len * (ux * ca + uy * sa)
+            wy2 = ty_p - wing_len * (-ux * sa + uy * ca)
+            _emit_line_seg(f"{arr_base}_3", wx1, wy1, tx_p, ty_p, lt_col)
+            _emit_line_seg(f"{arr_base}_4", wx2, wy2, tx_p, ty_p, lt_col)
+
+        lbl_name = f"{id_prefix}Lbl_{layer_num_1based}_{k_out}"
+        _ob.add_page_text_label(
+            op,
+            gp,
+            gl,
+            layer_num_1based,
+            lbl_name,
+            nd["rich_lbl"],
+            cx_l,
+            ty_l,
+            fontsize=fs_use,
+            color_int=c_int,
+            pos_scatter=0,
+            format_math=False,
+        )
+        placed_records.append(
+            {
+                "arrow_prefix": arr_base,
+                "label_name": lbl_name,
+                "bbox_page_pct": [cx_l - 0.5 * w_l, ty_l, cx_l + 0.5 * w_l, ty_l + h_l],
+            }
+        )
+    return placed_records
 
 
 def _populate_deconv_layer(
@@ -87,11 +379,17 @@ def _populate_deconv_layer(
     fit_w = int(round(spec["curve_w_units"] * (0.82 if is_small_cell else 1.0)))
 
     leg_entries: List[Tuple[Any, ...]] = []
+    comp_resolved_colors: List[str] = []
     for i, m in enumerate(res["components"]):
         raw_c_hex = ot.normalize_hex(m.get("color") or comp_pal[i % len(comp_pal)])
+        comp_resolved_colors.append(raw_c_hex)
         pb = ot.compute_pastel_fill_and_border(raw_c_hex)
         bdr_int = _ob._hex_to_origin_color(op, pb["border_hex"])
-        fill_int = _ob._hex_to_origin_color(op, pb["fill_hex"])
+        want_base_fill = bool(m.get("fill_to_baseline", res.get("fill_to_baseline", True)))
+        eff_alpha = float(m.get("fill_alpha", res.get("fill_alpha", 0.28)))
+        eff_alpha = max(0.0, min(1.0, eff_alpha))
+        fill_hex_use = raw_c_hex if eff_alpha <= 0.50 else pb["fill_hex"]
+        fill_int = _ob._hex_to_origin_color(op, fill_hex_use)
         area_pct_v = float(m.get("area_pct", 100.0))
         p_c = gl.add_plot(wks, coly=4 + i, colx=0, type="l")
         p_c.color = bdr_int
@@ -103,8 +401,9 @@ def _populate_deconv_layer(
         bg_idx_1 = len(gl.plot_list())
         gl.lt_exec(f"range rb = !{bg_idx_1}; set rb -w {max(500, comp_w - 80)};")
 
-        p_c.set_fill_area(above=fill_int, type=9, below=fill_int)
-        p_c.transparency = 16
+        if want_base_fill and eff_alpha > 0.0:
+            p_c.set_fill_area(above=fill_int, type=9, below=fill_int)
+            p_c.transparency = int(round((1.0 - eff_alpha) * 100.0))
         if area_pct_v >= 0.35 or len(res["components"]) <= 2:
             leg_entries.append((c_idx_1, m.get("label") or m["name"], pb["border_hex"], "bar"))
 
@@ -167,15 +466,17 @@ def _populate_deconv_layer(
         if x_step_dec:
             gl.lt_exec(f"layer.x.inc={x_step_dec};")
 
+    tgt_wh = _ob._PAGE_TARGET_INCHES.get(gp.name, (float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])))
+    if layer_rect_in is not None:
+        l_p, t_p, w_p, h_p_use = ot.rect_in_to_page_pct(*layer_rect_in, tgt_wh[0], tgt_wh[1])
+    elif layer_rect_pct is not None:
+        l_p, t_p, w_p, h_p_use = layer_rect_pct
+    else:
+        l_p, t_p, w_p, h_p_use = 20.7, 12.2, 61.5, 61.5
+    title_obs_boxes: List[Tuple[float, float, float, float]] = []
+
     if panel_title:
         t_clean = ot.clean_semantic_sample_name(panel_title, True)
-        tgt_wh = _ob._PAGE_TARGET_INCHES.get(gp.name, (float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])))
-        if layer_rect_in is not None:
-            l_p, t_p, w_p, _h_p = ot.rect_in_to_page_pct(*layer_rect_in, tgt_wh[0], tgt_wh[1])
-        elif layer_rect_pct is not None:
-            l_p, t_p, w_p, _h_p = layer_rect_pct
-        else:
-            l_p, t_p, w_p, _h_p = 20.7, 12.2, 61.5, 61.5
         if is_small_cell:
             _ob.add_page_text_label(
                 op,
@@ -205,8 +506,10 @@ def _populate_deconv_layer(
             y_title_off = 21.8 if n_comp_vis >= 6 else 17.2
             if r_pk <= l_pk + 0.05 * yspan:
                 tx_p, p_sc = l_p + w_p - 2.6, 1
+                title_obs_boxes.append((max(l_p, tx_p - 24.0), t_p + y_title_off - 1.0, l_p + w_p, t_p + y_title_off + 6.0))
             else:
                 tx_p, p_sc = l_p + 2.6, 2
+                title_obs_boxes.append((l_p, t_p + y_title_off - 1.0, min(l_p + w_p, tx_p + 24.0), t_p + y_title_off + 6.0))
             _ob.add_page_text_label(
                 op,
                 gp,
@@ -219,6 +522,63 @@ def _populate_deconv_layer(
                 fontsize=float(spec["callout_pt"]),
                 pos_scatter=p_sc,
                 format_math=False,
+            )
+
+    want_peak_arrows = bool(
+        res.get("show_peak_arrows", bool(res.get("peak_callouts")) or (not is_small_cell and bool(res.get("components"))))
+    )
+    if want_peak_arrows:
+        raw_callouts = res.get("peak_callouts")
+        pk_items: List[Dict[str, Any]] = []
+        comp_curves = res.get("comp_curves_with_bg") or []
+        if isinstance(raw_callouts, list) and raw_callouts:
+            for pc in raw_callouts:
+                if isinstance(pc, dict) and pc.get("x") is not None:
+                    pk_items.append(dict(pc))
+        else:
+            for i_m, m_pk in enumerate(res.get("components", [])):
+                if float(m_pk.get("area_pct", 100.0)) < 1.5 and len(res.get("components", [])) > 3:
+                    continue
+                c_arr = (
+                    np.asarray(comp_curves[i_m], dtype=float)
+                    if i_m < len(comp_curves)
+                    else np.asarray(m_pk.get("y", res["y_fit"]), dtype=float)
+                )
+                if m_pk.get("center") is not None or m_pk.get("x0") is not None:
+                    cx_pk = float(m_pk.get("center", m_pk.get("x0")))
+                    idx_near = int(np.argmin(np.abs(x - cx_pk)))
+                    cy_pk = float(c_arr[idx_near]) if len(c_arr) == len(x) else float(m_pk.get("peak_y", ymax))
+                elif len(c_arr) == len(x) and len(x) > 0:
+                    idx_near = int(np.argmax(c_arr))
+                    cx_pk = float(x[idx_near])
+                    cy_pk = float(c_arr[idx_near])
+                else:
+                    continue
+                pk_lbl = str(m_pk.get("callout_label") or m_pk.get("label") or m_pk.get("name") or f"Peak {i_m + 1}")
+                pk_items.append(
+                    {
+                        "x": cx_pk,
+                        "y": cy_pk,
+                        "label": pk_lbl,
+                        "color": comp_resolved_colors[i_m] if i_m < len(comp_resolved_colors) else "#3E86DE",
+                    }
+                )
+        if pk_items:
+            x_lim_sorted = (min(float(rx_dec["from"]), float(rx_dec["to"])), max(float(rx_dec["from"]), float(rx_dec["to"])))
+            y_lim_sorted = (ymin - 0.08 * yspan, ymax + top_headroom * yspan)
+            top_res_pct = 18.5 if n_comp_vis >= 6 else (14.5 if n_comp_vis >= 3 else 10.5)
+            solve_and_render_repulsive_peak_arrows(
+                op,
+                gp,
+                gl,
+                layer_num_1based,
+                pk_items,
+                x_lim_sorted,
+                y_lim_sorted,
+                (l_p, t_p, w_p, h_p_use),
+                invert_x=invert_x,
+                top_reserved_pct=top_res_pct,
+                obstacle_boxes_pct=title_obs_boxes,
             )
 
     return leg_final
@@ -237,15 +597,45 @@ def _create_deconv_sheet(
     invert_x = bool(res.get("invert_x", False))
     order = np.argsort(-x) if invert_x else np.argsort(x)
 
+    base_arr = (
+        np.asarray(res["baseline"], dtype=float)
+        if res.get("baseline") is not None
+        else np.zeros_like(x, dtype=float)
+    )
+    comp_bg_list = res.get("comp_curves_with_bg")
+    if not comp_bg_list:
+        comp_bg_list = []
+        for m_c in res.get("components", []):
+            cy_raw = np.asarray(m_c.get("y", base_arr), dtype=float)
+            if bool(m_c.get("above_baseline_only", False)):
+                cy_raw = base_arr + cy_raw
+            comp_bg_list.append(cy_raw)
+    if res.get("y_fit") is not None:
+        y_fit_full = np.asarray(res["y_fit"], dtype=float)
+    elif comp_bg_list:
+        y_fit_full = base_arr + sum((np.asarray(cb, dtype=float) - base_arr) for cb in comp_bg_list)
+    else:
+        y_fit_full = base_arr.copy()
+    y_raw_full = np.asarray(res["y_raw"], dtype=float) if res.get("y_raw") is not None else y_fit_full.copy()
+    resid_full = (
+        np.asarray(res["residuals"], dtype=float)
+        if res.get("residuals") is not None
+        else (y_raw_full - y_fit_full)
+    )
+    res["baseline"] = base_arr
+    res["y_fit"] = y_fit_full
+    res["y_raw"] = y_raw_full
+    res["comp_curves_with_bg"] = comp_bg_list
+
     cols_dict: Dict[str, Any] = {
         "X": x[order],
-        "Raw": np.asarray(res["y_raw"], dtype=float)[order],
-        "Backgnd.": np.asarray(res["baseline"], dtype=float)[order],
-        "Fitting": np.asarray(res["y_fit"], dtype=float)[order],
+        "Raw": y_raw_full[order],
+        "Backgnd.": base_arr[order],
+        "Fitting": y_fit_full[order],
     }
-    for m, c_bg in zip(res["components"], res["comp_curves_with_bg"]):
+    for m, c_bg in zip(res["components"], comp_bg_list):
         cols_dict[m["name"]] = np.asarray(c_bg, dtype=float)[order]
-    cols_dict["Residuals"] = np.asarray(res["residuals"], dtype=float)[order]
+    cols_dict["Residuals"] = resid_full[order]
 
     x_ord = x[order]
     y_raw_ord = np.asarray(res["y_raw"], dtype=float)[order]

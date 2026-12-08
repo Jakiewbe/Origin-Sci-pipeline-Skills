@@ -2045,6 +2045,89 @@ def split_horizontal_legend_swatch_segments(
     return sw_parts, seg_widths, tot_row_w
 
 
+def estimate_legend_block_pct(
+    labels: Sequence[str],
+    fontsize_pt: float,
+    *,
+    pw_in: float = 8.0,
+    ph_in: float = 6.0,
+    units_per_in: float = 72.0,
+    w_pct: float = 76.0,
+    h_pct: float = 74.0,
+    horizontal: bool = False,
+    has_box_swatch: bool = False,
+    is_slide_scale: bool = False,
+) -> Dict[str, float]:
+    """
+    Estimate physical page-% width/height, layer-fraction `(box_w_frac, box_h_frac)`, and row count
+    for an Origin native `Legend` block across vertical corner and horizontal `interior_top` layouts.
+    """
+    clean_labels = [str(lbl) for lbl in (labels or ()) if str(lbl or "").strip()]
+    if not clean_labels:
+        return {
+            "width_pct": 0.0,
+            "height_pct": 0.0,
+            "box_w_frac": 0.0,
+            "box_h_frac": 0.0,
+            "n_rows": 0,
+        }
+    fs = max(4.0, float(fontsize_pt))
+    eff_w = max(1.0, float(w_pct))
+    eff_h = max(1.0, float(h_pct))
+    m = compute_legend_swatch_metrics_pct(
+        fs,
+        pw_in=max(1.0, float(pw_in)),
+        ph_in=max(1.0, float(ph_in)),
+        units_per_in=max(36.0, float(units_per_in)),
+        w_pct=eff_w,
+        h_pct=eff_h,
+        has_box_swatch=bool(has_box_swatch),
+        is_slide_scale=bool(is_slide_scale),
+    )
+    sw_w = m["sw_w"]
+    txt_gap = m["txt_gap"]
+    row_step = m["row_step"]
+    unit_to_pct_w = m["unit_to_pct_w"]
+
+    if horizontal:
+        n_e = len(clean_labels)
+        inter_gap = 1.6 if eff_w < 40.0 else (1.9 if n_e >= 5 else 2.2)
+        txt_w_floor = 3.0 if is_slide_scale else 2.0
+        max_row_span = max(12.0, eff_w - 3.2)
+        rich_entries = [(f"1.{idx}", lbl) for idx, lbl in enumerate(clean_labels, start=1)]
+        packed_rows, max_packed_w = pack_horizontal_legend_rows(
+            rich_entries,
+            fs_pt=fs,
+            sw_w_pct=sw_w,
+            txt_gap_pct=txt_gap,
+            inter_gap_pct=inter_gap,
+            max_row_span_pct=max_row_span,
+            unit_to_pct_w=unit_to_pct_w,
+            txt_w_floor_pct=txt_w_floor,
+        )
+        n_rows = max(1, len(packed_rows))
+        width_pct = float(max_packed_w)
+        height_pct = float(n_rows * row_step + 0.6)
+    else:
+        max_em_v = 2.2
+        for lbl in clean_labels:
+            max_em_v = max(max_em_v, estimate_origin_rich_text_em(lbl, upper_em=0.65, lower_em=0.51))
+        pad_blk = 1.2 if eff_w < 40.0 else 1.8
+        width_pct = float(sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk)
+        n_rows = len(clean_labels)
+        height_pct = float(n_rows * row_step + 0.8)
+
+    box_w_frac = min(0.95, max(0.08, width_pct / eff_w))
+    box_h_frac = min(0.92, max(0.06, height_pct / eff_h))
+    return {
+        "width_pct": round(width_pct, 4),
+        "height_pct": round(height_pct, 4),
+        "box_w_frac": round(box_w_frac, 4),
+        "box_h_frac": round(box_h_frac, 4),
+        "n_rows": n_rows,
+    }
+
+
 AXIS_SPAN_EPS = 1e-30
 AXIS_REL_SPAN_EPS = 1e-14
 

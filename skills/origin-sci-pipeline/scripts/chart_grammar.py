@@ -84,6 +84,9 @@ SUPPORTED_LAYER_MARKS = (
     "ternary_scatter",
     "polar_line",
     "vector_quiver",
+    "pie",
+    "pie_2d",
+    "pie_3d",
 )
 VALID_MARKS = SUPPORTED_LAYER_MARKS
 
@@ -93,10 +96,12 @@ SUPPORTED_GUIDE_KINDS = (
     "span_v",
     "span_h",
     "peak_tag",
+    "peak_callout",
     "trend_arrow",
     "text",
     "sig_bracket",
     "slope_triangle",
+    "equiv_circuit",
 )
 VALID_GUIDE_KINDS = SUPPORTED_GUIDE_KINDS
 
@@ -105,6 +110,21 @@ SUPPORTED_PANEL_COORDS = (
     "ternary",
     "polar",
     "radar",
+    "pie",
+)
+
+VALID_LABEL_PLACEMENTS = (
+    "auto",
+    "above",
+    "below",
+    "inside",
+    "outside_top",
+)
+
+VALID_EQUIV_CIRCUIT_PRESETS = (
+    "randles_warburg",
+    "randles_cpe",
+    "two_rc_cpe",
 )
 
 SUPPORTED_GRAMMAR_MODES = (
@@ -166,6 +186,9 @@ ORIGIN_PLOT_ID_BY_MARK: Dict[str, int] = {
     "ternary_scatter": 245,
     "polar_line": 192,
     "vector_quiver": 218,
+    "pie": 225,
+    "pie_2d": 196,
+    "pie_3d": 225,
 }
 
 ORIGIN_TEMPLATE_BY_MARK: Dict[str, Optional[str]] = {
@@ -190,6 +213,9 @@ ORIGIN_TEMPLATE_BY_MARK: Dict[str, Optional[str]] = {
     "ternary_scatter": "Ternary",
     "polar_line": "Polar",
     "vector_quiver": "VECTXYXY",
+    "pie": "PIE",
+    "pie_2d": "PIE",
+    "pie_3d": "PIE",
 }
 
 
@@ -248,6 +274,62 @@ def _as_2d_float_matrix(mat: Optional[Sequence[Sequence[Any]]]) -> Optional[List
 # ---------------------------------------------------------------------------
 
 
+def _normalize_label_color_token(val: Optional[str]) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    sl = s.lower()
+    if sl in ("series", "match_series"):
+        return "series"
+    if sl in ("auto_contrast", "contrast", "-9"):
+        return "auto_contrast"
+    return ot.normalize_hex(s)
+
+
+def _normalize_label_placement_token(val: Optional[str]) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if not s:
+        return None
+    alias_map = {
+        "top": "above",
+        "bottom": "below",
+        "center": "inside",
+        "middle": "inside",
+        "outside": "outside_top",
+        "bar_top": "outside_top",
+    }
+    s = alias_map.get(s, s)
+    if s not in VALID_LABEL_PLACEMENTS:
+        raise ValueError(
+            f"label_placement must be one of {VALID_LABEL_PLACEMENTS}, got {val!r}"
+        )
+    return s
+
+
+def _extract_label_style_kwargs(
+    item: Mapping[str, Any],
+    parent: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    p = parent or {}
+    placement_raw = item.get("label_placement", p.get("label_placement"))
+    fmt_raw = item.get("label_format", p.get("label_format"))
+    col_raw = item.get("label_color", p.get("label_color"))
+    fs_raw = item.get("label_fontsize_pt", p.get("label_fontsize_pt"))
+    off_raw = item.get("label_offset_y", p.get("label_offset_y"))
+    return {
+        "label_placement": _normalize_label_placement_token(placement_raw),
+        "label_format": str(fmt_raw) if fmt_raw is not None else None,
+        "label_color": _normalize_label_color_token(col_raw),
+        "label_fontsize_pt": float(fs_raw) if fs_raw is not None else None,
+        "label_offset_y": int(round(float(off_raw))) if off_raw is not None else None,
+        "_has_explicit_label_color": col_raw is not None,
+    }
+
+
 @dataclass
 class SeriesSpec:
     name: str
@@ -269,8 +351,13 @@ class SeriesSpec:
     marker_style: str = "none"
     marker_size_pt: float = 6.0
     fill_alpha: Optional[float] = None
+    fill_to_baseline: bool = False
     show_value_labels: bool = False
     value_format: str = "{:.2f}"
+    label_placement: Optional[str] = None
+    label_format: Optional[str] = None
+    label_fontsize_pt: Optional[float] = None
+    label_offset_y: Optional[int] = None
     x_unit: Optional[str] = None
     y_unit: Optional[str] = None
     z_unit: Optional[str] = None
@@ -286,6 +373,16 @@ class SeriesSpec:
         self.matrix_x = _as_float_list(self.matrix_x, "matrix_x")
         self.matrix_y = _as_any_list(self.matrix_y)
         self.matrix_z = _as_2d_float_matrix(self.matrix_z)
+        self.fill_to_baseline = bool(self.fill_to_baseline)
+        if self.fill_to_baseline and self.fill_alpha is None:
+            self.fill_alpha = 0.28
+        self.label_placement = _normalize_label_placement_token(self.label_placement)
+        if self.label_format is not None:
+            self.label_format = str(self.label_format)
+        if self.label_fontsize_pt is not None:
+            self.label_fontsize_pt = float(self.label_fontsize_pt)
+        if self.label_offset_y is not None:
+            self.label_offset_y = int(round(float(self.label_offset_y)))
         self.validate()
 
     def validate(self) -> None:
@@ -318,10 +415,16 @@ class SeriesSpec:
                 raise ValueError(
                     f"Series '{self.name}': len(matrix_y)={len(self.matrix_y)} != matrix_z rows ({ny})."
                 )
-        for hex_field_name in ("color", "gradient_top_color", "gradient_bottom_color", "label_color"):
+        for hex_field_name in ("color", "gradient_top_color", "gradient_bottom_color"):
             c_val = getattr(self, hex_field_name)
             if c_val is not None:
                 setattr(self, hex_field_name, ot.normalize_hex(c_val))
+        if self.label_color is not None:
+            self.label_color = _normalize_label_color_token(self.label_color)
+        if self.label_placement is not None:
+            self.label_placement = _normalize_label_placement_token(self.label_placement)
+        if self.label_fontsize_pt is not None and (not math.isfinite(self.label_fontsize_pt) or self.label_fontsize_pt <= 0.0):
+            raise ValueError(f"Series '{self.name}': label_fontsize_pt must be > 0, got {self.label_fontsize_pt!r}")
 
     def to_dict(self) -> Dict[str, Any]:
         d = _to_jsonable(self.__dict__)
@@ -518,12 +621,18 @@ class GuideSpec:
             k_norm = "sig_bracket"
         elif k_norm in ("slope", "power_slope", "slope_guide"):
             k_norm = "slope_triangle"
+        elif k_norm in ("peak_arrow", "deconv_peak"):
+            k_norm = "peak_callout"
+        elif k_norm in ("circuit", "eis_circuit", "equivalent_circuit"):
+            k_norm = "equiv_circuit"
         self.kind = k_norm
         self.color = ot.normalize_hex(self.color)
         for attr in ("value", "start", "end", "anchor_pos", "x", "x2", "y", "x_end", "y_end", "tip_drop"):
             v = getattr(self, attr)
             if v is not None:
                 setattr(self, attr, float(v))
+        if self.meta is None:
+            self.meta = {}
         if self.kind == "span_v":
             if self.x is None and self.anchor_pos is not None:
                 self.x = self.anchor_pos
@@ -538,8 +647,17 @@ class GuideSpec:
                 self.x2 = self.end
             if self.x_end is None and self.x2 is not None:
                 self.x_end = self.x2
-        if self.meta is None:
-            self.meta = {}
+        elif self.kind == "peak_callout":
+            if self.x is None and self.value is not None:
+                self.x = self.value
+        elif self.kind == "equiv_circuit":
+            preset_norm = str(self.meta.get("preset") or "randles_warburg").strip().lower()
+            self.meta["preset"] = preset_norm
+            self.meta["scale"] = float(self.meta.get("scale", 1.0))
+            if self.x is None:
+                self.x = 0.56
+            if self.y is None:
+                self.y = 0.80
         self.validate()
 
     def validate(self) -> None:
@@ -562,6 +680,17 @@ class GuideSpec:
                 )
             if abs(self.x2 - self.x) <= 1e-12:
                 raise ValueError("GuideSpec(kind='slope_triangle') requires `x` != `x2`.")
+        if self.kind == "peak_callout" and self.x is None:
+            raise ValueError("GuideSpec(kind='peak_callout') requires numeric `x` (peak position).")
+        if self.kind == "equiv_circuit":
+            preset = str(self.meta.get("preset") or "randles_warburg").strip().lower()
+            if preset not in VALID_EQUIV_CIRCUIT_PRESETS:
+                raise ValueError(
+                    f"GuideSpec(kind='equiv_circuit') preset must be one of {VALID_EQUIV_CIRCUIT_PRESETS}, got {preset!r}"
+                )
+            sc = float(self.meta.get("scale", 1.0))
+            if not math.isfinite(sc) or sc <= 0.0:
+                raise ValueError(f"GuideSpec(kind='equiv_circuit') scale must be > 0, got {sc!r}")
 
     def to_dict(self) -> Dict[str, Any]:
         d = _to_jsonable(self.__dict__)
@@ -618,6 +747,12 @@ class GuideSpec:
             d["x2"] = d.get("x_end")
         if "linestyle" in d and "line_style" not in d:
             d["line_style"] = d.pop("linestyle")
+        meta_d = dict(d.get("meta") or {})
+        for extra_meta_k in ("preset", "scale", "labels", "coord", "dx", "dy", "component"):
+            if extra_meta_k in d and extra_meta_k not in meta_d:
+                meta_d[extra_meta_k] = d.pop(extra_meta_k)
+        if meta_d:
+            d["meta"] = meta_d
         allowed = set(cls.__dataclass_fields__.keys())
         d = {k: v for k, v in d.items() if k in allowed}
         return cls(**d)
@@ -640,6 +775,11 @@ class LayerSpec:
     edge_linewidth_pt: float = 1.2
     show_value_labels: bool = False
     value_label_size_pt: float = 22.0
+    label_placement: Optional[str] = None
+    label_format: Optional[str] = None
+    label_color: Optional[str] = None
+    label_fontsize_pt: Optional[float] = None
+    label_offset_y: Optional[int] = None
     show_ribbon_links: bool = False
     z_levels_count: int = 32
     hide_contour_lines: bool = True
@@ -664,6 +804,14 @@ class LayerSpec:
         if self.divider_color is not None:
             self.divider_color = ot.normalize_hex(self.divider_color)
         self.edge_color = ot.normalize_hex(self.edge_color)
+        self.label_placement = _normalize_label_placement_token(self.label_placement)
+        self.label_color = _normalize_label_color_token(self.label_color)
+        if self.label_format is not None:
+            self.label_format = str(self.label_format)
+        if self.label_fontsize_pt is not None:
+            self.label_fontsize_pt = float(self.label_fontsize_pt)
+        if self.label_offset_y is not None:
+            self.label_offset_y = int(round(float(self.label_offset_y)))
         if self.origin_plot_type is None and self.mark in ORIGIN_PLOT_ID_BY_MARK:
             self.origin_plot_type = ORIGIN_PLOT_ID_BY_MARK[self.mark]
         if self.origin_template is None and self.mark in ORIGIN_TEMPLATE_BY_MARK:
@@ -683,6 +831,12 @@ class LayerSpec:
             raise ValueError(
                 f"LayerSpec.color_scheme must be one of {ot.VALID_COLOR_SCHEMES}, got {self.color_scheme!r}"
             )
+        if self.label_placement is not None:
+            self.label_placement = _normalize_label_placement_token(self.label_placement)
+        if self.label_color is not None:
+            self.label_color = _normalize_label_color_token(self.label_color)
+        if self.label_fontsize_pt is not None and (not math.isfinite(self.label_fontsize_pt) or self.label_fontsize_pt <= 0.0):
+            raise ValueError(f"LayerSpec '{self.layer_id}': label_fontsize_pt must be > 0, got {self.label_fontsize_pt!r}")
         if not self.series:
             raise ValueError(f"LayerSpec '{self.layer_id}' ({self.mark}) must contain at least one SeriesSpec.")
         for s in self.series:
@@ -778,8 +932,10 @@ class InsetSpec:
         self.validate()
 
     def validate(self) -> None:
-        if self.mode not in ("zoom", "subchart"):
-            raise ValueError(f"InsetSpec.mode must be 'zoom' or 'subchart', got {self.mode!r}")
+        if self.mode not in ("zoom", "subchart", "subpanel", "custom"):
+            raise ValueError(
+                f"InsetSpec.mode must be one of ('zoom', 'subchart', 'subpanel', 'custom'), got {self.mode!r}"
+            )
         l_pct, t_pct, w_pct, h_pct = self.bbox_pct
         if not (0.0 <= l_pct < 100.0 and 0.0 <= t_pct < 100.0 and 0.0 < w_pct <= 100.0 and 0.0 < h_pct <= 100.0):
             raise ValueError(
@@ -789,8 +945,8 @@ class InsetSpec:
             raise ValueError(
                 f"InsetSpec.bbox_pct overflows parent layer frame (>100%): {self.bbox_pct!r}"
             )
-        if self.mode == "subchart" and not self.layers:
-            raise ValueError(f"InsetSpec '{self.inset_id}' with mode='subchart' requires non-empty `layers`.")
+        if self.mode in ("subchart", "subpanel", "custom") and not self.layers:
+            raise ValueError(f"InsetSpec '{self.inset_id}' with mode={self.mode!r} requires non-empty `layers`.")
         self.x_axis.validate()
         self.y_axis.validate()
         for ly in self.layers:
@@ -1077,6 +1233,10 @@ def _build_guides_from_cfg(guides_cfg: Sequence[Dict[str, Any]], theme: Dict[str
             kind = "sig_bracket"
         elif raw_kind in ("slope", "power_slope", "slope_guide", "slope_triangle"):
             kind = "slope_triangle"
+        elif raw_kind in ("peak_callout", "peak_arrow", "deconv_peak"):
+            kind = "peak_callout"
+        elif raw_kind in ("equiv_circuit", "circuit", "eis_circuit", "equivalent_circuit"):
+            kind = "equiv_circuit"
         else:
             kind = raw_kind
         val = g.get("value", g.get("slope", g.get("y_bar", g.get("pos"))))
@@ -1084,11 +1244,17 @@ def _build_guides_from_cfg(guides_cfg: Sequence[Dict[str, Any]], theme: Dict[str
         end_v = g.get("end", g.get("y_end") if kind == "span_v" else None)
         anchor_v = g.get("anchor_pos", g.get("x") if kind == "span_v" else None)
         x_val = g.get("x", g.get("x_start", g.get("x1", anchor_v if kind == "span_v" else None)))
+        if kind == "peak_callout" and x_val is None and val is not None:
+            x_val = val
         x2_val = g.get("x2", g.get("x_end") if kind in ("sig_bracket", "slope_triangle") else None)
         y_val = g.get("y", g.get("y_start") if kind == "slope_triangle" else None)
         ls = g.get("line_style", g.get("linestyle", "dashed" if kind in ("vline", "hline") else "solid"))
-        default_col = "#111111" if kind in ("sig_bracket", "slope_triangle") else "#3E86DE"
-        default_kind_lw = 1.6 if kind in ("sig_bracket", "slope_triangle") else (1.8 if kind.startswith("span") else default_lw)
+        default_col = "#141A22" if kind == "equiv_circuit" else ("#111111" if kind in ("sig_bracket", "slope_triangle") else "#3E86DE")
+        default_kind_lw = 1.6 if kind in ("sig_bracket", "slope_triangle", "equiv_circuit", "peak_callout") else (1.8 if kind.startswith("span") else default_lw)
+        g_meta = dict(g.get("meta") or {})
+        for extra_k in ("preset", "scale", "labels", "coord", "dx", "dy", "component"):
+            if g.get(extra_k) is not None and extra_k not in g_meta:
+                g_meta[extra_k] = g[extra_k]
         out.append(
             GuideSpec(
                 kind=kind,
@@ -1110,7 +1276,7 @@ def _build_guides_from_cfg(guides_cfg: Sequence[Dict[str, Any]], theme: Dict[str
                 font_size_pt=float(g.get("font_size_pt", default_fs)),
                 shoulder_y_frac=float(g.get("shoulder_y_frac", default_y_frac)),
                 label_side=g.get("label_side", "right"),
-                meta=dict(g.get("meta") or {}),
+                meta=g_meta,
             )
         )
     return out
@@ -1243,6 +1409,21 @@ def _compile_bar_grouped_gradient(
                 "y_err_col": s_item.get("y_err_col"),
             }
 
+        lbl_kw = _extract_label_style_kwargs(s_item, cfg)
+        if lbl_kw["_has_explicit_label_color"]:
+            s_meta["_explicit_label_color"] = True
+        eff_lbl_col = lbl_kw["label_color"] if lbl_kw["_has_explicit_label_color"] else grad_info.label_hex
+        eff_show_lbl = bool(
+            s_item.get(
+                "show_value_labels",
+                True if lbl_kw["label_placement"] is not None and "show_value_labels" not in cfg else show_vals_default,
+            )
+        )
+        eff_vfmt = s_item.get("value_format", cfg.get("value_format", "{:.2f}"))
+        if lbl_kw["label_format"] is not None and "value_format" not in s_item and "value_format" not in cfg:
+            raw_lf = str(lbl_kw["label_format"]).strip()
+            eff_vfmt = raw_lf if raw_lf.startswith("{") else ("{:" + raw_lf.lstrip(":") + "}")
+
         compiled_series.append(
             SeriesSpec(
                 name=ot.clean_semantic_sample_name(s_item.get("name", f"Series {idx + 1}"), clean_prefix),
@@ -1253,15 +1434,20 @@ def _compile_bar_grouped_gradient(
                 color=c_hex,
                 gradient_top_color=grad_info.top_hex,
                 gradient_bottom_color=grad_info.bottom_hex,
-                label_color=grad_info.label_hex,
-                show_value_labels=bool(s_item.get("show_value_labels", show_vals_default)),
-                value_format=s_item.get("value_format", cfg.get("value_format", "{:.2f}")),
+                label_color=eff_lbl_col,
+                show_value_labels=eff_show_lbl,
+                value_format=eff_vfmt,
+                label_placement=lbl_kw["label_placement"],
+                label_format=lbl_kw["label_format"],
+                label_fontsize_pt=lbl_kw["label_fontsize_pt"],
+                label_offset_y=lbl_kw["label_offset_y"],
                 y_unit=s_item.get("y_unit", cfg.get("y_unit")),
                 source_ref=src_ref,
                 meta=s_meta,
             )
         )
 
+    ly_lbl_kw = _extract_label_style_kwargs(cfg)
     layer = LayerSpec(
         layer_id="bars_gradient",
         mark="bar_grouped_gradient",
@@ -1272,10 +1458,16 @@ def _compile_bar_grouped_gradient(
         palette_colors=[s.color for s in compiled_series if s.color],
         edge_color=bar_cfg.get("edge_color", "#222222"),
         edge_linewidth_pt=float(bar_cfg.get("edge_linewidth_pt", 1.2)),
-        show_value_labels=show_vals_default,
-        value_label_size_pt=label_pt,
+        show_value_labels=bool(show_vals_default or any(s.show_value_labels for s in compiled_series)),
+        value_label_size_pt=float(ly_lbl_kw["label_fontsize_pt"] or label_pt),
+        label_placement=ly_lbl_kw["label_placement"],
+        label_format=ly_lbl_kw["label_format"],
+        label_color=ly_lbl_kw["label_color"],
+        label_fontsize_pt=ly_lbl_kw["label_fontsize_pt"],
+        label_offset_y=ly_lbl_kw["label_offset_y"],
         origin_template="COLUMN",
         origin_plot_type=203,
+        style_overrides=dict(cfg.get("style_overrides") or {}),
     )
 
     x_ax = AxisSpec(
@@ -1359,6 +1551,11 @@ def _compile_bar_stacked_layer(
         extracted_vals = [row for row in normed_matrix]
 
     stack_style = theme.get("bar_style", {}).get("stacked_flat", {})
+    ly_st_lbl = _extract_label_style_kwargs(cfg_block)
+    show_st_default = bool(
+        cfg_block.get("show_value_labels", ly_st_lbl["label_placement"] is not None)
+    )
+    default_st_vfmt = "{:.1f}%" if norm_100 else "{:.2f}"
     compiled_stacks: List[SeriesSpec] = []
     for idx, st in enumerate(raw_stacks):
         c_hex = ot.normalize_hex(st["color"]) if st.get("color") else resolved_colors[idx]
@@ -1371,6 +1568,17 @@ def _compile_bar_stacked_layer(
                 "x_col": st.get("x_col", cfg_block.get("x_col", 0)),
                 "y_col": st.get("y_col"),
             }
+        st_lbl_kw = _extract_label_style_kwargs(st, cfg_block)
+        st_meta = dict(st.get("meta") or {})
+        if st_lbl_kw["_has_explicit_label_color"]:
+            st_meta["_explicit_label_color"] = True
+        eff_st_lcol = (
+            st_lbl_kw["label_color"]
+            if st_lbl_kw["_has_explicit_label_color"]
+            else ot.compute_gradient_pair_and_label_color(c_hex).label_hex
+        )
+        eff_st_show = bool(st.get("show_value_labels", show_st_default or (st_lbl_kw["label_placement"] is not None)))
+        eff_st_vfmt = st.get("value_format", cfg_block.get("value_format", default_st_vfmt))
         compiled_stacks.append(
             SeriesSpec(
                 name=str(st.get("name", f"Component {idx + 1}")),
@@ -1380,9 +1588,16 @@ def _compile_bar_stacked_layer(
                 color=c_hex,
                 gradient_top_color=None,
                 gradient_bottom_color=None,
-                label_color=ot.compute_gradient_pair_and_label_color(c_hex).label_hex,
+                label_color=eff_st_lcol,
+                show_value_labels=eff_st_show,
+                value_format=eff_st_vfmt,
+                label_placement=st_lbl_kw["label_placement"],
+                label_format=st_lbl_kw["label_format"],
+                label_fontsize_pt=st_lbl_kw["label_fontsize_pt"],
+                label_offset_y=st_lbl_kw["label_offset_y"],
                 y_unit="%" if norm_100 else st.get("y_unit", cfg_block.get("y_unit")),
                 source_ref=src_ref,
+                meta=st_meta,
             )
         )
 
@@ -1400,6 +1615,13 @@ def _compile_bar_stacked_layer(
         divider_linewidth_pt=float(stack_style.get("divider_linewidth_pt", 0.8)),
         edge_color="#FFFFFF",
         edge_linewidth_pt=0.8,
+        show_value_labels=bool(show_st_default or any(s.show_value_labels for s in compiled_stacks)),
+        value_label_size_pt=float(ly_st_lbl["label_fontsize_pt"] or cfg_block.get("value_label_size_pt", 18.0)),
+        label_placement=ly_st_lbl["label_placement"],
+        label_format=ly_st_lbl["label_format"],
+        label_color=ly_st_lbl["label_color"],
+        label_fontsize_pt=ly_st_lbl["label_fontsize_pt"],
+        label_offset_y=ly_st_lbl["label_offset_y"],
         show_ribbon_links=bool(cfg_block.get("show_ribbon_links", cfg_block.get("ribbon_links", False))),
         origin_template="StackColP" if norm_100 else "STACKCOLUMN",
         origin_plot_type=213,
@@ -1540,7 +1762,22 @@ def _compile_line_scatter_layer(
             yerr = _extract_column_from_table(s_tbl, s_item["y_err_col"])
 
         c_hex = ot.normalize_hex(s_item["color"]) if s_item.get("color") else resolved_colors[idx]
-        m_style = s_item.get("marker_style", default_marker)
+        fill_base_flag = bool(
+            s_item.get(
+                "fill_to_baseline",
+                block.get("fill_to_baseline", False),
+            )
+        )
+        role_tok_ls = str(s_item.get("role") or "").strip().lower()
+        is_smooth_spectral_role = fill_base_flag or role_tok_ls in ("baseline", "component", "fit", "envelope")
+        if s_item.get("marker_style") is not None:
+            m_style = str(s_item["marker_style"])
+        elif block.get("marker_style") is not None:
+            m_style = str(block["marker_style"])
+        elif is_smooth_spectral_role:
+            m_style = "none"
+        else:
+            m_style = default_marker
         l_style = s_item.get("line_style", "solid")
 
         src_ref = None
@@ -1553,6 +1790,29 @@ def _compile_line_scatter_layer(
                 "y_err_col": s_item.get("y_err_col"),
             }
 
+        s_lbl_kw = _extract_label_style_kwargs(s_item, block)
+        s_meta_ls = dict(s_item.get("meta", {}))
+        if s_lbl_kw["_has_explicit_label_color"]:
+            s_meta_ls["_explicit_label_color"] = True
+        eff_ls_lcol = (
+            s_lbl_kw["label_color"]
+            if s_lbl_kw["_has_explicit_label_color"]
+            else ot.compute_gradient_pair_and_label_color(c_hex).label_hex
+        )
+        eff_ls_show = bool(
+            s_item.get(
+                "show_value_labels",
+                block.get("show_value_labels", s_lbl_kw["label_placement"] is not None),
+            )
+        )
+        eff_ls_vfmt = s_item.get("value_format", block.get("value_format", "{:.2f}"))
+        if s_lbl_kw["label_format"] is not None and "value_format" not in s_item and "value_format" not in block:
+            raw_lf_ls = str(s_lbl_kw["label_format"]).strip()
+            eff_ls_vfmt = raw_lf_ls if raw_lf_ls.startswith("{") else ("{:" + raw_lf_ls.lstrip(":") + "}")
+        eff_fill_alpha = s_item.get("fill_alpha")
+        if fill_base_flag and eff_fill_alpha is None:
+            eff_fill_alpha = float(block.get("fill_alpha", 0.28))
+
         compiled.append(
             SeriesSpec(
                 name=ot.clean_semantic_sample_name(s_item.get("name", f"Curve {idx + 1}"), clean_prefix),
@@ -1563,22 +1823,30 @@ def _compile_line_scatter_layer(
                 y_high=s_item.get("y_high"),
                 role=s_item.get("role"),
                 color=c_hex,
-                label_color=ot.compute_gradient_pair_and_label_color(c_hex).label_hex,
+                label_color=eff_ls_lcol,
                 line_style=l_style,
                 line_width_pt=float(s_item.get("line_width_pt", default_lw)),
                 marker_style=m_style,
                 marker_size_pt=float(s_item.get("marker_size_pt", 7.5)),
-                fill_alpha=s_item.get("fill_alpha"),
+                fill_alpha=eff_fill_alpha,
+                fill_to_baseline=fill_base_flag,
+                show_value_labels=eff_ls_show,
+                value_format=eff_ls_vfmt,
+                label_placement=s_lbl_kw["label_placement"],
+                label_format=s_lbl_kw["label_format"],
+                label_fontsize_pt=s_lbl_kw["label_fontsize_pt"],
+                label_offset_y=s_lbl_kw["label_offset_y"],
                 x_unit=s_item.get("x_unit", block.get("x_unit")),
                 y_unit=s_item.get("y_unit", block.get("y_unit")),
                 source_ref=src_ref,
-                meta=dict(s_item.get("meta", {})),
+                meta=s_meta_ls,
             )
         )
 
     has_markers = any(s.marker_style != "none" for s in compiled)
     has_lines = any(s.line_style != "none" for s in compiled)
     plot_id = 202 if (has_markers and has_lines) else (201 if has_markers else 200)
+    ly_ls_lbl = _extract_label_style_kwargs(block)
 
     return LayerSpec(
         layer_id=layer_id,
@@ -1587,6 +1855,13 @@ def _compile_line_scatter_layer(
         series=compiled,
         color_scheme=default_scheme,
         palette_colors=[s.color for s in compiled if s.color],
+        show_value_labels=bool(block.get("show_value_labels", any(s.show_value_labels for s in compiled))),
+        value_label_size_pt=float(ly_ls_lbl["label_fontsize_pt"] or block.get("value_label_size_pt", 19.0)),
+        label_placement=ly_ls_lbl["label_placement"],
+        label_format=ly_ls_lbl["label_format"],
+        label_color=ly_ls_lbl["label_color"],
+        label_fontsize_pt=ly_ls_lbl["label_fontsize_pt"],
+        label_offset_y=ly_ls_lbl["label_offset_y"],
         origin_plot_type=plot_id,
     )
 
@@ -1855,11 +2130,26 @@ def _compile_curve_with_inset(
         ins_xlim = tuple(ins_cfg["xlim"]) if ins_cfg.get("xlim") is not None else None
         ins_ylim = tuple(ins_cfg["ylim"]) if ins_cfg.get("ylim") is not None else None
 
-        if ins_mode == "subchart":
+        if ins_mode in ("subchart", "subpanel", "custom"):
             sub_block = ins_cfg.get("sub_spec", ins_cfg)
-            sub_layer = _compile_line_scatter_layer(
-                sub_block, theme, loaded_tables, y_axis="y1", layer_id=f"inset_{idx + 1}_sub"
-            )
+            sub_mark = str(sub_block.get("mark") or sub_block.get("mode") or "line_scatter").strip().lower()
+            if sub_mark == "bar_grouped_gradient":
+                sub_fig_in = _compile_bar_grouped_gradient(sub_block, theme, loaded_tables)
+                sub_layer = sub_fig_in.panels[0].layers[0]
+                sub_layer.layer_id = f"inset_{idx + 1}_sub"
+            elif sub_mark in ("bar_stacked", "bar_stacked_100pct"):
+                sub_layer, _ = _compile_bar_stacked_layer(
+                    sub_block,
+                    theme,
+                    loaded_tables,
+                    force_100pct=(sub_mark == "bar_stacked_100pct"),
+                    y_axis="y1",
+                    layer_id=f"inset_{idx + 1}_sub",
+                )
+            else:
+                sub_layer = _compile_line_scatter_layer(
+                    sub_block, theme, loaded_tables, y_axis="y1", layer_id=f"inset_{idx + 1}_sub"
+                )
             ins_layers = [sub_layer]
             ins_x_label = sub_block.get("x_label", ins_cfg.get("x_label", ""))
             ins_y_label = sub_block.get("y_label", ins_cfg.get("y_label", ""))
@@ -2521,6 +2811,313 @@ def _compile_contour_pseudocolor_2d(
     )
 
 
+def _normalize_layout_cfg_dict(raw_lay: Any) -> Any:
+    if not isinstance(raw_lay, dict):
+        return raw_lay
+    d = copy.deepcopy(raw_lay)
+    if "rows" in d:
+        r_v = d.pop("rows")
+        if d.get("nrows") is None:
+            d["nrows"] = r_v
+    if "cols" in d:
+        c_v = d.pop("cols")
+        if d.get("ncols") is None:
+            d["ncols"] = c_v
+    if isinstance(d.get("panel_tags"), bool):
+        d["panel_tags"] = "top_left" if d["panel_tags"] else "none"
+    return d
+
+
+def _compile_pie_layer(
+    l_cfg: Dict[str, Any],
+    p_cfg: Dict[str, Any],
+    cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Optional[Dict[str, Any]],
+    *,
+    layer_id: str,
+) -> Tuple[LayerSpec, List[str], Dict[str, Any]]:
+    mark_raw = str(l_cfg.get("mark", "pie")).strip().lower()
+    is_3d = bool(
+        l_cfg.get(
+            "pie_3d",
+            p_cfg.get("pie_3d", cfg.get("pie_3d", mark_raw == "pie_3d")),
+        )
+    )
+    if mark_raw == "pie_3d":
+        is_3d = True
+    elif mark_raw == "pie_2d" and "pie_3d" not in l_cfg and "pie_3d" not in p_cfg and "pie_3d" not in cfg:
+        is_3d = False
+
+    clean_prefix = bool(l_cfg.get("clean_sample_prefix", p_cfg.get("clean_sample_prefix", theme.get("clean_sample_prefix", False))))
+    tbl = _lookup_loaded_table(loaded_tables, l_cfg.get("table_key", p_cfg.get("table_key")), l_cfg.get("input_file", p_cfg.get("input_file")), "main")
+
+    cats: List[str] = []
+    vals: List[float] = []
+    explicit_slice_cols: List[Optional[str]] = []
+
+    raw_slices = l_cfg.get("slices", p_cfg.get("slices", cfg.get("slices")))
+    raw_series = l_cfg.get("series", [])
+    if isinstance(raw_slices, list) and raw_slices:
+        for idx_s, sl in enumerate(raw_slices):
+            if not isinstance(sl, dict):
+                raise TypeError(f"Pie layer '{layer_id}' slices[{idx_s}] must be a dict.")
+            cats.append(str(sl.get("name", sl.get("label", f"Slice {idx_s + 1}"))))
+            vals.append(float(sl.get("value", sl.get("y", 0.0))))
+            explicit_slice_cols.append(ot.normalize_hex(sl["color"]) if sl.get("color") else None)
+    elif len(raw_series) > 1 and all(isinstance(s, dict) and len(s.get("y", s.get("values", [])) or []) == 1 for s in raw_series):
+        for idx_s, s_it in enumerate(raw_series):
+            cats.append(str(s_it.get("name", f"Slice {idx_s + 1}")))
+            yv_1 = s_it.get("y", s_it.get("values", [0.0]))
+            vals.append(float(yv_1[0]))
+            explicit_slice_cols.append(ot.normalize_hex(s_it["color"]) if s_it.get("color") else None)
+    else:
+        s0 = raw_series[0] if (raw_series and isinstance(raw_series[0], dict)) else {}
+        raw_cats = (
+            l_cfg.get("categories")
+            or l_cfg.get("labels")
+            or s0.get("x")
+            or s0.get("categories")
+            or p_cfg.get("categories")
+            or cfg.get("categories")
+        )
+        if raw_cats is None and tbl is not None and (l_cfg.get("x_col") is not None or s0.get("x_col") is not None):
+            raw_cats = _extract_column_from_table(tbl, s0.get("x_col", l_cfg.get("x_col")))
+        raw_vals = (
+            s0.get("y")
+            or s0.get("values")
+            or l_cfg.get("values")
+            or l_cfg.get("y")
+            or p_cfg.get("values")
+            or cfg.get("values")
+        )
+        if raw_vals is None and tbl is not None and (l_cfg.get("y_col") is not None or s0.get("y_col") is not None):
+            raw_vals = _extract_column_from_table(tbl, s0.get("y_col", l_cfg.get("y_col")))
+        if not raw_vals:
+            raise ValueError(f"Pie layer '{layer_id}' requires non-empty slice values (`series[0].y`, `values`, or `slices`).")
+        vals = [float(v) for v in raw_vals]
+        if raw_cats is not None:
+            cats = [ot.clean_semantic_sample_name(str(c), clean_prefix) if clean_prefix else str(c) for c in raw_cats]
+        else:
+            cats = [f"Slice {i + 1}" for i in range(len(vals))]
+        s_cols = s0.get("slice_colors") or s0.get("bar_colors") or l_cfg.get("slice_colors")
+        if isinstance(s_cols, list) and s_cols:
+            explicit_slice_cols = [ot.normalize_hex(c) for c in s_cols]
+
+    if len(cats) != len(vals):
+        raise ValueError(f"Pie layer '{layer_id}': len(categories)={len(cats)} != len(values)={len(vals)}.")
+    if any(v < 0.0 or not math.isfinite(v) for v in vals) or sum(vals) <= 0.0:
+        raise ValueError(f"Pie layer '{layer_id}' requires finite non-negative slice values with positive sum.")
+
+    scheme = str(l_cfg.get("color_scheme", p_cfg.get("color_scheme", cfg.get("color_scheme", "paired_semantic"))))
+    raw_pal = l_cfg.get("palette_colors") or p_cfg.get("palette_colors") or cfg.get("palette_colors")
+    auto_colors = ot.resolve_series_colors(len(vals), scheme=scheme)
+    has_explicit_pal = bool(raw_pal) or any(c is not None for c in explicit_slice_cols)
+    if isinstance(raw_pal, list) and raw_pal:
+        norm_pal = [ot.normalize_hex(c) for c in raw_pal]
+        slice_colors = [
+            explicit_slice_cols[i] if (i < len(explicit_slice_cols) and explicit_slice_cols[i]) else norm_pal[i % len(norm_pal)]
+            for i in range(len(vals))
+        ]
+    else:
+        slice_colors = [
+            explicit_slice_cols[i] if (i < len(explicit_slice_cols) and explicit_slice_cols[i]) else auto_colors[i % len(auto_colors)]
+            for i in range(len(vals))
+        ]
+
+    s0_in = raw_series[0] if (raw_series and isinstance(raw_series[0], dict)) else {}
+    unit_str = str(s0_in.get("y_unit") or s0_in.get("unit") or l_cfg.get("y_unit") or p_cfg.get("y_unit") or "%")
+    lbl_kw = _extract_label_style_kwargs(s0_in, l_cfg)
+    s_pie = SeriesSpec(
+        name=str(s0_in.get("name") or l_cfg.get("name") or "Composition (%)"),
+        x=list(cats),
+        y=list(vals),
+        color=slice_colors[0],
+        show_value_labels=bool(s0_in.get("show_value_labels", l_cfg.get("show_value_labels", True))),
+        value_format=str(s0_in.get("value_format", l_cfg.get("value_format", "{:.1f}%"))),
+        label_placement=lbl_kw["label_placement"],
+        label_format=lbl_kw["label_format"],
+        label_color=lbl_kw["label_color"],
+        label_fontsize_pt=lbl_kw["label_fontsize_pt"],
+        label_offset_y=lbl_kw["label_offset_y"],
+        y_unit=unit_str,
+        meta={
+            "slice_colors": list(slice_colors),
+            "_auto_slice_colors": not has_explicit_pal,
+            "pie_3d": is_3d,
+        },
+    )
+    ly = LayerSpec(
+        layer_id=layer_id,
+        mark=mark_raw if mark_raw in ("pie", "pie_2d", "pie_3d") else ("pie_3d" if is_3d else "pie_2d"),
+        y_axis="y1",
+        series=[s_pie],
+        categories=list(cats),
+        color_scheme=scheme,
+        palette_colors=list(slice_colors),
+        show_value_labels=s_pie.show_value_labels,
+        value_label_size_pt=float(lbl_kw["label_fontsize_pt"] or l_cfg.get("value_label_size_pt", 19.0)),
+        label_placement=lbl_kw["label_placement"],
+        label_format=lbl_kw["label_format"],
+        label_color=lbl_kw["label_color"],
+        label_fontsize_pt=lbl_kw["label_fontsize_pt"],
+        label_offset_y=lbl_kw["label_offset_y"],
+        origin_template="PIE",
+        origin_plot_type=225 if is_3d else 196,
+        style_overrides={
+            **dict(l_cfg.get("style_overrides") or {}),
+            "pie_3d": is_3d,
+        },
+    )
+    extra_meta: Dict[str, Any] = {"pie_3d": is_3d}
+    c_note = l_cfg.get("corner_note", p_cfg.get("corner_note", cfg.get("corner_note")))
+    if c_note is not None and str(c_note).strip():
+        extra_meta["corner_note"] = str(c_note)
+    p_tit = p_cfg.get("title", l_cfg.get("title", cfg.get("pie_title")))
+    if p_tit is not None and str(p_tit).strip():
+        extra_meta["pie_title"] = str(p_tit).strip()
+    if isinstance(l_cfg.get("callouts") or p_cfg.get("callouts"), list):
+        extra_meta["pie_callouts"] = list(l_cfg.get("callouts") or p_cfg.get("callouts"))
+    return ly, cats, extra_meta
+
+
+def _compile_deconv_envelope_layer(
+    l_cfg: Dict[str, Any],
+    p_cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Optional[Dict[str, Any]],
+    *,
+    y_axis: str = "y1",
+    layer_id: str = "deconv_1",
+) -> Tuple[LayerSpec, List[GuideSpec]]:
+    """Compile pre-fitted XPS / spectral peak deconvolution components directly without re-fitting."""
+    raw_comps = l_cfg.get("pre_fitted_components", l_cfg.get("components", p_cfg.get("pre_fitted_components")))
+    work_block = copy.deepcopy(l_cfg)
+    auto_guides: List[GuideSpec] = []
+    comp_pal = (theme.get("deconv_colors") or {}).get(
+        "components", ["#3E86DE", "#D84B5C", "#52A868", "#6579BE", "#E88B9C", "#2B6CB0"]
+    )
+    fit_col_def = ot.normalize_hex((theme.get("deconv_colors") or {}).get("envelope_fit", "#A02333"))
+
+    if isinstance(raw_comps, list) and raw_comps and not work_block.get("series"):
+        x_shared = work_block.get("x", p_cfg.get("x"))
+        base_y = work_block.get("baseline", work_block.get("y_baseline", p_cfg.get("baseline")))
+        raw_y = work_block.get("y_raw", work_block.get("raw", p_cfg.get("y_raw")))
+        fit_y = work_block.get("y_fit", work_block.get("fit", p_cfg.get("y_fit")))
+        synth_series: List[Dict[str, Any]] = []
+        if base_y is not None:
+            synth_series.append(
+                {
+                    "name": "Baseline",
+                    "x": x_shared,
+                    "y": base_y,
+                    "role": "baseline",
+                    "color": "#222222",
+                    "marker_style": "none",
+                    "line_width_pt": 1.6,
+                    "meta": {"skip_legend": True},
+                }
+            )
+        comp_arrays: List[List[float]] = []
+        for c_i, comp in enumerate(raw_comps):
+            if not isinstance(comp, dict):
+                continue
+            cx = comp.get("x", x_shared)
+            cy = [float(v) for v in (comp.get("y", comp.get("values")) or [])]
+            if base_y is not None and bool(comp.get("above_baseline_only", False)) and len(base_y) == len(cy):
+                cy = [float(b) + float(v) for b, v in zip(base_y, cy)]
+            comp_arrays.append(cy)
+            c_col = ot.normalize_hex(comp.get("color") or comp_pal[c_i % len(comp_pal)])
+            c_nm = str(comp.get("label") or comp.get("name") or f"Peak {c_i + 1}")
+            synth_series.append(
+                {
+                    "name": c_nm,
+                    "x": cx,
+                    "y": cy,
+                    "role": "component",
+                    "color": c_col,
+                    "marker_style": "none",
+                    "fill_to_baseline": bool(comp.get("fill_to_baseline", True)),
+                    "fill_alpha": float(comp.get("fill_alpha", work_block.get("fill_alpha", 0.28))),
+                }
+            )
+            if bool(work_block.get("show_peak_arrows", p_cfg.get("show_peak_arrows", True))) and cx and cy:
+                if comp.get("center") is not None or comp.get("peak_x") is not None:
+                    pk_x = float(comp.get("center", comp.get("peak_x")))
+                    best_k = min(range(len(cx)), key=lambda k: abs(float(cx[k]) - pk_x))
+                    pk_y = float(comp.get("peak_y", cy[best_k]))
+                else:
+                    best_k = max(range(len(cy)), key=lambda k: cy[k])
+                    pk_x = float(cx[best_k])
+                    pk_y = float(cy[best_k])
+                pk_lbl = str(comp.get("callout_label") or f"{c_nm} ({pk_x:.1f} eV)" if p_cfg.get("x_unit") == "eV" else c_nm)
+                auto_guides.append(
+                    GuideSpec(
+                        kind="peak_callout",
+                        x=pk_x,
+                        y=pk_y,
+                        label=pk_lbl,
+                        color=c_col,
+                        meta={"component": c_nm},
+                    )
+                )
+        if raw_y is not None:
+            synth_series.append(
+                {
+                    "name": "Experimental",
+                    "x": x_shared,
+                    "y": raw_y,
+                    "role": "raw",
+                    "color": "#111111",
+                    "line_style": "none",
+                    "marker_style": "circle_open",
+                    "marker_size_pt": 6.0,
+                }
+            )
+        if fit_y is None and comp_arrays and all(len(a) == len(comp_arrays[0]) for a in comp_arrays):
+            n_pt = len(comp_arrays[0])
+            if base_y is not None and len(base_y) == n_pt:
+                fit_y = [
+                    float(base_y[j]) + sum(float(ca[j]) - float(base_y[j]) for ca in comp_arrays)
+                    for j in range(n_pt)
+                ]
+            else:
+                fit_y = [sum(float(ca[j]) for ca in comp_arrays) for j in range(n_pt)]
+        if fit_y is not None:
+            synth_series.append(
+                {
+                    "name": "Fitted",
+                    "x": x_shared,
+                    "y": fit_y,
+                    "role": "fit",
+                    "color": fit_col_def,
+                    "marker_style": "none",
+                    "line_width_pt": float(theme.get("curve_linewidth", 2.8)),
+                }
+            )
+        work_block["series"] = synth_series
+    else:
+        if "marker_style" not in work_block:
+            work_block["marker_style"] = "none"
+        for s_it in work_block.get("series", []):
+            if not isinstance(s_it, dict):
+                continue
+            r_tok = str(s_it.get("role") or "").strip().lower()
+            if r_tok == "component" or (not r_tok and len(work_block.get("series", [])) >= 3):
+                s_it.setdefault("role", "component")
+                s_it.setdefault("fill_to_baseline", True)
+                s_it.setdefault("fill_alpha", float(work_block.get("fill_alpha", 0.28)))
+            elif r_tok == "baseline":
+                meta_b = dict(s_it.get("meta") or {})
+                meta_b.setdefault("skip_legend", True)
+                s_it["meta"] = meta_b
+
+    ly = _compile_line_scatter_layer(work_block, theme, loaded_tables, y_axis=y_axis, layer_id=layer_id)
+    ly.mark = "deconv_envelope"
+    ly.origin_plot_type = 200
+    return ly, auto_guides
+
+
 def _compile_universal_chart_grammar(
     cfg: Dict[str, Any],
     theme: Dict[str, Any],
@@ -2529,10 +3126,37 @@ def _compile_universal_chart_grammar(
     """Compile general multi-panel / multi-layer `mode == 'chart_grammar'` configurations."""
     raw_panels = cfg.get("panels", [])
     if not raw_panels:
-        raise ValueError("Mode 'chart_grammar' requires non-empty `panels` list.")
+        if (
+            cfg.get("layers")
+            or cfg.get("slices")
+            or cfg.get("pre_fitted_components")
+            or cfg.get("pie_3d") is not None
+            or str(cfg.get("coord", "")).strip().lower() == "pie"
+        ):
+            synth_p = {
+                k: copy.deepcopy(v)
+                for k, v in cfg.items()
+                if k
+                not in (
+                    "mode",
+                    "panels",
+                    "layout",
+                    "output_dir",
+                    "build_opju",
+                    "style_preset",
+                    "journal_spec",
+                    "paper_style",
+                    "style_overrides",
+                    "export",
+                )
+            }
+            raw_panels = [synth_p]
+        else:
+            raise ValueError("Mode 'chart_grammar' requires non-empty `panels` list.")
 
+    norm_lay_cfg = _normalize_layout_cfg_dict(cfg["layout"]) if cfg.get("layout") is not None else None
     layout_spec: Optional[LayoutSpec] = (
-        LayoutSpec.from_dict(cfg["layout"]) if cfg.get("layout") is not None else None
+        LayoutSpec.from_dict(norm_lay_cfg) if norm_lay_cfg is not None else None
     )
     n_panels = len(raw_panels)
 
@@ -2688,11 +3312,41 @@ def _compile_universal_chart_grammar(
             compiled_panels.append(p_built)
             continue
 
-        raw_layers = p_cfg.get("layers", [])
+        raw_layers = list(p_cfg.get("layers") or [])
         if not raw_layers:
-            raise ValueError(f"Panel '{pid}' in 'chart_grammar' must specify `layers` or `panel_mode`.")
+            if p_cfg.get("pre_fitted_components") or p_cfg.get("components"):
+                raw_layers = [
+                    {
+                        "mark": "deconv_envelope",
+                        "pre_fitted_components": p_cfg.get("pre_fitted_components", p_cfg.get("components")),
+                        "x": p_cfg.get("x"),
+                        "baseline": p_cfg.get("baseline"),
+                        "y_raw": p_cfg.get("y_raw"),
+                        "y_fit": p_cfg.get("y_fit"),
+                    }
+                ]
+            elif (
+                p_cfg.get("slices")
+                or p_cfg.get("pie_3d") is not None
+                or str(p_cfg.get("coord", "")).strip().lower() == "pie"
+            ):
+                raw_layers = [
+                    {
+                        "mark": "pie_3d" if bool(p_cfg.get("pie_3d", cfg.get("pie_3d", False))) else "pie_2d",
+                        "slices": p_cfg.get("slices"),
+                        "categories": p_cfg.get("categories"),
+                        "values": p_cfg.get("values"),
+                        "series": p_cfg.get("series", []),
+                        "palette_colors": p_cfg.get("palette_colors"),
+                    }
+                ]
+            else:
+                raise ValueError(f"Panel '{pid}' in 'chart_grammar' must specify `layers` or `panel_mode`.")
 
         p_layers: List[LayerSpec] = []
+        p_auto_guides: List[GuideSpec] = []
+        p_extra_meta: Dict[str, Any] = {}
+        is_pie_panel = str(p_cfg.get("coord", "")).strip().lower() == "pie"
         sub_z_ax: Optional[AxisSpec] = None
         cats_found: Optional[List[str]] = None
         has_bar_bg = any("bar" in str(l_item.get("mark", "")).lower() for l_item in raw_layers)
@@ -2707,7 +3361,21 @@ def _compile_universal_chart_grammar(
             mark = str(l_cfg.get("mark", "line_scatter")).lower()
             ya = l_cfg.get("y_axis", "y1")
             lid = l_cfg.get("layer_id", f"{pid}_layer_{l_idx + 1}")
-            if mark in ("bar_stacked", "bar_stacked_100pct"):
+            if mark in ("pie", "pie_2d", "pie_3d"):
+                ly, pie_cats, pie_meta = _compile_pie_layer(
+                    l_cfg, p_cfg, cfg, theme, loaded_tables, layer_id=lid
+                )
+                cats_found = cats_found or pie_cats
+                p_extra_meta.update(pie_meta)
+                is_pie_panel = True
+                p_layers.append(ly)
+            elif mark == "deconv_envelope" or l_cfg.get("pre_fitted_components") is not None:
+                ly, dec_guides = _compile_deconv_envelope_layer(
+                    l_cfg, p_cfg, theme, loaded_tables, y_axis=ya, layer_id=lid
+                )
+                p_auto_guides.extend(dec_guides)
+                p_layers.append(ly)
+            elif mark in ("bar_stacked", "bar_stacked_100pct"):
                 ly, l_cats = _compile_bar_stacked_layer(
                     l_cfg, theme, loaded_tables, force_100pct=(mark == "bar_stacked_100pct"), y_axis=ya, layer_id=lid
                 )
@@ -2747,6 +3415,12 @@ def _compile_universal_chart_grammar(
                     "z_matrix",
                     "z_grid",
                     "state_labels",
+                    "show_value_labels",
+                    "label_placement",
+                    "label_format",
+                    "label_color",
+                    "label_fontsize_pt",
+                    "label_offset_y",
                 ):
                     if eff_l_cfg.get(inh_k) is None:
                         if s0_l.get(inh_k) is not None:
@@ -2810,6 +3484,13 @@ def _compile_universal_chart_grammar(
             else (ot.normalize_hex(y2_first_col) if y2_first_col else "#A02333")
         )
         y1_cats = y1_cfg.get("categories")
+        has_hm_y1 = any(ly.mark == "matrix_heatmap" and ly.y_axis == "y1" for ly in p_layers)
+        if "invert" in y1_cfg and y1_cfg["invert"] is not None:
+            y1_inv_val = bool(y1_cfg["invert"])
+        elif "y_invert" in p_cfg and p_cfg["y_invert"] is not None:
+            y1_inv_val = bool(p_cfg["y_invert"])
+        else:
+            y1_inv_val = bool(has_hm_y1)
         y1_ax = AxisSpec(
             which="y1",
             label=y1_cfg.get("label", p_cfg.get("y_label", "Y")),
@@ -2820,7 +3501,7 @@ def _compile_universal_chart_grammar(
             ),
             scale=y1_cfg.get("scale", "linear"),
             limits=tuple(y1_cfg["limits"]) if y1_cfg.get("limits") is not None else None,
-            invert=bool(y1_cfg.get("invert", False)),
+            invert=y1_inv_val,
             categories=y1_cats,
             color=y1_cfg.get("color", "#111111"),
             major_step=float(y1_cfg["major_step"]) if y1_cfg.get("major_step") is not None else None,
@@ -2862,8 +3543,51 @@ def _compile_universal_chart_grammar(
                 breaks=y2_d.get("breaks", []),
             )
 
-        insets = [InsetSpec.from_dict(ins) for ins in p_cfg.get("insets", [])]
-        guides = _build_guides_from_cfg(p_cfg.get("guides", []), theme)
+        insets: List[InsetSpec] = []
+        for ins_i, ins_raw in enumerate(p_cfg.get("insets", [])):
+            if isinstance(ins_raw, InsetSpec):
+                insets.append(ins_raw)
+                continue
+            ins_d = copy.deepcopy(ins_raw)
+            if isinstance(ins_d.get("layers"), list):
+                built_ins_layers: List[Any] = []
+                for sub_i, sub_l in enumerate(ins_d["layers"]):
+                    if isinstance(sub_l, LayerSpec):
+                        built_ins_layers.append(sub_l)
+                        continue
+                    sub_mk = str(sub_l.get("mark", "line_scatter")).strip().lower()
+                    sub_lid = sub_l.get("layer_id", f"{pid}_ins{ins_i + 1}_L{sub_i + 1}")
+                    if sub_mk == "bar_grouped_gradient":
+                        sf_in = _compile_bar_grouped_gradient(sub_l, theme, loaded_tables)
+                        ly_in = sf_in.panels[0].layers[0]
+                        ly_in.layer_id = sub_lid
+                        built_ins_layers.append(ly_in)
+                    elif sub_mk in ("bar_stacked", "bar_stacked_100pct"):
+                        ly_in, _ = _compile_bar_stacked_layer(
+                            sub_l, theme, loaded_tables, force_100pct=(sub_mk == "bar_stacked_100pct"), layer_id=sub_lid
+                        )
+                        built_ins_layers.append(ly_in)
+                    elif sub_mk == "line_scatter" and any(k in sub_l for k in ("curves", "input_file", "table_key")):
+                        built_ins_layers.append(_compile_line_scatter_layer(sub_l, theme, loaded_tables, layer_id=sub_lid))
+                    else:
+                        built_ins_layers.append(LayerSpec.from_dict(sub_l))
+                ins_d["layers"] = built_ins_layers
+            if isinstance(ins_d.get("guides"), list):
+                ins_d["guides"] = [
+                    gd if isinstance(gd, GuideSpec) else _build_guides_from_cfg([gd], theme)[0]
+                    for gd in ins_d["guides"]
+                ]
+            insets.append(InsetSpec.from_dict(ins_d))
+
+        guides = list(p_auto_guides) + _build_guides_from_cfg(p_cfg.get("guides", []), theme)
+        p_meta_merged = dict(p_cfg.get("meta") or {})
+        p_meta_merged.update(p_extra_meta)
+        if ("legend_style" in p_cfg and p_cfg["legend_style"] is not None) or (
+            "legend_style" in cfg and cfg["legend_style"] is not None
+        ):
+            p_meta_merged["explicit_legend_style"] = True
+        eff_coord = "pie" if is_pie_panel else str(p_cfg.get("coord", "cartesian"))
+        default_leg_st = "none" if is_pie_panel else ("interior_top_dual" if has_y2 else "corner_upper_left")
 
         compiled_panels.append(
             PanelSpec(
@@ -2873,7 +3597,7 @@ def _compile_universal_chart_grammar(
                 col=int(p_cfg.get("col", default_c)),
                 row_span=int(p_cfg.get("row_span", 1)),
                 col_span=int(p_cfg.get("col_span", 1)),
-                coord=str(p_cfg.get("coord", "cartesian")),
+                coord=eff_coord,
                 x_axis=x_ax,
                 y1_axis=y1_ax,
                 y2_axis=y2_ax,
@@ -2883,11 +3607,11 @@ def _compile_universal_chart_grammar(
                 guides=guides,
                 equal_aspect=bool(p_cfg.get("equal_aspect", False)),
                 align_zero=bool(p_cfg.get("align_zero", has_y2)),
-                legend_style=p_cfg.get("legend_style", "interior_top_dual" if has_y2 else "corner_upper_left"),
+                legend_style=p_cfg.get("legend_style", cfg.get("legend_style", default_leg_st)),
                 box_linewidth_pt=float(p_cfg.get("box_linewidth_pt", default_lw)),
                 share_x_with=p_cfg.get("share_x_with"),
                 share_y_with=p_cfg.get("share_y_with"),
-                meta=dict(p_cfg.get("meta") or {}),
+                meta=p_meta_merged,
             )
         )
 
@@ -3623,9 +4347,26 @@ def _compile_matrix_heatmap_new(
 
     matrix_x_raw = _as_any_list(s0.get("matrix_x")) or _as_any_list(cfg.get("matrix_x")) or []
     matrix_y_raw = _as_any_list(s0.get("matrix_y")) or _as_any_list(cfg.get("matrix_y")) or []
-    matrix_z_raw = _safe_matrix_z(s0.get("matrix_z")) or _safe_matrix_z(cfg.get("matrix_z"))
-    x_lbls_cfg = _as_any_list(s0.get("x_labels")) or _as_any_list(cfg.get("x_labels"))
-    y_lbls_cfg = _as_any_list(s0.get("y_labels")) or _as_any_list(cfg.get("y_labels"))
+    matrix_z_raw = (
+        _safe_matrix_z(s0.get("matrix_z"))
+        or _safe_matrix_z(s0.get("z_matrix"))
+        or _safe_matrix_z(cfg.get("matrix_z"))
+        or _safe_matrix_z(cfg.get("z_matrix"))
+    )
+    x_lbls_cfg = (
+        _as_any_list(s0.get("x_labels"))
+        or _as_any_list(s0.get("x_categories"))
+        or _as_any_list((s0.get("meta") or {}).get("x_labels") if isinstance(s0.get("meta"), dict) else None)
+        or _as_any_list(cfg.get("x_labels"))
+        or _as_any_list(cfg.get("x_categories"))
+    )
+    y_lbls_cfg = (
+        _as_any_list(s0.get("y_labels"))
+        or _as_any_list(s0.get("y_categories"))
+        or _as_any_list((s0.get("meta") or {}).get("state_labels") if isinstance(s0.get("meta"), dict) else None)
+        or _as_any_list(cfg.get("y_labels"))
+        or _as_any_list(cfg.get("y_categories"))
+    )
 
     if cfg.get("input_file") and (matrix_z_raw is None or (x_lbls_cfg is None and y_lbls_cfg is None)):
         try:
@@ -3708,13 +4449,24 @@ def _compile_matrix_heatmap_new(
     else:
         z_lims = (min_z, max_z)
 
+    hm_lbl_kw = _extract_label_style_kwargs(s0, cfg)
+    eff_hm_lcol = hm_lbl_kw["label_color"] if hm_lbl_kw["label_color"] is not None else "auto_contrast"
+    eff_hm_lfs = float(hm_lbl_kw["label_fontsize_pt"] or cfg.get("value_fontsize_pt", 20.5))
+    if hm_lbl_kw["label_format"] is not None and "value_format" not in cfg:
+        value_format = str(hm_lbl_kw["label_format"]).lstrip(":").strip("{}")
+
     series_spec = SeriesSpec(
         name=str(s0.get("name", "heatmap")),
         matrix_x=num_mx,
         matrix_y=num_my,
         matrix_z=matrix_z_raw,
+        label_color=eff_hm_lcol,
         show_value_labels=show_value_labels,
         value_format="{:" + value_format + "}",
+        label_placement=hm_lbl_kw["label_placement"] or "inside",
+        label_format=hm_lbl_kw["label_format"],
+        label_fontsize_pt=hm_lbl_kw["label_fontsize_pt"],
+        label_offset_y=hm_lbl_kw["label_offset_y"],
         meta={
             "matrix_x_labels": x_lbls,
             "matrix_y_labels": y_lbls,
@@ -3722,6 +4474,7 @@ def _compile_matrix_heatmap_new(
             "state_labels": y_lbls,
             "color_scheme": color_scheme,
             "center_zero": center_zero,
+            "_explicit_label_color": True,
         },
     )
 
@@ -3733,7 +4486,12 @@ def _compile_matrix_heatmap_new(
         color_scheme=color_scheme,
         palette_colors=palette_colors,
         show_value_labels=show_value_labels,
-        value_label_size_pt=float(cfg.get("value_fontsize_pt", 20.0)),
+        value_label_size_pt=eff_hm_lfs,
+        label_placement=hm_lbl_kw["label_placement"] or "inside",
+        label_format=hm_lbl_kw["label_format"],
+        label_color=eff_hm_lcol,
+        label_fontsize_pt=hm_lbl_kw["label_fontsize_pt"],
+        label_offset_y=hm_lbl_kw["label_offset_y"],
         style_overrides={"center_zero": center_zero, "value_format": value_format},
     )
     x_axis = AxisSpec(
@@ -6607,6 +7365,7 @@ _STRUCTURAL_SERIES_ROLES: Tuple[str, ...] = (
     "model",
     "ci_band",
     "envelope",
+    "baseline",
     "censor",
     "chance",
     "cutoff",
@@ -6849,7 +7608,8 @@ def _reconcile_figure_spec_styles(
         c_norm = ot.normalize_hex(hex_col)
         sr.color = c_norm
         gi = ot.compute_gradient_pair_and_label_color(c_norm)
-        sr.label_color = gi.label_hex
+        if sr.label_color not in ("series", "auto_contrast") and not sr.meta.get("_explicit_label_color"):
+            sr.label_color = gi.label_hex
         if sr.gradient_top_color is not None or sr.gradient_bottom_color is not None:
             sr.gradient_top_color = gi.top_hex
             sr.gradient_bottom_color = gi.bottom_hex
@@ -6900,7 +7660,12 @@ def _reconcile_figure_spec_styles(
                             s.line_style = str(sv["line_style"])
                         if "line_width_pt" not in exp_fields and sv.get("line_width_pt") is not None:
                             s.line_width_pt = float(sv["line_width_pt"])
-                    if "marker_style" not in exp_fields and sv.get("marker_style"):
+                    if (
+                        "marker_style" not in exp_fields
+                        and sv.get("marker_style")
+                        and not getattr(s, "fill_to_baseline", False)
+                        and str(s.role or "").strip().lower() not in ("baseline", "component", "fit", "envelope")
+                    ):
                         s.marker_style = str(sv["marker_style"])
                     if (
                         "marker_size_pt" not in exp_fields
@@ -6928,7 +7693,9 @@ def _reconcile_figure_spec_styles(
             for s_idx, s in enumerate(ly.series):
                 if s_idx in explicit_color_idx or s_idx in matched_sample_color_idx:
                     continue
-                if s.role in ("fit", "model", "ci_band", "envelope") and len(ly.series) > 1:
+                if s.role in ("fit", "model", "ci_band", "envelope", "baseline") and len(ly.series) > 1:
+                    continue
+                if ly.mark in ("pie", "pie_2d", "pie_3d") and not s.meta.get("_auto_slice_colors"):
                     continue
                 _set_series_color(s, cust_pal[pal_idx % len(cust_pal)])
                 colors_touched = True
@@ -6939,6 +7706,16 @@ def _reconcile_figure_spec_styles(
                 for s in ly.series:
                     if s.role in ("fit", "model", "ci_band", "envelope") and s.meta.get("series_group") in group_color_map:
                         _set_series_color(s, group_color_map[str(s.meta["series_group"])])
+            if (
+                ly.mark in ("pie", "pie_2d", "pie_3d")
+                and len(ly.series) == 1
+                and ly.series[0].meta.get("_auto_slice_colors")
+                and isinstance(ly.series[0].meta.get("slice_colors"), list)
+            ):
+                n_sc = len(ly.series[0].meta["slice_colors"])
+                new_scols = [cust_pal[(int(pal_start_idx) + i_s) % len(cust_pal)] for i_s in range(n_sc)]
+                ly.series[0].meta["slice_colors"] = new_scols
+                ly.palette_colors = list(new_scols)
             if (
                 len(ly.series) == 1
                 and 0 not in explicit_color_idx
@@ -6953,7 +7730,13 @@ def _reconcile_figure_spec_styles(
                 ly.series[0].meta["bar_gradients"] = new_bgrads
                 ly.series[0].meta["bar_label_colors"] = [bg["label_hex"] for bg in new_bgrads]
 
-        if (colors_touched or paper_style_norm) and ly.mark not in ("contour_pseudocolor", "matrix_heatmap"):
+        if (colors_touched or paper_style_norm) and ly.mark not in (
+            "contour_pseudocolor",
+            "matrix_heatmap",
+            "pie",
+            "pie_2d",
+            "pie_3d",
+        ):
             ly.palette_colors = [s.color for s in ly.series if s.color]
         if paper_style_norm and ly.mark == "line_scatter":
             has_markers = any(sr.marker_style != "none" for sr in ly.series)
@@ -7152,7 +7935,7 @@ def compile_config_to_figure_spec(
         layout_obj = (
             fig_spec.layout
             if fig_spec.layout is not None
-            else LayoutSpec.from_dict(work_cfg["layout"])
+            else LayoutSpec.from_dict(_normalize_layout_cfg_dict(work_cfg["layout"]))
         )
         if fig_spec.layout is None:
             fig_spec.layout = layout_obj
@@ -7165,6 +7948,19 @@ def compile_config_to_figure_spec(
                 fig_spec.height_mm = round(float(runtime_spec.get("page_rect_h_in", 7.80)) * MM_PER_INCH, 2)
         solved_plan = solve_figure_layout_inches(fig_spec, runtime_spec)
         fig_spec.meta["layout_plan"] = solved_plan.to_dict()
+
+    # Stamp explicit_legend_style provenance when raw `cfg` (or `cfg["panels"][i]`) explicitly set `legend_style`
+    top_has_leg_style = "legend_style" in cfg and cfg["legend_style"] is not None
+    raw_cfg_panels = cfg.get("panels") if isinstance(cfg.get("panels"), list) else []
+    for idx_pnl, pnl_sp in enumerate(fig_spec.panels):
+        raw_p_has = (
+            idx_pnl < len(raw_cfg_panels)
+            and isinstance(raw_cfg_panels[idx_pnl], dict)
+            and "legend_style" in raw_cfg_panels[idx_pnl]
+            and raw_cfg_panels[idx_pnl]["legend_style"] is not None
+        )
+        if top_has_leg_style or raw_p_has:
+            pnl_sp.meta["explicit_legend_style"] = True
 
     # Allow top-level `x_breaks`, `y_breaks`, and `linked_top_x` across any single-panel mode
     if fig_spec.panels:
@@ -7184,6 +7980,15 @@ def compile_config_to_figure_spec(
     if "locale" in work_cfg and "locale" not in fig_spec.meta:
         fig_spec.meta["locale"] = str(work_cfg["locale"])
     return fig_spec
+
+
+def compile_chart_config(
+    cfg: Dict[str, Any],
+    theme: Optional[Dict[str, Any]] = None,
+    loaded_tables: Optional[Dict[str, Any]] = None,
+) -> FigureSpec:
+    """Compile a declarative chart config with optional resolved theme dict as second argument."""
+    return compile_config_to_figure_spec(cfg, loaded_tables=loaded_tables, resolved_theme=theme)
 
 
 # Convenient public alias

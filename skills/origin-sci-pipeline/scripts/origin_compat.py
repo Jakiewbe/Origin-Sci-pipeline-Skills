@@ -1902,13 +1902,19 @@ def get_lt_str_safe(op: Any, var_name: str) -> str:
     return ""
 
 
-def lt_float_safe(op: Any, expr: str) -> float:
+def lt_float_safe(op: Any, expr: str, default: float = float("nan")) -> float:
     """Evaluate a numeric LabTalk expression safely via `lt_float` or `po.LT_evaluate`."""
-    if hasattr(op, "lt_float"):
-        return float(op.lt_float(expr))
-    if hasattr(op, "po") and hasattr(op.po, "LT_evaluate"):
-        return float(op.po.LT_evaluate(expr))
-    return float("nan")
+    try:
+        val = float("nan")
+        if hasattr(op, "lt_float"):
+            val = float(op.lt_float(expr))
+        elif hasattr(op, "po") and hasattr(op.po, "LT_evaluate"):
+            val = float(op.po.LT_evaluate(expr))
+        if math.isfinite(val):
+            return val
+    except Exception:
+        pass
+    return float(default)
 
 
 _set_lt_str_safe = set_lt_str_safe
@@ -2514,9 +2520,169 @@ def _trim_and_fit_raster_exact_pad(
     }
 
 
+def _apply_dataplot_label_twopass_oc(
+    op: Any,
+    graph_name: str,
+    layer_idx_0based: int,
+    plot_idx_0based: int,
+    *,
+    enable: bool = True,
+    form: int = 1,
+    format_string: str = "",
+    font_face_dword: int = 0,
+    size_pt: float = 19.0,
+    bold: int = 1,
+    color_int: int = 16843009,
+    pos_scatter: Optional[int] = None,
+    eff_pos_col: Optional[int] = None,
+    y_offset: Optional[int] = None,
+    x_offset: Optional[int] = None,
+    angle_deg: Optional[int] = None,
+    custom_col_name: Optional[str] = None,
+) -> bool:
+    if op is None or not graph_name or not ensure_origin_c_bridge(op):
+        return False
+    safe_gn = str(graph_name).replace('"', "").strip()
+    if not safe_gn:
+        return False
+    lay0 = max(0, int(layer_idx_0based))
+    plt0 = max(0, int(plot_idx_0based))
+    tmp_num_vars = (
+        "__so_dl_en",
+        "__so_dl_form",
+        "__so_dl_face",
+        "__so_dl_sz",
+        "__so_dl_bold",
+        "__so_dl_col",
+        "__so_dl_has_ps",
+        "__so_dl_ps",
+        "__so_dl_has_pc",
+        "__so_dl_pc",
+        "__so_dl_has_yo",
+        "__so_dl_yo",
+        "__so_dl_has_xo",
+        "__so_dl_xo",
+        "__so_dl_has_ang",
+        "__so_dl_ang",
+    )
+    try:
+        op.lt_exec(
+            f"__so_dl_en={1 if enable else 0}; "
+            f"__so_dl_form={int(form)}; "
+            f"__so_dl_face={int(font_face_dword)}; "
+            f"__so_dl_sz={float(size_pt):.4f}; "
+            f"__so_dl_bold={int(bold)}; "
+            f"__so_dl_col={int(color_int)}; "
+            f"__so_dl_has_ps={1 if pos_scatter is not None else 0}; "
+            f"__so_dl_ps={int(pos_scatter) if pos_scatter is not None else 0}; "
+            f"__so_dl_has_pc={1 if eff_pos_col is not None else 0}; "
+            f"__so_dl_pc={int(eff_pos_col) if eff_pos_col is not None else 0}; "
+            f"__so_dl_has_yo={1 if y_offset is not None else 0}; "
+            f"__so_dl_yo={int(y_offset) if y_offset is not None else 0}; "
+            f"__so_dl_has_xo={1 if x_offset is not None else 0}; "
+            f"__so_dl_xo={int(x_offset) if x_offset is not None else 0}; "
+            f"__so_dl_has_ang={1 if angle_deg is not None else 0}; "
+            f"__so_dl_ang={int(angle_deg) if angle_deg is not None else 0};"
+        )
+        set_lt_str_safe(op, "__so_dl_fmt$", str(format_string or ""))
+        set_lt_str_safe(op, "__so_dl_coln$", str(custom_col_name or ""))
+        rc = lt_float_safe(op, f'sciorigin_set_dataplot_label("{safe_gn}", {lay0}, {plt0})')
+        return bool(math.isfinite(rc) and int(round(rc)) == 1)
+    except Exception:
+        return False
+    finally:
+        try:
+            op.lt_exec("del -vs __so_dl_fmt$ __so_dl_coln$ " + " ".join(tmp_num_vars) + ";")
+        except Exception:
+            pass
+
+
+def query_dataplot_label_state(
+    op: Any,
+    graph_name: str,
+    layer_idx_0based: int,
+    plot_idx_0based: int,
+) -> Optional[Dict[str, Any]]:
+    """
+    Read back `DataPlot` label state (`enable`, `form`, `form3d`, `color`, `y_offset`, `format_string`)
+    via Origin C `dp.GetFormat(...) -> tr.Root.GetNode("Label")` (works even on grouped `plot:=203/213`
+    plots where `OriginExt.DataPlot.Theme.Children` is empty), with `OriginExt` fallback.
+    """
+    if op is None or not graph_name:
+        return None
+    safe_gn = str(graph_name).replace('"', "").strip()
+    lay0 = max(0, int(layer_idx_0based))
+    plt0 = max(0, int(plot_idx_0based))
+    if safe_gn and ensure_origin_c_bridge(op):
+        try:
+            rc = lt_float_safe(op, f'sciorigin_query_dataplot_label("{safe_gn}", {lay0}, {plt0})')
+            if math.isfinite(rc) and int(round(rc)) == 1:
+                en_v = int(round(lt_float_safe(op, "__so_ql_en", 0.0)))
+                fm_v = int(round(lt_float_safe(op, "__so_ql_form", 0.0)))
+                f3_v = int(round(lt_float_safe(op, "__so_ql_f3d", 0.0)))
+                cl_v = int(round(lt_float_safe(op, "__so_ql_col", 0.0)))
+                yo_v = int(round(lt_float_safe(op, "__so_ql_yo", 0.0)))
+                fmt_s = get_lt_str_safe(op, "__so_ql_fmt$")
+                return {
+                    "enable": en_v,
+                    "form": fm_v,
+                    "form3d": f3_v,
+                    "color": cl_v,
+                    "y_offset": yo_v,
+                    "format_string": fmt_s,
+                }
+        except Exception:
+            pass
+        finally:
+            try:
+                op.lt_exec("del -vs __so_ql_en __so_ql_form __so_ql_f3d __so_ql_col __so_ql_yo __so_ql_fmt$;")
+            except Exception:
+                pass
+    try:
+        gp = op.find_graph(safe_gn)
+        if gp is None:
+            return None
+        plist = gp[lay0].plot_list()
+        if plt0 >= len(plist):
+            return None
+        lb = getattr(plist[plt0].obj.Theme, "Label", None)
+        if lb is None:
+            return None
+        f3d_val = 0
+        try:
+            if any(getattr(c, "Name", "") == "Form3D" for c in (getattr(lb, "Children", ()) or ())):
+                f3d_val = int(lb.GetIntValue("Form3D"))
+        except Exception:
+            pass
+        yo_val = 0
+        for k_yo in ("YOffset", "OffsetY"):
+            try:
+                yo_val = int(lb.GetIntValue(k_yo))
+                if yo_val != 0:
+                    break
+            except Exception:
+                pass
+        fmt_val = ""
+        try:
+            fmt_val = str(lb.GetStrValue("FormatString") or "")
+        except Exception:
+            pass
+        return {
+            "enable": int(lb.GetIntValue("Enable")),
+            "form": int(lb.GetIntValue("Form")),
+            "form3d": f3d_val,
+            "color": int(lb.GetIntValue("Color")),
+            "y_offset": yo_val,
+            "format_string": fmt_val,
+        }
+    except Exception:
+        return None
+
+
 def apply_dataplot_label_twopass(
     dp_or_plot: Any,
     *,
+    enable: bool = True,
     form: int = 1,
     format_string: str = "",
     font_face_dword: int = 0,
@@ -2525,15 +2691,21 @@ def apply_dataplot_label_twopass(
     color_int: int = 16843009,
     pos_scatter: Optional[int] = None,
     pos_column: Optional[int] = None,
+    pos_bar: Optional[int] = None,
     y_offset: Optional[int] = None,
     x_offset: Optional[int] = None,
     angle_deg: Optional[int] = None,
     custom_col_name: Optional[str] = None,
+    op: Any = None,
+    graph_name: Optional[str] = None,
+    layer_idx_0based: Optional[int] = None,
+    plot_idx_0based: Optional[int] = None,
 ) -> bool:
     """
-    Atomic two-pass `OriginExt.DataPlot.Theme.Label` committer for OriginPro 2024+:
-      - Pass 1 commits `Enable=1` + `Form` (`1`=Y value, `4`=Custom/bound worksheet column) so Origin
-        materializes form-dependent `TreeNode` children without reverting to `Form=0` (X value).
+    Atomic two-pass `OriginExt.DataPlot.Theme.Label` committer for OriginPro 2024+ (with automatic
+    Origin C `dp.GetFormat(...)` fallback when `gl.group()` / `plotxy` empties `OriginExt.Theme`):
+      - Pass 1 commits `Enable=1` + `Form` (`1`=Y value, `4`=Custom/bound worksheet column; plus `Form3D=2`
+        when `Form3D` is present on 2D matrix heatmaps) so Origin materializes form-dependent `TreeNode`s.
       - Pass 2 commits typography, `0x01000000` direct RGB (or `-9` auto-contrast), and offsets.
     """
     if isinstance(color_int, int) and (color_int & 0xFF000000) == 0x02000000:
@@ -2541,17 +2713,57 @@ def apply_dataplot_label_twopass(
             f"Invalid Origin ocolor mask {hex(color_int)} (0x02000000 renders black in Origin 2024); "
             "use origin_theme.hex_to_origin_rgb_int (0x01000000) or -9 for auto-contrast."
         )
+    eff_pos_col = pos_column if pos_column is not None else pos_bar
+
+    def _try_oc_fallback() -> bool:
+        if (
+            op is not None
+            and graph_name
+            and layer_idx_0based is not None
+            and plot_idx_0based is not None
+        ):
+            return _apply_dataplot_label_twopass_oc(
+                op,
+                graph_name,
+                int(layer_idx_0based),
+                int(plot_idx_0based),
+                enable=enable,
+                form=form,
+                format_string=format_string,
+                font_face_dword=font_face_dword,
+                size_pt=size_pt,
+                bold=bold,
+                color_int=color_int,
+                pos_scatter=pos_scatter,
+                eff_pos_col=eff_pos_col,
+                y_offset=y_offset,
+                x_offset=x_offset,
+                angle_deg=angle_deg,
+                custom_col_name=custom_col_name,
+            )
+        return False
+
     raw_obj = getattr(dp_or_plot, "obj", None)
     dp_obj = raw_obj if (raw_obj is not None and hasattr(raw_obj, "Theme")) else dp_or_plot
     if dp_obj is None or not hasattr(dp_obj, "Theme"):
-        return False
+        return _try_oc_fallback()
     try:
         tr1 = dp_obj.Theme
         lb1 = getattr(tr1, "Label", None) if tr1 is not None else None
         if lb1 is None:
-            return False
+            return _try_oc_fallback()
+        if not enable:
+            lb1.SetIntValue(0, "Enable")
+            dp_obj.Theme = tr1
+            return True
         lb1.SetIntValue(1, "Enable")
         lb1.SetIntValue(int(form), "Form")
+        has_f3d_1 = any(getattr(c, "Name", "") == "Form3D" for c in (getattr(lb1, "Children", ()) or ()))
+        if has_f3d_1 or int(form) == 1:
+            try:
+                lb1.SetIntValue(2 if int(form) == 1 else int(form), "Form3D")
+            except Exception:
+                pass
         if custom_col_name and int(form) == 4:
             try:
                 lb1.SetStrValue(str(custom_col_name), "ColName")
@@ -2562,9 +2774,15 @@ def apply_dataplot_label_twopass(
         tr2 = dp_obj.Theme
         lb2 = getattr(tr2, "Label", None) if tr2 is not None else None
         if lb2 is None:
-            return False
+            return _try_oc_fallback()
         lb2.SetIntValue(1, "Enable")
         lb2.SetIntValue(int(form), "Form")
+        has_f3d_2 = any(getattr(c, "Name", "") == "Form3D" for c in (getattr(lb2, "Children", ()) or ()))
+        if has_f3d_2 or int(form) == 1:
+            try:
+                lb2.SetIntValue(2 if int(form) == 1 else int(form), "Form3D")
+            except Exception:
+                pass
         if custom_col_name and int(form) == 4:
             try:
                 lb2.SetStrValue(str(custom_col_name), "ColName")
@@ -2590,10 +2808,10 @@ def apply_dataplot_label_twopass(
                 lb2.SetIntValue(int(pos_scatter), "PosScatter")
             except Exception:
                 pass
-        if pos_column is not None:
+        if eff_pos_col is not None:
             for k_col in ("PosColumn", "PosBar", "Position"):
                 try:
-                    lb2.SetIntValue(int(pos_column), k_col)
+                    lb2.SetIntValue(int(eff_pos_col), k_col)
                 except Exception:
                     pass
         if y_offset is not None:
@@ -2609,14 +2827,15 @@ def apply_dataplot_label_twopass(
                 except Exception:
                     pass
         if angle_deg is not None:
-            try:
-                lb2.SetIntValue(int(angle_deg), "Angle")
-            except Exception:
-                pass
+            for k_ang in ("Rotate", "Angle"):
+                try:
+                    lb2.SetIntValue(int(angle_deg), k_ang)
+                except Exception:
+                    pass
         dp_obj.Theme = tr2
         return True
     except Exception:
-        return False
+        return _try_oc_fallback()
 
 
 def destroy_layer_graph_objects(
@@ -3835,6 +4054,284 @@ int sciorigin_is_2d_cartesian_layer(string strGraph, int nLayer0)
     if (!tnAxes.GetNode("X").IsValid() || !tnAxes.GetNode("Y").IsValid()) return 0;
     return 1;
 }
+
+int sciorigin_set_dataplot_label(string strGraph, int nLayer0, int nPlot0)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+    DataPlot dp = gl.DataPlots(nPlot0);
+    if (!dp.IsValid()) return -3;
+
+    double dEn = 1, dForm = 1, dFace = 0, dSz = 18.0, dBold = 1, dCol = 16843009;
+    double dHasPs = 0, dPs = 0, dHasPc = 0, dPc = 0, dHasYo = 0, dYo = 0, dHasXo = 0, dXo = 0, dHasAng = 0, dAng = 0;
+    LT_get_var("__so_dl_en", &dEn);
+    LT_get_var("__so_dl_form", &dForm);
+    LT_get_var("__so_dl_face", &dFace);
+    LT_get_var("__so_dl_sz", &dSz);
+    LT_get_var("__so_dl_bold", &dBold);
+    LT_get_var("__so_dl_col", &dCol);
+    LT_get_var("__so_dl_has_ps", &dHasPs);
+    LT_get_var("__so_dl_ps", &dPs);
+    LT_get_var("__so_dl_has_pc", &dHasPc);
+    LT_get_var("__so_dl_pc", &dPc);
+    LT_get_var("__so_dl_has_yo", &dHasYo);
+    LT_get_var("__so_dl_yo", &dYo);
+    LT_get_var("__so_dl_has_xo", &dHasXo);
+    LT_get_var("__so_dl_xo", &dXo);
+    LT_get_var("__so_dl_has_ang", &dHasAng);
+    LT_get_var("__so_dl_ang", &dAng);
+    char szFmt[512];
+    szFmt[0] = '\0';
+    LT_get_str("__so_dl_fmt$", szFmt, 510);
+    char szColN[256];
+    szColN[0] = '\0';
+    LT_get_str("__so_dl_coln$", szColN, 254);
+
+    int nForm = (int)dForm;
+    Tree tr1;
+    tr1 = dp.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode rt1 = tr1.Root;
+    if (!rt1.IsValid() || !rt1.GetNode("Label").IsValid())
+    {
+        Tree trgl;
+        trgl = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+        TreeNode rtgl = trgl.Root;
+        if (!rtgl.IsValid()) return -4;
+        TreeNode tnGrps = rtgl.GetNode("Groups");
+        if (!tnGrps.IsValid()) return -5;
+        TreeNode tnG1 = tnGrps.FirstNode;
+        if (!tnG1.IsValid()) return -5;
+        TreeNode lbG = tnG1.GetNode("Label");
+        if (!lbG.IsValid()) return -5;
+
+        int nDpCnt = gl.DataPlots.Count();
+        int nTargetSz = (nDpCnt > (nPlot0 + 1)) ? nDpCnt : (nPlot0 + 1);
+
+        TreeNode tnEnG = lbG.GetNode("Enable");
+        if (tnEnG.IsValid())
+        {
+            vector<int> vEn;
+            vEn = tnEnG.nVals;
+            int nNeedEn = (vEn.GetSize() > nTargetSz) ? vEn.GetSize() : nTargetSz;
+            while (vEn.GetSize() < nNeedEn) vEn.Add(0);
+            vEn[nPlot0] = ((int)dEn) ? 1 : 0;
+            tnEnG.nVals = vEn;
+        }
+        TreeNode tnFmG = lbG.GetNode("Form");
+        if (tnFmG.IsValid())
+        {
+            vector<int> vFm;
+            vFm = tnFmG.nVals;
+            int nNeedFm = (vFm.GetSize() > nTargetSz) ? vFm.GetSize() : nTargetSz;
+            while (vFm.GetSize() < nNeedFm) vFm.Add(0);
+            vFm[nPlot0] = ((int)dEn) ? nForm : 0;
+            tnFmG.nVals = vFm;
+        }
+        TreeNode tnFsG = lbG.GetNode("FormatString");
+        if (tnFsG.IsValid() && szFmt[0] != '\0')
+        {
+            vector<string> vFs;
+            vFs = tnFsG.strVals;
+            int nNeedFs = (vFs.GetSize() > nTargetSz) ? vFs.GetSize() : nTargetSz;
+            while (vFs.GetSize() < nNeedFs) vFs.Add("");
+            vFs[nPlot0] = szFmt;
+            tnFsG.strVals = vFs;
+        }
+        if ((int)dEn)
+        {
+            if (nForm == 4 && szColN[0] != '\0') _so_set_str_child(lbG, "ColName", szColN);
+            int nFaceG = (dFace < 0) ? (int)dFace : (int)(DWORD)dFace;
+            if (nFaceG != 0) _so_set_int_child(lbG, "Face", nFaceG);
+            _so_set_dbl_child(lbG, "Size", dSz);
+            _so_set_int_child(lbG, "Bold", (int)dBold);
+            int nColG = (dCol < 0) ? (int)dCol : (int)(DWORD)dCol;
+            _so_set_int_child(lbG, "Color", nColG);
+            _so_set_int_child(lbG, "FrameType", 0);
+            _so_set_int_child(lbG, "WhiteOut", 0);
+            if ((int)dHasPs) _so_set_int_child(lbG, "PosScatter", (int)dPs);
+            if ((int)dHasPc)
+            {
+                _so_set_int_child(lbG, "PosColumn", (int)dPc);
+                _so_set_int_child(lbG, "PosBar", (int)dPc);
+                _so_set_int_child(lbG, "Position", (int)dPc);
+            }
+            if ((int)dHasYo)
+            {
+                _so_set_int_child(lbG, "YOffset", (int)dYo);
+                _so_set_int_child(lbG, "OffsetY", (int)dYo);
+            }
+            if ((int)dHasXo)
+            {
+                _so_set_int_child(lbG, "XOffset", (int)dXo);
+                _so_set_int_child(lbG, "OffsetX", (int)dXo);
+            }
+            if ((int)dHasAng)
+            {
+                _so_set_int_child(lbG, "Rotate", (int)dAng);
+                _so_set_int_child(lbG, "Angle", (int)dAng);
+            }
+        }
+        gl.UpdateThemeIDs(rtgl);
+        BOOL okG = gl.ApplyFormat(trgl, FALSE, TRUE);
+        gp.Refresh(TRUE);
+        return okG ? 1 : 0;
+    }
+    TreeNode lb1 = rt1.GetNode("Label");
+    if (!lb1.IsValid()) return -5;
+    if (!((int)dEn))
+    {
+        _so_set_int_child(lb1, "Enable", 0);
+        gl.UpdateThemeIDs(rt1);
+        BOOL ok0 = dp.ApplyFormat(tr1, FALSE, TRUE);
+        gp.Refresh(TRUE);
+        return ok0 ? 1 : 0;
+    }
+    _so_set_int_child(lb1, "Enable", 1);
+    _so_set_int_child(lb1, "Form", nForm);
+    TreeNode tnF3D1 = lb1.GetNode("Form3D");
+    if (tnF3D1.IsValid()) tnF3D1.nVal = (nForm == 1) ? 2 : nForm;
+    if (nForm == 4 && szColN[0] != '\0') _so_set_str_child(lb1, "ColName", szColN);
+    gl.UpdateThemeIDs(rt1);
+    dp.ApplyFormat(tr1, FALSE, TRUE);
+
+    Tree tr2;
+    tr2 = dp.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode rt2 = tr2.Root;
+    if (!rt2.IsValid()) return -6;
+    TreeNode lb2 = rt2.GetNode("Label");
+    if (!lb2.IsValid()) return -7;
+    _so_set_int_child(lb2, "Enable", 1);
+    _so_set_int_child(lb2, "Form", nForm);
+    TreeNode tnF3D2 = lb2.GetNode("Form3D");
+    if (tnF3D2.IsValid()) tnF3D2.nVal = (nForm == 1) ? 2 : nForm;
+    if (nForm == 4 && szColN[0] != '\0') _so_set_str_child(lb2, "ColName", szColN);
+    if (szFmt[0] != '\0') _so_set_str_child(lb2, "FormatString", szFmt);
+    int nFace = (dFace < 0) ? (int)dFace : (int)(DWORD)dFace;
+    if (nFace != 0) _so_set_int_child(lb2, "Face", nFace);
+    _so_set_dbl_child(lb2, "Size", dSz);
+    _so_set_int_child(lb2, "Bold", (int)dBold);
+    int nCol = (dCol < 0) ? (int)dCol : (int)(DWORD)dCol;
+    _so_set_int_child(lb2, "Color", nCol);
+    _so_set_int_child(lb2, "FrameType", 0);
+    _so_set_int_child(lb2, "WhiteOut", 0);
+    if ((int)dHasPs) _so_set_int_child(lb2, "PosScatter", (int)dPs);
+    if ((int)dHasPc)
+    {
+        _so_set_int_child(lb2, "PosColumn", (int)dPc);
+        _so_set_int_child(lb2, "PosBar", (int)dPc);
+        _so_set_int_child(lb2, "Position", (int)dPc);
+    }
+    if ((int)dHasYo)
+    {
+        _so_set_int_child(lb2, "YOffset", (int)dYo);
+        _so_set_int_child(lb2, "OffsetY", (int)dYo);
+    }
+    if ((int)dHasXo)
+    {
+        _so_set_int_child(lb2, "XOffset", (int)dXo);
+        _so_set_int_child(lb2, "OffsetX", (int)dXo);
+    }
+    if ((int)dHasAng)
+    {
+        _so_set_int_child(lb2, "Rotate", (int)dAng);
+        _so_set_int_child(lb2, "Angle", (int)dAng);
+    }
+    gl.UpdateThemeIDs(rt2);
+    BOOL ok2 = dp.ApplyFormat(tr2, FALSE, TRUE);
+    gp.Refresh(TRUE);
+    return ok2 ? 1 : 0;
+}
+
+int sciorigin_query_dataplot_label(string strGraph, int nLayer0, int nPlot0)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+    DataPlot dp = gl.DataPlots(nPlot0);
+    if (!dp.IsValid()) return -3;
+
+    Tree tr;
+    tr = dp.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode rt = tr.Root;
+    if (!rt.IsValid() || !rt.GetNode("Label").IsValid())
+    {
+        Tree trgl;
+        trgl = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+        TreeNode rtgl = trgl.Root;
+        if (!rtgl.IsValid()) return -4;
+        TreeNode tnGrps = rtgl.GetNode("Groups");
+        if (!tnGrps.IsValid()) return -5;
+        TreeNode tnG1 = tnGrps.FirstNode;
+        if (!tnG1.IsValid()) return -5;
+        TreeNode lbG = tnG1.GetNode("Label");
+        if (!lbG.IsValid()) return -5;
+
+        int nEnVal = 0;
+        TreeNode tnEnG = lbG.GetNode("Enable");
+        if (tnEnG.IsValid())
+        {
+            vector<int> vEn;
+            vEn = tnEnG.nVals;
+            if (vEn.GetSize() > nPlot0) nEnVal = vEn[nPlot0];
+            else if (vEn.GetSize() > 0) nEnVal = vEn[0];
+            else nEnVal = tnEnG.nVal;
+        }
+        int nFmVal = 0;
+        TreeNode tnFmG = lbG.GetNode("Form");
+        if (tnFmG.IsValid())
+        {
+            vector<int> vFm;
+            vFm = tnFmG.nVals;
+            if (vFm.GetSize() > nPlot0) nFmVal = vFm[nPlot0];
+            else if (vFm.GetSize() > 0) nFmVal = vFm[0];
+            else nFmVal = tnFmG.nVal;
+        }
+        string sFmtG = "";
+        TreeNode tnFsG = lbG.GetNode("FormatString");
+        if (tnFsG.IsValid())
+        {
+            vector<string> vFs;
+            vFs = tnFsG.strVals;
+            if (vFs.GetSize() > nPlot0) sFmtG = vFs[nPlot0];
+            else if (vFs.GetSize() > 0) sFmtG = vFs[0];
+            else sFmtG = tnFsG.strVal;
+        }
+        TreeNode tnF3G = lbG.GetNode("Form3D");
+        TreeNode tnClG = lbG.GetNode("Color");
+        TreeNode tnYoG = lbG.GetNode("YOffset");
+        if (!tnYoG.IsValid()) tnYoG = lbG.GetNode("OffsetY");
+
+        LT_set_var("__so_ql_en", (double)nEnVal);
+        LT_set_var("__so_ql_form", (double)nFmVal);
+        LT_set_var("__so_ql_f3d", tnF3G.IsValid() ? (double)tnF3G.nVal : 0.0);
+        LT_set_var("__so_ql_col", tnClG.IsValid() ? (double)tnClG.nVal : 0.0);
+        LT_set_var("__so_ql_yo", tnYoG.IsValid() ? (double)tnYoG.nVal : 0.0);
+        LT_set_str("__so_ql_fmt$", sFmtG);
+        return 1;
+    }
+    TreeNode lb = rt.GetNode("Label");
+    if (!lb.IsValid()) return -5;
+
+    TreeNode tnEn = lb.GetNode("Enable");
+    TreeNode tnFm = lb.GetNode("Form");
+    TreeNode tnF3 = lb.GetNode("Form3D");
+    TreeNode tnCl = lb.GetNode("Color");
+    TreeNode tnYo = lb.GetNode("YOffset");
+    if (!tnYo.IsValid()) tnYo = lb.GetNode("OffsetY");
+    TreeNode tnFs = lb.GetNode("FormatString");
+
+    LT_set_var("__so_ql_en", tnEn.IsValid() ? (double)tnEn.nVal : 0.0);
+    LT_set_var("__so_ql_form", tnFm.IsValid() ? (double)tnFm.nVal : 0.0);
+    LT_set_var("__so_ql_f3d", tnF3.IsValid() ? (double)tnF3.nVal : 0.0);
+    LT_set_var("__so_ql_col", tnCl.IsValid() ? (double)tnCl.nVal : 0.0);
+    LT_set_var("__so_ql_yo", tnYo.IsValid() ? (double)tnYo.nVal : 0.0);
+    string sFmt = tnFs.IsValid() ? tnFs.strVal : "";
+    LT_set_str("__so_ql_fmt$", sFmt);
+    return 1;
+}
 """
 
 
@@ -4296,7 +4793,7 @@ def is_2d_cartesian_layer(
         op.lt_exec("__so_cart_tpl$ = page.info.system.plotting.template$;")
         tpl_s = get_lt_str_safe(op, "__so_cart_tpl$").strip().lower()
         op.lt_exec("del -vs __so_cart_tpl$;")
-        if tpl_s in ("pie", "ternary", "polar", "radar"):
+        if tpl_s in ("pie", "piecolor", "ternary", "polar", "radar"):
             return False
     except Exception:
         pass

@@ -3380,6 +3380,22 @@ def _build_aesthetics_hints(
             "Re-run layout solver with explicit gap_mm/margin_mm so sibling panel edges align within 1e-4 in.",
             drift_patch,
         ),
+        "ERR_VISUAL_LEGEND_COLLISION": (
+            "Move legend out of data ink using legend_style='interior_top' (automatic top ylim headroom) or pick the cleanest corner / framed legend box.",
+            {"legend_style": "interior_top"},
+        ),
+        "ERR_VISUAL_TEXT_OVERFLOW": (
+            "Shorten or wrap overflowing legend/annotation labels, reduce legend_pt, or use legend_style='interior_top' so text stays inside frame and page bounds.",
+            {"legend_style": "interior_top", "style_overrides": {"typography": {"legend_pt": 16.0}}},
+        ),
+        "ERR_VISUAL_TEXT_OVERLAP": (
+            "Separate overlapping text labels/titles by adjusting callout positions, using repulsive peak_callout guides, or increasing layout gap_mm.",
+            drift_patch,
+        ),
+        "ERR_VISUAL_PLOT_AREA_TOO_SMALL": (
+            "Reduce excessive outer margins or legend band height so data layers occupy at least 14% of the page canvas.",
+            ws_patch,
+        ),
     }
     hints: List[Dict[str, Any]] = []
     seen_codes: set[str] = set()
@@ -3397,6 +3413,300 @@ def _build_aesthetics_hints(
             }
         )
     return hints
+
+
+def _compute_pct_rects_union_ratio(rects_pct: Sequence[Sequence[float]]) -> float:
+    """Compute union area of `[left_pct, top_pct, width_pct, height_pct]` rectangles divided by `10000.0` (`[0..1]`)."""
+    clean: List[tuple[float, float, float, float]] = []
+    xs_s: set[float] = set()
+    ys_s: set[float] = set()
+    for r in rects_pct:
+        if len(r) < 4:
+            continue
+        x0 = max(0.0, min(100.0, float(r[0])))
+        y0 = max(0.0, min(100.0, float(r[1])))
+        x1 = max(0.0, min(100.0, float(r[0]) + float(r[2])))
+        y1 = max(0.0, min(100.0, float(r[1]) + float(r[3])))
+        if x1 - x0 <= 1e-6 or y1 - y0 <= 1e-6:
+            continue
+        clean.append((x0, y0, x1, y1))
+        xs_s.update((x0, x1))
+        ys_s.update((y0, y1))
+    if not clean:
+        return 0.0
+    if len(clean) == 1:
+        c0 = clean[0]
+        return ((c0[2] - c0[0]) * (c0[3] - c0[1])) / 10000.0
+    xs = sorted(xs_s)
+    ys = sorted(ys_s)
+    area = 0.0
+    for ix in range(len(xs) - 1):
+        cx = 0.5 * (xs[ix] + xs[ix + 1])
+        dx = xs[ix + 1] - xs[ix]
+        for iy in range(len(ys) - 1):
+            cy = 0.5 * (ys[iy] + ys[iy + 1])
+            if any(rx0 <= cx <= rx1 and ry0 <= cy <= ry1 for rx0, ry0, rx1, ry1 in clean):
+                area += dx * (ys[iy + 1] - ys[iy])
+    return area / 10000.0
+
+
+def _detect_2d_frame_spine_box_px(
+    arr_u8: Any,
+    *,
+    exp_fw_px: Optional[float] = None,
+    exp_fh_px: Optional[float] = None,
+) -> Optional[tuple[float, float, float, float]]:
+    """Locate 2D Cartesian axis frame `[fx0, fy0, fx1, fy1]` in image pixels from horizontal/vertical dark spines."""
+    import numpy as np
+
+    h, w = int(arr_u8.shape[0]), int(arr_u8.shape[1])
+    if h < 48 or w < 48:
+        return None
+    dark = arr_u8.max(axis=2) < 115
+    min_h_run = max(24, int(round((0.58 * exp_fw_px) if (exp_fw_px and exp_fw_px > 40.0) else (0.36 * w))))
+    min_v_run = max(24, int(round((0.58 * exp_fh_px) if (exp_fh_px and exp_fh_px > 40.0) else (0.36 * h))))
+    h_rows = np.where(dark.sum(axis=1) >= min_h_run)[0]
+    v_cols = np.where(dark.sum(axis=0) >= min_v_run)[0]
+    if len(h_rows) == 0 or len(v_cols) == 0:
+        return None
+    fx0 = float(v_cols.min())
+    fx1 = float(v_cols.max())
+    fy0 = float(h_rows.min())
+    fy1 = float(h_rows.max())
+    # Handle `open_l` frame (only left vertical spine + bottom horizontal spine present)
+    if (fx1 - fx0) < 12.0 and exp_fw_px and exp_fw_px > 30.0:
+        fx1 = min(float(w - 2), fx0 + float(exp_fw_px))
+    if (fy1 - fy0) < 12.0 and exp_fh_px and exp_fh_px > 30.0:
+        fy0 = max(1.0, fy1 - float(exp_fh_px))
+    det_w = fx1 - fx0
+    det_h = fy1 - fy0
+    if det_w < 0.22 * w or det_h < 0.22 * h:
+        return None
+    if exp_fw_px and exp_fw_px > 30.0 and abs(det_w - exp_fw_px) > 0.18 * exp_fw_px:
+        return None
+    if exp_fh_px and exp_fh_px > 30.0 and abs(det_h - exp_fh_px) > 0.18 * exp_fh_px:
+        return None
+    return (fx0, fy0, fx1, fy1)
+
+
+def _check_transparent_legend_pixel_collision(
+    arr_u8: Any,
+    bg_rgb: Any,
+    *,
+    leg_bbox_pct: tuple[float, float, float, float],
+    leg_horizontal: bool,
+    layer_rect_pct: Optional[tuple[float, float, float, float]],
+    is_2d_cartesian: bool,
+    is_page_crop: bool,
+    pw_in: float,
+    ph_in: float,
+    dpi_pair: Optional[tuple[float, float]],
+    rec: Optional[Mapping[str, Any]],
+    orig_size_px: tuple[int, int],
+) -> Optional[Dict[str, Any]]:
+    """
+    Detect data ink colliding with a transparent `Legend` (`not box_frame`) on a rendered primary raster:
+      1. Projects `leg_bbox_pct` (`0..100%`) into `arr_u8` pixel coordinates via `pre_trim_size_px` +
+         `trim_crop_box_px` (on `crop=='page'`), 2D axis frame spine alignment, or physical DPI scale.
+      2. Flood-fills 8-connected foreground ink (`fg_mask`) entering from the outer ring of
+         `[lx0-4:lx1+4, ly0-4:ly1+4]` into the interior legend label region (`> 5.0%`), or detects a
+         contiguous chromatic fill block (`> 22.0%` of the label box).
+    """
+    from collections import deque
+    import numpy as np
+
+    ah, aw = int(arr_u8.shape[0]), int(arr_u8.shape[1])
+    ow, oh = int(orig_size_px[0]), int(orig_size_px[1])
+    if ah < 40 or aw < 40 or ow < 40 or oh < 40:
+        return None
+    sx_an = float(aw) / float(ow)
+    sy_an = float(ah) / float(oh)
+    dx_dpi = float(dpi_pair[0]) if (dpi_pair and dpi_pair[0] > 0) else (float(ow) / max(pw_in, 1.0) if pw_in > 0 else 0.0)
+    dy_dpi = float(dpi_pair[1]) if (dpi_pair and dpi_pair[1] > 0) else (float(oh) / max(ph_in, 1.0) if ph_in > 0 else 0.0)
+
+    proj_fn = None
+    frame_px_box: Optional[tuple[float, float, float, float]] = None
+
+    if is_page_crop:
+        pre_sz = rec.get("pre_trim_size_px") if isinstance(rec, Mapping) else None
+        crop_bx = rec.get("trim_crop_box_px") if isinstance(rec, Mapping) else None
+        if (
+            isinstance(pre_sz, (list, tuple))
+            and len(pre_sz) == 2
+            and isinstance(crop_bx, (list, tuple))
+            and len(crop_bx) == 4
+            and float(pre_sz[0]) > 0
+            and float(pre_sz[1]) > 0
+        ):
+            pre_w, pre_h = float(pre_sz[0]), float(pre_sz[1])
+            cx0, cy0, cx1, cy1 = [float(v) for v in crop_bx]
+            cw_c = max(1.0, cx1 - cx0)
+            ch_c = max(1.0, cy1 - cy0)
+            proj_fn = lambda xp, yp: (
+                (((xp / 100.0) * pre_w - cx0) * (float(ow) / cw_c)) * sx_an,
+                (((yp / 100.0) * pre_h - cy0) * (float(oh) / ch_c)) * sy_an,
+            )
+        else:
+            proj_fn = lambda xp, yp: ((xp / 100.0) * float(aw), (yp / 100.0) * float(ah))
+        if layer_rect_pct is not None:
+            fl, ft, fw, fh = layer_rect_pct
+            p0 = proj_fn(fl, ft)
+            p1 = proj_fn(fl + fw, ft + fh)
+            frame_px_box = (p0[0], p0[1], p1[0], p1[1])
+    else:
+        if is_2d_cartesian and layer_rect_pct is not None and layer_rect_pct[2] > 5.0 and layer_rect_pct[3] > 5.0:
+            fl, ft, fw, fh = layer_rect_pct
+            exp_fw = ((fw / 100.0) * pw_in * dx_dpi * sx_an) if (pw_in > 0 and dx_dpi > 0) else None
+            exp_fh = ((fh / 100.0) * ph_in * dy_dpi * sy_an) if (ph_in > 0 and dy_dpi > 0) else None
+            det_f = _detect_2d_frame_spine_box_px(arr_u8, exp_fw_px=exp_fw, exp_fh_px=exp_fh)
+            if det_f is not None:
+                fx0, fy0, fx1, fy1 = det_f
+                frame_px_box = det_f
+                proj_fn = lambda xp, yp: (
+                    fx0 + ((xp - fl) / fw) * (fx1 - fx0),
+                    fy0 + ((yp - ft) / fh) * (fy1 - fy0),
+                )
+        if proj_fn is None and pw_in > 0 and ph_in > 0:
+            page_ar = pw_in / ph_in
+            img_ar = float(ow) / float(oh)
+            if abs(img_ar - page_ar) <= 0.06 * page_ar:
+                proj_fn = lambda xp, yp: ((xp / 100.0) * float(aw), (yp / 100.0) * float(ah))
+
+    if proj_fn is None:
+        return None
+
+    lx0_f, ly0_f = proj_fn(leg_bbox_pct[0], leg_bbox_pct[1])
+    lx1_f, ly1_f = proj_fn(leg_bbox_pct[2], leg_bbox_pct[3])
+    lx0, lx1 = int(round(min(lx0_f, lx1_f))), int(round(max(lx0_f, lx1_f)))
+    ly0, ly1 = int(round(min(ly0_f, ly1_f))), int(round(max(ly0_f, ly1_f)))
+
+    # Keep outer ring strictly inside axis spines/ticks so frame borders never masquerade as data curves
+    bound_x0, bound_y0, bound_x1, bound_y1 = 1, 1, aw - 1, ah - 1
+    if frame_px_box is not None:
+        f_w_px = frame_px_box[2] - frame_px_box[0]
+        f_h_px = frame_px_box[3] - frame_px_box[1]
+        if (
+            lx0 >= frame_px_box[0] - 4
+            and lx1 <= frame_px_box[2] + 4
+            and ly0 >= frame_px_box[1] - 4
+            and ly1 <= frame_px_box[3] + 4
+        ):
+            spine_pad = max(5, int(round(0.014 * min(f_w_px, f_h_px))))
+            bound_x0 = max(bound_x0, int(round(frame_px_box[0])) + spine_pad)
+            bound_y0 = max(bound_y0, int(round(frame_px_box[1])) + spine_pad)
+            bound_x1 = min(bound_x1, int(round(frame_px_box[2])) - spine_pad)
+            bound_y1 = min(bound_y1, int(round(frame_px_box[3])) - spine_pad)
+
+    lx0 = max(bound_x0, lx0)
+    ly0 = max(bound_y0, ly0)
+    lx1 = min(bound_x1, lx1)
+    ly1 = min(bound_y1, ly1)
+    bw_px = lx1 - lx0
+    bh_px = ly1 - ly0
+    if bw_px < 14 or bh_px < 10:
+        return None
+
+    pad_out = max(8, min(16, int(round(0.009 * max(aw, ah)))))
+    px0 = max(bound_x0, lx0 - pad_out)
+    py0 = max(bound_y0, ly0 - pad_out)
+    px1 = min(bound_x1, lx1 + pad_out)
+    py1 = min(bound_y1, ly1 + pad_out)
+    pw_p = px1 - px0
+    ph_p = py1 - py0
+    if pw_p < 16 or ph_p < 12:
+        return None
+
+    patch_i16 = arr_u8[py0:py1, px0:px1, :].astype(np.int16)
+    diff_p = np.abs(patch_i16 - bg_rgb).max(axis=2)
+    fg_p = diff_p > 20
+
+    # Define interior legend label box (skipping left swatch column on vertical single-column legends)
+    lbl_x0_abs = (lx0 + int(round(0.20 * bw_px))) if (not leg_horizontal and bw_px >= 36) else (lx0 + 2)
+    lbl_x1_abs = max(lbl_x0_abs + 6, lx1 - 2)
+    lbl_y0_abs = ly0 + 1
+    lbl_y1_abs = max(lbl_y0_abs + 6, ly1 - 1)
+    rx0, rx1 = max(0, lbl_x0_abs - px0), min(pw_p, lbl_x1_abs - px0)
+    ry0, ry1 = max(0, lbl_y0_abs - py0), min(ph_p, lbl_y1_abs - py0)
+    lbl_area = max(1, (rx1 - rx0) * (ry1 - ry0))
+
+    # 1. 8-connected BFS from outer perimeter ring of `[lx0-4:lx1+4, ly0-4:ly1+4]`
+    visited = np.zeros((ph_p, pw_p), dtype=bool)
+    q: deque[tuple[int, int]] = deque()
+    for xx in range(pw_p):
+        if fg_p[0, xx] and not visited[0, xx]:
+            visited[0, xx] = True
+            q.append((0, xx))
+        if fg_p[ph_p - 1, xx] and not visited[ph_p - 1, xx]:
+            visited[ph_p - 1, xx] = True
+            q.append((ph_p - 1, xx))
+    for yy in range(ph_p):
+        if fg_p[yy, 0] and not visited[yy, 0]:
+            visited[yy, 0] = True
+            q.append((yy, 0))
+        if fg_p[yy, pw_p - 1] and not visited[yy, pw_p - 1]:
+            visited[yy, pw_p - 1] = True
+            q.append((yy, pw_p - 1))
+
+    while q:
+        cy, cx = q.popleft()
+        y_min = 0 if cy == 0 else cy - 1
+        y_max = ph_p - 1 if cy == ph_p - 1 else cy + 1
+        x_min = 0 if cx == 0 else cx - 1
+        x_max = pw_p - 1 if cx == pw_p - 1 else cx + 1
+        for ny in range(y_min, y_max + 1):
+            for nx in range(x_min, x_max + 1):
+                if fg_p[ny, nx] and not visited[ny, nx]:
+                    visited[ny, nx] = True
+                    q.append((ny, nx))
+
+    crossing_in_lbl = int(visited[ry0:ry1, rx0:rx1].sum())
+    crossing_ratio = crossing_in_lbl / float(lbl_area)
+    if crossing_ratio > 0.05:
+        return {
+            "kind": "crossing_ink",
+            "crossing_ratio": round(crossing_ratio, 4),
+            "pixel_box": [lx0, ly0, lx1, ly1],
+        }
+
+    # 2. Perimeter-connected colored non-background fill crossing into > 16% of the legend label box
+    # (enclosed internal bar/area legend swatches never touch the outer `pad_out` perimeter ring)
+    sat_p = (diff_p > 18) & ((patch_i16.max(axis=2) - patch_i16.min(axis=2)) >= 18)
+    if float(sat_p[ry0:ry1, rx0:rx1].sum()) / float(lbl_area) > 0.16:
+        vis_sat = np.zeros((ph_p, pw_p), dtype=bool)
+        qs: deque[tuple[int, int]] = deque()
+        for xx in range(pw_p):
+            if sat_p[0, xx] and not vis_sat[0, xx]:
+                vis_sat[0, xx] = True
+                qs.append((0, xx))
+            if sat_p[ph_p - 1, xx] and not vis_sat[ph_p - 1, xx]:
+                vis_sat[ph_p - 1, xx] = True
+                qs.append((ph_p - 1, xx))
+        for yy in range(ph_p):
+            if sat_p[yy, 0] and not vis_sat[yy, 0]:
+                vis_sat[yy, 0] = True
+                qs.append((yy, 0))
+            if sat_p[yy, pw_p - 1] and not vis_sat[yy, pw_p - 1]:
+                vis_sat[yy, pw_p - 1] = True
+                qs.append((yy, pw_p - 1))
+        while qs:
+            cy_s, cx_s = qs.popleft()
+            y_min_s = 0 if cy_s == 0 else cy_s - 1
+            y_max_s = ph_p - 1 if cy_s == ph_p - 1 else cy_s + 1
+            x_min_s = 0 if cx_s == 0 else cx_s - 1
+            x_max_s = pw_p - 1 if cx_s == pw_p - 1 else cx_s + 1
+            for ny_s in range(y_min_s, y_max_s + 1):
+                for nx_s in range(x_min_s, x_max_s + 1):
+                    if sat_p[ny_s, nx_s] and not vis_sat[ny_s, nx_s]:
+                        vis_sat[ny_s, nx_s] = True
+                        qs.append((ny_s, nx_s))
+        ext_sat_ratio = int(vis_sat[ry0:ry1, rx0:rx1].sum()) / float(lbl_area)
+        if ext_sat_ratio > 0.16:
+            return {
+                "kind": "colored_fill",
+                "colored_fill_ratio": round(ext_sat_ratio, 4),
+                "pixel_box": [lx0, ly0, lx1, ly1],
+            }
+    return None
 
 
 def audit_rendered_deliverables(
@@ -3566,6 +3876,8 @@ def audit_rendered_deliverables(
         req_w_mm_global = float(exp_d["target_width_mm"])
     elif exp_d.get("target_width_in") is not None and float(exp_d["target_width_in"]) > 0.0:
         req_w_mm_global = float(exp_d["target_width_in"]) * 25.4
+
+    primary_rasters_for_vqa: List[Dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # Checks 1, 2 & 3: File integrity, Image metadata & Calibrated pixel QA
@@ -3862,6 +4174,13 @@ def audit_rendered_deliverables(
                 file=p_str,
             )
 
+        if border_agree >= 0.70 and fg_mask.any():
+            ys_fg_all, xs_fg_all = np.where(fg_mask)
+            y0_all, y1_all = int(ys_fg_all.min()), int(ys_fg_all.max())
+            x0_all, x1_all = int(xs_fg_all.min()), int(xs_fg_all.max())
+            bbox_area_all = ((x1_all - x0_all + 1) * (y1_all - y0_all + 1)) / float(aw * ah)
+            f_info["ink_bbox_area_ratio"] = round(bbox_area_all, 4)
+
         if is_page_crop and border_agree >= 0.70 and fg_mask.any():
             ys_fg, xs_fg = np.where(fg_mask)
             y0, y1 = int(ys_fg.min()), int(ys_fg.max())
@@ -3909,6 +4228,31 @@ def audit_rendered_deliverables(
                     f"Detected stray dark border artifact ({stray_hit}): {p.name}",
                     file=p_str,
                 )
+
+        if max(w_px, h_px) > 1600:
+            sc_leg = 1600.0 / float(max(w_px, h_px))
+            resample_bl = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
+            leg_arr_u8 = np.asarray(
+                rgb_im.resize((max(32, int(round(w_px * sc_leg))), max(32, int(round(h_px * sc_leg)))), resample=resample_bl),
+                dtype=np.uint8,
+            )
+        else:
+            leg_arr_u8 = np.asarray(rgb_im, dtype=np.uint8)
+        primary_rasters_for_vqa.append(
+            {
+                "path_str": p_str,
+                "name": p.name,
+                "graph_name": str(rec.get("graph_name")) if (rec and rec.get("graph_name")) else None,
+                "arr_u8": leg_arr_u8,
+                "bg_rgb": bg_rgb,
+                "border_agree": border_agree,
+                "ink_bbox_area_ratio": f_info.get("ink_bbox_area_ratio"),
+                "is_page_crop": is_page_crop,
+                "dpi_pair": dpi_pair,
+                "rec": rec,
+                "orig_size_px": (w_px, h_px),
+            }
+        )
 
     # ------------------------------------------------------------------
     # Check 4: OPJU Snapshot Fidelity (broken plots, axis targets & layout drift)
@@ -4188,6 +4532,197 @@ def audit_rendered_deliverables(
                             f"Rendered sibling {edge_lbl}[{ek}] alignment drifted by {drift:.5f} in (> 1e-4 in) across {','.join(k for k, _ in items)}.",
                             graph=gname,
                         )
+
+        # Post-render visual geometry & pixel collision gates (text overflow, text overlap, plot area shrinkage, legend collision)
+        layer_rects_pct_by_num: Dict[int, tuple[float, float, float, float]] = {}
+        for l_num_k, ly_v in data_layers_by_num.items():
+            rp_raw = ly_v.get("rect_page_pct")
+            if isinstance(rp_raw, (list, tuple)) and len(rp_raw) == 4:
+                layer_rects_pct_by_num[l_num_k] = (
+                    float(rp_raw[0]),
+                    float(rp_raw[1]),
+                    float(rp_raw[2]),
+                    float(rp_raw[3]),
+                )
+            elif (
+                isinstance(ly_v.get("rect_in"), (list, tuple))
+                and len(ly_v["rect_in"]) == 4
+                and pw_in > 0.0
+                and ph_in > 0.0
+            ):
+                ri_v = ly_v["rect_in"]
+                layer_rects_pct_by_num[l_num_k] = (
+                    (float(ri_v[0]) / pw_in) * 100.0,
+                    (float(ri_v[1]) / ph_in) * 100.0,
+                    (float(ri_v[2]) / pw_in) * 100.0,
+                    (float(ri_v[3]) / ph_in) * 100.0,
+                )
+
+        matched_rasters = [
+            rm
+            for rm in primary_rasters_for_vqa
+            if rm["graph_name"] is None
+            or rm["graph_name"].lower() == gname.lower()
+            or len(graph_entries) == 1
+        ]
+
+        # (a) `ERR_VISUAL_PLOT_AREA_TOO_SMALL`
+        if not is_compose_layout and len(data_layers_by_num) >= 1:
+            if layer_rects_pct_by_num:
+                union_plot_ratio = _compute_pct_rects_union_ratio(list(layer_rects_pct_by_num.values()))
+                if union_plot_ratio < 0.14:
+                    _add_err(
+                        "ERR_VISUAL_PLOT_AREA_TOO_SMALL",
+                        f"Data-layer union plot area on '{gname}' is {union_plot_ratio * 100:.1f}% of page (< 14.0% minimum).",
+                        graph=gname,
+                    )
+            if total_plots >= 1:
+                for rm in matched_rasters:
+                    ink_ar = rm.get("ink_bbox_area_ratio")
+                    if rm["border_agree"] >= 0.70 and ink_ar is not None and float(ink_ar) < 0.08:
+                        _add_err(
+                            "ERR_VISUAL_PLOT_AREA_TOO_SMALL",
+                            f"Rendered foreground ink bbox on '{rm['name']}' covers only {float(ink_ar) * 100:.2f}% of canvas (< 8.0% minimum).",
+                            graph=gname,
+                            file=rm["path_str"],
+                        )
+                        break
+
+        # Collect visible `visual_objects` across data layers of `gname`
+        graph_text_vos: List[Dict[str, Any]] = []
+        graph_legend_vos: List[Dict[str, Any]] = []
+        for l_num_k, ly_v in data_layers_by_num.items():
+            for raw_vo in ly_v.get("visual_objects") or []:
+                if not isinstance(raw_vo, Mapping):
+                    continue
+                bb_raw = raw_vo.get("bbox_page_pct")
+                if not isinstance(bb_raw, (list, tuple)) or len(bb_raw) != 4:
+                    continue
+                bx0, by0, bx1, by1 = float(bb_raw[0]), float(bb_raw[1]), float(bb_raw[2]), float(bb_raw[3])
+                if not all(math.isfinite(v) for v in (bx0, by0, bx1, by1)) or bx1 <= bx0 or by1 <= by0:
+                    continue
+                vo_kind = str(raw_vo.get("kind") or "text").strip().lower()
+                vo_name = str(raw_vo.get("name") or vo_kind)
+                if vo_name.lower().startswith(("peakarr", "circ")):
+                    continue
+                vo_rec = {
+                    "name": vo_name,
+                    "kind": vo_kind,
+                    "layer_num": int(raw_vo.get("layer_num", l_num_k)),
+                    "bbox": (bx0, by0, bx1, by1),
+                    "box_frame": bool(raw_vo.get("box_frame", False)),
+                    "horizontal": bool(raw_vo.get("horizontal", False)),
+                    "is_interior": raw_vo.get("is_interior"),
+                }
+                if vo_kind != "colorscale":
+                    graph_text_vos.append(vo_rec)
+                if vo_kind == "legend":
+                    graph_legend_vos.append(vo_rec)
+
+        # (b) `ERR_VISUAL_TEXT_OVERFLOW`
+        for tvo in graph_text_vos:
+            bx0, by0, bx1, by1 = tvo["bbox"]
+            t_ln = tvo["layer_num"]
+            if tvo["kind"] == "legend":
+                l_rect = layer_rects_pct_by_num.get(t_ln)
+                if l_rect is not None:
+                    fl_p, ft_p, fw_p, fh_p = l_rect
+                    fr_r_p = fl_p + fw_p
+                    fr_b_p = ft_p + fh_p
+                    raw_int = tvo["is_interior"]
+                    is_int_leg = (
+                        bool(raw_int)
+                        if isinstance(raw_int, bool)
+                        else (
+                            (ft_p <= 0.5 * (by0 + by1) <= fr_b_p)
+                            and (min(bx1, fr_r_p) - max(bx0, fl_p) > 2.0)
+                        )
+                    )
+                    if is_int_leg and (bx1 > fr_r_p + 1.2 or bx0 < fl_p - 1.2):
+                        _add_err(
+                            "ERR_VISUAL_TEXT_OVERFLOW",
+                            f"Interior Legend on {gname}.L{t_ln} overflows plot frame horizontally (bbox=[{bx0:.1f}%, {bx1:.1f}%] vs frame=[{fl_p:.1f}%, {fr_r_p:.1f}%]).",
+                            graph=gname,
+                            layer_num=t_ln,
+                            object_name=tvo["name"],
+                        )
+                        continue
+            if bx0 < -2.5 or by0 < -2.5 or bx1 > 102.5 or by1 > 102.5:
+                _add_err(
+                    "ERR_VISUAL_TEXT_OVERFLOW",
+                    f"Visible text object '{tvo['name']}' ({tvo['kind']}) on {gname}.L{t_ln} overflows page canvas (bbox={[round(v, 2) for v in tvo['bbox']]} outside [-2.5%, 102.5%]).",
+                    graph=gname,
+                    layer_num=t_ln,
+                    object_name=tvo["name"],
+                )
+
+        # (c) `ERR_VISUAL_TEXT_OVERLAP` (18% inner core shrink -> 9% inset on each side; threshold > 0.42)
+        shrunk_cores: List[tuple[Dict[str, Any], float, float, float, float, float]] = []
+        for tvo in graph_text_vos:
+            bx0, by0, bx1, by1 = tvo["bbox"]
+            bw_t = bx1 - bx0
+            bh_t = by1 - by0
+            cx0_t = bx0 + 0.09 * bw_t
+            cx1_t = bx1 - 0.09 * bw_t
+            cy0_t = by0 + 0.09 * bh_t
+            cy1_t = by1 - 0.09 * bh_t
+            c_area = max(0.0, cx1_t - cx0_t) * max(0.0, cy1_t - cy0_t)
+            if c_area > 1e-6:
+                shrunk_cores.append((tvo, cx0_t, cy0_t, cx1_t, cy1_t, c_area))
+
+        for idx_a in range(len(shrunk_cores)):
+            vo_a, ax0_c, ay0_c, ax1_c, ay1_c, area_a = shrunk_cores[idx_a]
+            for idx_b in range(idx_a + 1, len(shrunk_cores)):
+                vo_b, bx0_c, by0_c, bx1_c, by1_c, area_b = shrunk_cores[idx_b]
+                ix_c = max(0.0, min(ax1_c, bx1_c) - max(ax0_c, bx0_c))
+                iy_c = max(0.0, min(ay1_c, by1_c) - max(ay0_c, by0_c))
+                if ix_c <= 0.0 or iy_c <= 0.0:
+                    continue
+                ov_ratio = (ix_c * iy_c) / max(min(area_a, area_b), 1e-6)
+                if ov_ratio > 0.42:
+                    _add_err(
+                        "ERR_VISUAL_TEXT_OVERLAP",
+                        f"Visible text objects '{vo_a['name']}' (L{vo_a['layer_num']}) and '{vo_b['name']}' (L{vo_b['layer_num']}) overlap on '{gname}' (core_overlap={ov_ratio:.2f} > 0.42).",
+                        graph=gname,
+                        object_a=vo_a["name"],
+                        object_b=vo_b["name"],
+                    )
+
+        # (d) `ERR_VISUAL_LEGEND_COLLISION` (transparent Legend on primary_raster when `not offline_mode`)
+        if (not offline_mode) and graph_legend_vos and matched_rasters:
+            for lvo in graph_legend_vos:
+                if lvo["box_frame"]:
+                    continue
+                l_ln = lvo["layer_num"]
+                ly_leg_d = data_layers_by_num.get(l_ln) or {}
+                is_2d_leg = bool(ly_leg_d.get("is_2d_cartesian", True))
+                l_rect_leg = layer_rects_pct_by_num.get(l_ln)
+                for rm in matched_rasters:
+                    if rm["border_agree"] < 0.70:
+                        continue
+                    col_hit = _check_transparent_legend_pixel_collision(
+                        rm["arr_u8"],
+                        rm["bg_rgb"],
+                        leg_bbox_pct=lvo["bbox"],
+                        leg_horizontal=lvo["horizontal"],
+                        layer_rect_pct=l_rect_leg,
+                        is_2d_cartesian=is_2d_leg,
+                        is_page_crop=bool(rm["is_page_crop"]),
+                        pw_in=pw_in,
+                        ph_in=ph_in,
+                        dpi_pair=rm["dpi_pair"],
+                        rec=rm["rec"],
+                        orig_size_px=rm["orig_size_px"],
+                    )
+                    if col_hit is not None:
+                        _add_err(
+                            "ERR_VISUAL_LEGEND_COLLISION",
+                            f"Data ink collides with transparent Legend on '{gname}' ({rm['name']}: {col_hit['kind']}, box_px={col_hit['pixel_box']}); use legend_style='interior_top' or a clean corner.",
+                            graph=gname,
+                            layer_num=l_ln,
+                            file=rm["path_str"],
+                        )
+                        break
 
         graphs_meta[gname] = {
             "data_layer_count": len(data_layers_by_num),

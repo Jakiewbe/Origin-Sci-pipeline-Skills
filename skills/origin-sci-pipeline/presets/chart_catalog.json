@@ -1,5 +1,5 @@
 {
-  "catalog_version": "9.2.2",
+  "catalog_version": "9.3.0",
   "engine": "OriginPro Native (.opju + expGraph + LayoutPage) & Cross-Discipline Declarative Chart Grammar",
   "default_style_preset": "style_publication_minimal",
   "journal_layout_specs": [
@@ -35,8 +35,8 @@
   "grammar_dataclasses": {
     "FigureSpec": ["title", "mode", "subtype", "style_preset", "journal_spec", "theme", "nrows", "ncols", "width_ratios", "height_ratios", "width_mm", "height_mm", "panels", "layout", "output_dir", "build_opju", "template_override", "summary_metrics", "audit_notes", "meta"],
     "PanelSpec": ["panel_id", "tag", "row", "col", "row_span", "col_span", "coord", "x_axis", "y1_axis", "y2_axis", "z_axis", "layers", "insets", "guides", "equal_aspect", "align_zero", "legend_style", "box_linewidth_pt", "share_x_with", "share_y_with", "meta"],
-    "LayerSpec": ["layer_id", "mark", "y_axis", "series", "categories", "color_scheme", "palette_colors", "normalize_100", "bar_width_ratio", "divider_color", "divider_linewidth_pt", "edge_color", "edge_linewidth_pt", "show_value_labels", "value_label_size_pt", "show_ribbon_links", "z_levels_count", "hide_contour_lines", "origin_template", "origin_plot_type", "style_overrides"],
-    "SeriesSpec": ["name", "x", "y", "y_err", "y_low", "y_high", "matrix_x", "matrix_y", "matrix_z", "role", "color", "gradient_top_color", "gradient_bottom_color", "label_color", "line_style", "line_width_pt", "marker_style", "marker_size_pt", "fill_alpha", "show_value_labels", "value_format", "x_unit", "y_unit", "z_unit", "source_ref", "meta"],
+    "LayerSpec": ["layer_id", "mark", "y_axis", "series", "categories", "color_scheme", "palette_colors", "normalize_100", "bar_width_ratio", "divider_color", "divider_linewidth_pt", "edge_color", "edge_linewidth_pt", "show_value_labels", "value_label_size_pt", "label_placement", "label_format", "label_color", "label_fontsize_pt", "label_offset_y", "show_ribbon_links", "z_levels_count", "hide_contour_lines", "origin_template", "origin_plot_type", "style_overrides"],
+    "SeriesSpec": ["name", "x", "y", "y_err", "y_low", "y_high", "matrix_x", "matrix_y", "matrix_z", "role", "color", "gradient_top_color", "gradient_bottom_color", "label_color", "line_style", "line_width_pt", "marker_style", "marker_size_pt", "fill_alpha", "fill_to_baseline", "show_value_labels", "value_format", "label_placement", "label_format", "label_fontsize_pt", "label_offset_y", "x_unit", "y_unit", "z_unit", "source_ref", "meta"],
     "AxisSpec": ["which", "label", "unit", "axis_kind", "scale", "limits", "invert", "categories", "color", "align_zero", "major_step", "origin_rich_label", "tick_policy", "breaks", "linked_top"],
     "InsetSpec": ["inset_id", "mode", "bbox_pct", "xlim", "ylim", "equal_aspect", "show_zoom_box", "zoom_box_color", "background_color", "box_linewidth_pt", "x_axis", "y_axis", "layers", "guides"],
     "GuideSpec": ["kind", "axis", "value", "start", "end", "anchor_pos", "x", "x2", "y", "x_end", "y_end", "tip_drop", "label", "color", "line_style", "line_width_pt", "font_size_pt", "shoulder_y_frac", "label_side", "meta"]

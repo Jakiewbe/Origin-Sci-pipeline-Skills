@@ -835,14 +835,61 @@ def _find_matrix_book_and_sheet(
     }
 
 
+_VISUAL_VECTOR_EXCLUDE_RE = re.compile(
+    r"^(?:PeakArr|Circ|Line|Arrow|Rect|Poly|CalloutLine|RefLine|Band|Span|Img|BMP|OLE|ZF|ZB)",
+    re.IGNORECASE,
+)
+
+
+def _compute_rects_union_area(rects: Sequence[Sequence[float]]) -> float:
+    """Compute exact 2D union area of axis-aligned `[left, top, width, height]` rectangles via coordinate grid compression."""
+    clean: List[Tuple[float, float, float, float]] = []
+    xs_set: set[float] = set()
+    ys_set: set[float] = set()
+    for r in rects:
+        if len(r) < 4:
+            continue
+        x0, y0, w, h = float(r[0]), float(r[1]), float(r[2]), float(r[3])
+        if w <= 0.0 or h <= 0.0 or not (math.isfinite(x0) and math.isfinite(y0) and math.isfinite(w) and math.isfinite(h)):
+            continue
+        x1, y1 = x0 + w, y0 + h
+        clean.append((x0, y0, x1, y1))
+        xs_set.add(x0)
+        xs_set.add(x1)
+        ys_set.add(y0)
+        ys_set.add(y1)
+    if not clean:
+        return 0.0
+    if len(clean) == 1:
+        r0 = clean[0]
+        return (r0[2] - r0[0]) * (r0[3] - r0[1])
+    xs = sorted(xs_set)
+    ys = sorted(ys_set)
+    area = 0.0
+    for ix in range(len(xs) - 1):
+        cx = 0.5 * (xs[ix] + xs[ix + 1])
+        dx = xs[ix + 1] - xs[ix]
+        for iy in range(len(ys) - 1):
+            cy = 0.5 * (ys[iy] + ys[iy + 1])
+            if any(rx0 <= cx <= rx1 and ry0 <= cy <= ry1 for rx0, ry0, rx1, ry1 in clean):
+                area += dx * (ys[iy + 1] - ys[iy])
+    return area
+
+
 def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
     """
     Capture rich graph page state: PE folder, native page units & dimensions, per-layer physical
-    inch rect (`rect_verified`), nullable `axes` (`x`/`x2`/`y`/`y2`), legacy axis limits/scales/invert,
+    inch rect (`rect_verified`), `rect_page_pct`, `is_2d_cartesian`, `visual_objects` (`bbox_page_pct`),
+    nullable `axes` (`x`/`x2`/`y`/`y2`), legacy axis limits/scales/invert,
     GraphObjects count, and per-plot DataRange strings, `data_kind`, `binding_status`,
     fixed row windows, valid point counts, data bounds, and axis clipping counts.
     """
     pw_in, ph_in, raw_units, raw_w, raw_h = _page_dimensions_inches(gp)
+    eff_pw_in = max(pw_in, 1e-6)
+    eff_ph_in = max(ph_in, 1e-6)
+    eff_upi = 61.5
+    unit_to_pct_w = 100.0 / (max(pw_in, 1.0) * eff_upi)
+    cap_to_pct_h = 100.0 / (max(ph_in, 1.0) * 72.0)
     try:
         folder = str(op.pe.search(gp.name, 0) or "/")
     except Exception:
@@ -860,12 +907,72 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
         if idx == 0:
             layer1_rect = rect_in
 
+        l_pct = (rect_in[0] / eff_pw_in) * 100.0
+        t_pct = (rect_in[1] / eff_ph_in) * 100.0
+        w_pct = (rect_in[2] / eff_pw_in) * 100.0
+        h_pct = (rect_in[3] / eff_ph_in) * 100.0
+        rect_page_pct = [round(l_pct, 4), round(t_pct, 4), round(w_pct, 4), round(h_pct, 4)]
+
+        try:
+            activate_layer(op, gp, lay_num)
+        except Exception:
+            pass
+
+        is_2d_cart = False
+        try:
+            is3d_v = oc.lt_float_safe(op, "layer.is3D")
+            is_3d_lay = bool(is3d_v is not None and math.isfinite(is3d_v) and int(round(is3d_v)) == 1)
+            if not is_3d_lay:
+                is_2d_cart = bool(oc.is_2d_cartesian_layer(op, gp.name, idx))
+        except Exception:
+            is_2d_cart = False
+
+        scale_k = 1.0
+        try:
+            fixed_v = oc.lt_float_safe(op, "layer.fixed")
+            fixed_i = 1 if (fixed_v is not None and math.isfinite(fixed_v) and int(round(fixed_v)) == 1) else 0
+            factor_v = oc.lt_float_safe(op, "layer.factor")
+            factor_f = float(factor_v) if (factor_v is not None and math.isfinite(factor_v) and factor_v > 0.0) else 1.0
+            scale_k = (
+                factor_f
+                if fixed_i == 1
+                else (ot.compute_origin_layer_scale(rect_in[2], rect_in[3], pw_in, ph_in) * factor_f)
+            )
+            if not math.isfinite(scale_k) or scale_k <= 0.05:
+                scale_k = 1.0
+        except Exception:
+            scale_k = 1.0
+
+        axes_map = {
+            "x": _read_single_axis_snapshot(gl, "x"),
+            "x2": _read_single_axis_snapshot(gl, "x2"),
+            "y": _read_single_axis_snapshot(gl, "y"),
+            "y2": _read_single_axis_snapshot(gl, "y2"),
+        }
+        ax_x = axes_map["x"]
+        ax_y = axes_map["y"]
+        xf_s, xt_s = ax_x.get("from"), ax_x.get("to")
+        yf_s, yt_s = ax_y.get("from"), ax_y.get("to")
+        x_is_log = str(ax_x.get("scale") or "").lower() == "log10"
+        y_is_log = str(ax_y.get("scale") or "").lower() == "log10"
+        valid_2d_data_axes = (
+            is_2d_cart
+            and ls.has_valid_axis_span(xf_s, xt_s, is_log=x_is_log)
+            and ls.has_valid_axis_span(yf_s, yt_s, is_log=y_is_log)
+        )
+
         try:
             obj_count = int(gl.obj.GraphObjects.Count)
         except Exception:
             obj_count = -1
 
-        def _grobj_is_shown(go_obj: Any, fallback: bool = True) -> bool:
+        def _grobj_is_shown(go_obj: Any, g_name: str, fallback: bool = True) -> bool:
+            try:
+                lt_sh = oc.lt_float_safe(op, f"{g_name}.show")
+                if lt_sh is not None and math.isfinite(lt_sh):
+                    return bool(int(round(lt_sh)) != 0)
+            except Exception:
+                pass
             sh_attr = getattr(go_obj, "Show", None)
             if sh_attr is not None:
                 try:
@@ -877,73 +984,427 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
             except Exception:
                 return fallback
 
+        def _query_grobj_anchor_and_box(go_obj: Any, g_name: str) -> Tuple[Optional[Tuple[float, float]], bool, Optional[int], Optional[int], Optional[int]]:
+            bg_i, bx_i = 0, 0
+            try:
+                bg_v = oc.lt_float_safe(op, f"{g_name}.background")
+                if bg_v is not None and math.isfinite(bg_v):
+                    bg_i = int(round(bg_v))
+                bx_v = oc.lt_float_safe(op, f"{g_name}.box")
+                if bx_v is not None and math.isfinite(bx_v):
+                    bx_i = int(round(bx_v))
+            except Exception:
+                pass
+            has_box_fr = bool(bg_i in (1, 2, 3, 4) or bx_i != 0)
+            h_al_t: Optional[int] = None
+            v_al_t: Optional[int] = None
+            dim_u_t: Optional[int] = None
+            try:
+                tr_o = go_obj.Theme
+                if getattr(tr_o, "Alignment", None) is not None:
+                    h_al_t = int(tr_o.Alignment.GetIntValue("Horizontal"))
+                    v_al_t = int(tr_o.Alignment.GetIntValue("Vertical"))
+                if getattr(tr_o, "Dimension", None) is not None:
+                    dim_u_t = int(tr_o.Dimension.GetIntValue("Units"))
+            except Exception:
+                pass
+
+            anch: Optional[Tuple[float, float]] = None
+            try:
+                anch = oc.query_grobj_page_pct(op, gp.name, idx, g_name)
+            except Exception:
+                anch = None
+            if anch is None:
+                try:
+                    att_v = oc.lt_float_safe(op, f"{g_name}.attach")
+                    vx = oc.lt_float_safe(op, f"{g_name}.x")
+                    vy = oc.lt_float_safe(op, f"{g_name}.y")
+                    if vx is not None and vy is not None and math.isfinite(vx) and math.isfinite(vy):
+                        att_i = int(round(att_v)) if (att_v is not None and math.isfinite(att_v)) else 0
+                        if att_i == 0 and valid_2d_data_axes and xf_s is not None and xt_s is not None and yf_s is not None and yt_s is not None:
+                            fx_a = ls.axis_data_to_frac(float(vx), float(xf_s), float(xt_s), is_log=x_is_log)
+                            fy_a = ls.axis_data_to_frac(float(vy), float(yf_s), float(yt_s), is_log=y_is_log)
+                            anch = (l_pct + fx_a * w_pct, t_pct + (1.0 - fy_a) * h_pct)
+                        elif att_i == 1:
+                            anch = (float(vx), float(vy))
+                        else:
+                            anch = (l_pct + float(vx) * w_pct, t_pct + float(vy) * h_pct)
+                except Exception:
+                    anch = None
+            return anch, has_box_fr, h_al_t, v_al_t, dim_u_t
+
         axis_titles_map: Dict[str, Dict[str, Any]] = {}
         legend_snap: Optional[Dict[str, Any]] = None
         has_color_scale = False
+        visual_objects: List[Dict[str, Any]] = []
         try:
             for go in gl.obj.GraphObjects:
-                gnm = str(getattr(go, "Name", "") or "")
-                if gnm.upper() in ("SPECTRUM1", "COLORSCALE"):
-                    has_color_scale = _grobj_is_shown(go, fallback=True)
+                gnm = str(getattr(go, "Name", "") or "").strip()
+                if not gnm or gnm.startswith("_"):
                     continue
+                gnm_up = gnm.upper()
+                if gnm_up in ("SPECTRUM1", "COLORSCALE"):
+                    cs_shown = _grobj_is_shown(go, gnm, fallback=True)
+                    has_color_scale = has_color_scale or cs_shown
+                    if cs_shown:
+                        anch_cs, box_cs, _ha_cs, _va_cs, _du_cs = _query_grobj_anchor_and_box(go, gnm)
+                        if anch_cs is not None:
+                            cs_fs_raw = 20.0
+                            try:
+                                if getattr(go.Theme, "Font", None) is not None:
+                                    cs_fs_raw = float(go.Theme.Font.GetDoubleValue("Size"))
+                            except Exception:
+                                pass
+                            cs_phys_pt = max(6.0, cs_fs_raw * scale_k)
+                            cs_w = max(3.5, min(9.0, 2.8 * cs_phys_pt * unit_to_pct_w))
+                            cs_h = max(12.0, 0.85 * h_pct)
+                            visual_objects.append(
+                                {
+                                    "name": gnm,
+                                    "kind": "colorscale",
+                                    "layer_num": lay_num,
+                                    "plain_text": "",
+                                    "fsize_pt": round(cs_phys_pt, 2),
+                                    "angle_deg": 0,
+                                    "box_frame": box_cs,
+                                    "is_interior": False,
+                                    "anchor_page_pct": [round(anch_cs[0], 3), round(anch_cs[1], 3)],
+                                    "bbox_page_pct": [
+                                        round(anch_cs[0], 3),
+                                        round(anch_cs[1], 3),
+                                        round(anch_cs[0] + cs_w, 3),
+                                        round(anch_cs[1] + cs_h, 3),
+                                    ],
+                                }
+                            )
+                    continue
+
                 if gnm.lower() == "legend":
                     try:
                         leg_raw = str(go.Text or "")
                     except Exception:
                         leg_raw = ""
-                    leg_show = _grobj_is_shown(go, fallback=bool(leg_raw.strip()))
+                    leg_plain = ot.strip_origin_rich_text(leg_raw).strip()
+                    leg_show = _grobj_is_shown(go, gnm, fallback=bool(leg_plain))
                     leg_fs: Optional[float] = None
                     try:
                         if getattr(go.Theme, "Font", None) is not None:
                             leg_fs = float(go.Theme.Font.GetDoubleValue("Size"))
                     except Exception:
                         pass
+                    if leg_fs is None:
+                        try:
+                            lt_lfs = oc.lt_float_safe(op, f"{gnm}.fsize")
+                            if lt_lfs is not None and math.isfinite(lt_lfs) and lt_lfs > 0:
+                                leg_fs = float(lt_lfs)
+                        except Exception:
+                            pass
+                    anch_lg, box_lg, ha_lg, _va_lg, du_lg = _query_grobj_anchor_and_box(go, gnm)
                     legend_snap = {
                         "show": leg_show,
                         "raw_text": leg_raw,
-                        "plain_text": ot.strip_origin_rich_text(leg_raw).strip(),
+                        "plain_text": leg_plain,
                         "fsize": leg_fs,
                         "has_live_swatch": bool("\\l(" in leg_raw),
+                        "box_frame": box_lg,
                     }
+                    if leg_show and leg_plain and anch_lg is not None:
+                        phys_lg_pt = max(5.0, float(leg_fs if leg_fs is not None else 18.0) * scale_k)
+                        leg_lines_raw = [ln_s for ln_s in leg_raw.splitlines() if ln_s.strip()] or [leg_plain]
+                        has_multi_sw = any(len(re.findall(r"\\l\(\d+(?:\.\d+)?\)", ln_s)) >= 2 for ln_s in leg_lines_raw)
+                        has_live_sw = "\\l(" in leg_raw
+                        lay_has_box_sw = has_live_sw
+                        if not lay_has_box_sw:
+                            try:
+                                for _dp_lg in gl.plot_list():
+                                    _pt_lg = int(getattr(_dp_lg, "plot_type", 0) or 0)
+                                    if _pt_lg in (203, 206, 208, 215, 216, 219, 241):
+                                        lay_has_box_sw = True
+                                        break
+                            except Exception:
+                                pass
+                        leg_bold = True
+                        try:
+                            bd_lg = oc.lt_float_safe(op, f"{gnm}.bold")
+                            if bd_lg is not None and math.isfinite(bd_lg):
+                                leg_bold = bool(int(round(float(bd_lg))) != 0) or ("\\b(" in leg_raw)
+                        except Exception:
+                            pass
+                        bold_mult_lg = 1.08 if leg_bold else 1.0
+                        leg_m_snap = ls.compute_legend_swatch_metrics_pct(
+                            phys_lg_pt,
+                            pw_in=eff_pw_in,
+                            ph_in=eff_ph_in,
+                            units_per_in=eff_upi,
+                            w_pct=w_pct,
+                            h_pct=h_pct,
+                            has_box_swatch=lay_has_box_sw,
+                        )
+                        sw_w_lg = leg_m_snap["sw_w"]
+                        tgap_lg = leg_m_snap["txt_gap"]
+                        row_h_lg = leg_m_snap["row_step"]
+                        base_ws_lg: List[float] = []
+                        line_ws_lg: List[float] = []
+                        for ln_s in leg_lines_raw:
+                            sw_parts_lg, _seg_ws_lg, tot_rw_lg = ls.split_horizontal_legend_swatch_segments(
+                                ln_s,
+                                phys_fs_pt=phys_lg_pt,
+                                w_pct=w_pct,
+                                unit_to_pct_w=unit_to_pct_w,
+                                inter_gap_pct=2.4,
+                            )
+                            if len(sw_parts_lg) >= 2:
+                                base_ws_lg.append(tot_rw_lg)
+                                pad_rw = tot_rw_lg
+                                if leg_bold:
+                                    em_last_lg = ls.estimate_origin_rich_text_em(sw_parts_lg[-1])
+                                    pad_rw += 0.08 * em_last_lg * phys_lg_pt * unit_to_pct_w
+                                line_ws_lg.append(pad_rw + 0.4)
+                            else:
+                                has_sw = "\\l(" in ln_s
+                                ln_vis_lg = re.sub(r"\\l\(\d+(?:\.\d+)?\)\s*", "", ln_s)
+                                em_raw_lg = ls.estimate_origin_rich_text_em(ln_vis_lg)
+                                sw_add_lg = (sw_w_lg + tgap_lg) if has_sw else 0.0
+                                base_ws_lg.append(
+                                    sw_add_lg + max(2.0, (em_raw_lg + 0.20) * phys_lg_pt * unit_to_pct_w)
+                                )
+                                line_ws_lg.append(
+                                    sw_add_lg + max(2.0, (em_raw_lg * bold_mult_lg + 0.35) * phys_lg_pt * unit_to_pct_w)
+                                )
+                        base_lg_w = max(base_ws_lg) if base_ws_lg else 8.0
+                        est_lg_w = max(line_ws_lg) if line_ws_lg else 8.0
+                        # In sciorigin_grobj_page_pct, Legend returns PosX ONLY when Units == UNITS_PAGE (1); otherwise Left
+                        if du_lg is not None and du_lg != 1:
+                            eff_ha_lg = 0
+                        elif ha_lg in (0, 1, 2):
+                            eff_ha_lg = int(ha_lg)
+                        else:
+                            eff_ha_lg = 1 if (has_multi_sw and du_lg == 1) else 0
+                        base_lx0 = (
+                            anch_lg[0]
+                            if eff_ha_lg == 0
+                            else (anch_lg[0] - base_lg_w if eff_ha_lg == 2 else anch_lg[0] - 0.5 * base_lg_w)
+                        )
+                        base_lx1 = base_lx0 + base_lg_w
+                        lx0 = (
+                            anch_lg[0]
+                            if eff_ha_lg == 0
+                            else (anch_lg[0] - est_lg_w if eff_ha_lg == 2 else anch_lg[0] - 0.5 * est_lg_w)
+                        )
+                        lx1 = lx0 + est_lg_w
+                        raw_ly0 = anch_lg[1]
+                        raw_ly1 = anch_lg[1] + max(1, len(leg_lines_raw)) * row_h_lg
+                        ly0 = (raw_ly0 - 0.15 * row_h_lg) if has_live_sw else raw_ly0
+                        ly1 = (raw_ly1 + 0.35 * row_h_lg) if has_live_sw else raw_ly1
+                        if raw_ly0 >= -0.2:
+                            ly0 = max(0.0, ly0)
+                        if raw_ly1 <= 100.2:
+                            ly1 = min(100.0, ly1)
+                        is_int_lg = (
+                            (t_pct <= 0.5 * (ly0 + ly1) <= t_pct + h_pct)
+                            and (min(lx1, l_pct + w_pct) - max(lx0, l_pct) > 2.0)
+                        )
+                        if is_int_lg and base_lx0 >= l_pct - 0.8 and base_lx1 <= l_pct + w_pct + 0.8:
+                            lx0 = max(l_pct - 0.5, lx0)
+                            lx1 = min(l_pct + w_pct + 0.5, lx1)
+                        if base_lx0 >= -0.2:
+                            lx0 = max(0.0, lx0)
+                        if base_lx1 <= 100.2:
+                            lx1 = min(100.0, lx1)
+                        leg_vo = {
+                            "name": gnm,
+                            "kind": "legend",
+                            "layer_num": lay_num,
+                            "plain_text": leg_plain,
+                            "fsize_pt": round(phys_lg_pt, 2),
+                            "angle_deg": 0,
+                            "box_frame": box_lg,
+                            "horizontal": has_multi_sw,
+                            "is_interior": is_int_lg,
+                            "anchor_page_pct": [round(anch_lg[0], 3), round(anch_lg[1], 3)],
+                            "bbox_page_pct": [round(lx0, 3), round(ly0, 3), round(lx1, 3), round(ly1, 3)],
+                        }
+                        visual_objects.append(leg_vo)
+                        legend_snap["bbox_page_pct"] = leg_vo["bbox_page_pct"]
+                        legend_snap["is_interior"] = is_int_lg
                     continue
-                if gnm not in ("XB", "YL", "YR", "XT", "ZF", "ZB"):
+
+                if gnm in ("XB", "YL", "YR", "XT", "ZF", "ZB"):
+                    try:
+                        raw_txt = str(go.Text or "")
+                    except Exception:
+                        raw_txt = ""
+                    plain_txt = ot.strip_origin_rich_text(raw_txt).strip()
+                    sh_flag = _grobj_is_shown(go, gnm, fallback=bool(plain_txt))
+                    fsize_v: Optional[float] = None
+                    angle_v: Optional[int] = None
+                    color_v: Optional[int] = None
+                    try:
+                        tr_go = go.Theme
+                        angle_v = int(tr_go.GetIntValue("Angle"))
+                        color_v = int(tr_go.GetIntValue("Color"))
+                        if getattr(tr_go, "Font", None) is not None:
+                            fsize_v = float(tr_go.Font.GetDoubleValue("Size"))
+                    except Exception:
+                        pass
+                    if fsize_v is None:
+                        try:
+                            lt_fs = oc.lt_float_safe(op, f"{gnm}.fsize")
+                            if lt_fs is not None and math.isfinite(lt_fs) and lt_fs > 0:
+                                fsize_v = float(lt_fs)
+                        except Exception:
+                            pass
+                    if angle_v is None:
+                        angle_v = 90 if gnm in ("YL", "YR") else 0
+                    axis_titles_map[gnm] = {
+                        "show": sh_flag,
+                        "raw_text": raw_txt,
+                        "plain_text": plain_txt,
+                        "fsize": fsize_v,
+                        "angle": angle_v,
+                        "color": color_v,
+                    }
+                    if gnm in ("XB", "YL", "YR", "XT") and sh_flag and plain_txt and not plain_txt.startswith("%(?"):
+                        anch_ax, box_ax, ha_ax, va_ax, _du_ax = _query_grobj_anchor_and_box(go, gnm)
+                        if anch_ax is not None:
+                            phys_ax_pt = max(5.0, float(fsize_v if fsize_v is not None else 22.0) * scale_k)
+                            ax_lines = [ln_s for ln_s in raw_txt.splitlines() if ln_s.strip()] or [plain_txt]
+                            max_em_ax = max((ls.estimate_origin_rich_text_em(ln_s) for ln_s in ax_lines), default=1.0)
+                            unrot_w = max(1.2, (max_em_ax + 0.15) * phys_ax_pt * unit_to_pct_w)
+                            line_h_ax = max(1.4, phys_ax_pt * 1.22 * cap_to_pct_h)
+                            unrot_h = max(line_h_ax, len(ax_lines) * line_h_ax)
+                            ang_mod = int(round(angle_v)) % 180
+                            rad = math.radians(ang_mod)
+                            w_in_ax = (unrot_w / 100.0) * eff_pw_in
+                            h_in_ax = (unrot_h / 100.0) * eff_ph_in
+                            rot_w_in = abs(w_in_ax * math.cos(rad)) + abs(h_in_ax * math.sin(rad))
+                            rot_h_in = abs(w_in_ax * math.sin(rad)) + abs(h_in_ax * math.cos(rad))
+                            est_ax_w = (rot_w_in / eff_pw_in) * 100.0
+                            est_ax_h = (rot_h_in / eff_ph_in) * 100.0
+                            eff_ha = int(ha_ax) if ha_ax in (0, 1, 2) else 1
+                            eff_va = int(va_ax) if va_ax in (0, 1, 2) else 1
+                            if 75 <= ang_mod <= 105:
+                                ax0, ax1 = anch_ax[0] - 0.5 * est_ax_w, anch_ax[0] + 0.5 * est_ax_w
+                                ay0, ay1 = anch_ax[1] - 0.5 * est_ax_h, anch_ax[1] + 0.5 * est_ax_h
+                            else:
+                                ax0 = (
+                                    anch_ax[0]
+                                    if eff_ha == 0
+                                    else (anch_ax[0] - est_ax_w if eff_ha == 2 else anch_ax[0] - 0.5 * est_ax_w)
+                                )
+                                ax1 = ax0 + est_ax_w
+                                ay0 = (
+                                    anch_ax[1]
+                                    if eff_va == 0
+                                    else (anch_ax[1] - est_ax_h if eff_va == 2 else anch_ax[1] - 0.5 * est_ax_h)
+                                )
+                                ay1 = ay0 + est_ax_h
+                            visual_objects.append(
+                                {
+                                    "name": gnm,
+                                    "kind": "axis_title",
+                                    "layer_num": lay_num,
+                                    "plain_text": plain_txt,
+                                    "fsize_pt": round(phys_ax_pt, 2),
+                                    "angle_deg": int(angle_v),
+                                    "box_frame": box_ax,
+                                    "is_interior": False,
+                                    "anchor_page_pct": [round(anch_ax[0], 3), round(anch_ax[1], 3)],
+                                    "bbox_page_pct": [round(ax0, 3), round(ay0, 3), round(ax1, 3), round(ay1, 3)],
+                                }
+                            )
+                    continue
+
+                # Custom non-underscore text GraphObjects (`Callout*`, `Note*`, `PnlTitle*`, `Tag*`, `PeakLbl*`, etc.),
+                # explicitly excluding vector line/arrow/circuit art (`PeakArr*`, `Circ*`, `Line*`, etc.)
+                if _VISUAL_VECTOR_EXCLUDE_RE.match(gnm):
+                    continue
+                if gnm_up in ("TIMESTAMP", "PAGEINFO", "LAYERINFO", "DATAINFO"):
                     continue
                 try:
-                    raw_txt = str(go.Text or "")
+                    raw_c = str(getattr(go, "Text", "") or "")
                 except Exception:
-                    raw_txt = ""
-                sh_flag = _grobj_is_shown(go, fallback=bool(raw_txt.strip()))
-                fsize_v: Optional[float] = None
-                angle_v: Optional[int] = None
-                color_v: Optional[int] = None
+                    raw_c = ""
+                plain_c = ot.strip_origin_rich_text(raw_c).strip()
+                if not plain_c or plain_c.startswith("%(?"):
+                    continue
+                if not _grobj_is_shown(go, gnm, fallback=True):
+                    continue
+                anch_c, box_c, ha_c, va_c, _du_c = _query_grobj_anchor_and_box(go, gnm)
+                if anch_c is None:
+                    continue
+                fs_c: Optional[float] = None
+                ang_c = 0
                 try:
-                    tr_go = go.Theme
-                    angle_v = int(tr_go.GetIntValue("Angle"))
-                    color_v = int(tr_go.GetIntValue("Color"))
-                    if getattr(tr_go, "Font", None) is not None:
-                        fsize_v = float(tr_go.Font.GetDoubleValue("Size"))
+                    tr_c = go.Theme
+                    ang_c = int(tr_c.GetIntValue("Angle"))
+                    if getattr(tr_c, "Font", None) is not None:
+                        fs_c = float(tr_c.Font.GetDoubleValue("Size"))
                 except Exception:
                     pass
-                plain_txt = ot.strip_origin_rich_text(raw_txt).strip()
-                axis_titles_map[gnm] = {
-                    "show": sh_flag,
-                    "raw_text": raw_txt,
-                    "plain_text": plain_txt,
-                    "fsize": fsize_v,
-                    "angle": angle_v,
-                    "color": color_v,
-                }
+                if fs_c is None:
+                    try:
+                        lt_cfs = oc.lt_float_safe(op, f"{gnm}.fsize")
+                        if lt_cfs is not None and math.isfinite(lt_cfs) and lt_cfs > 0:
+                            fs_c = float(lt_cfs)
+                    except Exception:
+                        pass
+                phys_c_pt = max(5.0, float(fs_c if fs_c is not None else 16.0) * scale_k)
+                c_lines = [ln_s for ln_s in raw_c.splitlines() if ln_s.strip()] or [plain_c]
+                max_em_c = max((ls.estimate_origin_rich_text_em(ln_s) for ln_s in c_lines), default=0.8)
+                unrot_cw = max(1.0, (max_em_c + 0.12) * phys_c_pt * unit_to_pct_w)
+                line_hc = max(1.3, phys_c_pt * 1.20 * cap_to_pct_h)
+                unrot_ch = max(line_hc, len(c_lines) * line_hc)
+                ang_cm = int(round(ang_c)) % 180
+                rad_c = math.radians(ang_cm)
+                cw_in = (unrot_cw / 100.0) * eff_pw_in
+                ch_in = (unrot_ch / 100.0) * eff_ph_in
+                rcw_in = abs(cw_in * math.cos(rad_c)) + abs(ch_in * math.sin(rad_c))
+                rch_in = abs(cw_in * math.sin(rad_c)) + abs(ch_in * math.cos(rad_c))
+                est_cw = (rcw_in / eff_pw_in) * 100.0
+                est_ch = (rch_in / eff_ph_in) * 100.0
+                eff_cha = int(ha_c) if ha_c in (0, 1, 2) else 0
+                eff_cva = int(va_c) if va_c in (0, 1, 2) else 0
+                cx0 = (
+                    anch_c[0]
+                    if eff_cha == 0
+                    else (anch_c[0] - est_cw if eff_cha == 2 else anch_c[0] - 0.5 * est_cw)
+                )
+                cx1 = cx0 + est_cw
+                cy0 = (
+                    anch_c[1]
+                    if eff_cva == 0
+                    else (anch_c[1] - est_ch if eff_cva == 2 else anch_c[1] - 0.5 * est_ch)
+                )
+                cy1 = cy0 + est_ch
+                gnm_low = gnm.lower()
+                if gnm_low.startswith(("tag", "pnltag")) or re.fullmatch(r"\(?[a-zA-Z]\)?", plain_c):
+                    c_kind = "panel_tag"
+                elif gnm_low.startswith("peaklbl"):
+                    c_kind = "peak_label"
+                elif gnm_low.startswith("pnltitle"):
+                    c_kind = "panel_title"
+                else:
+                    c_kind = "text"
+                visual_objects.append(
+                    {
+                        "name": gnm,
+                        "kind": c_kind,
+                        "layer_num": lay_num,
+                        "plain_text": plain_c,
+                        "fsize_pt": round(phys_c_pt, 2),
+                        "angle_deg": int(ang_c),
+                        "box_frame": box_c,
+                        "is_interior": (
+                            (l_pct <= 0.5 * (cx0 + cx1) <= l_pct + w_pct)
+                            and (t_pct <= 0.5 * (cy0 + cy1) <= t_pct + h_pct)
+                        ),
+                        "anchor_page_pct": [round(anch_c[0], 3), round(anch_c[1], 3)],
+                        "bbox_page_pct": [round(cx0, 3), round(cy0, 3), round(cx1, 3), round(cy1, 3)],
+                    }
+                )
         except Exception:
             pass
-
-        axes_map = {
-            "x": _read_single_axis_snapshot(gl, "x"),
-            "x2": _read_single_axis_snapshot(gl, "x2"),
-            "y": _read_single_axis_snapshot(gl, "y"),
-            "y2": _read_single_axis_snapshot(gl, "y2"),
-        }
-
-        ax_x = axes_map["x"]
         if ax_x["from"] is not None and ax_x["to"] is not None:
             xlim = [float(ax_x["from"]), float(ax_x["to"])]
             x_scale = str(ax_x["scale"] or "linear")
@@ -1161,7 +1622,9 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
                 "layer_num": lay_num,
                 "unit_code": u_code,
                 "rect_in": list(rect_in),
+                "rect_page_pct": rect_page_pct,
                 "rect_verified": rect_verified,
+                "is_2d_cartesian": is_2d_cart,
                 "is_typography_overlay": is_typo_overlay,
                 "plot_count": len(plots_out),
                 "primary_plot_count": sum(1 for pt in plots_out if not pt["is_error_bar"]),
@@ -1169,6 +1632,7 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
                 "axis_titles": axis_titles_map,
                 "legend": legend_snap,
                 "has_color_scale": has_color_scale,
+                "visual_objects": visual_objects,
                 "axes": axes_map,
                 "xlim": xlim,
                 "ylim": ylim,
@@ -3195,6 +3659,70 @@ def _extract_live_graph_style_profile(
             "baseline": all_plots[-1].get("line_color") or "#222222",
         }
 
+    bl_in, bt_in, bw_in, bh_in = [float(v) for v in L1["rect_in"]]
+    eff_pw_st = max(pw_in, 1e-6)
+    eff_ph_st = max(ph_in, 1e-6)
+    margins_pct_ext = {
+        "left": round(max(0.0, (bl_in / eff_pw_st) * 100.0), 2),
+        "right": round(max(0.0, ((pw_in - (bl_in + bw_in)) / eff_pw_st) * 100.0), 2),
+        "top": round(max(0.0, (bt_in / eff_ph_st) * 100.0), 2),
+        "bottom": round(max(0.0, ((ph_in - (bt_in + bh_in)) / eff_ph_st) * 100.0), 2),
+    }
+    union_plot_in2 = _compute_rects_union_area([ly["rect_in"] for ly in layers_detail])
+    plot_area_ratio_ext = round(min(1.0, max(0.0, union_plot_in2 / max(pw_in * ph_in, 1e-6))), 4)
+    frame_aspect_ext = round(bw_in / max(bh_in, 1e-6), 4)
+    geometry_metrics_ext = {
+        "plot_area_ratio": plot_area_ratio_ext,
+        "margins_pct": margins_pct_ext,
+        "frame_aspect_ratio": frame_aspect_ext,
+    }
+
+    box_lw_ext = float(L1["thickness_xy_pt"][0] or 1.5)
+    eff_clw_ext = float(curve_lw) if (curve_lw is not None and curve_lw > 0.0) else round(box_lw_ext * 1.45, 2)
+    line_to_box_ext = round(eff_clw_ext / max(box_lw_ext, 0.1), 4)
+    sym_to_line_ext = (
+        round(float(marker_sz) / max(eff_clw_ext, 0.1), 4)
+        if (marker_sz is not None and marker_sz > 0.0)
+        else None
+    )
+    tick_to_title_ext = round(float(tk_pt) / max(float(ax_pt), 1.0), 4)
+    stroke_ratios_ext = {
+        "line_to_box_ratio": line_to_box_ext,
+        "symbol_to_line_ratio": sym_to_line_ext,
+        "tick_to_title_font_ratio": tick_to_title_ext,
+    }
+
+    if not leg_g:
+        leg_bg_mode = "none"
+    else:
+        bg_c = int(leg_g.get("background", 0) or 0)
+        bx_c = int(leg_g.get("box", 0) or 0)
+        if bg_c == 1 or bx_c == 1:
+            leg_bg_mode = "framed_box"
+        elif bg_c == 2:
+            leg_bg_mode = "shadow_box"
+        elif bg_c == 3:
+            leg_bg_mode = "opaque_whiteout"
+        elif bg_c == 4:
+            leg_bg_mode = "opaque_blackout"
+        else:
+            leg_bg_mode = "transparent"
+
+    style_fidelity_summary_ext = {
+        "font_family": resolved_font,
+        "font_weight": "bold" if resolved_bold else "regular",
+        "axis_frame": axis_frame,
+        "tick_direction": tick_dir,
+        "plot_area_ratio": plot_area_ratio_ext,
+        "frame_aspect_ratio": frame_aspect_ext,
+        "margins_pct": margins_pct_ext,
+        "line_to_box_ratio": line_to_box_ext,
+        "symbol_to_line_ratio": sym_to_line_ext,
+        "tick_to_title_font_ratio": tick_to_title_ext,
+        "legend_background_mode": leg_bg_mode,
+        "palette_color_count": len(palette_final),
+    }
+
     extracted_style: Dict[str, Any] = {
         "font_family": resolved_font,
         "font_weight": "bold" if resolved_bold else "regular",
@@ -3212,6 +3740,7 @@ def _extract_live_graph_style_profile(
         "legend_box": leg_box,
         "legend_layout": leg_layout,
         "legend_style": leg_style,
+        "legend_background_mode": leg_bg_mode,
         "series_palette": palette_final,
         "canvas_in": {
             "page_w_in": round(pw_in, 4),
@@ -3221,6 +3750,9 @@ def _extract_live_graph_style_profile(
             "box_w_in": L1["rect_in"][2],
             "box_h_in": L1["rect_in"][3],
         },
+        "geometry_metrics": geometry_metrics_ext,
+        "stroke_ratios": stroke_ratios_ext,
+        "style_fidelity_summary": style_fidelity_summary_ext,
         "inferred_notes": inferred_notes,
     }
     if bar_profile is not None:

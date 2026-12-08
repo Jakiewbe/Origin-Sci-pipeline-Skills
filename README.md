@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="assets/hero_banner.svg" alt="SciOrigin v9.2 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
+  <img src="assets/hero_banner.svg" alt="SciOrigin v9.3 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.2.2-1D4ED8?style=flat-square" alt="Version 9.2.2" />
+  <img src="https://img.shields.io/badge/version-9.3.0-1D4ED8?style=flat-square" alt="Version 9.3.0" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-44%20native%20%2B%20grammar-334155?style=flat-square" alt="44 Modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2030%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 30 Modules" />
@@ -14,7 +14,7 @@
 <p align="center">
   <a href="#quickstart"><strong>快速开始</strong></a> &nbsp;·&nbsp;
   <a href="#agents"><strong>多 Agent 部署</strong></a> &nbsp;·&nbsp;
-  <a href="#release-v92"><strong>v9.2 更新说明</strong></a> &nbsp;·&nbsp;
+  <a href="#release-v93"><strong>v9.3 更新说明</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>核心能力</strong></a> &nbsp;·&nbsp;
   <a href="#gallery"><strong>实机拼版（6 组 / 42 图）</strong></a> &nbsp;·&nbsp;
   <a href="#compatibility"><strong>版本支持</strong></a> &nbsp;·&nbsp;
@@ -65,7 +65,7 @@
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.2.2-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.3.0-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
 
 ### 常用命令（5 步防幻觉闭环）
 
@@ -144,9 +144,18 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ---
 
+<a id="release-v93"></a>
 <a id="release-v92"></a>
 
-## v9.2.2 / v9.2.1 更新说明（Release Highlights）
+## v9.3.0 更新说明（Release Highlights）
+
+`v9.3.0` 面向高密度科研排版、存量 `.opju` 升级与批处理零误覆写安全，收敛 **“三路精准路由（`extract-style` / `audit-opju` / `--stage`+`deploy`+`rollback`）→ 零 COM 四重像素/包围盒视觉审计门禁 → 声明式双通道数据标签、单层 3D 饼图、XPS 半透明基线填充排斥弯折引线与 EIS 等效电路矢量宏”** 闭环（完整独立技能树共 **50 个文件 / 30 个 Python 模块**）：
+
+- **三路安全路由与批处理 3 图样板门禁（`v9.3.0`）**：`extract-style` 新增画布占比（`plot_area_ratio`）、四边距（`margins_pct`）、线框比（`stroke_ratios`）与图例背景模式度量；`audit-opju [--strict]` 对存量工程执行 `native_clean` / `manual_preserve`（自动保护 3D 图层、手绘矢量与电镜插图）/ `surgical_update` / `safe_redraw` / `open_error` 五态分级；新建或未手改管线目录直出，遇到手改/存量交付物自动触发 `ERR_TARGET_EXISTS_PROTECTED`，支持 `run --stage --batch-id <id>` 生成 `_qa_previews/*_diff_1to1.jpg` 比对后再执行原子备份 `deploy` 或 `rollback`。
+- **零 COM 四重像素/物理框视觉审计与 24px 仿射匀边裁切**：`audit_rendered_deliverables` 基于快照包围盒到渲染像素的精确仿射变换，零额外 COM 开销拦截图例压线（`ERR_RENDER_LEGEND_CURVE_COLLISION`）、文字重叠（`ERR_RENDER_TEXT_OVERLAP`）、图例越界（`ERR_RENDER_LEGEND_OVERFLOW`）与画布萎缩（`ERR_RENDER_CANVAS_SHRINKAGE`）；`export.trim_pad_px: 24` 支持 `tight_in_page` 精确留白。
+- **物理数据感知图例选角、双通道原生标签与谱学/电化学高阶原语**：四角落均拥挤（`min_score >= 4.0`）时自动升级 `interior_top` 并预留多行净空；统一 `Theme.Label` 双通道原生标签（折线上下错位 `0x01000000` 同色系、分组柱顶标签、100% 堆叠柱 `< 4.5%` 窄段自动隐藏、热力图 `Color=-9` 自动反色与 `+1.2%` 紧贴 `SPECTRUM1`）；新增原生单层 2D/3D 饼图（`plot:=225` + `0x20000000` 离散 `.pal` + `corner_note`）、XPS 预拟合跳过重拟合与 `fill_to_baseline` 半透明填充（`fill_alpha=0.28`）+ 排斥弯折箭头（`PeakArr_*`/`PeakLbl_*`）、阻尼补偿等线宽插图边框及 EIS 等效电路矢量宏（`Circ_*`）。
+
+### v9.2.2 / v9.2.1 历史核心基线
 
 `v9.2.2` 面向首次安装用户与各课题组既有 Origin 模板库，打通 **“本机模板零启动发现 → 双路径配置自动生成（跨 44 模式风格提取 + 1:1 模板绑定脚手架）→ 外向刻度/横排图例/模板导出全保真渲染”** 闭环（完整独立技能树共 **50 个文件 / 30 个 Python 模块**）：
 
@@ -175,7 +184,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## 核心能力（v9.2）
+## 核心能力（v9.3）
 
 <p align="center">
   <img src="assets/compose_and_style.svg" alt="SciOrigin v9.2 5-layer style precedence and cross-OPJU compose_figure architecture" width="100%" />
@@ -331,7 +340,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # 插件清单 (v9.2.2)
+├── plugin.json                                     # 插件清单 (v9.3.0)
 ├── README.md
 ├── assets/
 │   ├── hero_banner.svg                             # README 顶部宽幅门头图

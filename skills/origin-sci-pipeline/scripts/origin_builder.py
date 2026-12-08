@@ -692,6 +692,191 @@ def queue_overlay_data_text(
     )
 
 
+def score_box_corners(
+    series_xy_list: Sequence[Dict[str, Any]],
+    xlim: Tuple[float, float],
+    ylim: Tuple[float, float],
+    invert_x: bool = False,
+    box_w_frac: float = 0.36,
+    box_h_frac: float = 0.28,
+    exclude_corners: Sequence[str] = (),
+    *,
+    invert_y: bool = False,
+    log_x: bool = False,
+    log_y: bool = False,
+    obstacle_rects_pct: Sequence[Sequence[float]] = (),
+    hline_ys: Sequence[float] = (),
+    guide_points_frac: Sequence[Tuple[float, float]] = (),
+    explicit_corner: Optional[str] = None,
+    corner_priors: Optional[Dict[str, float]] = None,
+    max_points_per_series: Optional[int] = None,
+) -> Tuple[str, Dict[str, float]]:
+    """
+    Unified log/invert/bar-body/error-bar/guide/obstacle/hline-aware interior corner occupancy scorer.
+    Returns `(chosen_corner, corner_scores_dict)` across `'corner_upper_left'`, `'corner_lower_right'`,
+    `'corner_upper_right'`, and `'corner_lower_left'`.
+    """
+    x_lo, x_hi = min(xlim), max(xlim)
+    y_lo, y_hi = min(ylim), max(ylim)
+    bw = min(0.95, max(0.05, float(box_w_frac)))
+    bh = min(0.95, max(0.05, float(box_h_frac)))
+
+    excluded = set(exclude_corners)
+    all_corners = [
+        (0.0, 1.0 - bh, "corner_upper_left"),
+        (1.0 - bw, 0.0, "corner_lower_right"),
+        (1.0 - bw, 1.0 - bh, "corner_upper_right"),
+        (0.0, 0.0, "corner_lower_left"),
+    ]
+    corners = [c for c in all_corners if c[2] not in excluded] or all_corners
+    priors = corner_priors or {}
+    scores: Dict[str, float] = {c[2]: float(priors.get(c[2], 0.0)) for c in corners}
+
+    for obs in obstacle_rects_pct:
+        if len(obs) < 4:
+            continue
+        il, it, iw, ih = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3])
+        ix0, ix1 = il / 100.0, (il + iw) / 100.0
+        iy1, iy0 = 1.0 - it / 100.0, 1.0 - (it + ih) / 100.0
+        for cx, cy, label in corners:
+            if min(ix1, cx + bw) > max(ix0, cx) and min(iy1, cy + bh) > max(iy0, cy):
+                scores[label] += 1000.0
+
+    for series in series_xy_list:
+        raw_x = series.get("x")
+        raw_y = series.get("y")
+        if raw_x is None or raw_y is None or len(raw_x) == 0 or len(raw_y) == 0:
+            continue
+        is_bar_s = bool(series.get("is_bar", False))
+        raw_yerr = series.get("y_err")
+        has_yerr = raw_yerr is not None and (
+            isinstance(raw_yerr, (int, float, np.number))
+            or (hasattr(raw_yerr, "__len__") and len(raw_yerr) > 0)
+        )
+        step = max(1, len(raw_y) // int(max_points_per_series)) if max_points_per_series else 1
+        xs_iter = raw_x[::step] if step > 1 else raw_x
+        ys_iter = raw_y[::step] if step > 1 else raw_y
+        yerr_iter: Optional[Any] = None
+        if has_yerr:
+            if isinstance(raw_yerr, (int, float, np.number)) and not isinstance(raw_yerr, bool):
+                yerr_iter = [float(raw_yerr)] * len(ys_iter)
+            elif hasattr(raw_yerr, "__getitem__") and hasattr(raw_yerr, "__len__"):
+                yerr_iter = raw_yerr[::step] if step > 1 else raw_yerr
+
+        if (
+            not is_bar_s
+            and not has_yerr
+            and not log_x
+            and not log_y
+            and isinstance(xs_iter, np.ndarray)
+            and isinstance(ys_iter, np.ndarray)
+        ):
+            x_span = max(x_hi - x_lo, 1e-9)
+            y_span = max(y_hi - y_lo, 1e-9)
+            xf = (xs_iter - x_lo) / x_span
+            if invert_x:
+                xf = 1.0 - xf
+            yf = (ys_iter - y_lo) / y_span
+            if invert_y:
+                yf = 1.0 - yf
+            for cx, cy, label in corners:
+                mask = (xf >= cx) & (xf <= cx + bw) & (yf >= cy) & (yf <= cy + bh)
+                scores[label] += float(int(np.sum(mask)))
+            continue
+
+        fy_base = 0.0
+        bar_half_w = 0.0
+        if is_bar_s:
+            raw_base = series.get("bar_baseline", 0.0)
+            base_y = (
+                float(raw_base)
+                if (raw_base is not None and not isinstance(raw_base, bool) and isinstance(raw_base, (int, float, np.number)))
+                else 0.0
+            )
+            eff_base_y = max(y_lo, 1e-12) if (log_y and base_y <= 0.0) else base_y
+            fy_base_raw = _map_data_to_frac(eff_base_y, y_lo, y_hi, False, log_y)
+            fy_base = max(0.0, min(1.0, (1.0 - fy_base_raw) if invert_y else fy_base_raw))
+            bar_half_w = min(0.055, max(0.015, 0.30 / max(len(xs_iter), 2)))
+
+        for idx_pt, (xv, yv) in enumerate(zip(xs_iter, ys_iter)):
+            if (
+                isinstance(xv, bool)
+                or isinstance(yv, bool)
+                or not isinstance(xv, (int, float, np.number))
+                or not isinstance(yv, (int, float, np.number))
+                or not (math.isfinite(float(xv)) and math.isfinite(float(yv)))
+            ):
+                continue
+            fx = _map_data_to_frac(float(xv), x_lo, x_hi, invert_x, log_x)
+            fy_raw = _map_data_to_frac(float(yv), y_lo, y_hi, False, log_y)
+            fy = (1.0 - fy_raw) if invert_y else fy_raw
+
+            if is_bar_s:
+                y_seg_lo = min(fy_base, fy)
+                y_seg_hi = max(fy_base, fy)
+                n_sub = max(6, int(math.ceil((y_seg_hi - y_seg_lo) / 0.05)) + 1)
+                bx0, bx1 = fx - bar_half_w, fx + bar_half_w
+                for cx, cy, label in corners:
+                    if min(bx1, cx + bw) < max(bx0, cx):
+                        continue
+                    for k_sub in range(n_sub):
+                        t_sub = k_sub / float(max(1, n_sub - 1))
+                        fy_s = y_seg_lo + t_sub * (y_seg_hi - y_seg_lo)
+                        if cy <= fy_s <= cy + bh:
+                            scores[label] += 1.0
+            else:
+                for cx, cy, label in corners:
+                    if cx <= fx <= cx + bw and cy <= fy <= cy + bh:
+                        scores[label] += 1.0
+
+            if yerr_iter is not None and idx_pt < len(yerr_iter):
+                raw_ey = yerr_iter[idx_pt]
+                if (
+                    raw_ey is not None
+                    and not isinstance(raw_ey, bool)
+                    and isinstance(raw_ey, (int, float, np.number))
+                    and math.isfinite(float(raw_ey))
+                    and abs(float(raw_ey)) > 0.0
+                ):
+                    ey = abs(float(raw_ey))
+                    for y_tip in (float(yv) + ey, float(yv) - ey, float(yv) + 0.5 * ey, float(yv) - 0.5 * ey):
+                        if log_y and y_tip <= 0.0:
+                            continue
+                        fy_t_raw = _map_data_to_frac(y_tip, y_lo, y_hi, False, log_y)
+                        fy_t = (1.0 - fy_t_raw) if invert_y else fy_t_raw
+                        x_lo_chk = (fx - bar_half_w) if is_bar_s else fx
+                        x_hi_chk = (fx + bar_half_w) if is_bar_s else fx
+                        for cx, cy, label in corners:
+                            if min(x_hi_chk, cx + bw) >= max(x_lo_chk, cx) and cy <= fy_t <= cy + bh:
+                                scores[label] += 1.0
+
+    for hy in hline_ys:
+        fy_raw = _map_data_to_frac(float(hy), y_lo, y_hi, False, log_y)
+        fy = (1.0 - fy_raw) if invert_y else fy_raw
+        for _cx, cy, label in corners:
+            if cy <= fy <= cy + bh:
+                scores[label] += 6.0 if "right" in label else 2.0
+
+    for gpt in guide_points_frac:
+        if not isinstance(gpt, (list, tuple)) or len(gpt) < 2:
+            continue
+        gx, gy = float(gpt[0]), float(gpt[1])
+        if not (math.isfinite(gx) and math.isfinite(gy)):
+            continue
+        for cx, cy, label in corners:
+            if (cx - 0.02) <= gx <= (cx + bw + 0.02) and (cy - 0.02) <= gy <= (cy + bh + 0.02):
+                scores[label] += 8.0
+
+    best_corner = min(scores.keys(), key=lambda k: scores[k])
+    chosen = best_corner
+    if explicit_corner is not None and explicit_corner in scores:
+        if scores[explicit_corner] >= 5.0 and scores[best_corner] < 1.0:
+            chosen = best_corner
+        else:
+            chosen = explicit_corner
+    return chosen, scores
+
+
 def pick_cleanest_box_corner(
     series_xy_list: Sequence[Dict[str, Any]],
     xlim: Tuple[float, float],
@@ -706,82 +891,33 @@ def pick_cleanest_box_corner(
     log_y: bool = False,
     obstacle_rects_pct: Sequence[Sequence[float]] = (),
     hline_ys: Sequence[float] = (),
+    guide_points_frac: Sequence[Tuple[float, float]] = (),
     explicit_corner: Optional[str] = None,
     corner_priors: Optional[Dict[str, float]] = None,
     max_points_per_series: Optional[int] = None,
 ) -> str:
     """
-    Unified log/invert/obstacle/hline-aware interior corner occupancy scorer.
+    Unified log/invert/bar-body/error-bar/guide/obstacle/hline-aware interior corner occupancy selector.
     Returns one of: `'corner_upper_left'`, `'corner_upper_right'`, `'corner_lower_left'`, `'corner_lower_right'`.
     """
-    x_lo, x_hi = min(xlim), max(xlim)
-    y_lo, y_hi = min(ylim), max(ylim)
-
-    excluded = set(exclude_corners)
-    all_corners = [
-        (0.0, 1.0 - box_h_frac, "corner_upper_left"),
-        (1.0 - box_w_frac, 0.0, "corner_lower_right"),
-        (1.0 - box_w_frac, 1.0 - box_h_frac, "corner_upper_right"),
-        (0.0, 0.0, "corner_lower_left"),
-    ]
-    corners = [c for c in all_corners if c[2] not in excluded] or all_corners
-    priors = corner_priors or {}
-    scores: Dict[str, float] = {c[2]: float(priors.get(c[2], 0.0)) for c in corners}
-
-    for obs in obstacle_rects_pct:
-        if len(obs) < 4:
-            continue
-        il, it, iw, ih = float(obs[0]), float(obs[1]), float(obs[2]), float(obs[3])
-        ix0, ix1 = il / 100.0, (il + iw) / 100.0
-        iy1, iy0 = 1.0 - it / 100.0, 1.0 - (it + ih) / 100.0
-        for cx, cy, label in corners:
-            if min(ix1, cx + box_w_frac) > max(ix0, cx) and min(iy1, cy + box_h_frac) > max(iy0, cy):
-                scores[label] += 1000.0
-
-    for series in series_xy_list:
-        raw_x = series.get("x")
-        raw_y = series.get("y")
-        if raw_x is None or raw_y is None or len(raw_x) == 0 or len(raw_y) == 0:
-            continue
-        step = max(1, len(raw_y) // int(max_points_per_series)) if max_points_per_series else 1
-        xs_iter = raw_x[::step] if step > 1 else raw_x
-        ys_iter = raw_y[::step] if step > 1 else raw_y
-        if not log_x and not log_y and isinstance(xs_iter, np.ndarray) and isinstance(ys_iter, np.ndarray):
-            x_span = max(x_hi - x_lo, 1e-9)
-            y_span = max(y_hi - y_lo, 1e-9)
-            xf = (xs_iter - x_lo) / x_span
-            if invert_x:
-                xf = 1.0 - xf
-            yf = (ys_iter - y_lo) / y_span
-            if invert_y:
-                yf = 1.0 - yf
-            for cx, cy, label in corners:
-                mask = (xf >= cx) & (xf <= cx + box_w_frac) & (yf >= cy) & (yf <= cy + box_h_frac)
-                scores[label] += float(int(np.sum(mask)))
-        else:
-            for xv, yv in zip(xs_iter, ys_iter):
-                if isinstance(xv, bool) or isinstance(yv, bool) or not isinstance(xv, (int, float, np.number)) or not isinstance(yv, (int, float, np.number)):
-                    continue
-                fx = _map_data_to_frac(float(xv), x_lo, x_hi, invert_x, log_x)
-                fy_raw = _map_data_to_frac(float(yv), y_lo, y_hi, False, log_y)
-                fy = (1.0 - fy_raw) if invert_y else fy_raw
-                for cx, cy, label in corners:
-                    if cx <= fx <= cx + box_w_frac and cy <= fy <= cy + box_h_frac:
-                        scores[label] += 1.0
-
-    for hy in hline_ys:
-        fy_raw = _map_data_to_frac(float(hy), y_lo, y_hi, False, log_y)
-        fy = (1.0 - fy_raw) if invert_y else fy_raw
-        for _cx, cy, label in corners:
-            if cy <= fy <= cy + box_h_frac:
-                scores[label] += 6.0 if "right" in label else 2.0
-
-    best_corner = min(scores.keys(), key=lambda k: scores[k])
-    if explicit_corner is not None and explicit_corner in scores:
-        if scores[explicit_corner] >= 5.0 and scores[best_corner] < 1.0:
-            return best_corner
-        return explicit_corner
-    return best_corner
+    return score_box_corners(
+        series_xy_list,
+        xlim,
+        ylim,
+        invert_x=invert_x,
+        box_w_frac=box_w_frac,
+        box_h_frac=box_h_frac,
+        exclude_corners=exclude_corners,
+        invert_y=invert_y,
+        log_x=log_x,
+        log_y=log_y,
+        obstacle_rects_pct=obstacle_rects_pct,
+        hline_ys=hline_ys,
+        guide_points_frac=guide_points_frac,
+        explicit_corner=explicit_corner,
+        corner_priors=corner_priors,
+        max_points_per_series=max_points_per_series,
+    )[0]
 
 
 def configure_custom_legend(
@@ -1656,6 +1792,19 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         txt_gap = leg_m["txt_gap"]
         row_step = leg_m["row_step"]
 
+        is_interior_leg = (
+            (not is_grid_hdr)
+            and (not is_shared_band)
+            and (pmode != "page_upper_right")
+            and (not bool(lg.get("use_explicit_rect")))
+        )
+        min_leg_fs = (
+            (11.5 if w_p >= 40.0 else 9.5)
+            if is_slide_scale
+            else max(5.0, min(13.5, (0.62 if w_p >= 40.0 else 0.52) * active_leg_pt))
+        )
+        max_interior_w_pct = max(6.0, w_p - 3.2)
+
         if horiz:
             if not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 6 and fs > 19.0:
                 fs = 19.0
@@ -1669,30 +1818,59 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             max_row_span = (
                 min(90.0, max(w_p + 8.0, 74.0))
                 if is_grid_hdr
-                else (max(16.0, w_p - 1.5) if is_shared_band else max(16.0, w_p - (2.4 if w_p < 40.0 else 3.6)))
+                else (
+                    max(16.0, w_p - 1.5)
+                    if is_shared_band
+                    else max(6.0, max_interior_w_pct)
+                )
             )
 
-            def _pack_horiz_group(grp_ents: Sequence[Tuple[str, str, str, str]]) -> Tuple[List[str], float]:
+            def _pack_horiz_group_at_fs(
+                grp_ents: Sequence[Tuple[str, str, str, str]],
+                cur_fs: float,
+                cur_sw_w: float,
+                cur_txt_gap: float,
+            ) -> Tuple[List[str], float]:
                 rich_pairs = [
                     (p_tok, prepare_plot_label_rich_text(raw_l, format_math=True))
                     for p_tok, raw_l, _chx, _sk in grp_ents
                 ]
                 return ls.pack_horizontal_legend_rows(
                     rich_pairs,
-                    fs_pt=fs,
-                    sw_w_pct=sw_w,
-                    txt_gap_pct=txt_gap,
+                    fs_pt=cur_fs,
+                    sw_w_pct=cur_sw_w,
+                    txt_gap_pct=cur_txt_gap,
                     inter_gap_pct=inter_gap,
                     max_row_span_pct=max_row_span,
                     unit_to_pct_w=unit_to_pct_w,
                     txt_w_floor_pct=txt_w_floor,
                 )
 
-            packed_lines, max_packed_row_w = _pack_horiz_group(ents)
-            for ex_grp in extra_row_groups:
-                ex_lines, ex_max_w = _pack_horiz_group(ex_grp)
-                packed_lines.extend(ex_lines)
-                max_packed_row_w = max(max_packed_row_w, ex_max_w)
+            packed_lines: List[str] = []
+            max_packed_row_w = 0.0
+            for _attempt in range(6):
+                leg_m_cur = ls.compute_legend_swatch_metrics_pct(
+                    fs,
+                    pw_in=pw_in,
+                    ph_in=ph_in,
+                    units_per_in=upi,
+                    w_pct=w_p,
+                    h_pct=h_p,
+                    has_box_swatch=has_box_sw,
+                    is_slide_scale=is_slide_scale,
+                )
+                sw_w = leg_m_cur["sw_w"]
+                txt_gap = leg_m_cur["txt_gap"]
+                row_step = leg_m_cur["row_step"]
+                packed_lines, max_packed_row_w = _pack_horiz_group_at_fs(ents, fs, sw_w, txt_gap)
+                for ex_grp in extra_row_groups:
+                    ex_lines, ex_max_w = _pack_horiz_group_at_fs(ex_grp, fs, sw_w, txt_gap)
+                    packed_lines.extend(ex_lines)
+                    max_packed_row_w = max(max_packed_row_w, ex_max_w)
+                if (not is_interior_leg) or max_packed_row_w <= max_interior_w_pct + 1e-6 or fs <= min_leg_fs + 1e-6:
+                    break
+                shrink_k = min(0.88, max_interior_w_pct / max(max_packed_row_w, 1e-6))
+                fs = max(min_leg_fs, round(fs * shrink_k, 2))
 
             n_rows_p = max(1, len(packed_lines))
             if is_grid_hdr:
@@ -1701,16 +1879,24 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 y_bot_row = max(3.0 + (n_rows_p - 1) * eff_step, t_p - 6.8)
                 y_top_leg = max(2.2, y_bot_row - (n_rows_p - 1) * eff_step - 0.45 * row_step)
                 x_leg_pct = l_p + 0.5 * w_p
+                left_leg_pct = max(1.5, x_leg_pct - 0.5 * max_packed_row_w)
             elif is_shared_band:
                 eff_step = min(row_step, max(2.0, (h_p * 0.85) / max(1, n_rows_p - 1))) if n_rows_p > 1 else row_step
                 tot_h_band = (n_rows_p - 1) * eff_step
                 y_top_leg = max(1.4, t_p + 0.5 * max(0.0, h_p - tot_h_band) - 0.45 * row_step)
                 x_leg_pct = l_p + 0.5 * w_p
+                left_leg_pct = max(1.5, x_leg_pct - 0.5 * max_packed_row_w)
             else:
                 y_top_leg = t_p + ((2.2 if n_rows_p == 1 else 1.8) if has_box_sw else (2.0 if h_p < 42.0 else 2.8))
-                x_leg_pct = l_p + 0.5 * w_p
+                cand_left = (l_p + 0.5 * w_p) - 0.5 * max_packed_row_w
+                if is_interior_leg:
+                    left_leg_pct = min(cand_left, (l_p + w_p - 2.0) - max_packed_row_w)
+                    left_leg_pct = max(l_p + 1.2, left_leg_pct)
+                    x_leg_pct = left_leg_pct + 0.5 * max_packed_row_w
+                else:
+                    x_leg_pct = l_p + 0.5 * w_p
+                    left_leg_pct = max(1.5, x_leg_pct - 0.5 * max_packed_row_w)
             leg_text = "\r\n".join(packed_lines)
-            left_leg_pct = max(1.5, x_leg_pct - 0.5 * max_packed_row_w)
             h_al, v_al = 1, 0
         else:
             max_em_v = 3.4
@@ -1718,40 +1904,56 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 rl_e = prepare_plot_label_rich_text(raw_e, format_math=True)
                 em_e = ls.estimate_origin_rich_text_em(rl_e, upper_em=0.65, lower_em=0.51)
                 max_em_v = max(max_em_v, em_e)
-            r_pad = 1.4 if w_p < 40.0 else 2.2
+            r_pad = max(2.0, 1.4 if w_p < 40.0 else 2.2)
             pad_blk = 1.2 if w_p < 40.0 else 1.8
             block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
-            min_leg_fs = 14.5 if is_slide_scale else max(5.0, min(14.5, 0.65 * active_leg_pt))
 
             if pmode == "page_upper_right":
                 max_allow_w = max(14.0, w_p - 1.2)
                 if block_w > max_allow_w:
-                    avail_txt = max(8.0, max_allow_w - sw_w - txt_gap - pad_blk)
+                    avail_txt = max(6.0, max_allow_w - sw_w - txt_gap - pad_blk)
                     fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
-                    row_step = max(3.4 if is_slide_scale else 2.5, fs * 1.46 * cap_to_pct_h)
+                    leg_m_v = ls.compute_legend_swatch_metrics_pct(
+                        fs, pw_in=pw_in, ph_in=ph_in, units_per_in=upi, w_pct=w_p, h_pct=h_p,
+                        has_box_swatch=has_box_sw, is_slide_scale=is_slide_scale,
+                    )
+                    sw_w, txt_gap, row_step = leg_m_v["sw_w"], leg_m_v["txt_gap"], leg_m_v["row_step"]
                     block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
                 x_leg_pct = max(l_p, min(97.2 - block_w, l_p + w_p - block_w - 0.8))
                 y_top_leg = max(2.4, t_p - 0.35 * row_step)
             else:
-                max_inbox_w = 0.52 * w_p
-                if block_w > max_inbox_w and w_p >= 35.0:
-                    avail_txt = max(8.0, max_inbox_w - sw_w - txt_gap - pad_blk)
-                    fs = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
-                    row_step = max((2.9 if h_p < 45.0 else 3.7) if is_slide_scale else 2.2, fs * 1.46 * cap_to_pct_h)
-                    block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
+                max_inbox_w = min(max_interior_w_pct, 0.56 * w_p if w_p >= 35.0 else max_interior_w_pct)
+                if block_w > max_inbox_w:
+                    for _attempt_v in range(4):
+                        avail_txt = max(3.0, max_inbox_w - sw_w - txt_gap - pad_blk)
+                        fs_next = max(min_leg_fs, min(fs, avail_txt / max((max_em_v + 0.20) * unit_to_pct_w, 1e-6)))
+                        fs = fs_next
+                        leg_m_v = ls.compute_legend_swatch_metrics_pct(
+                            fs, pw_in=pw_in, ph_in=ph_in, units_per_in=upi, w_pct=w_p, h_pct=h_p,
+                            has_box_swatch=has_box_sw, is_slide_scale=is_slide_scale,
+                        )
+                        sw_w, txt_gap, row_step = leg_m_v["sw_w"], leg_m_v["txt_gap"], leg_m_v["row_step"]
+                        block_w = sw_w + txt_gap + (max_em_v + 0.20) * fs * unit_to_pct_w + pad_blk
+                        if block_w <= max_inbox_w + 1e-6 or fs <= min_leg_fs + 1e-6:
+                            break
 
+                left_in_pad = 1.8 if w_p < 40.0 else 2.6
                 if pmode == "corner_upper_right":
-                    x_leg_pct = max(l_p + 1.8, l_p + w_p - block_w - r_pad)
+                    x_leg_pct = l_p + w_p - block_w - r_pad
                     y_top_leg = t_p + (2.2 if h_p < 45.0 else 3.2)
                 elif pmode == "corner_lower_left":
-                    x_leg_pct = l_p + (1.8 if w_p < 40.0 else 2.6)
+                    x_leg_pct = l_p + left_in_pad
                     y_top_leg = max(t_p + 3.0, t_p + h_p - max(0, n_e - 1) * row_step - 6.8)
                 elif pmode == "corner_lower_right":
-                    x_leg_pct = max(l_p + 1.8, l_p + w_p - block_w - r_pad)
+                    x_leg_pct = l_p + w_p - block_w - r_pad
                     y_top_leg = max(t_p + 3.0, t_p + h_p - max(0, n_e - 1) * row_step - 6.8)
                 else:
-                    x_leg_pct = l_p + (1.8 if w_p < 40.0 else 2.6)
+                    x_leg_pct = l_p + left_in_pad
                     y_top_leg = t_p + (2.2 if h_p < 45.0 else 3.2)
+
+                if is_interior_leg:
+                    x_leg_pct = min(x_leg_pct, (l_p + w_p - 2.0) - block_w)
+                    x_leg_pct = max(l_p + 1.2, x_leg_pct)
 
             leg_lines = [
                 f"\\l({p_tok}) {prepare_plot_label_rich_text(raw_l, format_math=True)}"
@@ -2433,6 +2635,7 @@ def _shield_native_grobj_texts_for_com_export(
 
                     face_dw = default_face_dw
                     h_al, v_al = 1, 1
+                    dim_u: Optional[int] = None
                     try:
                         tr_go = go.Theme
                         if getattr(tr_go, "Font", None) is not None:
@@ -2442,6 +2645,8 @@ def _shield_native_grobj_texts_for_com_export(
                         if getattr(tr_go, "Alignment", None) is not None:
                             h_al = int(tr_go.Alignment.GetIntValue("Horizontal"))
                             v_al = int(tr_go.Alignment.GetIntValue("Vertical"))
+                        if getattr(tr_go, "Dimension", None) is not None:
+                            dim_u = int(tr_go.Dimension.GetIntValue("Units"))
                     except Exception:
                         pass
 
@@ -2658,8 +2863,11 @@ def _shield_native_grobj_texts_for_com_export(
                         else None
                     )
                     pad_x_b = 1.15
+                    # In `sciorigin_grobj_page_pct`, `Legend` returns `PosX` when `Dimension.Units == UNITS_PAGE (1)`
+                    # (which is center when `h_al == 1`, right when `h_al == 2`, left when `h_al == 0`), and `Left` when `dim_u != 1`.
+                    leg_xp_is_left = bool(is_leg_obj and orig_att != 0 and (h_al == 0 or (dim_u is not None and dim_u != 1)))
                     if is_leg_obj and leg_m_box is not None:
-                        eff_psc_pre = 2 if orig_att != 0 else pos_sc
+                        eff_psc_pre = 2 if leg_xp_is_left else pos_sc
                         max_single_w = 0.0
                         for ln_pre in lines_split:
                             if not ln_pre:
@@ -2717,7 +2925,7 @@ def _shield_native_grobj_texts_for_com_export(
                             inter_gap_pct=2.4,
                         )
                         if len(sw_parts) >= 2:
-                            if is_leg_obj and orig_att != 0:
+                            if leg_xp_is_left:
                                 cur_xp = xp_pct
                             else:
                                 cur_xp = (
@@ -2741,15 +2949,22 @@ def _shield_native_grobj_texts_for_com_export(
                                     shield_primitives.append((cur_xp, yb_ln, sp_s, phys_fs, col_i, rot_deg, 2, face_dw, bold_i))
                                 cur_xp += sw_seg_w
                         else:
-                            eff_psc = 2 if (is_leg_obj and orig_att != 0) else pos_sc
+                            eff_psc = 2 if leg_xp_is_left else pos_sc
                             _m_ln = re.match(r"^(\\l\(\d+(?:\.\d+)?\))\s+(.+)$", ln_str) if (linked_graphs and is_leg_obj) else None
-                            if _m_ln and eff_psc == 2 and leg_m_box is not None:
+                            if _m_ln and leg_m_box is not None:
                                 _sw_w_v = leg_m_box["sw_w"]
                                 _gap_v = leg_m_box["txt_gap"]
                                 _em_v = ls.estimate_origin_rich_text_em(_m_ln.group(2)) * (1.08 if bold_i else 1.0)
                                 _tw_v = (_em_v + 0.15) * phys_fs * unit_to_pct_w
-                                shield_primitives.append((xp_pct + 0.5 * _sw_w_v, yb_ln - 0.74 * row_step_pct, _m_ln.group(1), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
-                                shield_primitives.append((xp_pct + _sw_w_v + _gap_v + 0.5 * _tw_v, yb_ln, _m_ln.group(2), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                _tot_v = _sw_w_v + _gap_v + _tw_v
+                                _rx0_v = (
+                                    xp_pct - 0.5 * _tot_v
+                                    if eff_psc == 0
+                                    else (xp_pct - _tot_v if eff_psc == 1 else xp_pct)
+                                )
+                                _rx0_v = max(1.2, min(98.8 - _tot_v, _rx0_v))
+                                shield_primitives.append((_rx0_v + 0.5 * _sw_w_v, yb_ln - 0.74 * row_step_pct, _m_ln.group(1), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                shield_primitives.append((_rx0_v + _sw_w_v + _gap_v + 0.5 * _tw_v, yb_ln, _m_ln.group(2), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
                             else:
                                 shield_primitives.append((xp_pct, yb_ln, ln_str, phys_fs, col_i, rot_deg, eff_psc, face_dw, bold_i))
                             if is_framed_legend and leg_m_box is not None:
