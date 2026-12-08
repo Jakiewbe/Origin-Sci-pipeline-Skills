@@ -4273,45 +4273,75 @@ def sanitize_delivery_file_stem(raw_name: Any, default: str = "Dataset_Figure") 
     return cleaned
 
 
+def allocate_unique_file_stem(
+    raw_name: Any,
+    used_stems_ci: set[str],
+    *,
+    default: str = "Dataset_Figure",
+) -> str:
+    """
+    Sanitize `raw_name` into a safe single-segment filename stem and disambiguate case-insensitive
+    collisions within a single run (`"A B"` -> `"A_B"`, `"A_B"` -> `"A_B_2"`).
+    """
+    base_stem = sanitize_delivery_file_stem(raw_name, default=default)
+    cand = base_stem
+    idx = 2
+    while cand.lower() in used_stems_ci:
+        cand = f"{base_stem}_{idx}"
+        idx += 1
+    used_stems_ci.add(cand.lower())
+    return cand
+
+
 def _sanitize_unicode_file_stem(raw_name: str) -> str:
     """Mirror `origin_native_ops._sanitize_file_stem` / `sanitize_delivery_file_stem` (Unicode-preserving + whitespace -> `_`)."""
     return sanitize_delivery_file_stem(raw_name, default="")
 
 
-def _load_owned_deliverable_hashes(out_dir: Path) -> Dict[str, str]:
-    """Read `deliverable_hashes` from `out_dir/quality_audit.json` (lowercased relative key -> sha256)."""
-    aud_p = out_dir / "quality_audit.json"
+def _is_valid_sciorigin_quality_audit(aud_p: Path) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Verify `aud_p` is a regular non-symlink file containing a valid SciOrigin `quality_audit.json` object."""
     if is_symlink_or_junction(aud_p) or not aud_p.is_file():
-        return {}
+        return False, None
     try:
-        import json as _json
-
-        obj = _json.loads(aud_p.read_text(encoding="utf-8"))
-        dh = obj.get("deliverable_hashes") if isinstance(obj, dict) else None
-        if isinstance(dh, dict):
-            return {
-                str(k).replace("\\", "/").lower(): str(v).strip().lower()
-                for k, v in dh.items()
-                if isinstance(k, str) and isinstance(v, str) and k and v
-            }
+        obj = json.loads(aud_p.read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and isinstance(obj.get("deliverable_hashes"), dict):
+            return True, obj
     except Exception:
         pass
+    return False, None
+
+
+def _load_owned_deliverable_hashes(out_dir: Path) -> Dict[str, str]:
+    """Read `deliverable_hashes` from `out_dir/quality_audit.json` (lowercased relative key -> sha256)."""
+    ok_aud, obj = _is_valid_sciorigin_quality_audit(out_dir / "quality_audit.json")
+    if not ok_aud or obj is None:
+        return {}
+    dh = obj.get("deliverable_hashes")
+    if isinstance(dh, dict):
+        return {
+            str(k).replace("\\", "/").lower(): str(v).strip().lower()
+            for k, v in dh.items()
+            if isinstance(k, str) and isinstance(v, str) and k and v
+        }
     return {}
 
 
 def snapshot_dir_file_signatures(out_dir: str | Path) -> Dict[str, Tuple[int, int, str]]:
-    """Snapshot `{rel_posix: (mtime_ns, size_bytes, sha256)}` of active deliverables before `run`."""
+    """Snapshot `{rel_posix: (mtime_ns, size_bytes, sha256)}` of active deliverables (including `_qa_previews/*`) before `run`."""
     p_abs = assert_no_symlink_lineage(out_dir, label="output_dir")
     if not p_abs.is_dir():
         return {}
     p_res = p_abs.resolve()
     sigs: Dict[str, Tuple[int, int, str]] = {}
     for rel_p, fp in _iter_active_tree_files(p_res):
-        if rel_p in ("quality_audit.json", _DELIVERY_LOCK_FILENAME) or rel_p.startswith("_qa_previews/"):
+        if rel_p in ("quality_audit.json", _DELIVERY_LOCK_FILENAME):
             continue
         st = fp.stat()
         sigs[rel_p] = (int(st.st_mtime_ns), int(st.st_size), tc.sha256_file(fp))
     return sigs
+
+
+_QA_PREVIEW_OWNED_EXTS = frozenset({".jpg", ".jpeg", ".png", ".tif", ".tiff"})
 
 
 def sync_emitted_deliverable_hashes(
@@ -4321,7 +4351,7 @@ def sync_emitted_deliverable_hashes(
 ) -> Dict[str, str]:
     """
     Stamp EVERY regular file newly created or updated during `run` (including `*_repro_config.json`,
-    `原始数据/Source_Data_*.xlsx`, batch summaries, and nested `原始数据/<sample>/*.xlsx`) into
+    `_qa_previews/*`, `原始数据/Source_Data_*.xlsx`, batch summaries, and nested `原始数据/<sample>/*.xlsx`) into
     `out_dir/quality_audit.json["deliverable_hashes"]`, without adopting untouched pre-existing files.
     """
     import json as _json
@@ -4340,9 +4370,14 @@ def sync_emitted_deliverable_hashes(
     ci_existing = {str(k).replace("\\", "/").lower(): str(k) for k in dh.keys()}
 
     for rel_p, fp in _iter_active_tree_files(p_res):
-        if rel_p in ("quality_audit.json", _DELIVERY_LOCK_FILENAME) or rel_p.startswith("_qa_previews/"):
+        if rel_p in ("quality_audit.json", _DELIVERY_LOCK_FILENAME):
             continue
-        if fp.suffix.lower() not in _STAGEABLE_DELIVERABLE_EXTS:
+        ext_low = fp.suffix.lower()
+        is_qa_rel = rel_p.startswith("_qa_previews/")
+        if is_qa_rel:
+            if ext_low not in _QA_PREVIEW_OWNED_EXTS:
+                continue
+        elif ext_low not in _STAGEABLE_DELIVERABLE_EXTS:
             continue
         st = fp.stat()
         cur_sha = tc.sha256_file(fp)
@@ -4436,9 +4471,13 @@ def _predict_config_output_stems(cfg: Dict[str, Any], mode: str) -> Tuple[set[st
     _add_stem(cfg.get("layout_name"))
 
     if isinstance(cfg.get("samples"), list):
-        for s_item in cfg["samples"]:
+        used_pred_samples: set[str] = set()
+        for idx_ps, s_item in enumerate(cfg["samples"]):
             if isinstance(s_item, dict):
-                _add_stem(s_item.get("id") or s_item.get("sample_id") or s_item.get("name") or s_item.get("sample_name"))
+                raw_sid_p = s_item.get("id") or s_item.get("sample_id") or s_item.get("name") or s_item.get("sample_name")
+                _add_stem(raw_sid_p)
+                if raw_sid_p is not None and str(raw_sid_p).strip():
+                    _add_stem(allocate_unique_file_stem(raw_sid_p, used_pred_samples, default=f"Sample_{idx_ps + 1}"))
 
     match_any_unowned_all = False
     match_any_unowned_raster = False
@@ -4582,13 +4621,30 @@ def evaluate_delivery_target_guard(
     protected_collisions: List[Dict[str, str]] = []
     unowned_siblings: List[str] = []
 
+    aud_cand = out_p / "quality_audit.json"
+    if aud_cand.exists() and not is_symlink_or_junction(aud_cand):
+        ok_aud_g, _ = _is_valid_sciorigin_quality_audit(aud_cand)
+        if not ok_aud_g:
+            protected_collisions.append(
+                {
+                    "file": str(aud_cand),
+                    "rel_path": "quality_audit.json",
+                    "sha256": tc.sha256_file(aud_cand) if aud_cand.is_file() else "",
+                    "reason": "corrupt_or_unowned_quality_audit",
+                }
+            )
+
     for rel_disp, child in _iter_active_tree_files(out_p):
-        if rel_disp in ("quality_audit.json", _DELIVERY_LOCK_FILENAME) or rel_disp.startswith("_qa_previews/"):
+        if rel_disp in ("quality_audit.json", _DELIVERY_LOCK_FILENAME):
             continue
         ext = child.suffix.lower()
         rel_parts = rel_disp.split("/")
         is_raw_sub = rel_parts[0] == "原始数据"
-        if is_raw_sub:
+        is_qa_sub = rel_parts[0] == "_qa_previews"
+        if is_qa_sub:
+            if ext not in _QA_PREVIEW_OWNED_EXTS:
+                continue
+        elif is_raw_sub:
             if ext not in _PROTECTED_RAW_DATA_EXTS:
                 continue
         else:
@@ -4601,12 +4657,13 @@ def evaluate_delivery_target_guard(
         rel_key = rel_disp.lower()
         cur_sha = tc.sha256_file(child)
         rec_sha = owned_map.get(rel_key)
-        if rec_sha and rec_sha == cur_sha:
+        if rec_sha and rec_sha == cur_sha.lower():
             continue  # Untouched pipeline-authored output: safe for iterative re-run
 
         child_res = child.resolve()
         if (
             not is_raw_sub
+            and not is_qa_sub
             and ext in (".opju", ".opj")
             and not wb_enabled
             and src_opju_abs is not None
@@ -4620,7 +4677,17 @@ def evaluate_delivery_target_guard(
         c_stem = child.name[: -len(ext)].lower() if ext else child.stem.lower()
         c_stem_no_repro = c_stem[: -len("_repro_config")] if c_stem.endswith("_repro_config") else c_stem
         c_stem_no_src = c_stem[len("source_data_") :] if c_stem.startswith("source_data_") else c_stem
-        is_raster_or_pdf = (not is_raw_sub) and ext in _PROTECTED_DELIVERABLE_EXTS and ext not in (".opju", ".opj")
+        c_stem_no_qa = c_stem
+        for qa_suf in ("_offline_preview", "_diff_1to1", "_preview"):
+            if c_stem_no_qa.endswith(qa_suf):
+                c_stem_no_qa = c_stem_no_qa[: -len(qa_suf)]
+                break
+        is_raster_or_pdf = (
+            (not is_raw_sub)
+            and (not is_qa_sub)
+            and ext in _PROTECTED_DELIVERABLE_EXTS
+            and ext not in (".opju", ".opj")
+        )
 
         raw_sub_collides = is_raw_sub and (
             len(rel_parts) >= 3
@@ -4631,23 +4698,28 @@ def evaluate_delivery_target_guard(
                 for tok in ("summary_data", "rawdata", "sourcedata", "source_data", "汇总", "代表谱", "batch_deconv")
             )
         )
-        stem_collides = (
-            match_any_all
-            or (match_any_raster and is_raster_or_pdf)
-            or _stem_matches_predicted(c_stem, pred_stems)
-            or _stem_matches_predicted(c_stem_no_repro, pred_stems)
-            or _stem_matches_predicted(c_stem_no_src, pred_stems)
-            or raw_sub_collides
-        )
+        qa_sub_collides = is_qa_sub and (c_stem in pred_stems or c_stem_no_qa in pred_stems)
+        if is_qa_sub:
+            stem_collides = qa_sub_collides
+        elif is_raw_sub:
+            stem_collides = raw_sub_collides
+        else:
+            stem_collides = (
+                match_any_all
+                or (match_any_raster and is_raster_or_pdf)
+                or _stem_matches_predicted(c_stem, pred_stems)
+                or _stem_matches_predicted(c_stem_no_repro, pred_stems)
+                or _stem_matches_predicted(c_stem_no_src, pred_stems)
+            )
         if not stem_collides:
             if child_res in readonly_inputs:
                 continue
-            if (not is_raw_sub) and ext in (".opju", ".opj") and (src_opju_abs is None or child_res != src_opju_abs):
+            if (not is_raw_sub) and (not is_qa_sub) and ext in (".opju", ".opj") and (src_opju_abs is None or child_res != src_opju_abs):
                 unowned_siblings.append(rel_disp)
             continue
 
         # Do not block if `child` is strictly a declared read-only input (e.g. `data.csv`) that cannot be emitted by this mode
-        if child_res in readonly_inputs and ext in (".csv", ".tsv") and not is_raw_sub:
+        if child_res in readonly_inputs and ext in (".csv", ".tsv") and not is_raw_sub and not is_qa_sub:
             continue
 
         reason = "modified_since_pipeline_run" if rec_sha else "pre_existing_unowned_file"
@@ -4696,17 +4768,137 @@ def _generate_batch_id(explicit_batch_id: Optional[str] = None) -> str:
     return f"batch_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}_{uuid.uuid4().hex[:6]}"
 
 
+def _validate_and_extract_prior_stage_dir(stage_dir: Path) -> Dict[str, Any]:
+    """
+    Non-destructively validate an existing `_staging/<batch_id>/` directory BEFORE rendering:
+      - Rejects symlinks/junctions anywhere in `stage_dir`.
+      - If `stage_dir` is empty, returns clean initial metadata.
+      - If `stage_dir` is non-empty, requires a valid `stage_manifest.json` (`ERR_STAGE_MANIFEST_CORRUPT`
+        on invalid JSON/schema) and rejects any unowned extra files or manually modified staged deliverables
+        (`ERR_TARGET_EXISTS_PROTECTED`), without deleting or modifying any file on disk.
+    """
+    _assert_tree_no_symlinks(stage_dir, label="stage_dir")
+    existing_rels: List[str] = []
+    for cur_root, _dnames, fnames in os.walk(str(stage_dir), topdown=True, followlinks=False):
+        cur_p = Path(cur_root)
+        for fn in sorted(fnames):
+            fp = cur_p / fn
+            existing_rels.append(fp.relative_to(stage_dir).as_posix())
+
+    if not existing_rels:
+        return {
+            "initial_target_baselines": {},
+            "protected_source_paths": [],
+            "prev_quality_passed": True,
+        }
+
+    manifest_p = stage_dir / "stage_manifest.json"
+    if not manifest_p.is_file():
+        raise ValueError(
+            f"ERR_TARGET_EXISTS_PROTECTED: Staging directory '{stage_dir}' already contains unowned file(s) "
+            f"({', '.join(existing_rels[:5])}) without stage_manifest.json; specify a fresh `--batch-id`."
+        )
+    try:
+        old_m = json.loads(manifest_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(
+            f"ERR_STAGE_MANIFEST_CORRUPT: Existing stage_manifest.json in '{stage_dir}' is invalid JSON: {exc}"
+        ) from exc
+    if not isinstance(old_m, dict) or not isinstance(old_m.get("deliverables"), list):
+        raise ValueError(
+            f"ERR_STAGE_MANIFEST_CORRUPT: Existing stage_manifest.json in '{stage_dir}' is missing 'deliverables' list."
+        )
+
+    owned_staged_shas: Dict[str, str] = {}
+    preserved_base: Dict[str, Dict[str, Any]] = {}
+    init_map = old_m.get("initial_target_baselines")
+    if isinstance(init_map, dict):
+        for rk, rv in init_map.items():
+            if isinstance(rk, str) and isinstance(rv, dict) and "target_existed_at_stage" in rv:
+                preserved_base[rk] = {
+                    "target_existed_at_stage": bool(rv["target_existed_at_stage"]),
+                    "target_sha256_at_stage": rv.get("target_sha256_at_stage"),
+                }
+    for it in old_m["deliverables"]:
+        if not isinstance(it, dict) or not isinstance(it.get("rel_path"), str) or not isinstance(it.get("staged_sha256"), str):
+            raise ValueError(
+                f"ERR_STAGE_MANIFEST_CORRUPT: Malformed deliverable entry in '{manifest_p}'."
+            )
+        rp_k = it["rel_path"].replace("\\", "/")
+        owned_staged_shas[rp_k.lower()] = it["staged_sha256"].strip().lower()
+        if "target_existed_at_stage" in it:
+            preserved_base.setdefault(
+                rp_k,
+                {
+                    "target_existed_at_stage": bool(it["target_existed_at_stage"]),
+                    "target_sha256_at_stage": it.get("target_sha256_at_stage"),
+                },
+            )
+
+    stg_qa_dh: Dict[str, str] = {}
+    stg_aud_p = stage_dir / "quality_audit.json"
+    if stg_aud_p.exists():
+        ok_qa_stg, parsed_stg_aud = _is_valid_sciorigin_quality_audit(stg_aud_p)
+        if not ok_qa_stg or parsed_stg_aud is None:
+            raise ValueError(
+                f"ERR_STAGE_MANIFEST_CORRUPT: Existing quality_audit.json in '{stage_dir}' is corrupt."
+            )
+        stg_qa_dh = {
+            str(k).replace("\\", "/").lower(): str(v).strip().lower()
+            for k, v in (parsed_stg_aud.get("deliverable_hashes") or {}).items()
+            if isinstance(k, str) and isinstance(v, str)
+        }
+    owned_diff_names = {
+        Path(str(dp)).name.lower()
+        for dp in (old_m.get("diff_images") or [])
+        if isinstance(dp, str) and str(dp).strip()
+    }
+
+    unowned_or_edited: List[str] = []
+    for rel_f in existing_rels:
+        if rel_f in ("stage_manifest.json", "preview_grid.jpg", "diff_grid.jpg", "quality_audit.json"):
+            continue
+        if rel_f.startswith("_qa_previews/"):
+            fn_low = Path(rel_f).name.lower()
+            if fn_low in owned_diff_names and fn_low.endswith("_diff_1to1.jpg"):
+                continue
+            exp_qa_sha = stg_qa_dh.get(rel_f.lower())
+            if exp_qa_sha and tc.sha256_file(stage_dir / rel_f).lower() == exp_qa_sha:
+                continue
+            unowned_or_edited.append(rel_f)
+            continue
+        exp_stg_sha = owned_staged_shas.get(rel_f.lower())
+        if not exp_stg_sha or tc.sha256_file(stage_dir / rel_f).lower() != exp_stg_sha:
+            unowned_or_edited.append(rel_f)
+
+    if unowned_or_edited:
+        raise ValueError(
+            f"ERR_TARGET_EXISTS_PROTECTED: Staging directory '{stage_dir}' contains unowned or manually modified "
+            f"file(s) ({', '.join(unowned_or_edited[:5])}); specify a fresh `--batch-id`."
+        )
+
+    prot_srcs = [
+        str(p).strip()
+        for p in (old_m.get("protected_source_paths") or [])
+        if isinstance(p, str) and str(p).strip()
+    ]
+    return {
+        "initial_target_baselines": preserved_base,
+        "protected_source_paths": prot_srcs,
+        "prev_quality_passed": bool(old_m.get("quality_passed", True)),
+    }
+
+
 def prepare_staging_batch_dir(
     target_out_dir: str | Path,
     *,
     batch_id: Optional[str] = None,
 ) -> Tuple[str, Path]:
     """
-    Create or clean `<target_out_dir>/_staging/<batch_id>/`:
-      - Rejects any symlinks/junctions in `target_out_dir`, `_staging`, or an existing `stage_dir`.
-      - When `stage_dir` already exists (reused `--batch-id`), preserves initial `target_existed_at_stage` /
-        `target_sha256_at_stage` baselines from any prior `stage_manifest.json` in memory and removes stale
-        previous files inside `stage_dir` so old leftover artifacts are never misattributed to the new manifest.
+    Non-destructively validate or create `<target_out_dir>/_staging/<batch_id>/`:
+      - Rejects symlinks/junctions, corrupt prior `stage_manifest.json` (`ERR_STAGE_MANIFEST_CORRUPT`),
+        and unowned/edited files in an existing `stage_dir` (`ERR_TARGET_EXISTS_PROTECTED`).
+      - NEVER deletes files from an existing `stage_dir` before rendering succeeds.
     """
     tgt_abs = assert_no_symlink_lineage(target_out_dir, label="target_out_dir")
     tgt = tgt_abs.resolve()
@@ -4716,45 +4908,43 @@ def prepare_staging_batch_dir(
         _assert_dir_not_symlink(stg_root, label="_staging")
     stage_dir = stg_root / bid
     if stage_dir.exists():
-        _assert_tree_no_symlinks(stage_dir, label="stage_dir")
+        prior_state = _validate_and_extract_prior_stage_dir(stage_dir)
         stg_key = os.path.normcase(str(stage_dir.resolve()))
-        preserved_base: Dict[str, Dict[str, Any]] = dict(_PRESERVED_STAGE_BASELINES.get(stg_key) or {})
-        manifest_p = stage_dir / "stage_manifest.json"
-        if manifest_p.is_file():
-            try:
-                old_m = json.loads(manifest_p.read_text(encoding="utf-8"))
-                if isinstance(old_m, dict):
-                    init_map = old_m.get("initial_target_baselines")
-                    if isinstance(init_map, dict):
-                        for rk, rv in init_map.items():
-                            if isinstance(rk, str) and isinstance(rv, dict) and "target_existed_at_stage" in rv:
-                                preserved_base.setdefault(
-                                    rk,
-                                    {
-                                        "target_existed_at_stage": bool(rv["target_existed_at_stage"]),
-                                        "target_sha256_at_stage": rv.get("target_sha256_at_stage"),
-                                    },
-                                )
-                    for it in (old_m.get("deliverables") or []):
-                        if isinstance(it, dict) and isinstance(it.get("rel_path"), str) and "target_existed_at_stage" in it:
-                            preserved_base.setdefault(
-                                it["rel_path"],
-                                {
-                                    "target_existed_at_stage": bool(it["target_existed_at_stage"]),
-                                    "target_sha256_at_stage": it.get("target_sha256_at_stage"),
-                                },
-                            )
-            except Exception:
-                pass
-        if preserved_base:
-            _PRESERVED_STAGE_BASELINES[stg_key] = preserved_base
-        for child in list(stage_dir.iterdir()):
-            if child.is_dir():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
-    stage_dir.mkdir(parents=True, exist_ok=True)
+        if prior_state["initial_target_baselines"]:
+            _PRESERVED_STAGE_BASELINES[stg_key] = dict(prior_state["initial_target_baselines"])
+    else:
+        stage_dir.mkdir(parents=True, exist_ok=True)
     return bid, stage_dir
+
+
+def prepare_staging_transaction_workspace(
+    target_out_dir: str | Path,
+    *,
+    batch_id: Optional[str] = None,
+) -> Tuple[str, Path, Path, Dict[str, Any]]:
+    """
+    Prepare a non-destructive `--stage` transaction workspace `<target_out_dir>/_staging/.tx_stage_<pid>_<uuid>/`
+    while validating any existing `_staging/<batch_id>/` up front WITHOUT mutating or wiping it.
+    """
+    tgt_abs = assert_no_symlink_lineage(target_out_dir, label="target_out_dir")
+    tgt = tgt_abs.resolve()
+    bid = _generate_batch_id(batch_id)
+    stg_root = tgt / "_staging"
+    if stg_root.exists():
+        _assert_dir_not_symlink(stg_root, label="_staging")
+    final_stage_dir = stg_root / bid
+    if final_stage_dir.exists():
+        prior_state = _validate_and_extract_prior_stage_dir(final_stage_dir)
+    else:
+        prior_state = {
+            "initial_target_baselines": {},
+            "protected_source_paths": [],
+            "prev_quality_passed": True,
+        }
+    stg_root.mkdir(parents=True, exist_ok=True)
+    work_stage_dir = stg_root / f".tx_stage_{os.getpid()}_{uuid.uuid4().hex[:10]}"
+    work_stage_dir.mkdir(parents=False, exist_ok=False)
+    return bid, work_stage_dir, final_stage_dir, prior_state
 
 
 def _collect_run_deliverable_relpaths(run_dir: Path) -> List[str]:
@@ -5031,44 +5221,82 @@ def finalize_staged_batch_run(
     stage_dir: Path,
     batch_id: str,
     run_payload: Dict[str, Any],
+    prior_state: Optional[Dict[str, Any]] = None,
+    protected_source_paths: Sequence[str | Path] = (),
 ) -> Dict[str, Any]:
-    """Record staged deliverables, SHA-256 hashes, preserved drift baselines, and contact-sheet grids into `stage_manifest.json`."""
+    """Record staged deliverables, SHA-256 hashes, preserved drift baselines, protected sources, and contact-sheet grids into `stage_manifest.json`."""
     tgt_res = target_out_dir.resolve()
     stg_res = stage_dir.resolve()
     stg_key = os.path.normcase(str(stg_res))
     manifest_p = stg_res / "stage_manifest.json"
     preserved_base: Dict[str, Dict[str, Any]] = dict(_PRESERVED_STAGE_BASELINES.pop(stg_key, None) or {})
+    merged_prot_srcs: List[str] = []
+    seen_prot_ci: set[str] = set()
+
+    def _add_prot_src(raw_ps: Any) -> None:
+        if raw_ps is None:
+            return
+        s_ps = str(raw_ps).strip()
+        if not s_ps:
+            return
+        abs_ps = str(Path(s_ps).resolve())
+        k_ci = os.path.normcase(abs_ps)
+        if k_ci not in seen_prot_ci:
+            seen_prot_ci.add(k_ci)
+            merged_prot_srcs.append(abs_ps)
+
+    for p_in in protected_source_paths:
+        _add_prot_src(p_in)
+
     existing_items: Dict[str, Dict[str, Any]] = {}
     prev_passed = True
+    if isinstance(prior_state, dict):
+        for rk, rv in (prior_state.get("initial_target_baselines") or {}).items():
+            if isinstance(rk, str) and isinstance(rv, dict) and "target_existed_at_stage" in rv:
+                preserved_base.setdefault(
+                    rk,
+                    {
+                        "target_existed_at_stage": bool(rv["target_existed_at_stage"]),
+                        "target_sha256_at_stage": rv.get("target_sha256_at_stage"),
+                    },
+                )
+        for ps_old in (prior_state.get("protected_source_paths") or []):
+            _add_prot_src(ps_old)
+
     if manifest_p.is_file():
         try:
             old_m = json.loads(manifest_p.read_text(encoding="utf-8"))
-            if isinstance(old_m, dict):
-                prev_passed = bool(old_m.get("quality_passed", True))
-                init_map = old_m.get("initial_target_baselines")
-                if isinstance(init_map, dict):
-                    for rk, rv in init_map.items():
-                        if isinstance(rk, str) and isinstance(rv, dict) and "target_existed_at_stage" in rv:
-                            preserved_base.setdefault(
-                                rk,
-                                {
-                                    "target_existed_at_stage": bool(rv["target_existed_at_stage"]),
-                                    "target_sha256_at_stage": rv.get("target_sha256_at_stage"),
-                                },
-                            )
-                for it in (old_m.get("deliverables") or []):
-                    if isinstance(it, dict) and isinstance(it.get("rel_path"), str):
-                        existing_items[it["rel_path"]] = it
-                        if "target_existed_at_stage" in it:
-                            preserved_base.setdefault(
-                                it["rel_path"],
-                                {
-                                    "target_existed_at_stage": bool(it["target_existed_at_stage"]),
-                                    "target_sha256_at_stage": it.get("target_sha256_at_stage"),
-                                },
-                            )
-        except Exception:
-            pass
+        except Exception as exc:
+            raise ValueError(
+                f"ERR_STAGE_MANIFEST_CORRUPT: Existing stage_manifest.json in '{stg_res}' is corrupt: {exc}"
+            ) from exc
+        if not isinstance(old_m, dict):
+            raise ValueError(f"ERR_STAGE_MANIFEST_CORRUPT: Existing stage_manifest.json in '{stg_res}' is not an object.")
+        prev_passed = bool(old_m.get("quality_passed", True))
+        for ps_m in (old_m.get("protected_source_paths") or []):
+            _add_prot_src(ps_m)
+        init_map = old_m.get("initial_target_baselines")
+        if isinstance(init_map, dict):
+            for rk, rv in init_map.items():
+                if isinstance(rk, str) and isinstance(rv, dict) and "target_existed_at_stage" in rv:
+                    preserved_base.setdefault(
+                        rk,
+                        {
+                            "target_existed_at_stage": bool(rv["target_existed_at_stage"]),
+                            "target_sha256_at_stage": rv.get("target_sha256_at_stage"),
+                        },
+                    )
+        for it in (old_m.get("deliverables") or []):
+            if isinstance(it, dict) and isinstance(it.get("rel_path"), str):
+                existing_items[it["rel_path"]] = it
+                if "target_existed_at_stage" in it:
+                    preserved_base.setdefault(
+                        it["rel_path"],
+                        {
+                            "target_existed_at_stage": bool(it["target_existed_at_stage"]),
+                            "target_sha256_at_stage": it.get("target_sha256_at_stage"),
+                        },
+                    )
 
     bid_valid = validate_safe_batch_id(batch_id)
     for rel_p in _collect_run_deliverable_relpaths(stg_res):
@@ -5113,6 +5341,7 @@ def finalize_staged_batch_run(
         "deliverable_count": len(existing_items),
         "deliverables": [existing_items[k] for k in sorted(existing_items.keys())],
         "initial_target_baselines": preserved_base,
+        "protected_source_paths": merged_prot_srcs,
         "preview_grid": prev_grid,
         "diff_grid": diff_grid,
         "diff_images": [str(p) for p in diff_imgs],
@@ -5129,6 +5358,65 @@ def finalize_staged_batch_run(
         "diff_grid": diff_grid,
         "deploy_hint": f'run_pipeline.py deploy "{tgt_res}" --batch-id {bid_valid}',
     }
+
+
+def commit_staged_batch_workspace(
+    *,
+    target_out_dir: Path,
+    work_stage_dir: Path,
+    final_stage_dir: Path,
+    batch_id: str,
+    run_payload: Dict[str, Any],
+    prior_state: Optional[Dict[str, Any]] = None,
+    protected_source_paths: Sequence[str | Path] = (),
+) -> Dict[str, Any]:
+    """
+    Atomically swap a verified temporary `.tx_stage_*` workspace into `_staging/<batch_id>/`,
+    rewriting returned payload/audit paths and carrying forward `initial_target_baselines`.
+    If `work_stage_dir` never reaches commit (validation/render error), `final_stage_dir` stays untouched.
+    """
+    work_res = assert_no_symlink_lineage(work_stage_dir, label="work_stage_dir").resolve()
+    final_res = assert_no_symlink_lineage(final_stage_dir, label="stage_dir").resolve()
+    _assert_tree_no_symlinks(work_res, label="work_stage_dir")
+
+    aud_work = work_res / "quality_audit.json"
+    if aud_work.is_file():
+        aud_w_obj = json.loads(aud_work.read_text(encoding="utf-8"))
+        if isinstance(aud_w_obj, dict):
+            rewrite_sandbox_paths_in_payload(aud_w_obj, sandbox_dir=work_res, target_out_dir=final_res)
+            aud_work.write_text(json.dumps(aud_w_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            run_payload["quality_audit"] = aud_w_obj
+
+    rewrite_sandbox_paths_in_payload(run_payload, sandbox_dir=work_res, target_out_dir=final_res)
+
+    old_swap: Optional[Path] = None
+    if final_res.exists():
+        _assert_tree_no_symlinks(final_res, label="stage_dir")
+        old_swap = final_res.parent / f".tx_stage_old_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        os.replace(final_res, old_swap)
+    try:
+        os.replace(work_res, final_res)
+    except BaseException:
+        if old_swap is not None and old_swap.exists() and (not final_res.exists()):
+            try:
+                os.replace(old_swap, final_res)
+            except OSError:
+                pass
+        raise
+    if old_swap is not None and old_swap.exists():
+        shutil.rmtree(old_swap, ignore_errors=True)
+
+    if (final_res / "quality_audit.json").is_file():
+        run_payload["quality_audit_file"] = str(final_res / "quality_audit.json")
+
+    return finalize_staged_batch_run(
+        target_out_dir=target_out_dir,
+        stage_dir=final_res,
+        batch_id=batch_id,
+        run_payload=run_payload,
+        prior_state=prior_state,
+        protected_source_paths=protected_source_paths,
+    )
 
 
 _REPRO_SCALAR_PATH_KEYS = frozenset(
@@ -5400,23 +5688,29 @@ def promote_sandbox_run_to_target(
     run_payload: Dict[str, Any],
     overwrite: bool = False,
     backup_info: Optional[Dict[str, Any]] = None,
+    batch_id: Optional[str] = None,
+    writeback_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Atomically verify and promote a successful sandbox execution (`sandbox_dir` -> `target_out_dir`)
     under `delivery_dir_lock(target_out_dir)`:
       - Re-anchors relative paths in `*_repro_config.json` to `target_out_dir` BEFORE computing final SHA-256.
-      - For normal `run` (`not overwrite`): checks EVERY emitted deliverable `rel_path` against `target_out_dir`
-        and `_load_owned_deliverable_hashes(target_out_dir)`. If ANY emitted deliverable collides with an
-        existing unowned/modified file, aborts cleanly with `ERR_TARGET_EXISTS_PROTECTED` and ZERO target mutation.
-      - For `run --overwrite`: writes full pre-promotion `entries` into `deploy_receipt.json` (`status: 'in_progress'`)
-        BEFORE the first `os.replace`, promotes all sandbox files + `_qa_previews/*` + `quality_audit.json`,
-        and finalizes `deploy_receipt.json` (`status: 'deployed'`).
+      - For normal `run` (`not overwrite`): checks `target_out_dir/quality_audit.json` validity plus EVERY
+        emitted deliverable & `_qa_previews/*` `rel_path` against `_load_owned_deliverable_hashes(target_out_dir)`.
+        If ANY target collides with an unowned/modified file, aborts with `ERR_TARGET_EXISTS_PROTECTED` and
+        ZERO target/source_opju mutation. On mid-loop `OSError`, rolls back already-swapped files to preserve
+        all-or-nothing atomicity.
+      - Executes any deferred `update_existing` `writeback` ONLY after target collision prechecks pass and
+        BEFORE promoting deliverables (aborting cleanly if writeback fails).
+      - For `run --overwrite`: creates `_backups/<batch_id>/` + write-ahead `in_progress` `deploy_receipt.json`
+        right before file promotion, updates partial state on mid-promotion `OSError`, and finalizes `deployed`.
     """
     sb_res = assert_no_symlink_lineage(sandbox_dir, label="sandbox_dir").resolve()
     tgt_res = assert_no_symlink_lineage(target_out_dir, label="target_out_dir").resolve()
     _assert_tree_no_symlinks(sb_res, label="sandbox_dir")
 
     with delivery_dir_lock(tgt_res):
+        pending_wb = run_payload.pop("_pending_writeback", None)
         deliverable_rels = [r for r in _collect_run_deliverable_relpaths(sb_res) if r != "quality_audit.json"]
         qa_preview_rels: List[str] = []
         sb_qa_dir = sb_res / "_qa_previews"
@@ -5450,10 +5744,24 @@ def promote_sandbox_run_to_target(
             _resolve_confined_nonsymlink_path(tgt_res, rel_qa)
             qa_shas[rel_qa] = tc.sha256_file(sqp)
 
+        aud_tgt = _resolve_confined_nonsymlink_path(tgt_res, "quality_audit.json")
+        all_promote_rels = [*deliverable_rels, *qa_preview_rels]
+
         if not overwrite:
-            owned_map = _load_owned_deliverable_hashes(tgt_res)
             protected_collisions: List[Dict[str, str]] = []
-            for rel_p in deliverable_rels:
+            if aud_tgt.exists():
+                ok_aud_t, _ = _is_valid_sciorigin_quality_audit(aud_tgt)
+                if not ok_aud_t:
+                    protected_collisions.append(
+                        {
+                            "file": str(aud_tgt),
+                            "rel_path": "quality_audit.json",
+                            "sha256": tc.sha256_file(aud_tgt) if aud_tgt.is_file() else "",
+                            "reason": "corrupt_or_unowned_quality_audit",
+                        }
+                    )
+            owned_map = _load_owned_deliverable_hashes(tgt_res)
+            for rel_p in all_promote_rels:
                 dst_p = _resolve_confined_nonsymlink_path(tgt_res, rel_p)
                 if dst_p.exists():
                     cur_sha = tc.sha256_file(dst_p)
@@ -5481,16 +5789,80 @@ def promote_sandbox_run_to_target(
                     ),
                 }
 
+        # Execute deferred `update_existing` writeback AFTER target collision prechecks pass and BEFORE promoting deliverables
+        if isinstance(pending_wb, dict):
+            eff_wb_fn = writeback_fn or execute_safe_opju_writeback
+            wb_res = eff_wb_fn(
+                pending_wb["source_opju"],
+                pending_wb["working_opju"],
+                expected_sha256=pending_wb.get("expected_sha256"),
+                preflight_sha256=pending_wb["preflight_sha256"],
+                audit=pending_wb["audit"],
+                allow_clipped_writeback=bool(pending_wb.get("allow_clipped_writeback", False)),
+                allow_fixed_row_window_writeback=bool(pending_wb.get("allow_fixed_row_window_writeback", False)),
+            )
+            run_payload["writeback"] = wb_res
+            if not wb_res.get("performed"):
+                wb_code = str(wb_res.get("error_code") or "ERR_WRITEBACK_AUDIT_FAILED")
+                wb_detail = str(wb_res.get("detail") or "Writeback failed during commit.")
+                err_wb = {"level": wb_code, "code": wb_code, "region": "Writeback", "detail": wb_detail}
+                run_payload["status"] = "error"
+                run_payload["error_code"] = wb_code
+                run_payload["native_verified"] = False
+                run_payload["opju"] = None
+                try:
+                    run_payload["source_unchanged"] = (
+                        tc.sha256_file(Path(pending_wb["source_opju"])) == str(pending_wb["preflight_sha256"])
+                    )
+                except OSError:
+                    run_payload["source_unchanged"] = False
+                if isinstance(sb_aud_obj.get("findings"), list):
+                    sb_aud_obj["findings"].append(err_wb)
+                    sb_aud_obj["finding_count"] = len(sb_aud_obj["findings"])
+                    sb_aud_obj["passed_semantic_audit"] = False
+                    sb_aud_p.write_text(json.dumps(sb_aud_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                sync_non_success_sandbox_audit_to_target(
+                    sandbox_dir=sb_res,
+                    target_out_dir=tgt_res,
+                    run_payload=run_payload,
+                    overwrite=overwrite,
+                )
+                return {
+                    "promoted": False,
+                    "blocked": False,
+                    "writeback_failed": True,
+                    "error_code": wb_code,
+                }
+            run_payload["source_unchanged"] = False
+
+        if overwrite and backup_info is None:
+            backup_info = snapshot_pre_overwrite_backup(tgt_res, batch_id=batch_id)
+
         preserved_dh = _read_verified_untouched_owned_hashes(tgt_res)
+        emitted_sha_map = {**final_shas, **qa_shas}
+        merged_dh: Dict[str, str] = dict(preserved_dh)
+        ci_dh = {str(k).replace("\\", "/").lower(): str(k) for k in merged_dh.keys()}
+        for rel_p, sha_v in emitted_sha_map.items():
+            k_dh = ci_dh.get(rel_p.lower(), rel_p)
+            merged_dh[k_dh] = sha_v
+            ci_dh[rel_p.lower()] = k_dh
+
+        rewrite_sandbox_paths_in_payload(sb_aud_obj, sandbox_dir=sb_res, target_out_dir=tgt_res)
+        sb_aud_obj["deliverable_hashes"] = merged_dh
+        sb_aud_bytes = json.dumps(sb_aud_obj, ensure_ascii=False, indent=2).encode("utf-8")
+        expected_aud_dep_sha = hashlib.sha256(sb_aud_bytes).hexdigest()
+
+        for rel_rp, rp_bytes in prepared_repro_bytes.items():
+            (_resolve_confined_nonsymlink_path(sb_res, rel_rp)).write_bytes(rp_bytes)
 
         bdir: Optional[Path] = None
         bid_ow: Optional[str] = None
+        backed_by_rel: Dict[str, Dict[str, Any]] = {}
         ow_entries: List[Dict[str, Any]] = []
         if overwrite and isinstance(backup_info, dict):
             bdir = assert_no_symlink_lineage(str(backup_info["backup_dir"]), label="backup_dir").resolve()
             bid_ow = validate_safe_batch_id(str(backup_info["batch_id"]))
             backed_by_rel = {str(it["rel_path"]): it for it in (backup_info.get("backed_up_files") or [])}
-            emitted_sha_map = {**final_shas, **qa_shas}
             all_ow_rels = sorted(set(backed_by_rel.keys()) | set(emitted_sha_map.keys()))
             for rel_p in all_ow_rels:
                 if rel_p in backed_by_rel:
@@ -5512,7 +5884,7 @@ def promote_sandbox_run_to_target(
                             "deployed_sha256": emitted_sha_map[rel_p],
                         }
                     )
-            # Write-ahead `in_progress` receipt update listing ALL target entries BEFORE the first `os.replace`
+            # Write-ahead `in_progress` receipt update listing ALL target entries & expected audit SHA BEFORE the first `os.replace`
             rec_p_wa = bdir / "deploy_receipt.json"
             tmp_wa = bdir / f"._sciorigin_warec_{os.getpid()}.json"
             try:
@@ -5529,7 +5901,7 @@ def promote_sandbox_run_to_target(
                             "rolled_back": False,
                             "had_prior_quality_audit": bool(backup_info.get("had_prior_quality_audit", False)),
                             "prior_quality_audit_sha256": backup_info.get("prior_quality_audit_sha256"),
-                            "audit_deployed_sha256": backup_info.get("prior_quality_audit_sha256"),
+                            "audit_deployed_sha256": expected_aud_dep_sha,
                             "entries": ow_entries,
                         },
                         ensure_ascii=False,
@@ -5545,47 +5917,138 @@ def promote_sandbox_run_to_target(
                     except OSError:
                         pass
 
-        # Atomically promote all deliverables and QA previews into `target_out_dir`
-        for rel_p in [*deliverable_rels, *qa_preview_rels]:
-            src_p = _resolve_confined_nonsymlink_path(sb_res, rel_p)
-            dst_p = _resolve_confined_nonsymlink_path(tgt_res, rel_p)
-            dst_p.parent.mkdir(parents=True, exist_ok=True)
-            if rel_p in prepared_repro_bytes:
-                tmp_rp = dst_p.parent / f"._sciorigin_prom_{os.getpid()}_{dst_p.name}"
-                try:
-                    tmp_rp.write_bytes(prepared_repro_bytes[rel_p])
-                    os.replace(tmp_rp, dst_p)
-                finally:
-                    if tmp_rp.exists():
-                        try:
-                            tmp_rp.unlink()
-                        except OSError:
-                            pass
-            else:
-                os.replace(src_p, dst_p)
+        tx_undo_dir = sb_res / "_tx_undo"
+        prior_existed_rels: set[str] = set()
+        had_prior_aud_file = aud_tgt.is_file()
+        if not overwrite:
+            tx_undo_dir.mkdir(parents=True, exist_ok=True)
+            for rel_p in all_promote_rels:
+                dst_p = _resolve_confined_nonsymlink_path(tgt_res, rel_p)
+                if dst_p.is_file():
+                    undo_p = tx_undo_dir / rel_p
+                    undo_p.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(dst_p, undo_p)
+                    prior_existed_rels.add(rel_p)
+            if had_prior_aud_file:
+                shutil.copy2(aud_tgt, tx_undo_dir / "__prior_quality_audit.json")
 
-        merged_dh: Dict[str, str] = dict(preserved_dh)
-        ci_dh = {str(k).replace("\\", "/").lower(): str(k) for k in merged_dh.keys()}
-        for rel_p, sha_v in final_shas.items():
-            k_dh = ci_dh.get(rel_p.lower(), rel_p)
-            merged_dh[k_dh] = sha_v
-            ci_dh[rel_p.lower()] = k_dh
-
-        rewrite_sandbox_paths_in_payload(sb_aud_obj, sandbox_dir=sb_res, target_out_dir=tgt_res)
-        sb_aud_obj["deliverable_hashes"] = merged_dh
-        aud_tgt = _resolve_confined_nonsymlink_path(tgt_res, "quality_audit.json")
         tmp_aud = tgt_res / f"._sciorigin_promaud_{os.getpid()}.json"
+        tmp_aud.write_bytes(sb_aud_bytes)
+        swapped_rels: List[str] = []
+        created_dirs: List[Path] = []
+        aud_promoted = False
         try:
-            tmp_aud.write_text(json.dumps(sb_aud_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            for rel_p in all_promote_rels:
+                src_p = _resolve_confined_nonsymlink_path(sb_res, rel_p)
+                dst_p = _resolve_confined_nonsymlink_path(tgt_res, rel_p)
+                cur_par = dst_p.parent
+                missing_pars: List[Path] = []
+                while cur_par != tgt_res and not cur_par.exists():
+                    missing_pars.append(cur_par)
+                    cur_par = cur_par.parent
+                for mp in reversed(missing_pars):
+                    mp.mkdir(parents=False, exist_ok=True)
+                    created_dirs.append(mp)
+                os.replace(src_p, dst_p)
+                swapped_rels.append(rel_p)
             os.replace(tmp_aud, aud_tgt)
-        finally:
+            aud_promoted = True
+        except BaseException:
             if tmp_aud.exists():
                 try:
                     tmp_aud.unlink()
                 except OSError:
                     pass
-        aud_dep_sha = tc.sha256_file(aud_tgt)
+            if not overwrite:
+                for rel_rb in reversed(swapped_rels):
+                    dst_rb = _resolve_confined_nonsymlink_path(tgt_res, rel_rb)
+                    if rel_rb in prior_existed_rels:
+                        undo_src = tx_undo_dir / rel_rb
+                        try:
+                            os.replace(undo_src, dst_rb)
+                        except OSError:
+                            try:
+                                shutil.copy2(undo_src, dst_rb)
+                            except OSError:
+                                pass
+                    elif dst_rb.is_file():
+                        try:
+                            dst_rb.unlink()
+                        except OSError:
+                            pass
+                if aud_promoted:
+                    undo_aud_p = tx_undo_dir / "__prior_quality_audit.json"
+                    if had_prior_aud_file and undo_aud_p.is_file():
+                        try:
+                            os.replace(undo_aud_p, aud_tgt)
+                        except OSError:
+                            try:
+                                shutil.copy2(undo_aud_p, aud_tgt)
+                            except OSError:
+                                pass
+                    elif (not had_prior_aud_file) and aud_tgt.is_file():
+                        try:
+                            aud_tgt.unlink()
+                        except OSError:
+                            pass
+                for cd in reversed(created_dirs):
+                    try:
+                        if cd.is_dir() and not any(cd.iterdir()):
+                            cd.rmdir()
+                    except OSError:
+                        pass
+            elif bdir is not None and bid_ow is not None and isinstance(backup_info, dict):
+                swapped_set = set(swapped_rels)
+                partial_entries: List[Dict[str, Any]] = []
+                for ent_o in ow_entries:
+                    rp_o = str(ent_o["rel_path"])
+                    fp_o = _resolve_confined_nonsymlink_path(tgt_res, rp_o)
+                    actual_sha = tc.sha256_file(fp_o) if fp_o.is_file() else None
+                    partial_entries.append(
+                        {
+                            "rel_path": rp_o,
+                            "existed_before_deploy": bool(ent_o["existed_before_deploy"]),
+                            "pre_deploy_sha256": ent_o.get("pre_deploy_sha256"),
+                            "deployed_sha256": actual_sha if (rp_o in swapped_set or actual_sha is not None) else None,
+                        }
+                    )
+                cur_aud_sha_err = tc.sha256_file(aud_tgt) if aud_tgt.is_file() else None
+                rec_p_err = bdir / "deploy_receipt.json"
+                tmp_err = bdir / f"._sciorigin_errrec_{os.getpid()}.json"
+                try:
+                    tmp_err.write_text(
+                        json.dumps(
+                            {
+                                "schema_version": 1,
+                                "batch_id": bid_ow,
+                                "kind": "overwrite_backup",
+                                "status": "interrupted_or_error",
+                                "target_dir": str(tgt_res),
+                                "backup_dir": str(bdir),
+                                "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                "rolled_back": False,
+                                "had_prior_quality_audit": bool(backup_info.get("had_prior_quality_audit", False)),
+                                "prior_quality_audit_sha256": backup_info.get("prior_quality_audit_sha256"),
+                                "audit_deployed_sha256": cur_aud_sha_err,
+                                "entries": partial_entries,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp_err, rec_p_err)
+                except OSError:
+                    pass
+                finally:
+                    if tmp_err.exists():
+                        try:
+                            tmp_err.unlink()
+                        except OSError:
+                            pass
+            raise
 
+        aud_dep_sha = tc.sha256_file(aud_tgt)
         rewrite_sandbox_paths_in_payload(run_payload, sandbox_dir=sb_res, target_out_dir=tgt_res)
         run_payload["quality_audit"] = sb_aud_obj
         run_payload["quality_audit_file"] = str(aud_tgt)
@@ -5648,8 +6111,8 @@ def sync_non_success_sandbox_audit_to_target(
     """
     On non-success (`preflight_only` or `error`) sandbox runs, NEVER promote partial deliverables;
     rewrite returned paths in `run_payload` to `target_out_dir` and emit `quality_audit.json` ONLY when
-    `target_out_dir` has no pre-existing `quality_audit.json` (or on `preflight_only` / `overwrite`),
-    preserving any existing verified `deliverable_hashes`.
+    `target_out_dir` has no pre-existing `quality_audit.json` (or on `preflight_only` over a valid SciOrigin
+    `quality_audit.json`, or `overwrite`), preserving any existing verified `deliverable_hashes`.
     """
     sb_res = assert_no_symlink_lineage(sandbox_dir, label="sandbox_dir").resolve()
     tgt_res = assert_no_symlink_lineage(target_out_dir, label="target_out_dir").resolve()
@@ -5659,7 +6122,13 @@ def sync_non_success_sandbox_audit_to_target(
         sb_aud_p = sb_res / "quality_audit.json"
         aud_tgt = _resolve_confined_nonsymlink_path(tgt_res, "quality_audit.json")
         st_low = str(run_payload.get("status") or "").strip().lower()
-        if sb_aud_p.is_file() and (overwrite or (not aud_tgt.exists()) or st_low == "preflight_only"):
+        can_write_aud = False
+        if sb_aud_p.is_file():
+            if overwrite or (not aud_tgt.exists()):
+                can_write_aud = True
+            elif st_low == "preflight_only" and _is_valid_sciorigin_quality_audit(aud_tgt)[0]:
+                can_write_aud = True
+        if can_write_aud:
             try:
                 sb_aud_obj = json.loads(sb_aud_p.read_text(encoding="utf-8"))
                 if isinstance(sb_aud_obj, dict):
@@ -5973,6 +6442,38 @@ def _resolve_batch_subdir(
     return batches[0], expected_tgt
 
 
+def _resolve_expected_target_for_batch_lock(
+    target_or_sub: str | Path,
+    container_name: str,
+    marker_filename: str,
+) -> Path:
+    """Locate `expected_target_dir` without TOCTOU manifest parsing so `delivery_dir_lock` wraps full batch resolution."""
+    p_abs = assert_no_symlink_lineage(target_or_sub, label="target_path")
+    p = p_abs.resolve()
+    if p.is_file() and p.name == marker_filename:
+        bdir_cand = p.parent
+        if bdir_cand.parent.name != container_name:
+            raise ValueError(
+                f"ERR_PATH_TRAVERSAL: Manifest '{p}' must reside inside '<target_dir>/{container_name}/<batch_id>/', got '{bdir_cand}'."
+            )
+        validate_safe_batch_id(bdir_cand.name)
+        return bdir_cand.parent.parent.resolve()
+    if p.is_dir() and (p / marker_filename).is_file():
+        if p.parent.name != container_name:
+            raise ValueError(
+                f"ERR_PATH_TRAVERSAL: Batch directory '{p}' must reside inside '<target_dir>/{container_name}/<batch_id>/'."
+            )
+        validate_safe_batch_id(p.name)
+        return p.parent.parent.resolve()
+    if p.is_dir() and p.name == container_name:
+        return p.parent.resolve()
+    cont = p / container_name
+    _assert_dir_not_symlink(cont, label=container_name)
+    if not cont.is_dir():
+        raise FileNotFoundError(f"ERR_BATCH_NOT_FOUND: No '{container_name}' ledger directory found under '{p}'.")
+    return p.resolve()
+
+
 def deploy_staged_batch(
     target_or_stage_dir: str | Path,
     *,
@@ -5981,47 +6482,70 @@ def deploy_staged_batch(
 ) -> Dict[str, Any]:
     """
     Atomically promote a staged batch (`_staging/<batch_id>/stage_manifest.json`) into `target_dir`
-    under `delivery_dir_lock`:
-      1. Confines `batch_id`, `target_dir` (must match enclosing `<target_dir>/_staging/<batch_id>`),
-         and every `rel_path` (rejecting traversal & symlinks/junctions), verifying `quality_passed`,
-         staged SHA-256, and zero modification/appearance/deletion drift on `target_dir`.
+    strictly inside `delivery_dir_lock(target_dir)`:
+      1. Acquires `delivery_dir_lock(expected_tgt)` BEFORE parsing `stage_manifest.json` (zero TOCTOU),
+         confining `batch_id`, `target_dir`, every `rel_path`, `protected_source_paths` (`ERR_SOURCE_ALIAS`),
+         `quality_passed`, staged SHA-256, and zero target drift.
       2. Writes a fresh pre-deploy backup (`_backups/<batch_id>/files/`) + write-ahead `deploy_receipt.json`
-         (`status: 'in_progress'`) BEFORE the first `os.replace`, so mid-promotion failures remain rollback-recoverable.
+         (`status: 'in_progress'`) BEFORE the first `os.replace`, updating partial state on mid-promotion `OSError`.
       3. Atomically promotes staged files, updates `quality_audit.json["deliverable_hashes"]`,
          and finalizes `deploy_receipt.json` (`status: 'deployed'`).
     """
     import json as _json
 
-    stg_dir, expected_tgt = _resolve_batch_subdir(target_or_stage_dir, "_staging", "stage_manifest.json", batch_id=batch_id)
-    _assert_tree_no_symlinks(stg_dir, label="stage_dir")
-    manifest = _json.loads((stg_dir / "stage_manifest.json").read_text(encoding="utf-8"))
-    bid = validate_safe_batch_id(str(manifest["batch_id"]))
-    if bid != stg_dir.name:
-        raise ValueError(f"ERR_INVALID_BATCH_ID: Manifest batch_id {bid!r} != stage folder {stg_dir.name!r}.")
-    tgt_abs = assert_no_symlink_lineage(str(manifest["target_dir"]), label="manifest.target_dir")
-    tgt_dir = tgt_abs.resolve()
-    if tgt_dir != expected_tgt:
-        raise ValueError(
-            f"ERR_PATH_TRAVERSAL: Manifest target_dir '{tgt_dir}' does not match confined parent '{expected_tgt}'."
-        )
-    items = list(manifest.get("deliverables") or [])
-    if not items:
-        raise ValueError(f"ERR_DEPLOY_EMPTY: Stage manifest in '{stg_dir}' lists 0 deliverables.")
-    if (not bool(manifest.get("quality_passed", False))) and (not allow_failed_audit):
-        raise ValueError(
-            f"ERR_DEPLOY_AUDIT_FAILED: Staged batch '{bid}' did not pass quality audit; inspect preview/audit "
-            "or pass `--allow-failed-audit` to force deployment."
-        )
+    lock_tgt = _resolve_expected_target_for_batch_lock(target_or_stage_dir, "_staging", "stage_manifest.json")
+    with delivery_dir_lock(lock_tgt):
+        stg_dir, expected_tgt = _resolve_batch_subdir(target_or_stage_dir, "_staging", "stage_manifest.json", batch_id=batch_id)
+        _assert_tree_no_symlinks(stg_dir, label="stage_dir")
+        try:
+            manifest = _json.loads((stg_dir / "stage_manifest.json").read_text(encoding="utf-8"))
+        except Exception as exc_sm:
+            raise ValueError(
+                f"ERR_STAGE_MANIFEST_CORRUPT: Failed to parse stage_manifest.json in '{stg_dir}': {exc_sm}"
+            ) from exc_sm
+        if not isinstance(manifest, dict):
+            raise ValueError(f"ERR_STAGE_MANIFEST_CORRUPT: stage_manifest.json in '{stg_dir}' must be a JSON object.")
+        bid = validate_safe_batch_id(str(manifest["batch_id"]))
+        if bid != stg_dir.name:
+            raise ValueError(f"ERR_INVALID_BATCH_ID: Manifest batch_id {bid!r} != stage folder {stg_dir.name!r}.")
+        tgt_abs = assert_no_symlink_lineage(str(manifest["target_dir"]), label="manifest.target_dir")
+        tgt_dir = tgt_abs.resolve()
+        if tgt_dir != expected_tgt:
+            raise ValueError(
+                f"ERR_PATH_TRAVERSAL: Manifest target_dir '{tgt_dir}' does not match confined parent '{expected_tgt}'."
+            )
+        items = list(manifest.get("deliverables") or [])
+        if not items:
+            raise ValueError(f"ERR_DEPLOY_EMPTY: Stage manifest in '{stg_dir}' lists 0 deliverables.")
+        if (not bool(manifest.get("quality_passed", False))) and (not allow_failed_audit):
+            raise ValueError(
+                f"ERR_DEPLOY_AUDIT_FAILED: Staged batch '{bid}' did not pass quality audit; inspect preview/audit "
+                "or pass `--allow-failed-audit` to force deployment."
+            )
 
-    tgt_dir.mkdir(parents=True, exist_ok=True)
-    with delivery_dir_lock(tgt_dir):
-        # 1. Verify confinement, non-symlink paths, staged integrity, target drift, AND audit JSON parseability BEFORE mutating disk
+        protected_srcs = [
+            Path(str(ps)).resolve()
+            for ps in (manifest.get("protected_source_paths") or [])
+            if isinstance(ps, str) and str(ps).strip()
+        ]
+
+        # 1. Verify confinement, non-symlink paths, protected source immutability, staged integrity, target drift, AND audit JSON parseability BEFORE mutating disk
         prepared_repro_bytes: Dict[str, bytes] = {}
         final_deployed_shas: Dict[str, str] = {}
         for it in items:
             rel_p = str(it["rel_path"])
             sfp = _resolve_confined_nonsymlink_path(stg_dir, rel_p)
             tfp = _resolve_confined_nonsymlink_path(tgt_dir, rel_p)
+            if protected_srcs:
+                cand_check_list = [tfp.resolve()]
+                if tfp.suffix.lower() in (".opju", ".opj"):
+                    cand_check_list.extend([tfp.resolve().with_suffix(".opju"), tfp.resolve().with_suffix(".opj")])
+                for cand_tfp in cand_check_list:
+                    aliased_src = path_aliases_any(cand_tfp, protected_srcs)
+                    if aliased_src is not None:
+                        raise ValueError(
+                            f"ERR_SOURCE_ALIAS: Refusing to deploy staged deliverable '{tfp}' onto protected source asset '{aliased_src}'."
+                        )
             if not sfp.is_file():
                 raise FileNotFoundError(f"ERR_DEPLOY_INTEGRITY: Staged deliverable missing: {sfp}")
             cur_s_sha = tc.sha256_file(sfp)
@@ -6059,8 +6583,8 @@ def deploy_staged_batch(
         if had_prior_audit:
             try:
                 old_aud_cand = _json.loads(aud_tgt.read_text(encoding="utf-8"))
-                if not isinstance(old_aud_cand, dict):
-                    raise ValueError("target quality_audit.json root is not a JSON object")
+                if not isinstance(old_aud_cand, dict) or not isinstance(old_aud_cand.get("deliverable_hashes"), dict):
+                    raise ValueError("target quality_audit.json is not a valid SciOrigin ledger object")
                 old_aud_parsed = old_aud_cand
             except Exception as exc_ta:
                 raise ValueError(
@@ -6121,6 +6645,19 @@ def deploy_staged_batch(
                 }
             )
 
+        merged_dh: Dict[str, str] = {}
+        if old_aud_parsed is not None and isinstance(old_aud_parsed.get("deliverable_hashes"), dict):
+            merged_dh.update({str(k): str(v) for k, v in old_aud_parsed["deliverable_hashes"].items()})
+        ci_dh = {str(k).replace("\\", "/").lower(): str(k) for k in merged_dh.keys()}
+        for ent in receipt_entries:
+            rp_s = str(ent["rel_path"])
+            k_dh = ci_dh.get(rp_s.lower(), rp_s)
+            merged_dh[k_dh] = str(ent["deployed_sha256"])
+            ci_dh[rp_s.lower()] = k_dh
+        base_aud_obj["deliverable_hashes"] = merged_dh
+        new_aud_bytes = _json.dumps(base_aud_obj, ensure_ascii=False, indent=2).encode("utf-8")
+        expected_aud_dep_sha = hashlib.sha256(new_aud_bytes).hexdigest()
+
         (bdir / "backup_manifest.json").write_text(
             _json.dumps(
                 {
@@ -6155,7 +6692,7 @@ def deploy_staged_batch(
                     "rolled_back": False,
                     "had_prior_quality_audit": had_prior_audit,
                     "prior_quality_audit_sha256": prior_audit_sha,
-                    "audit_deployed_sha256": prior_audit_sha,
+                    "audit_deployed_sha256": expected_aud_dep_sha,
                     "entries": receipt_entries,
                 },
                 ensure_ascii=False,
@@ -6164,49 +6701,86 @@ def deploy_staged_batch(
             encoding="utf-8",
         )
 
-        # 3. Atomic promotion into target_dir
+        # 3. Atomic promotion into target_dir + atomic `quality_audit.json` update
         promoted: List[str] = []
-        for it in items:
-            rel_p = str(it["rel_path"])
-            src_p = _resolve_confined_nonsymlink_path(stg_dir, rel_p)
-            dst_p = _resolve_confined_nonsymlink_path(tgt_dir, rel_p)
-            dst_p.parent.mkdir(parents=True, exist_ok=True)
-            tmp_dst = dst_p.parent / f"._sciorigin_dep_{os.getpid()}_{dst_p.name}"
-            try:
-                if rel_p in prepared_repro_bytes:
-                    tmp_dst.write_bytes(prepared_repro_bytes[rel_p])
-                else:
-                    shutil.copy2(src_p, tmp_dst)
-                os.replace(tmp_dst, dst_p)
-                promoted.append(rel_p)
-            finally:
-                if tmp_dst.exists():
-                    try:
-                        tmp_dst.unlink()
-                    except OSError:
-                        pass
-
-        # 4. Atomically update target `quality_audit.json` and finalize `deploy_receipt.json`
-        merged_dh: Dict[str, str] = {}
-        if old_aud_parsed is not None and isinstance(old_aud_parsed.get("deliverable_hashes"), dict):
-            merged_dh.update({str(k): str(v) for k, v in old_aud_parsed["deliverable_hashes"].items()})
-        ci_dh = {str(k).replace("\\", "/").lower(): str(k) for k in merged_dh.keys()}
-        for ent in receipt_entries:
-            rp_s = str(ent["rel_path"])
-            k_dh = ci_dh.get(rp_s.lower(), rp_s)
-            merged_dh[k_dh] = str(ent["deployed_sha256"])
-            ci_dh[rp_s.lower()] = k_dh
-        base_aud_obj["deliverable_hashes"] = merged_dh
         tmp_aud_dep = tgt_dir / f"._sciorigin_depaud_{os.getpid()}.json"
         try:
-            tmp_aud_dep.write_text(_json.dumps(base_aud_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            for it in items:
+                rel_p = str(it["rel_path"])
+                src_p = _resolve_confined_nonsymlink_path(stg_dir, rel_p)
+                dst_p = _resolve_confined_nonsymlink_path(tgt_dir, rel_p)
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                tmp_dst = dst_p.parent / f"._sciorigin_dep_{os.getpid()}_{dst_p.name}"
+                try:
+                    if rel_p in prepared_repro_bytes:
+                        tmp_dst.write_bytes(prepared_repro_bytes[rel_p])
+                    else:
+                        shutil.copy2(src_p, tmp_dst)
+                    os.replace(tmp_dst, dst_p)
+                    promoted.append(rel_p)
+                finally:
+                    if tmp_dst.exists():
+                        try:
+                            tmp_dst.unlink()
+                        except OSError:
+                            pass
+
+            tmp_aud_dep.write_bytes(new_aud_bytes)
             os.replace(tmp_aud_dep, aud_tgt)
-        finally:
+        except BaseException:
             if tmp_aud_dep.exists():
                 try:
                     tmp_aud_dep.unlink()
                 except OSError:
                     pass
+            cur_aud_err = tc.sha256_file(aud_tgt) if aud_tgt.is_file() else None
+            partial_dep_entries: List[Dict[str, Any]] = []
+            for ent_d in receipt_entries:
+                rp_d = str(ent_d["rel_path"])
+                fp_d = _resolve_confined_nonsymlink_path(tgt_dir, rp_d)
+                partial_dep_entries.append(
+                    {
+                        "rel_path": rp_d,
+                        "existed_before_deploy": bool(ent_d["existed_before_deploy"]),
+                        "pre_deploy_sha256": ent_d.get("pre_deploy_sha256"),
+                        "deployed_sha256": tc.sha256_file(fp_d) if fp_d.is_file() else None,
+                    }
+                )
+            tmp_err_dep = bdir / f"._sciorigin_deperr_{os.getpid()}.json"
+            try:
+                tmp_err_dep.write_text(
+                    _json.dumps(
+                        {
+                            "schema_version": 1,
+                            "batch_id": bid,
+                            "kind": "staged_deploy",
+                            "status": "interrupted_or_error",
+                            "target_dir": str(tgt_dir),
+                            "stage_dir": str(stg_dir),
+                            "backup_dir": str(bdir),
+                            "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "rolled_back": False,
+                            "had_prior_quality_audit": had_prior_audit,
+                            "prior_quality_audit_sha256": prior_audit_sha,
+                            "audit_deployed_sha256": cur_aud_err,
+                            "entries": partial_dep_entries,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(tmp_err_dep, rec_p)
+            except OSError:
+                pass
+            finally:
+                if tmp_err_dep.exists():
+                    try:
+                        tmp_err_dep.unlink()
+                    except OSError:
+                        pass
+            raise
+
         aud_dep_sha = tc.sha256_file(aud_tgt)
 
         tmp_rec_dep = bdir / f"._sciorigin_deprec_{os.getpid()}.json"
@@ -6270,27 +6844,24 @@ def rollback_deployed_batch(
     """
     import json as _json
 
-    bdir, expected_tgt = _resolve_batch_subdir(target_or_backup_dir, "_backups", "deploy_receipt.json", batch_id=batch_id)
-    _assert_tree_no_symlinks(bdir, label="backup_dir")
-    rec_p = bdir / "deploy_receipt.json"
-    receipt = _json.loads(rec_p.read_text(encoding="utf-8"))
-    bid = validate_safe_batch_id(str(receipt["batch_id"]))
-    if bid != bdir.name:
-        raise ValueError(f"ERR_INVALID_BATCH_ID: Receipt batch_id {bid!r} != backup folder {bdir.name!r}.")
-    tgt_abs = assert_no_symlink_lineage(str(receipt["target_dir"]), label="receipt.target_dir")
-    tgt_dir = tgt_abs.resolve()
-    if tgt_dir != expected_tgt:
-        raise ValueError(
-            f"ERR_PATH_TRAVERSAL: Receipt target_dir '{tgt_dir}' does not match confined parent '{expected_tgt}'."
-        )
-
-    with delivery_dir_lock(tgt_dir):
+    lock_tgt_rb = _resolve_expected_target_for_batch_lock(target_or_backup_dir, "_backups", "deploy_receipt.json")
+    with delivery_dir_lock(lock_tgt_rb):
+        bdir, expected_tgt = _resolve_batch_subdir(target_or_backup_dir, "_backups", "deploy_receipt.json", batch_id=batch_id)
+        _assert_tree_no_symlinks(bdir, label="backup_dir")
+        rec_p = bdir / "deploy_receipt.json"
         receipt = _json.loads(rec_p.read_text(encoding="utf-8"))
+        bid = validate_safe_batch_id(str(receipt["batch_id"]))
+        if bid != bdir.name:
+            raise ValueError(f"ERR_INVALID_BATCH_ID: Receipt batch_id {bid!r} != backup folder {bdir.name!r}.")
+        tgt_abs = assert_no_symlink_lineage(str(receipt["target_dir"]), label="receipt.target_dir")
+        tgt_dir = tgt_abs.resolve()
+        if tgt_dir != expected_tgt:
+            raise ValueError(
+                f"ERR_PATH_TRAVERSAL: Receipt target_dir '{tgt_dir}' does not match confined parent '{expected_tgt}'."
+            )
         if bool(receipt.get("rolled_back", False)) and not force:
             raise ValueError(f"ERR_ALREADY_ROLLED_BACK: Batch '{bid}' was already rolled back.")
 
-        rec_status = str(receipt.get("status") or "deployed")
-        is_incomplete = rec_status != "deployed"
         entries = [dict(e) for e in (receipt.get("entries") or []) if isinstance(e, dict)]
         bfiles = bdir / "files"
         if bfiles.exists():
@@ -6357,9 +6928,20 @@ def rollback_deployed_batch(
         aud_dep_sha = receipt.get("audit_deployed_sha256")
         cur_tgt_aud_sha = tc.sha256_file(aud_tgt) if aud_tgt.is_file() else None
         cur_aud_matches_deploy = (
-            is_incomplete
-            or (cur_tgt_aud_sha is not None and isinstance(aud_dep_sha, str) and bool(aud_dep_sha) and cur_tgt_aud_sha == aud_dep_sha)
-            or (had_prior_aud and cur_tgt_aud_sha is not None and isinstance(prior_aud_sha_exp, str) and bool(prior_aud_sha_exp) and cur_tgt_aud_sha == prior_aud_sha_exp)
+            bool(force)
+            or (
+                cur_tgt_aud_sha is not None
+                and isinstance(aud_dep_sha, str)
+                and bool(aud_dep_sha)
+                and cur_tgt_aud_sha == aud_dep_sha
+            )
+            or (
+                had_prior_aud
+                and cur_tgt_aud_sha is not None
+                and isinstance(prior_aud_sha_exp, str)
+                and bool(prior_aud_sha_exp)
+                and cur_tgt_aud_sha == prior_aud_sha_exp
+            )
             or ((not had_prior_aud) and cur_tgt_aud_sha is None)
         )
         merged_audit_bytes: Optional[bytes] = None
@@ -6368,29 +6950,21 @@ def rollback_deployed_batch(
             audit_action = "restore_backup"
         elif cur_aud_matches_deploy and (not had_prior_aud):
             audit_action = "quarantine" if aud_tgt.is_file() else "none"
-        elif aud_tgt.is_file():
-            try:
-                cur_a = _json.loads(aud_tgt.read_text(encoding="utf-8"))
-                if not isinstance(cur_a, dict):
-                    raise ValueError("quality_audit.json root is not an object")
-            except Exception as exc_aud:
-                raise ValueError(
-                    f"ERR_ROLLBACK_LEDGER_CORRUPT: Failed to parse quality_audit.json during rollback: {exc_aud}"
-                ) from exc_aud
-            dh_cur = dict(cur_a.get("deliverable_hashes") or {})
-            ci_to_orig = {str(k).replace("\\", "/").lower(): str(k) for k in dh_cur.keys()}
-            prior_ci = {str(k).replace("\\", "/").lower(): (str(k), str(v)) for k, v in prior_dh.items()}
-            for ent in entries:
-                rp_e = str(ent["rel_path"])
-                rp_low = rp_e.replace("\\", "/").lower()
-                if rp_low in ci_to_orig:
-                    dh_cur.pop(ci_to_orig[rp_low], None)
-                if bool(ent.get("existed_before_deploy")) and rp_low in prior_ci:
-                    orig_k, orig_v = prior_ci[rp_low]
-                    dh_cur[orig_k] = orig_v
-            cur_a["deliverable_hashes"] = dh_cur
-            merged_audit_bytes = _json.dumps(cur_a, ensure_ascii=False, indent=2).encode("utf-8")
-            audit_action = "write_merged"
+        else:
+            if aud_tgt.is_file():
+                try:
+                    cur_a = _json.loads(aud_tgt.read_text(encoding="utf-8"))
+                    if not isinstance(cur_a, dict) or not isinstance(cur_a.get("deliverable_hashes"), dict):
+                        raise ValueError("quality_audit.json is not a valid SciOrigin ledger object")
+                except Exception as exc_aud:
+                    raise ValueError(
+                        f"ERR_ROLLBACK_LEDGER_CORRUPT: Failed to parse quality_audit.json during rollback: {exc_aud}"
+                    ) from exc_aud
+            raise ValueError(
+                f"ERR_ROLLBACK_POST_DEPLOY_MODIFIED: Refusing to roll back batch '{bid}' because target "
+                "quality_audit.json was modified after deployment; pass `--force` only if you intend to "
+                "override post-deploy changes."
+            )
 
         # 2. Execute atomic restore & quarantine ONLY tracked newly added files (`existed_before_deploy == False`)
         quarantine_dir = bdir / "rolled_back_new"

@@ -1203,6 +1203,7 @@ def update_existing_origin(
     *,
     export_spec: Optional[Dict[str, Any]] = None,
     origin_extension: Optional[Dict[str, Any]] = None,
+    defer_writeback_to_commit: bool = False,
 ) -> Dict[str, Any]:
     """
     v8.5/v8.7 Copy-First Safe `.opju`/`.opj` Data Refresh Engine:
@@ -1319,6 +1320,8 @@ def update_existing_origin(
         "detail": "Writeback disabled (copy-first default); original source project untouched.",
     }
 
+    pending_wb_spec: Optional[Dict[str, Any]] = None
+
     def _build_payload(status: str, error_code: Optional[str], caps_dict: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         out_p_dict: Dict[str, Any] = {
             "status": status,
@@ -1353,6 +1356,8 @@ def update_existing_origin(
         }
         if ext_receipt is not None:
             out_p_dict["origin_extension"] = ext_receipt
+        if pending_wb_spec is not None and status == "ok":
+            out_p_dict["_pending_writeback"] = pending_wb_spec
         return out_p_dict
 
     def _fail(code: str, detail: str, caps_dict: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1757,22 +1762,111 @@ def update_existing_origin(
             effective_audit["passed"] = False
             eff_errs.extend(rendered_audit.get("blocking_errors") or [])
         effective_audit["blocking_errors"] = eff_errs
-        writeback_res = ob.execute_safe_opju_writeback(
-            source_path,
-            Path(saved_working_opju or working_opju_str),
-            expected_sha256=writeback_cfg.get("expected_sha256"),
-            preflight_sha256=source_sha256,
-            audit=effective_audit,
-            allow_clipped_writeback=allow_clipped_wb,
-            allow_fixed_row_window_writeback=(allow_fixed_row_wb or allow_fixed_alias_wb),
-        )
-        if writeback_res.get("performed"):
-            source_unchanged = False
+
+        work_wb_p = Path(saved_working_opju or working_opju_str)
+        if defer_writeback_to_commit:
+            # Validate all pre-swap writeback gates WITHOUT mutating `source_path` inside the sandbox;
+            # actual atomic `source_path` swap runs during target delivery commit AFTER target-collision checks pass.
+            exp_hash = str(writeback_cfg.get("expected_sha256") or "").strip()
+            waive_fixed_win = bool(allow_fixed_row_wb or allow_fixed_alias_wb)
+            has_unwaived_fixed_win = (not waive_fixed_win) and any(
+                "WARN_FIXED_PLOT_ROW_WINDOW"
+                in (str(w.get("code") or w.get("level") or "") if isinstance(w, dict) else str(w))
+                for w in (effective_audit.get("warnings") or ())
+            )
+            clip_items_wb = [
+                c
+                for c in (effective_audit.get("clipping_report") or ())
+                if isinstance(c, dict) and (int(c.get("clipped_x_count", 0)) > 0 or int(c.get("clipped_y_count", 0)) > 0)
+            ]
+            wb_pre_err: Optional[Tuple[str, str]] = None
+            if not re.fullmatch(r"[0-9a-f]{64}", exp_hash):
+                wb_pre_err = ("ERR_WRITEBACK_HASH_REQUIRED", "writeback.enabled=true requires a 64-char lowercase hex expected_sha256.")
+            elif source_path.suffix.lower() != work_wb_p.suffix.lower():
+                wb_pre_err = (
+                    "ERR_WRITEBACK_EXT_MISMATCH",
+                    f"Refused writeback: working file extension {work_wb_p.suffix!r} differs from source {source_path.suffix!r}.",
+                )
+            elif effective_audit.get("passed") is not True or len(eff_errs) > 0:
+                wb_pre_err = ("ERR_WRITEBACK_AUDIT_FAILED", "Refused writeback: project update audit did not pass cleanly.")
+            elif has_unwaived_fixed_win:
+                wb_pre_err = (
+                    "ERR_WRITEBACK_AUDIT_FAILED",
+                    "Refused writeback: WARN_FIXED_PLOT_ROW_WINDOW detected (set allow_fixed_row_window_writeback=true to waive).",
+                )
+            elif clip_items_wb and not allow_clipped_wb:
+                wb_pre_err = (
+                    "ERR_AXIS_CLIPPED_AFTER_UPDATE",
+                    f"Refused writeback: {len(clip_items_wb)} plot(s) clipped after update (set allow_clipped_writeback=true to override).",
+                )
+            else:
+                try:
+                    live_sha_pre = tc.sha256_file(source_path)
+                    if exp_hash != source_sha256 or live_sha_pre != exp_hash:
+                        wb_pre_err = (
+                            "ERR_SOURCE_MODIFIED_CONCURRENTLY",
+                            f"Source SHA-256 mismatch (expected={exp_hash}, preflight={source_sha256}, live={live_sha_pre}).",
+                        )
+                except OSError as exc_wb_io:
+                    wb_pre_err = ("ERR_WRITEBACK_SOURCE_LOCKED", f"Source file unreadable before writeback: {exc_wb_io}")
+
+            if wb_pre_err is not None:
+                wb_code, wb_detail = wb_pre_err
+                writeback_res = {
+                    "enabled": True,
+                    "performed": False,
+                    "source_path": str(source_path.resolve()),
+                    "working_path": str(work_wb_p.resolve()),
+                    "backup_path": None,
+                    "backup_sha256": None,
+                    "pre_swap_sha256": None,
+                    "post_swap_sha256": None,
+                    "error_code": wb_code,
+                    "detail": wb_detail,
+                }
+                err_wb = {"level": wb_code, "code": wb_code, "detail": wb_detail}
+                blocking_errors.append(err_wb)
+                findings.append(err_wb)
+            else:
+                writeback_res = {
+                    "enabled": True,
+                    "performed": False,
+                    "deferred_to_commit": True,
+                    "source_path": str(source_path.resolve()),
+                    "working_path": str(work_wb_p.resolve()),
+                    "backup_path": None,
+                    "backup_sha256": None,
+                    "pre_swap_sha256": source_sha256,
+                    "post_swap_sha256": None,
+                    "error_code": None,
+                    "detail": "Writeback pre-validated; awaiting target delivery commit.",
+                }
+                pending_wb_spec = {
+                    "source_opju": str(source_path.resolve()),
+                    "working_opju": str(work_wb_p.resolve()),
+                    "expected_sha256": writeback_cfg.get("expected_sha256"),
+                    "preflight_sha256": source_sha256,
+                    "audit": effective_audit,
+                    "allow_clipped_writeback": allow_clipped_wb,
+                    "allow_fixed_row_window_writeback": waive_fixed_win,
+                }
         else:
-            wb_code = str(writeback_res.get("error_code") or "ERR_WRITEBACK_AUDIT_FAILED")
-            err_wb = {"level": wb_code, "code": wb_code, "detail": str(writeback_res.get("detail") or "")}
-            blocking_errors.append(err_wb)
-            findings.append(err_wb)
+            writeback_res = ob.execute_safe_opju_writeback(
+                source_path,
+                work_wb_p,
+                expected_sha256=writeback_cfg.get("expected_sha256"),
+                preflight_sha256=source_sha256,
+                audit=effective_audit,
+                allow_clipped_writeback=allow_clipped_wb,
+                allow_fixed_row_window_writeback=(allow_fixed_row_wb or allow_fixed_alias_wb),
+            )
+            if writeback_res.get("performed"):
+                source_unchanged = False
+            else:
+                wb_code = str(writeback_res.get("error_code") or "ERR_WRITEBACK_AUDIT_FAILED")
+                err_wb = {"level": wb_code, "code": wb_code, "detail": str(writeback_res.get("detail") or "")}
+                blocking_errors.append(err_wb)
+                findings.append(err_wb)
 
     if blocking_errors:
         first_code = str(blocking_errors[0].get("code") or blocking_errors[0].get("level") or "ERR_WRITEBACK_AUDIT_FAILED")

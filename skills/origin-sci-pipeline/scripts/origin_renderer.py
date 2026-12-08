@@ -3966,26 +3966,67 @@ def _render_dual_y_panel_page(
     return gp
 
 
-def _upsample_2d_linear(z_np: np.ndarray, target_min_ny: int = 240, target_min_nx: int = 240) -> np.ndarray:
-    """Linearly interpolate sparse 2D matrices along Y/X so `MATRIX_IMAGE` (`type=220`) renders silky-smooth continuous gradients with zero contour lines."""
+def _upsample_2d_linear(z_np: np.ndarray, target_min_ny: int = 260, target_min_nx: int = 260) -> np.ndarray:
+    """Linearly interpolate sparse 2D matrices along Y/X using integer knot subdivisions so peaks never attenuate."""
     ny, nx = z_np.shape
     out = z_np.astype(float)
     if ny >= 2 and ny < target_min_ny:
+        sub_ky = max(1, math.ceil(float(target_min_ny - 1) / float(ny - 1)))
+        eff_ny = sub_ky * (ny - 1) + 1
         y_old = np.linspace(0.0, 1.0, ny)
-        y_new = np.linspace(0.0, 1.0, target_min_ny)
-        out_y = np.empty((target_min_ny, nx), dtype=float)
+        y_new = np.linspace(0.0, 1.0, eff_ny)
+        out_y = np.empty((eff_ny, nx), dtype=float)
         for j in range(nx):
             out_y[:, j] = np.interp(y_new, y_old, out[:, j])
         out = out_y
     cur_ny, cur_nx = out.shape
     if cur_nx >= 2 and cur_nx < target_min_nx:
+        sub_kx = max(1, math.ceil(float(target_min_nx - 1) / float(cur_nx - 1)))
+        eff_nx = sub_kx * (cur_nx - 1) + 1
         x_old = np.linspace(0.0, 1.0, cur_nx)
-        x_new = np.linspace(0.0, 1.0, target_min_nx)
-        out_x = np.empty((cur_ny, target_min_nx), dtype=float)
+        x_new = np.linspace(0.0, 1.0, eff_nx)
+        out_x = np.empty((cur_ny, eff_nx), dtype=float)
         for i in range(cur_ny):
             out_x[i, :] = np.interp(x_new, x_old, out[i, :])
         out = out_x
     return out
+
+
+def _prepare_contour_2d_render_matrix(
+    z_clipped: np.ndarray,
+    *,
+    has_y_lbls: bool,
+    hide_contour_lines: bool,
+    y1: float,
+    y2: float,
+) -> Tuple[np.ndarray, float, float]:
+    """
+    Build knot-aligned 2D render matrix `(z_render, y_map_lo, y_map_hi)` for `_render_contour_2d_page`:
+      - When `has_y_lbls and ny >= 2`, pads half-bands `[0.5, ny + 0.5]` and samples at
+        `target_ny = 2 * m_sub * ny + 1 >= 261` (`step = 1 / (2 * m_sub)`), landing strictly on every
+        integer row center `1.0 .. ny` with zero peak attenuation across all `ny` (including `ny > 160`).
+      - Otherwise upsamples sparse grids to `>= 260` along Y/X while never downsampling `ny > 260` or `nx > 260`.
+    """
+    ny, nx = z_clipped.shape
+    if has_y_lbls and ny >= 2:
+        y_map_lo, y_map_hi = 0.5, float(ny) + 0.5
+        m_sub = max(1, math.ceil(130.0 / float(max(1, ny))))
+        target_ny = 2 * m_sub * ny + 1
+        y_knots = np.concatenate(([0.5], np.arange(1, ny + 1, dtype=float), [float(ny) + 0.5]))
+        z_knots = np.vstack([z_clipped[0:1, :], z_clipped, z_clipped[-1:, :]])
+        y_dense = np.linspace(0.5, float(ny) + 0.5, target_ny)
+        z_up_y = np.empty((target_ny, nx), dtype=float)
+        for j_col in range(nx):
+            z_up_y[:, j_col] = np.interp(y_dense, y_knots, z_knots[:, j_col])
+        z_render = _upsample_2d_linear(z_up_y, target_min_ny=target_ny, target_min_nx=max(260, nx))
+    else:
+        y_map_lo, y_map_hi = float(y1), float(y2)
+        z_render = (
+            _upsample_2d_linear(z_clipped, target_min_ny=max(260, ny), target_min_nx=max(260, nx))
+            if hide_contour_lines
+            else z_clipped
+        )
+    return z_render, y_map_lo, y_map_hi
 
 
 def _render_contour_2d_page(
@@ -4058,23 +4099,13 @@ def _render_contour_2d_page(
         ms_raw.from_np(z_np)
         ms_raw.xymap = (x1, x2, y1, y2)
         z_clipped = np.clip(z_np, z_lo, z_hi)
-        if has_y_lbls and ny >= 2:
-            # Pad half-band top (`0.5`) and bottom (`ny + 0.5`) so first/last state clouds sit centered in full bands
-            y_map_lo, y_map_hi = 0.5, float(ny) + 0.5
-            y_knots = np.concatenate(([0.5], np.arange(1, ny + 1, dtype=float), [float(ny) + 0.5]))
-            z_knots = np.vstack([z_clipped[0:1, :], z_clipped, z_clipped[-1:, :]])
-            y_dense = np.linspace(0.5, float(ny) + 0.5, 160)
-            z_up_y = np.empty((160, nx), dtype=float)
-            for j_col in range(nx):
-                z_up_y[:, j_col] = np.interp(y_dense, y_knots, z_knots[:, j_col])
-            z_render = _upsample_2d_linear(z_up_y, target_min_ny=160, target_min_nx=max(160, nx))
-        else:
-            y_map_lo, y_map_hi = y1, y2
-            z_render = (
-                _upsample_2d_linear(z_clipped, target_min_ny=160, target_min_nx=max(160, nx))
-                if contour_layer.hide_contour_lines
-                else z_clipped
-            )
+        z_render, y_map_lo, y_map_hi = _prepare_contour_2d_render_matrix(
+            z_clipped,
+            has_y_lbls=has_y_lbls,
+            hide_contour_lines=bool(contour_layer.hide_contour_lines),
+            y1=y1,
+            y2=y2,
+        )
         ms.from_np(z_render)
         ms.xymap = (x1, x2, y_map_lo, y_map_hi)
         if contour_layer.hide_contour_lines:

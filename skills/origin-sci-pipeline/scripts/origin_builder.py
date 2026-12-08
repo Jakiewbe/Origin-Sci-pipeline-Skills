@@ -3067,6 +3067,7 @@ def export_origin_publication_figures(
                 width_in=eff_width_in,
                 margin_mode=eff_margin_mode,
                 caps=caps_cur,
+                trim_pad_px=eff_trim_pad_px,
             )
 
         qa_src_raw = res.get("png") or res.get("tif")
@@ -3095,6 +3096,7 @@ def export_origin_publication_figures(
                         export_png=True,
                         caps=caps_cur,
                         record_receipt=False,
+                        trim_pad_px=eff_trim_pad_px,
                     )
                     tmp_png_raw = tmp_png_res.get("png")
                     if tmp_png_raw and Path(tmp_png_raw).exists():

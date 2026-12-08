@@ -2380,6 +2380,136 @@ def trim_raster_uniform_pad(
         }
 
 
+def _trim_and_fit_raster_exact_pad(
+    image_path: str | Path,
+    pad_px: int,
+    *,
+    target_width_px: Optional[int] = None,
+    expected_dpi: int = 300,
+    tif_compression: str = "lzw",
+    bg_threshold: int = 252,
+) -> Dict[str, Any]:
+    """
+    Trim outer white margins from `image_path` while guaranteeing BOTH an exact `pad_px` uniform
+    white border on all 4 sides AND (when `target_width_px` is explicitly requested) exact total
+    output width `target_width_px` (`inner_w = target_width_px - 2 * pad`).
+    """
+    from PIL import Image
+
+    p = Path(image_path).resolve()
+    if target_width_px is None:
+        return trim_raster_uniform_pad(
+            p,
+            pad_px,
+            expected_dpi=expected_dpi,
+            tif_compression=tif_compression,
+            bg_threshold=bg_threshold,
+        )
+
+    tgt_w = max(1, int(target_width_px))
+    pad_i = max(0, int(pad_px))
+    thr_i = max(1, min(255, int(bg_threshold)))
+    raw_bytes = p.read_bytes()
+    with Image.open(io.BytesIO(raw_bytes)) as im_in:
+        orig_fmt = str(im_in.format or "").upper()
+        rgb = im_in.convert("RGB")
+        w, h = rgb.size
+        corners = [
+            rgb.getpixel((0, 0)),
+            rgb.getpixel((max(0, w - 1), 0)),
+            rgb.getpixel((0, max(0, h - 1))),
+            rgb.getpixel((max(0, w - 1), max(0, h - 1))),
+        ]
+        non_white_bg = all(min(px) < thr_i for px in corners)
+        lut = [255 if v < thr_i else 0 for v in range(256)]
+        fg_bbox = None if non_white_bg else rgb.point(lut * 3).convert("L").getbbox()
+        if non_white_bg or fg_bbox is None:
+            final_sz = _resize_raster_to_exact_width_px(
+                p,
+                tgt_w,
+                expected_dpi=expected_dpi,
+                tif_compression=tif_compression,
+            )
+            return {
+                "trimmed": False,
+                "trim_skip_reason": "non_white_canvas_background" if non_white_bg else "uniform_white_canvas",
+                "pre_trim_size_px": [w, h],
+                "post_trim_size_px": final_sz,
+                "trim_crop_box_px": [0, 0, w, h],
+                "trim_pad_px": pad_i,
+            }
+
+        bx0, by0, bx1, by1 = fg_bbox
+        fg_crop = rgb.crop((bx0, by0, bx1, by1))
+        fg_w, fg_h = fg_crop.size
+        eff_pad = pad_i if tgt_w > 2 * pad_i else max(0, (tgt_w - 1) // 2)
+        inner_w = max(1, tgt_w - 2 * eff_pad)
+        inner_h = max(1, int(round(float(fg_h) * (float(inner_w) / max(float(fg_w), 1.0)))))
+        fg_resized = (
+            fg_crop.resize((inner_w, inner_h), resample=Image.Resampling.LANCZOS)
+            if (fg_w, fg_h) != (inner_w, inner_h)
+            else fg_crop
+        )
+        inner_bb = fg_resized.point(lut * 3).convert("L").getbbox()
+        if inner_bb is not None and inner_bb != (0, 0, inner_w, inner_h):
+            def _clamp_px(px_rgb: Tuple[int, int, int]) -> Tuple[int, int, int]:
+                c_cap = thr_i - 1
+                return (min(px_rgb[0], c_cap), min(px_rgb[1], c_cap), min(px_rgb[2], c_cap))
+
+            if inner_bb[0] > 0:
+                ye = min(range(inner_h), key=lambda yy: min(fg_resized.getpixel((0, yy))))
+                fg_resized.putpixel((0, ye), _clamp_px(fg_resized.getpixel((0, ye))))
+            if inner_bb[2] < inner_w:
+                ye = min(range(inner_h), key=lambda yy: min(fg_resized.getpixel((inner_w - 1, yy))))
+                fg_resized.putpixel((inner_w - 1, ye), _clamp_px(fg_resized.getpixel((inner_w - 1, ye))))
+            if inner_bb[1] > 0:
+                xe = min(range(inner_w), key=lambda xx: min(fg_resized.getpixel((xx, 0))))
+                fg_resized.putpixel((xe, 0), _clamp_px(fg_resized.getpixel((xe, 0))))
+            if inner_bb[3] < inner_h:
+                xe = min(range(inner_w), key=lambda xx: min(fg_resized.getpixel((xx, inner_h - 1))))
+                fg_resized.putpixel((xe, inner_h - 1), _clamp_px(fg_resized.getpixel((xx_last := xe, inner_h - 1))))
+                _ = xx_last
+
+        out_w = inner_w + 2 * eff_pad
+        out_h = inner_h + 2 * eff_pad
+        out_im = Image.new("RGB", (out_w, out_h), (255, 255, 255))
+        out_im.paste(fg_resized, (eff_pad, eff_pad))
+
+    is_tif = p.suffix.lower() in (".tif", ".tiff") or orig_fmt == "TIFF"
+    save_kw: Dict[str, Any] = {
+        "format": "TIFF" if is_tif else "PNG",
+        "dpi": (int(expected_dpi), int(expected_dpi)),
+    }
+    if is_tif:
+        comp_low = str(tif_compression or "lzw").strip().lower()
+        if comp_low == "lzw":
+            save_kw["compression"] = "tiff_lzw"
+        elif comp_low == "packbits":
+            save_kw["compression"] = "packbits"
+    tmp_out = p.parent / f"_sciorigin_trimfit_{os.getpid()}_{uuid.uuid4().hex[:8]}{p.suffix}"
+    try:
+        out_im.save(tmp_out, **save_kw)
+        os.replace(tmp_out, p)
+    finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+    return {
+        "trimmed": True,
+        "pre_trim_size_px": [w, h],
+        "post_trim_size_px": [out_w, out_h],
+        "trim_crop_box_px": [
+            max(0, int(bx0) - eff_pad),
+            max(0, int(by0) - eff_pad),
+            min(w, int(bx1) + eff_pad),
+            min(h, int(by1) + eff_pad),
+        ],
+        "trim_pad_px": eff_pad,
+    }
+
+
 def apply_dataplot_label_twopass(
     dp_or_plot: Any,
     *,
@@ -2568,12 +2698,22 @@ def safe_expgraph_tif_and_png(
     # briefly activate visible window + `gp.save_fig` and restore prior visibility state in `finally`.
     if (export_tif or export_png) and has_3d_opengl_layer(op, gp):
         is_page_3d = req_margin == 2
+        has_explicit_w_3d = req_width_in is not None and req_width_in > 0.0
         pw_in_3d = _graph_page_width_in_safe(gp, fallback_in=8.0)
-        eff_w_in_3d = req_width_in if (req_width_in is not None and req_width_in > 0.0) else pw_in_3d
-        req_px_w_3d = max(1, int(round(eff_w_in_3d * float(dpi_val)))) if (is_page_3d or req_width_in is not None) else None
-        capture_px_3d = req_px_w_3d if is_page_3d else max(1800, int(round(float(dpi_val) * max(pw_in_3d, eff_w_in_3d))))
+        page_px_w_3d = max(1, int(round(pw_in_3d * float(dpi_val))))
+        req_px_w_3d = (
+            max(1, int(round(float(req_width_in) * float(dpi_val))))
+            if has_explicit_w_3d
+            else (page_px_w_3d if is_page_3d else None)
+        )
         do_trim_3d = (not is_page_3d) or (trim_pad_px is not None)
-        eff_3d_pad = 36 if trim_pad_px is None else int(trim_pad_px)
+        eff_3d_pad = 36 if trim_pad_px is None else max(0, int(trim_pad_px))
+        if not do_trim_3d:
+            capture_px_3d = req_px_w_3d
+        elif not has_explicit_w_3d:
+            capture_px_3d = page_px_w_3d
+        else:
+            capture_px_3d = max(1200, page_px_w_3d, int(req_px_w_3d or 1))
         was_shown = False
         try:
             get_sh = getattr(op, "get_show", None)
@@ -2614,12 +2754,14 @@ def safe_expgraph_tif_and_png(
             if fmt_3d == "tif" and enforce_rgb_tif:
                 ensure_rgb_lzw_tiff(rp_3d, expected_dpi=dpi_val, compression=comp_key)
             if do_trim_3d:
-                t_meta = trim_raster_uniform_pad(
+                t_meta = _trim_and_fit_raster_exact_pad(
                     rp_3d,
                     eff_3d_pad,
+                    target_width_px=(req_px_w_3d if has_explicit_w_3d else None),
                     expected_dpi=dpi_val,
                     tif_compression=comp_key,
                 )
+                final_sz = list(t_meta["post_trim_size_px"])
             else:
                 with Image.open(io.BytesIO(rp_3d.read_bytes())) as im_ut:
                     uw, uh = im_ut.size
@@ -2630,15 +2772,15 @@ def safe_expgraph_tif_and_png(
                     "trim_crop_box_px": [0, 0, uw, uh],
                     "trim_pad_px": None,
                 }
-            final_sz = list(t_meta["post_trim_size_px"])
-            if req_px_w_3d is not None and final_sz[0] != req_px_w_3d:
-                final_sz = _resize_raster_to_exact_width_px(
-                    rp_3d,
-                    req_px_w_3d,
-                    expected_dpi=dpi_val,
-                    tif_compression=comp_key,
-                )
-                t_meta["post_trim_size_px"] = final_sz
+                final_sz = [uw, uh]
+                if req_px_w_3d is not None and final_sz[0] != req_px_w_3d:
+                    final_sz = _resize_raster_to_exact_width_px(
+                        rp_3d,
+                        req_px_w_3d,
+                        expected_dpi=dpi_val,
+                        tif_compression=comp_key,
+                    )
+                    t_meta["post_trim_size_px"] = final_sz
             res[fmt_3d] = str(rp_3d.resolve())
             if record_receipt:
                 record_export_receipt(
@@ -2919,6 +3061,7 @@ def safe_expgraph_pdf(
     margin_mode: Optional[int] = None,
     caps: Optional[OriginCapabilities] = None,
     record_receipt: bool = True,
+    trim_pad_px: Optional[int] = None,
 ) -> str:
     """Export vector PDF via `expGraph` with margin and overwrite syntax cascade."""
     out_p = Path(out_dir).resolve()
@@ -2935,10 +3078,20 @@ def safe_expgraph_pdf(
     if has_3d_opengl_layer(op, gp):
         from PIL import Image
 
+        is_page_pdf = req_margin == 2
+        has_explicit_w_pdf = req_width_in is not None and req_width_in > 0.0
         pw_in_pdf = _graph_page_width_in_safe(gp, fallback_in=8.0)
-        eff_w_in_pdf = req_width_in if (req_width_in is not None and req_width_in > 0.0) else pw_in_pdf
+        eff_w_in_pdf = req_width_in if has_explicit_w_pdf else pw_in_pdf
+        page_px_w_pdf = max(1, int(round(pw_in_pdf * 300.0)))
         target_px_pdf = max(1, int(round(eff_w_in_pdf * 300.0)))
-        wgl_render_px_pdf = max(64, target_px_pdf) if req_margin == 2 else max(1800, target_px_pdf)
+        do_trim_pdf = (not is_page_pdf) or (trim_pad_px is not None)
+        eff_pdf_pad = 36 if trim_pad_px is None else max(0, int(trim_pad_px))
+        if not do_trim_pdf:
+            wgl_render_px_pdf = max(64, target_px_pdf)
+        elif not has_explicit_w_pdf:
+            wgl_render_px_pdf = max(64, page_px_w_pdf)
+        else:
+            wgl_render_px_pdf = max(1200, page_px_w_pdf, target_px_pdf)
         was_shown_pdf = False
         try:
             get_sh = getattr(op, "get_show", None)
@@ -2958,14 +3111,26 @@ def safe_expgraph_pdf(
             cand_3d_png = _resolve_owned_expgraph_file(str(res_3d or ""), tmp_3d_png, tmp_3d_stem)
             if cand_3d_png is None or not cand_3d_png.is_file():
                 raise RuntimeError(f"Origin 3D save_fig failed during PDF export for '{gp_name}'")
-            if req_margin != 2:
-                trim_raster_uniform_pad(cand_3d_png, 36, expected_dpi=300)
+            if do_trim_pdf:
+                if has_explicit_w_pdf:
+                    _trim_and_fit_raster_exact_pad(
+                        cand_3d_png,
+                        eff_pdf_pad,
+                        target_width_px=target_px_pdf,
+                        expected_dpi=300,
+                    )
+                else:
+                    _resize_raster_to_exact_width_px(cand_3d_png, page_px_w_pdf, expected_dpi=300)
+                    trim_raster_uniform_pad(cand_3d_png, eff_pdf_pad, expected_dpi=300)
             with Image.open(io.BytesIO(cand_3d_png.read_bytes())) as im_3d:
                 rgb_3d = im_3d.convert("RGB")
-                if rgb_3d.width != target_px_pdf:
+                if not do_trim_pdf and rgb_3d.width != target_px_pdf:
                     tgt_h_pdf = max(1, int(round(float(rgb_3d.height) * (float(target_px_pdf) / max(float(rgb_3d.width), 1.0)))))
                     rgb_3d = rgb_3d.resize((target_px_pdf, tgt_h_pdf), resample=Image.Resampling.LANCZOS)
-                eff_pdf_res = float(rgb_3d.width) / max(1.0 / 25.4, float(eff_w_in_pdf))
+                if do_trim_pdf and not has_explicit_w_pdf:
+                    eff_pdf_res = 300.0
+                else:
+                    eff_pdf_res = float(rgb_3d.width) / max(1.0 / 25.4, float(eff_w_in_pdf))
                 rgb_3d.save(tmp_3d_pdf, format="PDF", resolution=eff_pdf_res)
             os.replace(tmp_3d_pdf, pdf_p)
             resolved_pdf_3d = str(pdf_p.resolve())

@@ -619,10 +619,7 @@ def validate_domain_mode_config(
                 raise FileNotFoundError(f"Configured {field_p} not found: {raw_ref}")
 
     return {
-        "title": _safe_stem(
-            cfg.get("title") or cfg.get("project_title") or cfg.get("sample_name"),
-            default=f"SciOrigin_{mode}",
-        ),
+        "title": str(cfg.get("title") or cfg.get("project_title") or cfg.get("sample_name") or f"SciOrigin_{mode}"),
         "journal_spec": eff_js,
         "paper_id": ps_norm["paper_id"] if ps_norm else None,
         "style_preset": style_d.get("preset_id") or style_d.get("name") or cfg.get("style_preset") or origin_theme.DEFAULT_STYLE_PRESET,
@@ -680,7 +677,8 @@ def run_domain_mode(
 
     if mode == "deconvolve":
         preset_data, merged_regions = _load_explicit_preset_and_regions(cfg)
-        sample_name = _safe_stem(cfg.get("sample_name"), default="Sample")
+        raw_sample_name = str(cfg.get("sample_name") if cfg.get("sample_name") is not None else "Sample")
+        sample_stem = _safe_stem(raw_sample_name, default="Sample")
         modality = str(cfg.get("modality", "XPS")).strip().upper() or "XPS"
         mod_stem = _safe_stem(modality, default="XPS")
         input_path = Path(cfg["input_file"])
@@ -740,23 +738,35 @@ def run_domain_mode(
             )
 
         xlsx_path = excel_exporter.export_deconv_workbook(
-            regions_results, raw_out_dir / f"{sample_name}_{mod_stem}拟合数据汇总.xlsx", sample_name=sample_name
+            regions_results, raw_out_dir / f"{sample_stem}_{mod_stem}拟合数据汇总.xlsx", sample_name=raw_sample_name
         )
         expected_files.append(xlsx_path)
 
+        used_reg_stems: set[str] = set()
+        reg_to_stem = {
+            reg: origin_project_io.allocate_unique_file_stem(reg, used_reg_stems, default="Region")
+            for reg in regions_results.keys()
+        }
         if use_origin_native:
-            opju_dest = (out_dir / f"{sample_name}_{mod_stem}.opju") if want_opju_saved else (Path(tempfile.gettempdir()) / f"_tmp_{sample_name}_{mod_stem}.opju")
+            stem_to_raw_reg = {st_v: r_k for r_k, st_v in reg_to_stem.items()}
+            native_reg_results = {reg_to_stem[r_k]: r_v for r_k, r_v in regions_results.items()}
+            raw_reg_titles = cfg.get("region_titles") if isinstance(cfg.get("region_titles"), dict) else {}
+            native_reg_titles = {reg_to_stem[r_k]: raw_reg_titles.get(r_k, r_k) for r_k in regions_results.keys()}
+            native_fig_out: Dict[str, Dict[str, str]] = {}
+            opju_dest = (out_dir / f"{sample_stem}_{mod_stem}.opju") if want_opju_saved else (Path(tempfile.gettempdir()) / f"_tmp_{sample_stem}_{mod_stem}.opju")
             saved_opju = origin_builder.build_deconv_opju(
-                regions_results,
+                native_reg_results,
                 opju_dest,
-                sample_name=sample_name,
+                sample_name=sample_stem,
                 minimal_ticks=minimal_ticks,
                 box_thickness=box_thickness,
                 export_dir=out_dir,
                 stem_template=f"{{sample}}_{{reg}}_{mod_stem}",
-                region_titles=cfg.get("region_titles"),
-                exported_figures_out=figure_outputs,
+                region_titles=native_reg_titles,
+                exported_figures_out=native_fig_out,
             )
+            for st_k, fg in native_fig_out.items():
+                figure_outputs[stem_to_raw_reg.get(st_k, st_k)] = fg
             opju_path = saved_opju if want_opju_saved else None
             for fg in figure_outputs.values():
                 expected_files.extend(fg.values())
@@ -766,9 +776,9 @@ def run_domain_mode(
             plt_mod = _lazy_plotter()
             for reg, fit_res in regions_results.items():
                 reg_title = cfg.get("region_titles", {}).get(reg, reg)
-                reg_stem = _safe_stem(reg, default="Region")
+                reg_stem = reg_to_stem[reg]
                 figure_outputs[reg] = plt_mod.plot_deconvolution(
-                    fit_res, out_dir / f"{sample_name}_{reg_stem}_{mod_stem}", region_title=reg_title, sample_title=sample_name, style=style
+                    fit_res, out_dir / f"{sample_stem}_{reg_stem}_{mod_stem}", region_title=reg_title, sample_title=raw_sample_name, style=style
                 )
                 expected_files.extend(figure_outputs[reg].values())
             opju_path = None
@@ -778,7 +788,7 @@ def run_domain_mode(
             {
                 "status": "success",
                 "mode": mode,
-                "sample": sample_name,
+                "sample": raw_sample_name,
                 "charge_anchor": charge_anchor_note,
                 "xlsx": xlsx_path,
                 "opju": opju_path,
@@ -805,11 +815,14 @@ def run_domain_mode(
         cohort_aggregates: List[Dict[str, Any]] = []
         all_individual_rows: List[Dict[str, Any]] = []
         panel_items: List[Dict[str, Any]] = []
+        used_sample_stems: set[str] = set()
 
         for idx_sm, s_spec in enumerate(cfg["samples"]):
-            raw_sid = s_spec["id"]
-            sid = _safe_stem(raw_sid, default=f"Sample_{idx_sm + 1}")
-            sname = s_spec.get("name", raw_sid)
+            sid = str(s_spec["id"])
+            sid_stem = origin_project_io.allocate_unique_file_stem(
+                sid, used_sample_stems, default=f"Sample_{idx_sm + 1}"
+            )
+            sname = s_spec.get("name", sid)
             rep_files = s_spec.get("replicates") or [s_spec["file"]]
             rep_fits: List[Tuple[str, Dict[str, Any]]] = []
 
@@ -847,9 +860,10 @@ def run_domain_mode(
             panel_items.append({"name": sname, "fit": agg["representative_fit"]})
 
             sub_raw = raw_out_dir / "单样品代表谱"
-            excel_exporter.export_deconv_workbook(
-                {reg_name: agg["representative_fit"]}, sub_raw / f"{sid}_{mod_stem}_代表谱数据.xlsx", sample_name=sid
+            rep_xlsx = excel_exporter.export_deconv_workbook(
+                {reg_name: agg["representative_fit"]}, sub_raw / f"{sid_stem}_{mod_stem}_代表谱数据.xlsx", sample_name=sid
             )
+            expected_files.append(rep_xlsx)
 
         comp_defs = reg_cfg["components"]
         comp_labels = [c.get("label", c["name"]) for c in comp_defs]
@@ -1086,7 +1100,7 @@ def run_domain_mode(
 
     if mode == "particle_size":
         title = _resolve_safe_domain_title(cfg, default="Particle_Size_Distribution")
-        sample_name = _safe_stem(cfg.get("sample_name"), default="Sample")
+        sample_name = str(cfg.get("sample_name") if cfg.get("sample_name") is not None else "Sample")
         ps = _lazy_parsers().parse_mastersizer_xls(cfg["input_file"])
         xlims = tuple(cfg["x_limits"]) if "x_limits" in cfg else None
         xlsx_path = excel_exporter.export_particle_size_workbook(ps, raw_out_dir / f"{title}_粒度分布汇总.xlsx", sample_name=sample_name)
@@ -1124,7 +1138,7 @@ def run_domain_mode(
 
     if mode == "epr_spectrum":
         title = _resolve_safe_domain_title(cfg, default="EPR_Derivative")
-        sample_name = _safe_stem(cfg.get("sample_name"), default="Sample")
+        sample_name = str(cfg.get("sample_name") if cfg.get("sample_name") is not None else "Sample")
         parsed = _lazy_parsers().parse_epr(cfg["input_file"])
         epr_m = _lazy_fitting().analyze_epr_derivative(parsed["x"], parsed["y"])
         xlsx_path = excel_exporter.export_epr_workbook(
@@ -1173,7 +1187,7 @@ def run_domain_mode(
 
     if mode == "conductivity":
         title = _resolve_safe_domain_title(cfg, default="Powder_Conductivity")
-        sample_name = _safe_stem(cfg.get("sample_name"), default="Sample")
+        sample_name = str(cfg.get("sample_name") if cfg.get("sample_name") is not None else "Sample")
         log_cond = bool(cfg.get("log_conductivity", True))
         cond = _lazy_parsers().parse_conductivity_xlsx(cfg["input_file"])
         xlsx_path = excel_exporter.export_conductivity_workbook(cond, raw_out_dir / f"{title}_电导与压实汇总.xlsx")
@@ -1384,7 +1398,8 @@ def run_domain_mode(
         )
 
     if mode == "raw_preview":
-        sample_name = _safe_stem(cfg.get("sample_name"), default="Sample")
+        raw_sample_name = str(cfg.get("sample_name") if cfg.get("sample_name") is not None else "Sample")
+        sample_stem = _safe_stem(raw_sample_name, default="Sample")
         modality = str(cfg.get("modality", "XPS")).strip().upper() or "XPS"
         mod_stem = _safe_stem(modality, default="XPS")
         input_path = Path(cfg["input_file"])
@@ -1437,21 +1452,31 @@ def run_domain_mode(
                 findings.append({"level": "INFO_TRACE_SIGNAL", "region": reg, "detail": f"Raw spectrum SNR={snr_val:.1f} < 3.5 (near background/noise)."})
 
         xlsx_path = excel_exporter.export_raw_preview_workbook(
-            raw_regions, raw_out_dir / f"{sample_name}_{mod_stem}_RawPreview.xlsx", sample_name=sample_name
+            raw_regions, raw_out_dir / f"{sample_stem}_{mod_stem}_RawPreview.xlsx", sample_name=raw_sample_name
         )
         expected_files.append(xlsx_path)
 
+        used_raw_reg_stems: set[str] = set()
+        raw_reg_to_stem = {
+            reg: origin_project_io.allocate_unique_file_stem(reg, used_raw_reg_stems, default="Region")
+            for reg in raw_regions.keys()
+        }
         if use_origin_native:
-            opju_dest = (out_dir / f"{sample_name}_{mod_stem}_RawPreview.opju") if want_opju_saved else (Path(tempfile.gettempdir()) / f"_tmp_{sample_name}_{mod_stem}_RawPreview.opju")
+            stem_to_raw_reg_rp = {st_v: r_k for r_k, st_v in raw_reg_to_stem.items()}
+            native_raw_regions = {raw_reg_to_stem[r_k]: r_v for r_k, r_v in raw_regions.items()}
+            native_fig_rp: Dict[str, Dict[str, str]] = {}
+            opju_dest = (out_dir / f"{sample_stem}_{mod_stem}_RawPreview.opju") if want_opju_saved else (Path(tempfile.gettempdir()) / f"_tmp_{sample_stem}_{mod_stem}_RawPreview.opju")
             saved_opju = origin_builder.build_raw_preview_opju(
-                raw_regions,
+                native_raw_regions,
                 opju_dest,
-                sample_name=sample_name,
+                sample_name=sample_stem,
                 minimal_ticks=minimal_ticks,
                 box_thickness=box_thickness,
                 export_dir=out_dir,
-                exported_figures_out=fig_outputs,
+                exported_figures_out=native_fig_rp,
             )
+            for st_k, fg in native_fig_rp.items():
+                fig_outputs[stem_to_raw_reg_rp.get(st_k, st_k)] = fg
             opju_path = saved_opju if want_opju_saved else None
             for fg in fig_outputs.values():
                 expected_files.extend(fg.values())
@@ -1460,13 +1485,13 @@ def run_domain_mode(
         else:
             plt_mod = _lazy_plotter()
             for reg, d in raw_regions.items():
-                reg_stem = _safe_stem(reg, default="Region")
+                reg_stem = raw_reg_to_stem[reg]
                 fig_outputs[reg] = plt_mod.plot_raw_spectrum(
                     d["x"],
                     d["y"],
-                    out_dir / f"{sample_name}_{reg_stem}_RawPreview",
+                    out_dir / f"{sample_stem}_{reg_stem}_RawPreview",
                     region_title=cfg.get("region_titles", {}).get(reg, reg),
-                    sample_title=sample_name,
+                    sample_title=raw_sample_name,
                     x_label=d["x_label"],
                     y_label=d["y_label"],
                     invert_x=d["invert_x"],
@@ -1482,7 +1507,7 @@ def run_domain_mode(
             {
                 "status": "success",
                 "mode": mode,
-                "sample": sample_name,
+                "sample": raw_sample_name,
                 "charge_anchor": shift_note,
                 "xlsx": xlsx_path,
                 "opju": opju_path,
@@ -1497,7 +1522,8 @@ def run_domain_mode(
 
     if mode == "model_sensitivity":
         preset_data, _ = _load_explicit_preset_and_regions(cfg)
-        sample_name = _safe_stem(cfg.get("sample_name"), default="Sample")
+        raw_sample_name = str(cfg.get("sample_name") if cfg.get("sample_name") is not None else "Sample")
+        sample_stem = _safe_stem(raw_sample_name, default="Sample")
         modality = cfg.get("modality", "XPS").upper()
         reg_name = cfg["region"]
         input_path = Path(cfg["input_file"])
@@ -1583,7 +1609,7 @@ def run_domain_mode(
             )
 
         reg_stem = _safe_stem(reg_name, default="Region")
-        title = _resolve_safe_domain_title(cfg, default=f"{sample_name}_{reg_stem}_CandidateModels")
+        title = _resolve_safe_domain_title(cfg, default=f"{sample_stem}_{reg_stem}_CandidateModels")
         xlsx_path = excel_exporter.export_model_sensitivity_workbook(
             model_rows, comp_ranges, raw_out_dir / f"{title}_模型敏感性与触界对比.xlsx"
         )
@@ -1619,7 +1645,7 @@ def run_domain_mode(
             {
                 "status": "success",
                 "mode": mode,
-                "sample": sample_name,
+                "sample": raw_sample_name,
                 "region": reg_name,
                 "charge_anchor": shift_note,
                 "xlsx": xlsx_path,
@@ -1635,7 +1661,8 @@ def run_domain_mode(
         )
 
     if mode == "replot_deconv":
-        sample_name = _safe_stem(cfg.get("sample_name"), default="Sample")
+        raw_sample_name = str(cfg.get("sample_name") if cfg.get("sample_name") is not None else "Sample")
+        sample_stem = _safe_stem(raw_sample_name, default="Sample")
         input_path = Path(cfg["input_file"])
         sheets = cfg["sheets"]
         pal = style["deconv_colors"]["components"]
@@ -1656,19 +1683,31 @@ def run_domain_mode(
                 ],
             }
 
+        used_sh_stems: set[str] = set()
+        sh_to_stem = {
+            sh_n: origin_project_io.allocate_unique_file_stem(sh_n, used_sh_stems, default="Sheet")
+            for sh_n in regions_results.keys()
+        }
         if use_origin_native:
-            opju_dest = (out_dir / f"{sample_name}_Replotted.opju") if want_opju_saved else (Path(tempfile.gettempdir()) / f"_tmp_{sample_name}_Replotted.opju")
+            stem_to_raw_sh = {st_v: s_k for s_k, st_v in sh_to_stem.items()}
+            native_sh_results = {sh_to_stem[s_k]: s_v for s_k, s_v in regions_results.items()}
+            raw_sh_titles = cfg.get("region_titles") if isinstance(cfg.get("region_titles"), dict) else {}
+            native_sh_titles = {sh_to_stem[s_k]: raw_sh_titles.get(s_k, s_k) for s_k in regions_results.keys()}
+            native_fig_sh: Dict[str, Dict[str, str]] = {}
+            opju_dest = (out_dir / f"{sample_stem}_Replotted.opju") if want_opju_saved else (Path(tempfile.gettempdir()) / f"_tmp_{sample_stem}_Replotted.opju")
             saved_opju = origin_builder.build_deconv_opju(
-                regions_results,
+                native_sh_results,
                 opju_dest,
-                sample_name=sample_name,
+                sample_name=sample_stem,
                 minimal_ticks=minimal_ticks,
                 box_thickness=box_thickness,
                 export_dir=out_dir,
                 stem_template="{sample}_{reg}_Replot",
-                region_titles=cfg.get("region_titles"),
-                exported_figures_out=fig_outputs,
+                region_titles=native_sh_titles,
+                exported_figures_out=native_fig_sh,
             )
+            for st_k, fg in native_fig_sh.items():
+                fig_outputs[stem_to_raw_sh.get(st_k, st_k)] = fg
             opju_path = saved_opju if want_opju_saved else None
             for fg in fig_outputs.values():
                 expected_files.extend(fg.values())
@@ -1678,9 +1717,9 @@ def run_domain_mode(
             plt_mod = _lazy_plotter()
             for sh_name, fit_res in regions_results.items():
                 reg_title = cfg.get("region_titles", {}).get(sh_name, sh_name)
-                sh_stem = _safe_stem(sh_name, default="Sheet")
+                sh_stem = sh_to_stem[sh_name]
                 fig_outputs[sh_name] = plt_mod.plot_deconvolution(
-                    fit_res, out_dir / f"{sample_name}_{sh_stem}_Replot", region_title=reg_title, sample_title=sample_name, style=style
+                    fit_res, out_dir / f"{sample_stem}_{sh_stem}_Replot", region_title=reg_title, sample_title=raw_sample_name, style=style
                 )
                 expected_files.extend(fig_outputs[sh_name].values())
             opju_path = None
@@ -1690,7 +1729,7 @@ def run_domain_mode(
             {
                 "status": "success",
                 "mode": mode,
-                "sample": sample_name,
+                "sample": raw_sample_name,
                 "source_table": str(input_path),
                 "opju": opju_path,
                 "figures": fig_outputs,

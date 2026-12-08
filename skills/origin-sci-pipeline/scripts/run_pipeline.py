@@ -2066,6 +2066,50 @@ def _check_native_source_alias_against_target(
                                     )
 
 
+def _collect_protected_source_paths(
+    cfg: Mapping[str, Any],
+    mode: str,
+    *,
+    base_dir: Path,
+) -> List[str]:
+    """Collect canonical resolved paths of immutable input `.opju`/`.opj`/panel assets for `stage_manifest.json`."""
+    found: List[str] = []
+    seen_ci: set[str] = set()
+
+    def _record(p_cand: Optional[Path]) -> None:
+        if p_cand is None or not p_cand.exists() or not p_cand.is_file():
+            return
+        res_s = str(p_cand.resolve())
+        k_ci = os.path.normcase(res_s)
+        if k_ci not in seen_ci:
+            seen_ci.add(k_ci)
+            found.append(res_s)
+
+    if mode == "update_existing":
+        raw_src = cfg.get("source_opju")
+        if isinstance(raw_src, str) and raw_src.strip():
+            src_p = tc.resolve_asset_path(raw_src, base_dir)
+            if src_p is not None and not src_p.exists() and Path(raw_src.strip()).parent == Path("."):
+                src_p = (
+                    origin_compat.resolve_local_origin_asset(
+                        raw_src.strip(), base_dir=base_dir, expected_exts=(".opju", ".opj")
+                    )
+                    or src_p
+                )
+            _record(src_p)
+    elif mode == "compose_figure":
+        raw_panels = cfg.get("panels")
+        if isinstance(raw_panels, list):
+            for p_raw in raw_panels:
+                if not isinstance(p_raw, dict):
+                    continue
+                for key_nm in ("source_opju", "source_image", "image_path"):
+                    raw_val = p_raw.get(key_nm)
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        _record(tc.resolve_asset_path(raw_val, base_dir))
+    return found
+
+
 def cmd_run_config(
     config_path: str | Path,
     skip_origin: bool = False,
@@ -2087,22 +2131,26 @@ def cmd_run_config(
         cli_overwrite=overwrite,
         cli_batch_id=batch_id,
     )
-    if not eff_stage:
-        _check_native_source_alias_against_target(cfg, mode, base_dir=cfg_p.parent, target_out_dir=target_out_dir)
+    _check_native_source_alias_against_target(cfg, mode, base_dir=cfg_p.parent, target_out_dir=target_out_dir)
+    protected_sources = _collect_protected_source_paths(cfg, mode, base_dir=cfg_p.parent)
 
     with origin_project_io.delivery_dir_lock(target_out_dir):
         findings: List[Dict[str, str]] = []
-        ow_backup: Optional[Dict[str, Any]] = None
-        ow_receipt_finalized = False
         eff_bid_used: Optional[str] = None
         sandbox_dir: Optional[Path] = None
+        work_stage_dir: Optional[Path] = None
+        final_stage_dir: Optional[Path] = None
+        prior_stage_state: Optional[Dict[str, Any]] = None
 
         if eff_stage:
-            eff_bid_used, out_dir = origin_builder.prepare_staging_batch_dir(target_out_dir, batch_id=eff_batch_id)
+            eff_bid_used, work_stage_dir, final_stage_dir, prior_stage_state = (
+                origin_project_io.prepare_staging_transaction_workspace(target_out_dir, batch_id=eff_batch_id)
+            )
+            out_dir = work_stage_dir
             cfg["output_dir"] = str(out_dir)
             if isinstance(cfg.get("writeback"), dict) and cfg["writeback"].get("enabled") is True:
                 cfg["writeback"] = {**cfg["writeback"], "enabled": False}
-            pre_run_sigs = origin_builder.snapshot_dir_file_signatures(out_dir)
+            pre_run_sigs: Dict[str, Tuple[int, int]] = {}
         else:
             guard_res = origin_builder.evaluate_delivery_target_guard(cfg, mode, target_out_dir, config_path=cfg_p)
             if guard_res.get("sibling_warning"):
@@ -2120,12 +2168,13 @@ def cmd_run_config(
                     "opju": None,
                     "figures": {},
                 }
-            if eff_overwrite:
-                ow_backup = origin_builder.snapshot_pre_overwrite_backup(
-                    target_out_dir,
-                    guard_res.get("protected_files") or (),
-                    batch_id=eff_batch_id,
-                )
+            if eff_overwrite and eff_batch_id is not None:
+                bk_cand = target_out_dir / "_backups" / eff_batch_id
+                if bk_cand.exists():
+                    raise ValueError(
+                        f"ERR_BATCH_ALREADY_EXISTS: Backup batch '{eff_batch_id}' already exists at '{bk_cand}'; "
+                        "specify a new `--batch-id` so prior backups are preserved."
+                    )
             sandbox_dir = origin_project_io.create_delivery_sandbox_dir(target_out_dir)
             out_dir = sandbox_dir
             cfg["output_dir"] = str(out_dir)
@@ -2189,6 +2238,10 @@ def cmd_run_config(
                             run_payload=run_res,
                             overwrite=eff_overwrite,
                         )
+                    elif work_stage_dir is not None and final_stage_dir is not None:
+                        origin_project_io.rewrite_sandbox_paths_in_payload(
+                            run_res, sandbox_dir=work_stage_dir, target_out_dir=final_stage_dir
+                        )
                     return run_res
 
             # 0. Native Origin template/project/layout workflows (0/6 discipline imports)
@@ -2198,7 +2251,12 @@ def cmd_run_config(
                 )
             elif mode == "update_existing":
                 run_res = native_workflows.run_update_existing_mode(
-                    cfg, out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
+                    cfg,
+                    out_dir,
+                    skip_origin=skip_origin,
+                    findings=findings,
+                    origin_extension=ext_plan,
+                    defer_writeback_to_commit=(not eff_stage),
                 )
             elif mode == "compose_figure":
                 run_res = native_workflows.run_compose_figure_mode(
@@ -2224,25 +2282,43 @@ def cmd_run_config(
 
             if isinstance(run_res, dict):
                 run_ok = str(run_res.get("status") or "").strip().lower() == "success"
-                if eff_stage:
+                if eff_stage and work_stage_dir is not None and final_stage_dir is not None and eff_bid_used is not None:
                     if run_ok:
-                        origin_builder.sync_emitted_deliverable_hashes(out_dir, pre_run_sigs, run_res)
+                        origin_builder.sync_emitted_deliverable_hashes(work_stage_dir, pre_run_sigs, run_res)
                         diff_1to1 = origin_builder.build_run_1to1_visual_diff(
                             cfg,
                             run_res,
-                            exec_out_dir=out_dir,
+                            exec_out_dir=work_stage_dir,
                             target_out_dir=target_out_dir,
                             base_dir=cfg_p.parent,
                             skip_origin=skip_origin,
                         )
                         if diff_1to1 is not None:
                             run_res["visual_diff_1to1"] = diff_1to1
-                    if eff_bid_used is not None:
-                        run_res["staging"] = origin_builder.finalize_staged_batch_run(
+                        run_res["staging"] = origin_project_io.commit_staged_batch_workspace(
                             target_out_dir=target_out_dir,
-                            stage_dir=out_dir,
+                            work_stage_dir=work_stage_dir,
+                            final_stage_dir=final_stage_dir,
                             batch_id=eff_bid_used,
                             run_payload=run_res,
+                            prior_state=prior_stage_state,
+                            protected_source_paths=protected_sources,
+                        )
+                    elif (not final_stage_dir.exists()) and bool(
+                        origin_project_io._collect_run_deliverable_relpaths(work_stage_dir)
+                    ):
+                        run_res["staging"] = origin_project_io.commit_staged_batch_workspace(
+                            target_out_dir=target_out_dir,
+                            work_stage_dir=work_stage_dir,
+                            final_stage_dir=final_stage_dir,
+                            batch_id=eff_bid_used,
+                            run_payload=run_res,
+                            prior_state=prior_stage_state,
+                            protected_source_paths=protected_sources,
+                        )
+                    else:
+                        origin_project_io.rewrite_sandbox_paths_in_payload(
+                            run_res, sandbox_dir=work_stage_dir, target_out_dir=final_stage_dir
                         )
                 elif sandbox_dir is not None:
                     if run_ok:
@@ -2263,7 +2339,8 @@ def cmd_run_config(
                             target_out_dir=target_out_dir,
                             run_payload=run_res,
                             overwrite=eff_overwrite,
-                            backup_info=ow_backup,
+                            batch_id=eff_batch_id,
+                            writeback_fn=origin_builder.execute_safe_opju_writeback,
                         )
                         if prom_res.get("blocked"):
                             return {
@@ -2278,9 +2355,10 @@ def cmd_run_config(
                                 "opju": None,
                                 "figures": {},
                             }
+                        if prom_res.get("writeback_failed"):
+                            return run_res
                         if eff_overwrite and isinstance(prom_res.get("overwrite_receipt"), dict):
                             run_res["overwrite_backup"] = prom_res["overwrite_receipt"]
-                            ow_receipt_finalized = True
                     else:
                         origin_project_io.sync_non_success_sandbox_audit_to_target(
                             sandbox_dir=sandbox_dir,
@@ -2290,24 +2368,16 @@ def cmd_run_config(
                         )
             return run_res
         finally:
-            if sandbox_dir is not None:
-                stg_parent = sandbox_dir.parent
-                if sandbox_dir.exists():
-                    shutil.rmtree(sandbox_dir, ignore_errors=True)
-                try:
-                    if stg_parent.is_dir() and not any(stg_parent.iterdir()):
-                        stg_parent.rmdir()
-                except OSError:
-                    pass
-            if ow_backup is not None and (not ow_receipt_finalized):
-                ow_rec = origin_project_io.finalize_overwrite_deploy_receipt(
-                    target_out_dir=target_out_dir,
-                    backup_info=ow_backup,
-                    run_payload=run_res,
-                    emitted_rels=(),
-                )
-                if isinstance(run_res, dict):
-                    run_res["overwrite_backup"] = ow_rec
+            for tmp_ws in (work_stage_dir, sandbox_dir):
+                if tmp_ws is not None:
+                    stg_parent = tmp_ws.parent
+                    if tmp_ws.exists():
+                        shutil.rmtree(tmp_ws, ignore_errors=True)
+                    try:
+                        if stg_parent.is_dir() and not any(stg_parent.iterdir()):
+                            stg_parent.rmdir()
+                    except OSError:
+                        pass
 
 
 def _format_cli_exception(
@@ -2415,13 +2485,14 @@ def cmd_validate_config(
     try:
         cfg, mode, out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
         del_stage, del_ow, del_bid = _validate_delivery_and_reference_cfg(cfg, cfg_p.parent)
+        _check_native_source_alias_against_target(cfg, mode, base_dir=cfg_p.parent, target_out_dir=out_dir)
         if del_stage:
             origin_project_io.assert_no_symlink_lineage(out_dir / "_staging", label="_staging")
             if del_bid is not None:
                 stg_cand = out_dir / "_staging" / del_bid
                 origin_project_io.assert_no_symlink_lineage(stg_cand, label="stage_dir")
                 if stg_cand.exists():
-                    origin_project_io._assert_tree_no_symlinks(stg_cand, label="stage_dir")
+                    origin_project_io._validate_and_extract_prior_stage_dir(stg_cand)
         eff_val_out_dir = (out_dir / "_staging" / (del_bid or "staged_preview")) if del_stage else out_dir
         if del_stage and isinstance(cfg.get("writeback"), dict) and cfg["writeback"].get("enabled") is True:
             cfg = {**cfg, "writeback": {**cfg["writeback"], "enabled": False}}

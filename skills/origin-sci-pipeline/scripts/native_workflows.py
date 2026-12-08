@@ -13,6 +13,7 @@ Layering invariants:
 from __future__ import annotations
 
 import copy
+import inspect
 import math
 import os
 import re
@@ -859,7 +860,7 @@ def run_render_template_mode(
         payload["paper_id"] = pre_meta["paper_id"]
     if res.get("origin_compat") is not None:
         payload["origin_compat"] = res["origin_compat"]
-    return validator.finalize_audit(
+    fin_pay = validator.finalize_audit(
         out_dir,
         payload,
         expected_files,
@@ -870,6 +871,9 @@ def run_render_template_mode(
         origin_extension_receipt=ext_receipt,
         native_origin_used=bool(res.get("session_entered", True)),
     )
+    if str(fin_pay.get("status") or "").strip().lower() == "success" and isinstance(res.get("_pending_writeback"), dict):
+        fin_pay["_pending_writeback"] = res["_pending_writeback"]
+    return fin_pay
 
 
 def validate_update_existing_config(
@@ -1176,6 +1180,7 @@ def run_update_existing_mode(
     findings: List[Dict[str, str]],
     *,
     origin_extension: Optional[Dict[str, Any]] = None,
+    defer_writeback_to_commit: bool = False,
 ) -> Dict[str, Any]:
     """Execute copy-first safe `mode == 'update_existing'` end-to-end with zero discipline-pack imports."""
     base_dir = Path(cfg.get("_config_dir") or Path.cwd())
@@ -1216,6 +1221,15 @@ def run_update_existing_mode(
     }
     if origin_extension is not None:
         upd_kw["origin_extension"] = origin_extension
+    if defer_writeback_to_commit and bool((norm_cfg.get("writeback") or {}).get("enabled")):
+        try:
+            sig_ue = inspect.signature(origin_renderer.update_existing_origin)
+            if "defer_writeback_to_commit" in sig_ue.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_ue.parameters.values()
+            ):
+                upd_kw["defer_writeback_to_commit"] = True
+        except (TypeError, ValueError):
+            pass
     res = origin_renderer.update_existing_origin(norm_cfg, loaded_tables, **upd_kw)
 
     audit_res = res.get("audit")
@@ -1310,7 +1324,7 @@ def run_update_existing_mode(
     }
     if res.get("origin_compat") is not None:
         payload["origin_compat"] = res["origin_compat"]
-    return validator.finalize_audit(
+    fin_pay = validator.finalize_audit(
         out_dir,
         payload,
         expected_files,
@@ -1321,6 +1335,9 @@ def run_update_existing_mode(
         origin_extension_receipt=ext_receipt,
         native_origin_used=bool(res.get("session_entered", True)),
     )
+    if str(fin_pay.get("status") or "").strip().lower() == "success" and isinstance(res.get("_pending_writeback"), dict):
+        fin_pay["_pending_writeback"] = res["_pending_writeback"]
+    return fin_pay
 
 
 def validate_compose_figure_config(
