@@ -961,22 +961,8 @@ def _apply_native_grobj_on_layer(
                 ytype = oc.lt_float_safe(op, "layer.y.type")
                 x_log = (xtype is not None) and math.isfinite(xtype) and int(round(xtype)) == 2
                 y_log = (ytype is not None) and math.isfinite(ytype) and int(round(ytype)) == 2
-                valid_x = (
-                    xf is not None
-                    and xt is not None
-                    and math.isfinite(xf)
-                    and math.isfinite(xt)
-                    and abs(xt - xf) > 1e-15
-                    and ((not x_log) or (xf > 0 and xt > 0))
-                )
-                valid_y = (
-                    yf is not None
-                    and yt is not None
-                    and math.isfinite(yf)
-                    and math.isfinite(yt)
-                    and abs(yt - yf) > 1e-15
-                    and ((not y_log) or (yf > 0 and yt > 0))
-                )
+                valid_x = ls.has_valid_axis_span(xf, xt, is_log=x_log)
+                valid_y = ls.has_valid_axis_span(yf, yt, is_log=y_log)
                 if valid_x and valid_y:
                     gl.lt_exec(f"if (exist({obj_name}, 16)) {{ label -r {obj_name}; }};")
                     gl.lt_exec(f'label -{obj_name.lower()} "_";')
@@ -2348,10 +2334,10 @@ def _shield_native_grobj_texts_for_com_export(
                 y_to_lt = oc.lt_float_safe(op, "layer.y.to")
                 x_type_lt = oc.lt_float_safe(op, "layer.x.type")
                 y_type_lt = oc.lt_float_safe(op, "layer.y.type")
-                has_x_scale = _is_fin(x_from_lt) and _is_fin(x_to_lt) and abs(float(x_to_lt) - float(x_from_lt)) > 1e-12
-                has_y_scale = _is_fin(y_from_lt) and _is_fin(y_to_lt) and abs(float(y_to_lt) - float(y_from_lt)) > 1e-12
                 x_is_log_s = _is_fin(x_type_lt) and int(round(float(x_type_lt))) == 2
                 y_is_log_s = _is_fin(y_type_lt) and int(round(float(y_type_lt))) == 2
+                has_x_scale = ls.has_valid_axis_span(x_from_lt, x_to_lt, is_log=x_is_log_s)
+                has_y_scale = ls.has_valid_axis_span(y_from_lt, y_to_lt, is_log=y_is_log_s)
 
                 for go in list(gl_cur.obj.GraphObjects):
                     gnm = str(getattr(go, "Name", "") or "").strip()
@@ -3291,16 +3277,18 @@ build_1to1_visual_diff_image = pio.build_1to1_visual_diff_image
 finalize_staged_batch_run = pio.finalize_staged_batch_run
 snapshot_pre_overwrite_backup = pio.snapshot_pre_overwrite_backup
 finalize_overwrite_deploy_receipt = pio.finalize_overwrite_deploy_receipt
+validate_safe_batch_id = pio.validate_safe_batch_id
 deploy_staged_batch = pio.deploy_staged_batch
 rollback_deployed_batch = pio.rollback_deployed_batch
 
 
-def audit_opju_origin(target_path: str | Path, *, skip_origin: bool = False) -> Dict[str, Any]:
+def audit_opju_origin(target_path: str | Path, *, skip_origin: bool = False, strict: bool = False) -> Dict[str, Any]:
     """Read-only native health & pre-redraw triage auditor preserving ob.origin_session mock seam."""
     return pio.audit_opju_project_or_dir(
         target_path,
         session_fn=origin_session,
         skip_origin=skip_origin,
+        strict=strict,
     )
 
 

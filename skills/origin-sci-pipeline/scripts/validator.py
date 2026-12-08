@@ -4474,10 +4474,15 @@ def finalize_audit(
             pass
 
     cand_deliverables: List[str] = list(expected_files)
-    for k_top in ("opju", "excel", "source_data_xlsx", "repro_config"):
+    for k_top in ("opju", "excel", "source_data_xlsx", "summary_excel", "repro_config", "offline_preview", "preview_png"):
         v_top = payload.get(k_top)
         if isinstance(v_top, str) and v_top.strip():
             cand_deliverables.append(v_top.strip())
+    exp_list_blk = payload.get("exported_files")
+    if isinstance(exp_list_blk, (list, tuple)):
+        for ef_item in exp_list_blk:
+            if isinstance(ef_item, str) and ef_item.strip():
+                cand_deliverables.append(ef_item.strip())
     figs_blk = payload.get("figures")
     if isinstance(figs_blk, Mapping):
         for fv in figs_blk.values():

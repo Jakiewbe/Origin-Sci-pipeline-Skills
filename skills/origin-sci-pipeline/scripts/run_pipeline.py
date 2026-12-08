@@ -380,7 +380,7 @@ def _resolve_config_data_path(
 
 
 _CONFIG_SCALAR_PATH_KEYS = frozenset(
-    {"input_file", "matrix_file", "file_path", "file", "isotherm_file", "psd_file"}
+    {"input_file", "matrix_file", "file_path", "file", "isotherm_file", "psd_file", "reference_image"}
 )
 _CONFIG_LIST_PATH_KEYS = frozenset({"files", "replicates"})
 _CONFIG_NESTED_DICT_KEYS = frozenset({"left_y", "right_y", "main", "inset", "sub_spec", "side_panel", "data"})
@@ -1909,6 +1909,77 @@ def _load_preflight_config(
     return cfg, mode, out_dir
 
 
+_VALID_REFERENCE_IMAGE_EXTS = frozenset({".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp", ".webp"})
+_ALLOWED_DELIVERY_KEYS = frozenset({"stage", "overwrite", "batch_id"})
+
+
+def _validate_delivery_and_reference_cfg(
+    cfg: Mapping[str, Any],
+    base_dir: Path,
+    *,
+    cli_stage: bool = False,
+    cli_overwrite: bool = False,
+    cli_batch_id: Optional[str] = None,
+) -> Tuple[bool, bool, Optional[str]]:
+    """
+    Canonical validator for top-level `delivery`, `reference_image`, and `export` (`trim_pad_px`)
+    shared identically across `validate` and `run`.
+    """
+    raw_del = cfg.get("delivery")
+    if raw_del is not None:
+        if not isinstance(raw_del, dict):
+            raise ValueError(f"ERR_CONFIG_VALIDATION: 'delivery' must be an object/dict, got {type(raw_del).__name__}.")
+        unknown_del = sorted(set(raw_del.keys()) - _ALLOWED_DELIVERY_KEYS)
+        if unknown_del:
+            raise ValueError(
+                f"ERR_CONFIG_VALIDATION: Unknown key(s) in 'delivery': {unknown_del} (allowed: {sorted(_ALLOWED_DELIVERY_KEYS)})."
+            )
+        cfg_stage = (
+            tc.require_strict_bool(raw_del, "stage", default=False, label="delivery.stage")
+            if "stage" in raw_del
+            else False
+        )
+        cfg_overwrite = (
+            tc.require_strict_bool(raw_del, "overwrite", default=False, label="delivery.overwrite")
+            if "overwrite" in raw_del
+            else False
+        )
+        raw_cfg_bid = raw_del.get("batch_id")
+        if raw_cfg_bid is not None:
+            origin_builder.validate_safe_batch_id(raw_cfg_bid)
+    else:
+        cfg_stage = False
+        cfg_overwrite = False
+        raw_cfg_bid = None
+
+    eff_stage = bool(cli_stage) or bool(cfg_stage)
+    eff_overwrite = bool(cli_overwrite) or bool(cfg_overwrite)
+    if eff_stage and eff_overwrite:
+        raise ValueError("ERR_CONFIG_VALIDATION: Pass either --stage (delivery.stage) or --overwrite (delivery.overwrite), not both.")
+
+    eff_batch_id: Optional[str] = None
+    if cli_batch_id is not None:
+        eff_batch_id = origin_builder.validate_safe_batch_id(cli_batch_id)
+    elif raw_cfg_bid is not None:
+        eff_batch_id = origin_builder.validate_safe_batch_id(raw_cfg_bid)
+
+    raw_ref = cfg.get("reference_image")
+    if raw_ref is not None:
+        if not isinstance(raw_ref, str) or not raw_ref.strip():
+            raise ValueError("ERR_CONFIG_VALIDATION: 'reference_image' must be a non-empty file path string.")
+        ref_p = tc.resolve_asset_path(raw_ref, base_dir)
+        if not ref_p.is_file():
+            raise FileNotFoundError(f"ERR_FILE_NOT_FOUND: reference_image does not exist: {ref_p}")
+        if ref_p.suffix.lower() not in _VALID_REFERENCE_IMAGE_EXTS:
+            raise ValueError(
+                f"ERR_CONFIG_VALIDATION: reference_image '{ref_p.name}' must be a raster image ({sorted(_VALID_REFERENCE_IMAGE_EXTS)})."
+            )
+
+    # Always validate export_spec (`trim_pad_px` range and `crop=='page'` mutual exclusion)
+    origin_theme.resolve_export_spec(dict(cfg))
+    return eff_stage, eff_overwrite, eff_batch_id
+
+
 def cmd_run_config(
     config_path: str | Path,
     skip_origin: bool = False,
@@ -1923,20 +1994,13 @@ def cmd_run_config(
     cfg_p = Path(config_path).resolve()
     cfg, mode, target_out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
 
-    delivery_cfg = cfg.get("delivery") if isinstance(cfg.get("delivery"), dict) else {}
-    eff_stage = bool(stage) or (
-        tc.require_strict_bool(delivery_cfg, "stage", default=False, label="delivery.stage")
-        if "stage" in delivery_cfg
-        else False
+    eff_stage, eff_overwrite, eff_batch_id = _validate_delivery_and_reference_cfg(
+        cfg,
+        cfg_p.parent,
+        cli_stage=stage,
+        cli_overwrite=overwrite,
+        cli_batch_id=batch_id,
     )
-    eff_overwrite = bool(overwrite) or (
-        tc.require_strict_bool(delivery_cfg, "overwrite", default=False, label="delivery.overwrite")
-        if "overwrite" in delivery_cfg
-        else False
-    )
-    eff_batch_id = str(batch_id or delivery_cfg.get("batch_id") or "").strip() or None
-    if eff_stage and eff_overwrite:
-        raise ValueError("ERR_CONFIG_VALIDATION: Pass either --stage or --overwrite, not both.")
 
     findings: List[Dict[str, str]] = []
     ow_backup: Optional[Dict[str, Any]] = None
@@ -1965,123 +2029,130 @@ def cmd_run_config(
                     "opju": None,
                     "figures": {},
                 }
+        if eff_overwrite and target_out_dir.is_dir():
             ow_backup = origin_builder.snapshot_pre_overwrite_backup(
                 target_out_dir,
-                guard_res["protected_files"],
+                guard_res.get("protected_files") or (),
                 batch_id=eff_batch_id,
             )
         out_dir = target_out_dir
         out_dir.mkdir(parents=True, exist_ok=True)
-    ext_plan: Optional[Dict[str, Any]] = None
-    if cfg.get("origin_extension") is not None:
-        wb_raw = cfg.get("writeback")
-        wb_enabled = (
-            tc.require_strict_bool(wb_raw, "enabled", default=False, label="writeback.enabled")
-            if isinstance(wb_raw, dict)
-            else False
-        )
-        src_opju_hint: Optional[Path] = None
-        if isinstance(cfg.get("source_opju"), str) and cfg["source_opju"].strip():
-            src_opju_hint = tc.resolve_asset_path(cfg["source_opju"], cfg_p.parent)
-        try:
-            ext_plan = parse_and_prepare_origin_extension(
-                cfg["origin_extension"],
-                mode=mode,
-                base_dir=cfg_p.parent,
-                allow_origin_extension=allow_origin_extension,
-                skip_origin=skip_origin,
-                writeback_enabled=wb_enabled,
-                source_opju=src_opju_hint,
-            )
-        except OriginExtensionError as exc:
-            findings.append(
-                {
-                    "level": "ERROR_ORIGIN_EXTENSION",
-                    "code": exc.code,
-                    "region": "Origin_Extension",
-                    "detail": exc.detail,
-                }
-            )
-            err_payload: Dict[str, Any] = {
-                "status": "error",
-                "mode": mode,
-                "title": str(cfg.get("title") or f"SciOrigin_{mode}"),
-                "error_code": exc.code,
-                "detail": exc.detail,
-                "opju": None,
-                "figures": {},
-            }
-            return _finalize_audit(
-                out_dir,
-                err_payload,
-                [],
-                findings,
-                do_origin=False,
-                fail_on_semantic_errors=True,
-                rendered_audit=_skipped_rendered_audit(),
-                origin_extension_receipt=exc.receipt,
-            )
 
-    # 0. Native Origin template/project/layout workflows (0/6 discipline imports)
     run_res: Optional[Dict[str, Any]] = None
-    if mode == "render_template":
-        run_res = native_workflows.run_render_template_mode(
-            cfg, out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
-        )
-    elif mode == "update_existing":
-        run_res = native_workflows.run_update_existing_mode(
-            cfg, out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
-        )
-    elif mode == "compose_figure":
-        run_res = native_workflows.run_compose_figure_mode(
-            cfg, out_dir, skip_origin=skip_origin, findings=findings, preload_grammar_fn=_preload_grammar_config_data
-        )
-    else:
-        raw_out_dir = out_dir / "原始数据"
-        raw_out_dir.mkdir(parents=True, exist_ok=True)
-
-        # 1. Declarative Chart Grammar modes & subtype/shorthand aliases (27 canonical + 39 aliases)
-        if chart_grammar.resolve_grammar_mode_alias(mode) is not None:
-            run_res = _run_grammar_mode(
-                cfg, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
+    try:
+        ext_plan: Optional[Dict[str, Any]] = None
+        if cfg.get("origin_extension") is not None:
+            wb_raw = cfg.get("writeback")
+            wb_enabled = (
+                tc.require_strict_bool(wb_raw, "enabled", default=False, label="writeback.enabled")
+                if isinstance(wb_raw, dict)
+                else False
             )
-        # 2. Procedural domain characterization modes (including waterfall adaptive default_step = 1.24)
-        elif mode in domain_workflows.DOMAIN_TEMPLATES:
-            _resolve_config_relative_paths_in_place(cfg, cfg_p.parent, findings)
-            run_res = domain_workflows.run_domain_mode(
-                cfg, mode, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings
+            src_opju_hint: Optional[Path] = None
+            if isinstance(cfg.get("source_opju"), str) and cfg["source_opju"].strip():
+                src_opju_hint = tc.resolve_asset_path(cfg["source_opju"], cfg_p.parent)
+            try:
+                ext_plan = parse_and_prepare_origin_extension(
+                    cfg["origin_extension"],
+                    mode=mode,
+                    base_dir=cfg_p.parent,
+                    allow_origin_extension=allow_origin_extension,
+                    skip_origin=skip_origin,
+                    writeback_enabled=wb_enabled,
+                    source_opju=src_opju_hint,
+                )
+            except OriginExtensionError as exc:
+                findings.append(
+                    {
+                        "level": "ERROR_ORIGIN_EXTENSION",
+                        "code": exc.code,
+                        "region": "Origin_Extension",
+                        "detail": exc.detail,
+                    }
+                )
+                err_payload: Dict[str, Any] = {
+                    "status": "error",
+                    "mode": mode,
+                    "title": str(cfg.get("title") or f"SciOrigin_{mode}"),
+                    "error_code": exc.code,
+                    "detail": exc.detail,
+                    "opju": None,
+                    "figures": {},
+                }
+                run_res = _finalize_audit(
+                    out_dir,
+                    err_payload,
+                    [],
+                    findings,
+                    do_origin=False,
+                    fail_on_semantic_errors=True,
+                    rendered_audit=_skipped_rendered_audit(),
+                    origin_extension_receipt=exc.receipt,
+                )
+                return run_res
+
+        # 0. Native Origin template/project/layout workflows (0/6 discipline imports)
+        if mode == "render_template":
+            run_res = native_workflows.run_render_template_mode(
+                cfg, out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
+            )
+        elif mode == "update_existing":
+            run_res = native_workflows.run_update_existing_mode(
+                cfg, out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
+            )
+        elif mode == "compose_figure":
+            run_res = native_workflows.run_compose_figure_mode(
+                cfg, out_dir, skip_origin=skip_origin, findings=findings, preload_grammar_fn=_preload_grammar_config_data
             )
         else:
-            raise ValueError(f"Unsupported pipeline mode: {mode}. Supported: {list(CANONICAL_ALL_MODES)}")
+            raw_out_dir = out_dir / "原始数据"
+            raw_out_dir.mkdir(parents=True, exist_ok=True)
 
-    if isinstance(run_res, dict):
-        if str(run_res.get("status") or "").strip().lower() == "success" and (
-            eff_stage or cfg.get("reference_image") or cfg.get("source_opju")
-        ):
-            diff_1to1 = origin_builder.build_run_1to1_visual_diff(
-                cfg,
-                run_res,
-                exec_out_dir=out_dir,
-                target_out_dir=target_out_dir,
-                base_dir=cfg_p.parent,
-                skip_origin=skip_origin,
-            )
-            if diff_1to1 is not None:
-                run_res["visual_diff_1to1"] = diff_1to1
-        if eff_stage and eff_bid_used is not None:
-            run_res["staging"] = origin_builder.finalize_staged_batch_run(
-                target_out_dir=target_out_dir,
-                stage_dir=out_dir,
-                batch_id=eff_bid_used,
-                run_payload=run_res,
-            )
-        elif ow_backup is not None:
-            run_res["overwrite_backup"] = origin_builder.finalize_overwrite_deploy_receipt(
+            # 1. Declarative Chart Grammar modes & subtype/shorthand aliases (27 canonical + 39 aliases)
+            if chart_grammar.resolve_grammar_mode_alias(mode) is not None:
+                run_res = _run_grammar_mode(
+                    cfg, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
+                )
+            # 2. Procedural domain characterization modes (including waterfall adaptive default_step = 1.24)
+            elif mode in domain_workflows.DOMAIN_TEMPLATES:
+                _resolve_config_relative_paths_in_place(cfg, cfg_p.parent, findings)
+                run_res = domain_workflows.run_domain_mode(
+                    cfg, mode, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings
+                )
+            else:
+                raise ValueError(f"Unsupported pipeline mode: {mode}. Supported: {list(CANONICAL_ALL_MODES)}")
+
+        if isinstance(run_res, dict):
+            if str(run_res.get("status") or "").strip().lower() == "success" and (
+                eff_stage or cfg.get("reference_image") or cfg.get("source_opju")
+            ):
+                diff_1to1 = origin_builder.build_run_1to1_visual_diff(
+                    cfg,
+                    run_res,
+                    exec_out_dir=out_dir,
+                    target_out_dir=target_out_dir,
+                    base_dir=cfg_p.parent,
+                    skip_origin=skip_origin,
+                )
+                if diff_1to1 is not None:
+                    run_res["visual_diff_1to1"] = diff_1to1
+            if eff_stage and eff_bid_used is not None:
+                run_res["staging"] = origin_builder.finalize_staged_batch_run(
+                    target_out_dir=target_out_dir,
+                    stage_dir=out_dir,
+                    batch_id=eff_bid_used,
+                    run_payload=run_res,
+                )
+        return run_res
+    finally:
+        if ow_backup is not None:
+            ow_rec = origin_builder.finalize_overwrite_deploy_receipt(
                 target_out_dir=target_out_dir,
                 backup_info=ow_backup,
                 run_payload=run_res,
             )
-    return run_res
+            if isinstance(run_res, dict):
+                run_res["overwrite_backup"] = ow_rec
 
 
 def _format_cli_exception(
@@ -2188,9 +2259,14 @@ def cmd_validate_config(
     cfg_p = Path(config_path).resolve()
     try:
         cfg, mode, out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
+        del_stage, del_ow, del_bid = _validate_delivery_and_reference_cfg(cfg, cfg_p.parent)
 
         findings: List[Dict[str, str]] = []
         summary: Dict[str, Any] = {}
+        if cfg.get("delivery") is not None:
+            summary["delivery"] = {"stage": del_stage, "overwrite": del_ow, "batch_id": del_bid}
+        if cfg.get("reference_image") is not None:
+            summary["reference_image"] = str(tc.resolve_asset_path(cfg["reference_image"], cfg_p.parent))
         effective_mode = mode
 
         if cfg.get("origin_extension") is not None:
@@ -2380,6 +2456,7 @@ def main() -> None:
     )
     p_aud_opju.add_argument("target", help="Path to a .opju/.opj file or directory tree containing projects & .tif exports")
     p_aud_opju.add_argument("--skip-origin", dest="skip_origin", action="store_true", default=False, help="Offline TIFF-only 300 DPI/RGB/LZW audit without launching OriginPro")
+    p_aud_opju.add_argument("--strict", dest="strict", action="store_true", default=False, help="Exit with error status when any OPJU or TIFF issue is detected")
 
     sub.add_parser("list-modes", help="List all supported pipeline & declarative chart grammar modes")
     sub.add_parser("list-packs", help="List pluggable cross-science domain packs and supported extensions")
@@ -2527,7 +2604,11 @@ def main() -> None:
             ) or Path(args.target)
             out = origin_builder.inspect_opju_origin(resolved_opju_cli)
         elif args.cmd == "audit-opju":
-            out = origin_builder.audit_opju_origin(args.target, skip_origin=bool(args.skip_origin))
+            out = origin_builder.audit_opju_origin(
+                args.target,
+                skip_origin=bool(args.skip_origin),
+                strict=bool(args.strict),
+            )
         elif args.cmd == "deploy":
             out = origin_builder.deploy_staged_batch(
                 args.target,

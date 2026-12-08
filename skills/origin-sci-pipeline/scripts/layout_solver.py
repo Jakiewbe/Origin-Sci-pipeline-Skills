@@ -2045,6 +2045,33 @@ def split_horizontal_legend_swatch_segments(
     return sw_parts, seg_widths, tot_row_w
 
 
+AXIS_SPAN_EPS = 1e-30
+
+
+def has_valid_axis_span(
+    axis_from: Optional[float],
+    axis_to: Optional[float],
+    *,
+    is_log: bool = False,
+) -> bool:
+    """Canonical SSOT predicate for finite non-degenerate 1D axis span across write, shield, and audit."""
+    if (
+        axis_from is None
+        or axis_to is None
+        or isinstance(axis_from, bool)
+        or isinstance(axis_to, bool)
+        or not math.isfinite(float(axis_from))
+        or not math.isfinite(float(axis_to))
+    ):
+        return False
+    a, b = float(axis_from), float(axis_to)
+    if is_log:
+        if a <= 0.0 or b <= 0.0:
+            return False
+        return abs(math.log10(b) - math.log10(a)) > 1e-15
+    return abs(b - a) > AXIS_SPAN_EPS
+
+
 def frac_to_axis_data(
     frac: float,
     axis_from: float,
@@ -2062,8 +2089,10 @@ def frac_to_axis_data(
         if (invert and float(axis_from) < float(axis_to))
         else (float(axis_from), float(axis_to))
     )
+    if not has_valid_axis_span(a, b, is_log=is_log):
+        return a
     f = float(frac)
-    if is_log and a > 0.0 and b > 0.0:
+    if is_log:
         la, lb = math.log10(a), math.log10(b)
         return 10.0 ** (la + f * (lb - la))
     return a + f * (b - a)
@@ -2078,18 +2107,22 @@ def axis_data_to_frac(
 ) -> float:
     """
     Exact inverse of `frac_to_axis_data` (`DataCoord -> FrameFrac [0..1]`), preserving precision
-    across micro-ranges (e.g. BJH `0..0.018`, nano-current `0..1e-12`), narrow spans (EPR `3410..3610`),
-    inverted spectroscopy axes (XPS `1300..0`), and `log10` axes.
+    across micro-ranges (e.g. BJH `0..0.018`, nano/atto-current `0..1e-12` / `0..1e-18`),
+    narrow spans (EPR `3410..3610`), inverted spectroscopy axes (XPS `1300..0`), and `log10` axes.
     """
     a, b = (
         (float(axis_to), float(axis_from))
         if (invert and float(axis_from) < float(axis_to))
         else (float(axis_from), float(axis_to))
     )
+    if not has_valid_axis_span(a, b, is_log=is_log):
+        return 0.5
     v = float(val)
-    if is_log and a > 0.0 and b > 0.0 and v > 0.0:
+    if is_log:
+        if v <= 0.0:
+            return 0.5
         la, lb, lv = math.log10(a), math.log10(b), math.log10(v)
-        return (lv - la) / (lb - la) if abs(lb - la) > 1e-12 else 0.5
-    return (v - a) / (b - a) if abs(b - a) > 1e-15 else 0.5
+        return (lv - la) / (lb - la)
+    return (v - a) / (b - a)
 
 

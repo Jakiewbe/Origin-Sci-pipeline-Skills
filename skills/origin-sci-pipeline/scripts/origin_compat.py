@@ -2230,11 +2230,27 @@ def trim_raster_uniform_pad(
         orig_fmt = str(im_in.format or "").upper()
         rgb = im_in.convert("RGB")
         w, h = rgb.size
+        corners = [
+            rgb.getpixel((0, 0)),
+            rgb.getpixel((max(0, w - 1), 0)),
+            rgb.getpixel((0, max(0, h - 1))),
+            rgb.getpixel((max(0, w - 1), max(0, h - 1))),
+        ]
+        if all(min(px) < thr_i for px in corners):
+            return {
+                "trimmed": False,
+                "trim_skip_reason": "non_white_canvas_background",
+                "pre_trim_size_px": [w, h],
+                "post_trim_size_px": [w, h],
+                "trim_crop_box_px": [0, 0, w, h],
+                "trim_pad_px": pad_i,
+            }
         lut = [255 if v < thr_i else 0 for v in range(256)]
         fg_bbox = rgb.point(lut * 3).convert("L").getbbox()
         if fg_bbox is None:
             return {
                 "trimmed": False,
+                "trim_skip_reason": "uniform_white_canvas",
                 "pre_trim_size_px": [w, h],
                 "post_trim_size_px": [w, h],
                 "trim_crop_box_px": [0, 0, w, h],
@@ -2248,6 +2264,7 @@ def trim_raster_uniform_pad(
         if (x0, y0, x1, y1) == (0, 0, w, h):
             return {
                 "trimmed": False,
+                "trim_skip_reason": "already_within_pad",
                 "pre_trim_size_px": [w, h],
                 "post_trim_size_px": [w, h],
                 "trim_crop_box_px": [0, 0, w, h],
@@ -2471,11 +2488,19 @@ def safe_expgraph_tif_and_png(
     png_pre_exported_margin: Optional[int] = None
 
     # First-class 3D OpenGL path: headless `expGraph -sw` skips WGL framebuffer and renders blank white;
-    # briefly activate visible window + `gp.save_fig` and restore hidden state unconditionally.
+    # briefly activate visible window + `gp.save_fig` and restore prior visibility state in `finally`.
     if (export_tif or export_png) and has_3d_opengl_layer(op, gp):
         eff_3d_pad = 36 if trim_pad_px is None else int(trim_pad_px)
+        was_shown = False
         try:
-            op.set_show(True)
+            get_sh = getattr(op, "get_show", None)
+            if callable(get_sh):
+                was_shown = bool(get_sh())
+        except Exception:
+            was_shown = False
+        try:
+            if not was_shown:
+                op.set_show(True)
             op.lt_exec(f'win -a "{gp_name}"; doc -uw; sec -p 0.5;')
             if export_tif:
                 _export_via_save_fig_and_pillow(
@@ -2503,10 +2528,11 @@ def safe_expgraph_tif_and_png(
                             except OSError:
                                 pass
         finally:
-            try:
-                op.set_show(False)
-            except Exception:
-                pass
+            if not was_shown:
+                try:
+                    op.set_show(False)
+                except Exception:
+                    pass
 
         if export_tif and tif_path.exists():
             if enforce_rgb_tif:
@@ -2828,6 +2854,64 @@ def safe_expgraph_pdf(
 
     size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
     pdf_p = out_p / f"{stem}.pdf"
+
+    if has_3d_opengl_layer(op, gp):
+        from PIL import Image
+
+        was_shown_pdf = False
+        try:
+            get_sh = getattr(op, "get_show", None)
+            if callable(get_sh):
+                was_shown_pdf = bool(get_sh())
+        except Exception:
+            was_shown_pdf = False
+        tmp_3d_stem = f"_sciorigin_3dpdf_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        tmp_3d_png = out_p / f"{tmp_3d_stem}.png"
+        tmp_3d_pdf = out_p / f"{tmp_3d_stem}.pdf"
+        cand_3d_png: Optional[Path] = None
+        try:
+            if not was_shown_pdf:
+                op.set_show(True)
+            op.lt_exec(f'win -a "{gp_name}"; doc -uw; sec -p 0.5;')
+            res_3d = gp.save_fig(str(tmp_3d_png), width=2400)
+            cand_3d_png = _resolve_owned_expgraph_file(str(res_3d or ""), tmp_3d_png, tmp_3d_stem)
+            if cand_3d_png is None or not cand_3d_png.is_file():
+                raise RuntimeError(f"Origin 3D save_fig failed during PDF export for '{gp_name}'")
+            if req_margin != 2:
+                trim_raster_uniform_pad(cand_3d_png, 36, expected_dpi=300)
+            with Image.open(io.BytesIO(cand_3d_png.read_bytes())) as im_3d:
+                rgb_3d = im_3d.convert("RGB")
+                rgb_3d.save(tmp_3d_pdf, format="PDF", resolution=300.0)
+            os.replace(tmp_3d_pdf, pdf_p)
+            resolved_pdf_3d = str(pdf_p.resolve())
+            if record_receipt:
+                record_export_receipt(
+                    {
+                        "graph_name": gp_name,
+                        "format": "pdf",
+                        "path": resolved_pdf_3d,
+                        "requested": True,
+                        "backend": "save_fig_opengl_3d_pdf",
+                        "requested_margin": req_margin,
+                        "effective_margin": None,
+                        "requested_width_in": req_width_in,
+                        "requested_dpi": 300,
+                        "fonts_embed_requested": False,
+                    }
+                )
+            return resolved_pdf_3d
+        finally:
+            if not was_shown_pdf:
+                try:
+                    op.set_show(False)
+                except Exception:
+                    pass
+            for stale_3d_f in (tmp_3d_png, tmp_3d_pdf, cand_3d_png):
+                if stale_3d_f is not None and stale_3d_f != pdf_p.resolve() and stale_3d_f.exists():
+                    try:
+                        stale_3d_f.unlink()
+                    except OSError:
+                        pass
 
     for m_val in margins:
         for ow_val in ("replace", "1"):
@@ -3448,6 +3532,7 @@ int sciorigin_is_2d_cartesian_layer(string strGraph, int nLayer0)
     tr = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
     TreeNode rt = tr.Root;
     if (!rt.IsValid()) return -3;
+    if (rt.GetNode("Planes").IsValid() || rt.GetNode("Lighting").IsValid()) return 0;
     if (rt.GetNode("DimAxes").IsValid()) return 0;
     if (rt.GetNode("NewAxes").IsValid()) return 0;
     if (rt.GetNode("Pies").IsValid()) return 0;
@@ -3867,16 +3952,43 @@ def is_2d_cartesian_layer(
     layer_idx_0based: int = 0,
 ) -> bool:
     """
-    Determine from Origin's active LabTalk layer state and Origin C `GraphLayer` format tree
-    whether a layer is strictly 2D Cartesian (`Axes.X` + `Axes.Y`, no `Axes.Z` / `DimAxes` /
-    `NewAxes` / `Pies`, and `layer.is3D == 0`).
+    Determine directly from the target `(graph_name, layer_idx_0based)` Origin C `GraphLayer`
+    format tree (with target-activated LabTalk fallback) whether a layer is strictly 2D Cartesian
+    (`Axes.X` + `Axes.Y`, no `Planes` / `Lighting` / `Axes.Z` / `DimAxes` / `NewAxes` / `Pies`,
+    even when 2D Cartesian axis spines are hidden with `showAxes == 0`).
 
     Excludes 3D OpenGL (`gl3D`), Ternary (`Axes.Z`), Polar (`DimAxes`), Radar (`NewAxes`),
-    and 2D/3D Pie (`Pies` / `x.showAxes == 0 && y.showAxes == 0`), where `attach=0` evaluates
-    in top-down `[0..1]` Layer-Frame fraction rather than bottom-up 2D Cartesian data scale.
+    and 2D/3D Pie (`Pies`), where `attach=0` evaluates in top-down `[0..1]` Layer-Frame fraction
+    rather than bottom-up 2D Cartesian data scale.
     """
     if op is None:
         return False
+    safe_gn = str(graph_name or "").replace('"', "").strip()
+    lay_idx = max(0, int(layer_idx_0based))
+    if safe_gn:
+        try:
+            op.lt_exec(f'win -o "{safe_gn}" {{ __so_cart_tpl$ = page.info.system.plotting.template$; }};')
+            tpl_pre = get_lt_str_safe(op, "__so_cart_tpl$").strip().lower()
+            op.lt_exec("del -vs __so_cart_tpl$;")
+            if tpl_pre in ("pie", "piecolor", "ternary", "polar", "radar"):
+                return False
+        except Exception:
+            pass
+    if safe_gn and ensure_origin_c_bridge(op):
+        try:
+            rc = lt_float_safe(
+                op,
+                f'sciorigin_is_2d_cartesian_layer("{safe_gn}", {lay_idx})',
+            )
+            if rc is not None and math.isfinite(rc) and int(round(rc)) in (0, 1):
+                return int(round(rc)) == 1
+        except Exception:
+            pass
+    if safe_gn:
+        try:
+            op.lt_exec(f'win -a "{safe_gn}"; page.active={lay_idx + 1};')
+        except Exception:
+            pass
     is3d = lt_float_safe(op, "layer.is3D")
     if is3d is not None and math.isfinite(is3d) and int(round(is3d)) != 0:
         return False
@@ -3887,19 +3999,14 @@ def is_2d_cartesian_layer(
     y_show = lt_float_safe(op, "layer.y.showAxes")
     if x_show is None or not math.isfinite(x_show) or y_show is None or not math.isfinite(y_show):
         return False
-    if int(round(x_show)) == 0 and int(round(y_show)) == 0:
-        return False
-    safe_gn = str(graph_name or "").replace('"', "").strip()
-    if safe_gn and ensure_origin_c_bridge(op):
-        try:
-            rc = lt_float_safe(
-                op,
-                f'sciorigin_is_2d_cartesian_layer("{safe_gn}", {int(layer_idx_0based)})',
-            )
-            if rc is not None and math.isfinite(rc) and int(round(rc)) in (0, 1):
-                return int(round(rc)) == 1
-        except Exception:
-            pass
+    try:
+        op.lt_exec("__so_cart_tpl$ = page.info.system.plotting.template$;")
+        tpl_s = get_lt_str_safe(op, "__so_cart_tpl$").strip().lower()
+        op.lt_exec("del -vs __so_cart_tpl$;")
+        if tpl_s in ("pie", "ternary", "polar", "radar"):
+            return False
+    except Exception:
+        pass
     return True
 
 
