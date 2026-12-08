@@ -2000,14 +2000,77 @@ def _resolve_owned_expgraph_file(last_exp: str, tmp_file: Path, tmp_stem: str) -
     return None
 
 
+def _graph_page_width_in_safe(gp: Any, fallback_in: float = 8.0) -> float:
+    try:
+        gobj = getattr(gp, "obj", None)
+        u_raw = int(getattr(gobj, "Units", 0) or 0)
+        w_raw = float(getattr(gobj, "Width", fallback_in) or fallback_in)
+        if w_raw > 0:
+            if u_raw == 2:
+                return w_raw / 2.54
+            if u_raw == 3:
+                return w_raw / 25.4
+            if u_raw == 5:
+                return w_raw / 72.0
+            return w_raw
+    except Exception:
+        pass
+    return float(fallback_in)
+
+
+def _resize_raster_to_exact_width_px(
+    image_path: Path,
+    target_width_px: int,
+    *,
+    expected_dpi: int,
+    tif_compression: str = "lzw",
+) -> List[int]:
+    from PIL import Image
+
+    tgt_w = max(16, int(target_width_px))
+    raw_b = image_path.read_bytes()
+    with Image.open(io.BytesIO(raw_b)) as im_in:
+        orig_fmt = str(im_in.format or "").upper()
+        rgb = im_in.convert("RGB")
+        cw, ch = rgb.size
+        if cw == tgt_w:
+            return [cw, ch]
+        tgt_h = max(16, int(round(float(ch) * (float(tgt_w) / max(float(cw), 1.0)))))
+        resized = rgb.resize((tgt_w, tgt_h), resample=Image.Resampling.LANCZOS)
+    is_tif = image_path.suffix.lower() in (".tif", ".tiff") or orig_fmt == "TIFF"
+    save_kw: Dict[str, Any] = {
+        "format": "TIFF" if is_tif else "PNG",
+        "dpi": (int(expected_dpi), int(expected_dpi)),
+    }
+    if is_tif:
+        comp_low = str(tif_compression or "lzw").strip().lower()
+        if comp_low == "lzw":
+            save_kw["compression"] = "tiff_lzw"
+        elif comp_low == "packbits":
+            save_kw["compression"] = "packbits"
+    tmp_rs = image_path.parent / f"_sciorigin_rsz_{os.getpid()}_{uuid.uuid4().hex[:8]}{image_path.suffix}"
+    try:
+        resized.save(tmp_rs, **save_kw)
+        os.replace(tmp_rs, image_path)
+    finally:
+        if tmp_rs.exists():
+            try:
+                tmp_rs.unlink()
+            except OSError:
+                pass
+    return [tgt_w, tgt_h]
+
+
 def _export_via_save_fig_and_pillow(
     gp: Any,
     tif_path: Optional[Path],
     png_path: Optional[Path],
     tif_dpi: int,
     tif_compression: str = "lzw",
+    *,
+    target_width_px: Optional[int] = None,
 ) -> None:
-    """Universal legacy fallback: render high-res PNG via `gp.save_fig` and atomically write RGB TIFF/PNG."""
+    """Universal legacy/OpenGL WGL fallback: render PNG via `gp.save_fig` and atomically write RGB TIFF/PNG."""
     from PIL import Image
 
     anchor_p = tif_path if tif_path is not None else png_path
@@ -2020,7 +2083,12 @@ def _export_via_save_fig_and_pillow(
     tmp_out_png = png_path.parent / f".{png_path.stem}.{uid}.sf_tmp.png" if png_path is not None else None
     src_png: Optional[Path] = None
     try:
-        target_px = max(1800, int(round(float(tif_dpi) * 8.0)))
+        pw_in = _graph_page_width_in_safe(gp, fallback_in=8.0)
+        target_px = (
+            max(64, int(target_width_px))
+            if (target_width_px is not None and int(target_width_px) > 0)
+            else max(1200, int(round(float(tif_dpi) * pw_in)))
+        )
         res_p = gp.save_fig(str(tmp_png), width=target_px)
         src_png = _resolve_owned_expgraph_file(str(res_p or ""), tmp_png, tmp_stem)
         if src_png is None:
@@ -2030,6 +2098,10 @@ def _export_via_save_fig_and_pillow(
         pil_comp = comp_map.get(str(tif_compression or "lzw").strip().lower(), "tiff_lzw")
         with Image.open(io.BytesIO(src_png.read_bytes())) as im:
             im_rgb = im.convert("RGB")
+            if target_width_px is not None and int(target_width_px) > 0 and im_rgb.width != int(target_width_px):
+                tw = max(16, int(target_width_px))
+                th = max(16, int(round(float(im_rgb.height) * (float(tw) / max(float(im_rgb.width), 1.0)))))
+                im_rgb = im_rgb.resize((tw, th), resample=Image.Resampling.LANCZOS)
             if tif_path is not None and tmp_out_tif is not None:
                 save_kw: Dict[str, Any] = {"format": "TIFF", "dpi": (int(tif_dpi), int(tif_dpi))}
                 if pil_comp is not None:
@@ -2490,6 +2562,12 @@ def safe_expgraph_tif_and_png(
     # First-class 3D OpenGL path: headless `expGraph -sw` skips WGL framebuffer and renders blank white;
     # briefly activate visible window + `gp.save_fig` and restore prior visibility state in `finally`.
     if (export_tif or export_png) and has_3d_opengl_layer(op, gp):
+        is_page_3d = req_margin == 2
+        pw_in_3d = _graph_page_width_in_safe(gp, fallback_in=8.0)
+        eff_w_in_3d = req_width_in if (req_width_in is not None and req_width_in > 0.0) else pw_in_3d
+        req_px_w_3d = max(64, int(round(eff_w_in_3d * float(dpi_val)))) if (is_page_3d or req_width_in is not None) else None
+        capture_px_3d = req_px_w_3d if is_page_3d else max(1800, int(round(float(dpi_val) * max(pw_in_3d, eff_w_in_3d))))
+        do_trim_3d = (not is_page_3d) or (trim_pad_px is not None)
         eff_3d_pad = 36 if trim_pad_px is None else int(trim_pad_px)
         was_shown = False
         try:
@@ -2509,24 +2587,17 @@ def safe_expgraph_tif_and_png(
                     png_path if export_png else None,
                     dpi_val,
                     tif_compression=comp_key,
+                    target_width_px=capture_px_3d,
                 )
             elif export_png:
-                tmp_3d_stem = f"_sciorigin_3dpng_{os.getpid()}_{uuid.uuid4().hex[:8]}"
-                tmp_3d_png = out_p / f"{tmp_3d_stem}.png"
-                cand_3d: Optional[Path] = None
-                try:
-                    res_3d_p = gp.save_fig(str(tmp_3d_png), width=max(1800, int(round(dpi_val * 8.0))))
-                    cand_3d = _resolve_owned_expgraph_file(str(res_3d_p or ""), tmp_3d_png, tmp_3d_stem)
-                    if cand_3d is None:
-                        raise RuntimeError(f"Origin 3D save_fig failed for '{gp_name}' -> {png_path}")
-                    os.replace(cand_3d, png_path)
-                finally:
-                    for stale_3d in (tmp_3d_png, cand_3d):
-                        if stale_3d is not None and stale_3d != png_path.resolve() and stale_3d.exists():
-                            try:
-                                stale_3d.unlink()
-                            except OSError:
-                                pass
+                _export_via_save_fig_and_pillow(
+                    gp,
+                    None,
+                    png_path,
+                    dpi_val,
+                    tif_compression=comp_key,
+                    target_width_px=capture_px_3d,
+                )
         finally:
             if not was_shown:
                 try:
@@ -2534,56 +2605,57 @@ def safe_expgraph_tif_and_png(
                 except Exception:
                     pass
 
+        def _finalize_3d_raster(rp_3d: Path, fmt_3d: str) -> None:
+            if fmt_3d == "tif" and enforce_rgb_tif:
+                ensure_rgb_lzw_tiff(rp_3d, expected_dpi=dpi_val, compression=comp_key)
+            if do_trim_3d:
+                t_meta = trim_raster_uniform_pad(
+                    rp_3d,
+                    eff_3d_pad,
+                    expected_dpi=dpi_val,
+                    tif_compression=comp_key,
+                )
+            else:
+                with Image.open(io.BytesIO(rp_3d.read_bytes())) as im_ut:
+                    uw, uh = im_ut.size
+                t_meta = {
+                    "trimmed": False,
+                    "pre_trim_size_px": [uw, uh],
+                    "post_trim_size_px": [uw, uh],
+                    "trim_crop_box_px": [0, 0, uw, uh],
+                    "trim_pad_px": None,
+                }
+            final_sz = list(t_meta["post_trim_size_px"])
+            if req_px_w_3d is not None and final_sz[0] != req_px_w_3d:
+                final_sz = _resize_raster_to_exact_width_px(
+                    rp_3d,
+                    req_px_w_3d,
+                    expected_dpi=dpi_val,
+                    tif_compression=comp_key,
+                )
+                t_meta["post_trim_size_px"] = final_sz
+            res[fmt_3d] = str(rp_3d.resolve())
+            if record_receipt:
+                record_export_receipt(
+                    {
+                        "graph_name": gp_name,
+                        "format": fmt_3d,
+                        "path": str(rp_3d.resolve()),
+                        "requested": True,
+                        "backend": "save_fig_opengl_3d",
+                        "requested_margin": req_margin,
+                        "effective_margin": 2 if is_page_3d else None,
+                        "requested_width_in": req_width_in,
+                        "requested_dpi": dpi_val,
+                        "image_size_px": final_sz,
+                        **t_meta,
+                    }
+                )
+
         if export_tif and tif_path.exists():
-            if enforce_rgb_tif:
-                ensure_rgb_lzw_tiff(tif_path, expected_dpi=dpi_val, compression=comp_key)
-            trim_meta_t = trim_raster_uniform_pad(
-                tif_path,
-                eff_3d_pad,
-                expected_dpi=dpi_val,
-                tif_compression=comp_key,
-            )
-            res["tif"] = str(tif_path.resolve())
-            if record_receipt:
-                record_export_receipt(
-                    {
-                        "graph_name": gp_name,
-                        "format": "tif",
-                        "path": str(tif_path.resolve()),
-                        "requested": True,
-                        "backend": "save_fig_opengl_3d",
-                        "requested_margin": req_margin,
-                        "effective_margin": None,
-                        "requested_width_in": req_width_in,
-                        "requested_dpi": dpi_val,
-                        "image_size_px": trim_meta_t["post_trim_size_px"],
-                        **trim_meta_t,
-                    }
-                )
+            _finalize_3d_raster(tif_path, "tif")
         if export_png and png_path.exists():
-            trim_meta_p = trim_raster_uniform_pad(
-                png_path,
-                eff_3d_pad,
-                expected_dpi=dpi_val,
-                tif_compression=comp_key,
-            )
-            res["png"] = str(png_path.resolve())
-            if record_receipt:
-                record_export_receipt(
-                    {
-                        "graph_name": gp_name,
-                        "format": "png",
-                        "path": str(png_path.resolve()),
-                        "requested": True,
-                        "backend": "save_fig_opengl_3d",
-                        "requested_margin": req_margin,
-                        "effective_margin": None,
-                        "requested_width_in": req_width_in,
-                        "requested_dpi": dpi_val,
-                        "image_size_px": trim_meta_p["post_trim_size_px"],
-                        **trim_meta_p,
-                    }
-                )
+            _finalize_3d_raster(png_path, "png")
         return res
 
     if export_tif:
@@ -2858,6 +2930,9 @@ def safe_expgraph_pdf(
     if has_3d_opengl_layer(op, gp):
         from PIL import Image
 
+        pw_in_pdf = _graph_page_width_in_safe(gp, fallback_in=8.0)
+        eff_w_in_pdf = req_width_in if (req_width_in is not None and req_width_in > 0.0) else pw_in_pdf
+        cap_w_pdf = max(600, int(round(eff_w_in_pdf * 300.0)))
         was_shown_pdf = False
         try:
             get_sh = getattr(op, "get_show", None)
@@ -2873,7 +2948,7 @@ def safe_expgraph_pdf(
             if not was_shown_pdf:
                 op.set_show(True)
             op.lt_exec(f'win -a "{gp_name}"; doc -uw; sec -p 0.5;')
-            res_3d = gp.save_fig(str(tmp_3d_png), width=2400)
+            res_3d = gp.save_fig(str(tmp_3d_png), width=max(1800, cap_w_pdf))
             cand_3d_png = _resolve_owned_expgraph_file(str(res_3d or ""), tmp_3d_png, tmp_3d_stem)
             if cand_3d_png is None or not cand_3d_png.is_file():
                 raise RuntimeError(f"Origin 3D save_fig failed during PDF export for '{gp_name}'")
@@ -2881,7 +2956,11 @@ def safe_expgraph_pdf(
                 trim_raster_uniform_pad(cand_3d_png, 36, expected_dpi=300)
             with Image.open(io.BytesIO(cand_3d_png.read_bytes())) as im_3d:
                 rgb_3d = im_3d.convert("RGB")
-                rgb_3d.save(tmp_3d_pdf, format="PDF", resolution=300.0)
+                if rgb_3d.width != cap_w_pdf:
+                    tgt_h_pdf = max(16, int(round(float(rgb_3d.height) * (float(cap_w_pdf) / max(float(rgb_3d.width), 1.0)))))
+                    rgb_3d = rgb_3d.resize((cap_w_pdf, tgt_h_pdf), resample=Image.Resampling.LANCZOS)
+                eff_pdf_res = float(rgb_3d.width) / max(0.2, float(eff_w_in_pdf))
+                rgb_3d.save(tmp_3d_pdf, format="PDF", resolution=eff_pdf_res)
             os.replace(tmp_3d_pdf, pdf_p)
             resolved_pdf_3d = str(pdf_p.resolve())
             if record_receipt:
@@ -2893,9 +2972,9 @@ def safe_expgraph_pdf(
                         "requested": True,
                         "backend": "save_fig_opengl_3d_pdf",
                         "requested_margin": req_margin,
-                        "effective_margin": None,
+                        "effective_margin": 2 if req_margin == 2 else None,
                         "requested_width_in": req_width_in,
-                        "requested_dpi": 300,
+                        "requested_dpi": round(eff_pdf_res, 2),
                         "fonts_embed_requested": False,
                     }
                 )

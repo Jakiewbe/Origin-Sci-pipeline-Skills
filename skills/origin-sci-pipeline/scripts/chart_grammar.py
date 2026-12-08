@@ -2228,10 +2228,21 @@ def _compile_contour_pseudocolor_2d(
         }
 
     is_diverging = bool(cfg.get("center_zero", cfg.get("diverging", False)))
-    cmap_scheme = cfg.get(
-        "color_scheme",
-        "diverging_blue_white_red" if is_diverging else "pseudocolor_zero_white",
-    )
+    raw_c2d = str(
+        cfg.get(
+            "color_scheme",
+            "diverging_blue_white_red" if is_diverging else "pseudocolor_zero_white",
+        )
+        or ""
+    ).strip().lower()
+    if raw_c2d in ("blue_white_red", "bwr", "diverging", "coolwarm", "diverging_blue_white_red") or "diverging" in raw_c2d or "blue_white_red" in raw_c2d:
+        cmap_scheme = "diverging_blue_white_red"
+    elif raw_c2d in ("pseudocolor_zero_white", "zero_white", "pseudocolor"):
+        cmap_scheme = "pseudocolor_zero_white"
+    elif raw_c2d in ot.VALID_COLOR_SCHEMES:
+        cmap_scheme = raw_c2d
+    else:
+        cmap_scheme = "diverging_blue_white_red" if is_diverging else "pseudocolor_zero_white"
     raw_custom_stops = cfg.get("palette_colors") or cfg.get("color_stops")
     custom_stops_2d = (
         [ot.normalize_hex(str(c)) for c in raw_custom_stops if str(c or "").strip()]
@@ -2244,7 +2255,11 @@ def _compile_contour_pseudocolor_2d(
         else (
             list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
             if cmap_scheme == "diverging_blue_white_red"
-            else list(ot.PSEUDOCOLOR_ZERO_WHITE_STOPS)
+            else (
+                list(ot.PSEUDOCOLOR_ZERO_WHITE_STOPS)
+                if cmap_scheme == "pseudocolor_zero_white"
+                else ot.resolve_series_colors(6, scheme=cmap_scheme)
+            )
         )
     )
 
@@ -3443,12 +3458,7 @@ def _compile_matrix_heatmap_new(
     build_opju = bool(cfg.get("build_opju", True))
 
     raw_cs = str(cfg.get("color_scheme") or cfg.get("colormap") or "diverging_blue_white_red").strip().lower()
-    raw_hm_stops = cfg.get("palette_colors") or cfg.get("color_stops")
-    if isinstance(raw_hm_stops, (list, tuple)) and len(raw_hm_stops) >= 2:
-        palette_colors = [ot.normalize_hex(str(c)) for c in raw_hm_stops if str(c or "").strip()]
-        color_scheme = raw_cs if raw_cs else "custom_stops"
-        default_center_zero = "diverging" in raw_cs or "blue_white_red" in raw_cs
-    elif raw_cs in ("blue_white_red", "bwr", "diverging", "coolwarm", "diverging_blue_white_red") or "diverging" in raw_cs or "blue_white_red" in raw_cs:
+    if raw_cs in ("blue_white_red", "bwr", "diverging", "coolwarm", "diverging_blue_white_red") or "diverging" in raw_cs or "blue_white_red" in raw_cs:
         color_scheme = "diverging_blue_white_red"
         palette_colors = list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
         default_center_zero = True
@@ -3464,6 +3474,12 @@ def _compile_matrix_heatmap_new(
         color_scheme = "diverging_blue_white_red"
         palette_colors = list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
         default_center_zero = True
+
+    raw_hm_stops = cfg.get("palette_colors") or cfg.get("color_stops")
+    if isinstance(raw_hm_stops, (list, tuple)) and len(raw_hm_stops) >= 2:
+        custom_hm_stops = [ot.normalize_hex(str(c)) for c in raw_hm_stops if str(c or "").strip()]
+        if len(custom_hm_stops) >= 2:
+            palette_colors = custom_hm_stops
 
     center_zero = bool(cfg.get("center_zero", default_center_zero))
     show_value_labels = bool(cfg.get("show_value_labels", cfg.get("show_values", True)))

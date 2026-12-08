@@ -1904,8 +1904,8 @@ def _load_preflight_config(
         if mode == "compose_figure":
             raise ValueError("ERR_COMPOSE_CONFIG: compose_figure requires non-empty 'output_dir'.")
         raise ValueError("ERR_CONFIG_OUTPUT_DIR: task_config.json requires a non-empty string 'output_dir'.")
-    out_dir = tc.resolve_asset_path(raw_od, cfg_p.parent)
-    assert out_dir is not None
+    out_abs = origin_builder.assert_no_symlink_lineage(raw_od, base_dir=cfg_p.parent, label="output_dir")
+    out_dir = out_abs.resolve()
     return cfg, mode, out_dir
 
 
@@ -2012,7 +2012,7 @@ def cmd_run_config(
         if isinstance(cfg.get("writeback"), dict) and cfg["writeback"].get("enabled") is True:
             cfg["writeback"] = {**cfg["writeback"], "enabled": False}
     else:
-        guard_res = origin_builder.evaluate_delivery_target_guard(cfg, mode, target_out_dir)
+        guard_res = origin_builder.evaluate_delivery_target_guard(cfg, mode, target_out_dir, config_path=cfg_p)
         if guard_res.get("sibling_warning"):
             findings.append(guard_res["sibling_warning"])
         if guard_res.get("blocked"):
@@ -2037,6 +2037,8 @@ def cmd_run_config(
             )
         out_dir = target_out_dir
         out_dir.mkdir(parents=True, exist_ok=True)
+
+    pre_run_sigs = origin_builder.snapshot_dir_file_signatures(out_dir)
 
     run_res: Optional[Dict[str, Any]] = None
     try:
@@ -2123,6 +2125,8 @@ def cmd_run_config(
                 raise ValueError(f"Unsupported pipeline mode: {mode}. Supported: {list(CANONICAL_ALL_MODES)}")
 
         if isinstance(run_res, dict):
+            if str(run_res.get("status") or "").strip().lower() == "success":
+                origin_builder.sync_emitted_deliverable_hashes(out_dir, pre_run_sigs, run_res)
             if str(run_res.get("status") or "").strip().lower() == "success" and (
                 eff_stage or cfg.get("reference_image") or cfg.get("source_opju")
             ):
@@ -2260,11 +2264,19 @@ def cmd_validate_config(
     try:
         cfg, mode, out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
         del_stage, del_ow, del_bid = _validate_delivery_and_reference_cfg(cfg, cfg_p.parent)
+        eff_val_out_dir = (out_dir / "_staging" / (del_bid or "staged_preview")) if del_stage else out_dir
+        if del_stage and isinstance(cfg.get("writeback"), dict) and cfg["writeback"].get("enabled") is True:
+            cfg = {**cfg, "writeback": {**cfg["writeback"], "enabled": False}}
 
         findings: List[Dict[str, str]] = []
         summary: Dict[str, Any] = {}
         if cfg.get("delivery") is not None:
-            summary["delivery"] = {"stage": del_stage, "overwrite": del_ow, "batch_id": del_bid}
+            summary["delivery"] = {
+                "stage": del_stage,
+                "overwrite": del_ow,
+                "batch_id": del_bid,
+                "effective_output_dir": str(eff_val_out_dir),
+            }
         if cfg.get("reference_image") is not None:
             summary["reference_image"] = str(tc.resolve_asset_path(cfg["reference_image"], cfg_p.parent))
         effective_mode = mode
@@ -2307,7 +2319,7 @@ def cmd_validate_config(
                 "export_spec": pre_meta["export_spec"],
             }
         elif mode == "update_existing":
-            norm_cfg, _, pre_meta = validate_update_existing_config(cfg, base_dir=cfg_p.parent, out_dir=out_dir)
+            norm_cfg, _, pre_meta = validate_update_existing_config(cfg, base_dir=cfg_p.parent, out_dir=eff_val_out_dir)
             for adv in (pre_meta.get("export_spec") or {}).get("advisories") or []:
                 findings.append({"level": "INFO_EXPORT_SPEC", "region": "Export_Spec", "detail": str(adv)})
             summary = {
@@ -2320,7 +2332,7 @@ def cmd_validate_config(
             }
         elif mode == "compose_figure":
             norm_cfg, preflight_plan, _, pre_meta = validate_compose_figure_config(
-                cfg, base_dir=cfg_p.parent, out_dir=out_dir, preload_grammar_fn=_preload_grammar_config_data
+                cfg, base_dir=cfg_p.parent, out_dir=eff_val_out_dir, preload_grammar_fn=_preload_grammar_config_data
             )
             for adv in preflight_plan.get("advisories") or []:
                 findings.append({"level": "WARN_COMPOSE_LAYOUT", "region": "Compose_Layout", "detail": str(adv)})

@@ -2046,6 +2046,7 @@ def split_horizontal_legend_swatch_segments(
 
 
 AXIS_SPAN_EPS = 1e-30
+AXIS_REL_SPAN_EPS = 1e-11
 
 
 def has_valid_axis_span(
@@ -2054,7 +2055,11 @@ def has_valid_axis_span(
     *,
     is_log: bool = False,
 ) -> bool:
-    """Canonical SSOT predicate for finite non-degenerate 1D axis span across write, shield, and audit."""
+    """
+    Canonical SSOT predicate for finite, non-degenerate, LabTalk-representable 1D axis span
+    across write, export shield, and OPJU audit (requiring both `> 1e-30` absolute span and
+    `> 1e-11 * max(|from|, |to|)` relative ULP span so non-zero offset midpoints never round onto endpoints).
+    """
     if (
         axis_from is None
         or axis_to is None
@@ -2068,8 +2073,11 @@ def has_valid_axis_span(
     if is_log:
         if a <= 0.0 or b <= 0.0:
             return False
-        return abs(math.log10(b) - math.log10(a)) > 1e-15
-    return abs(b - a) > AXIS_SPAN_EPS
+        la, lb = math.log10(a), math.log10(b)
+        return abs(lb - la) > max(1e-11, AXIS_REL_SPAN_EPS * max(abs(la), abs(lb)))
+    span = abs(b - a)
+    scale_mag = max(abs(a), abs(b))
+    return span > AXIS_SPAN_EPS and span > (AXIS_REL_SPAN_EPS * scale_mag)
 
 
 def frac_to_axis_data(
@@ -2124,5 +2132,3 @@ def axis_data_to_frac(
         la, lb, lv = math.log10(a), math.log10(b), math.log10(v)
         return (lv - la) / (lb - la)
     return (v - a) / (b - a)
-
-

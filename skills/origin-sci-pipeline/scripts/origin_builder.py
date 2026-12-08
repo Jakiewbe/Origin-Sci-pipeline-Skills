@@ -1016,7 +1016,7 @@ def _apply_native_grobj_on_layer(
     f_id = get_font_id(op) if op is not None else 0
     font_cl = f"{obj_name}.font={f_id}; " if f_id > 0 else ""
     if use_axis_data_anchor:
-        pos_cl = f"{obj_name}.attach=0; {obj_name}.x={axis_xy_data[0]:.12g}; {obj_name}.y={axis_xy_data[1]:.12g};"
+        pos_cl = f"{obj_name}.attach=0; {obj_name}.x={axis_xy_data[0]:.17g}; {obj_name}.y={axis_xy_data[1]:.17g};"
     elif x_lf is not None and y_lf is not None and not use_page_pct_anchor:
         pos_cl = f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};"
     else:
@@ -3271,6 +3271,9 @@ import_staged_opju_into_pe_folder = pio.import_staged_opju_into_pe_folder
 inspect_origin_template_or_theme = pio.inspect_origin_template_or_theme
 scaffold_render_template_config = pio.scaffold_render_template_config
 scaffold_update_existing_config = pio.scaffold_update_existing_config
+assert_no_symlink_lineage = pio.assert_no_symlink_lineage
+snapshot_dir_file_signatures = pio.snapshot_dir_file_signatures
+sync_emitted_deliverable_hashes = pio.sync_emitted_deliverable_hashes
 evaluate_delivery_target_guard = pio.evaluate_delivery_target_guard
 prepare_staging_batch_dir = pio.prepare_staging_batch_dir
 build_1to1_visual_diff_image = pio.build_1to1_visual_diff_image
