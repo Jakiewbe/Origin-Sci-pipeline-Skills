@@ -2046,7 +2046,7 @@ def split_horizontal_legend_swatch_segments(
 
 
 AXIS_SPAN_EPS = 1e-30
-AXIS_REL_SPAN_EPS = 1e-11
+AXIS_REL_SPAN_EPS = 1e-14
 
 
 def has_valid_axis_span(
@@ -2058,7 +2058,7 @@ def has_valid_axis_span(
     """
     Canonical SSOT predicate for finite, non-degenerate, LabTalk-representable 1D axis span
     across write, export shield, and OPJU audit (requiring both `> 1e-30` absolute span and
-    `> 1e-11 * max(|from|, |to|)` relative ULP span so non-zero offset midpoints never round onto endpoints).
+    `> 1e-14 * max(|from|, |to|)` relative ULP span so non-zero offset midpoints never round onto endpoints).
     """
     if (
         axis_from is None
@@ -2074,7 +2074,7 @@ def has_valid_axis_span(
         if a <= 0.0 or b <= 0.0:
             return False
         la, lb = math.log10(a), math.log10(b)
-        return abs(lb - la) > max(1e-11, AXIS_REL_SPAN_EPS * max(abs(la), abs(lb)))
+        return abs(lb - la) > max(1e-14, AXIS_REL_SPAN_EPS * max(abs(la), abs(lb)))
     span = abs(b - a)
     scale_mag = max(abs(a), abs(b))
     return span > AXIS_SPAN_EPS and span > (AXIS_REL_SPAN_EPS * scale_mag)

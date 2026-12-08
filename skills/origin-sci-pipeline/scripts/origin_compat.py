@@ -2027,7 +2027,7 @@ def _resize_raster_to_exact_width_px(
 ) -> List[int]:
     from PIL import Image
 
-    tgt_w = max(16, int(target_width_px))
+    tgt_w = max(1, int(target_width_px))
     raw_b = image_path.read_bytes()
     with Image.open(io.BytesIO(raw_b)) as im_in:
         orig_fmt = str(im_in.format or "").upper()
@@ -2035,7 +2035,7 @@ def _resize_raster_to_exact_width_px(
         cw, ch = rgb.size
         if cw == tgt_w:
             return [cw, ch]
-        tgt_h = max(16, int(round(float(ch) * (float(tgt_w) / max(float(cw), 1.0)))))
+        tgt_h = max(1, int(round(float(ch) * (float(tgt_w) / max(float(cw), 1.0)))))
         resized = rgb.resize((tgt_w, tgt_h), resample=Image.Resampling.LANCZOS)
     is_tif = image_path.suffix.lower() in (".tif", ".tiff") or orig_fmt == "TIFF"
     save_kw: Dict[str, Any] = {
@@ -2084,12 +2084,17 @@ def _export_via_save_fig_and_pillow(
     src_png: Optional[Path] = None
     try:
         pw_in = _graph_page_width_in_safe(gp, fallback_in=8.0)
-        target_px = (
-            max(64, int(target_width_px))
+        req_target_px = (
+            max(1, int(target_width_px))
             if (target_width_px is not None and int(target_width_px) > 0)
+            else None
+        )
+        wgl_render_px = (
+            max(64, req_target_px)
+            if req_target_px is not None
             else max(1200, int(round(float(tif_dpi) * pw_in)))
         )
-        res_p = gp.save_fig(str(tmp_png), width=target_px)
+        res_p = gp.save_fig(str(tmp_png), width=wgl_render_px)
         src_png = _resolve_owned_expgraph_file(str(res_p or ""), tmp_png, tmp_stem)
         if src_png is None:
             raise RuntimeError(f"Legacy gp.save_fig fallback failed to create non-empty PNG at {tmp_png}")
@@ -2098,9 +2103,9 @@ def _export_via_save_fig_and_pillow(
         pil_comp = comp_map.get(str(tif_compression or "lzw").strip().lower(), "tiff_lzw")
         with Image.open(io.BytesIO(src_png.read_bytes())) as im:
             im_rgb = im.convert("RGB")
-            if target_width_px is not None and int(target_width_px) > 0 and im_rgb.width != int(target_width_px):
-                tw = max(16, int(target_width_px))
-                th = max(16, int(round(float(im_rgb.height) * (float(tw) / max(float(im_rgb.width), 1.0)))))
+            if req_target_px is not None and im_rgb.width != req_target_px:
+                tw = req_target_px
+                th = max(1, int(round(float(im_rgb.height) * (float(tw) / max(float(im_rgb.width), 1.0)))))
                 im_rgb = im_rgb.resize((tw, th), resample=Image.Resampling.LANCZOS)
             if tif_path is not None and tmp_out_tif is not None:
                 save_kw: Dict[str, Any] = {"format": "TIFF", "dpi": (int(tif_dpi), int(tif_dpi))}
@@ -2565,7 +2570,7 @@ def safe_expgraph_tif_and_png(
         is_page_3d = req_margin == 2
         pw_in_3d = _graph_page_width_in_safe(gp, fallback_in=8.0)
         eff_w_in_3d = req_width_in if (req_width_in is not None and req_width_in > 0.0) else pw_in_3d
-        req_px_w_3d = max(64, int(round(eff_w_in_3d * float(dpi_val)))) if (is_page_3d or req_width_in is not None) else None
+        req_px_w_3d = max(1, int(round(eff_w_in_3d * float(dpi_val)))) if (is_page_3d or req_width_in is not None) else None
         capture_px_3d = req_px_w_3d if is_page_3d else max(1800, int(round(float(dpi_val) * max(pw_in_3d, eff_w_in_3d))))
         do_trim_3d = (not is_page_3d) or (trim_pad_px is not None)
         eff_3d_pad = 36 if trim_pad_px is None else int(trim_pad_px)
@@ -2932,7 +2937,8 @@ def safe_expgraph_pdf(
 
         pw_in_pdf = _graph_page_width_in_safe(gp, fallback_in=8.0)
         eff_w_in_pdf = req_width_in if (req_width_in is not None and req_width_in > 0.0) else pw_in_pdf
-        cap_w_pdf = max(600, int(round(eff_w_in_pdf * 300.0)))
+        target_px_pdf = max(1, int(round(eff_w_in_pdf * 300.0)))
+        wgl_render_px_pdf = max(64, target_px_pdf) if req_margin == 2 else max(1800, target_px_pdf)
         was_shown_pdf = False
         try:
             get_sh = getattr(op, "get_show", None)
@@ -2948,7 +2954,7 @@ def safe_expgraph_pdf(
             if not was_shown_pdf:
                 op.set_show(True)
             op.lt_exec(f'win -a "{gp_name}"; doc -uw; sec -p 0.5;')
-            res_3d = gp.save_fig(str(tmp_3d_png), width=max(1800, cap_w_pdf))
+            res_3d = gp.save_fig(str(tmp_3d_png), width=wgl_render_px_pdf)
             cand_3d_png = _resolve_owned_expgraph_file(str(res_3d or ""), tmp_3d_png, tmp_3d_stem)
             if cand_3d_png is None or not cand_3d_png.is_file():
                 raise RuntimeError(f"Origin 3D save_fig failed during PDF export for '{gp_name}'")
@@ -2956,10 +2962,10 @@ def safe_expgraph_pdf(
                 trim_raster_uniform_pad(cand_3d_png, 36, expected_dpi=300)
             with Image.open(io.BytesIO(cand_3d_png.read_bytes())) as im_3d:
                 rgb_3d = im_3d.convert("RGB")
-                if rgb_3d.width != cap_w_pdf:
-                    tgt_h_pdf = max(16, int(round(float(rgb_3d.height) * (float(cap_w_pdf) / max(float(rgb_3d.width), 1.0)))))
-                    rgb_3d = rgb_3d.resize((cap_w_pdf, tgt_h_pdf), resample=Image.Resampling.LANCZOS)
-                eff_pdf_res = float(rgb_3d.width) / max(0.2, float(eff_w_in_pdf))
+                if rgb_3d.width != target_px_pdf:
+                    tgt_h_pdf = max(1, int(round(float(rgb_3d.height) * (float(target_px_pdf) / max(float(rgb_3d.width), 1.0)))))
+                    rgb_3d = rgb_3d.resize((target_px_pdf, tgt_h_pdf), resample=Image.Resampling.LANCZOS)
+                eff_pdf_res = float(rgb_3d.width) / max(1.0 / 25.4, float(eff_w_in_pdf))
                 rgb_3d.save(tmp_3d_pdf, format="PDF", resolution=eff_pdf_res)
             os.replace(tmp_3d_pdf, pdf_p)
             resolved_pdf_3d = str(pdf_p.resolve())
@@ -3486,7 +3492,14 @@ int sciorigin_grobj_page_pct(string strGraph, int nLayer0, string strObj)
         tnY = tnDim.GetNode("PosY");
         if (!tnY.IsValid()) tnY = tnDim.GetNode("Top");
     }
-    if (!tnU.IsValid() || !tnX.IsValid() || !tnY.IsValid()) return -5;
+    if (!tnU.IsValid() || !tnX.IsValid() || !tnY.IsValid())
+    {
+        fpoint fptCur(go.X, go.Y);
+        fpoint fptPageFallback = go.UnitsConvert(fptCur, UNITS_SCALE, UNITS_PAGE);
+        LT_set_var("__so_go_xp", fptPageFallback.x);
+        LT_set_var("__so_go_yp", fptPageFallback.y);
+        return 1;
+    }
 
     fpoint fptOld(tnX.dVal, tnY.dVal);
     fpoint fptPage = go.UnitsConvert(fptOld, tnU.nVal, UNITS_PAGE);
@@ -3589,7 +3602,17 @@ int sciorigin_set_grobj_page_pct(string strGraph, int nLayer0, string strObj, do
     TreeNode rt = tr.Root;
     if (!rt.IsValid()) return -4;
     TreeNode dm = rt.GetNode("Dimension");
-    if (!dm.IsValid() || !dm.GetNode("Units").IsValid() || !dm.GetNode("Left").IsValid() || !dm.GetNode("Top").IsValid()) return -5;
+    BOOL hasLT = dm.IsValid() && dm.GetNode("Left").IsValid() && dm.GetNode("Top").IsValid();
+    BOOL hasPos = dm.IsValid() && dm.GetNode("PosX").IsValid() && dm.GetNode("PosY").IsValid();
+    if (!dm.IsValid() || !dm.GetNode("Units").IsValid() || (!hasLT && !hasPos))
+    {
+        fpoint fptIn(dPosXPct, dYPct);
+        fpoint fptScale = go.UnitsConvert(fptIn, UNITS_PAGE, UNITS_SCALE);
+        go.X = fptScale.x;
+        go.Y = fptScale.y;
+        gp.Refresh(TRUE);
+        return 1;
+    }
     _so_set_int_child(dm, "Units", UNITS_PAGE);
     _so_set_dbl_child(dm, "Left", dLeftPct);
     _so_set_dbl_child(dm, "Top", dYPct);

@@ -15,7 +15,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -2201,15 +2201,84 @@ def _compile_electrochem_kinetics(
     )
 
 
+def _resolve_2d_continuous_colormap(
+    cfg: Mapping[str, Any],
+    *,
+    default_scheme: str,
+) -> Tuple[str, List[str], bool]:
+    """
+    Canonical SSOT 2D continuous colormap & diverging zero-centering resolver shared across
+    `_compile_contour_pseudocolor_2d` and `_compile_matrix_heatmap_new`.
+    """
+    raw_cs = str(cfg.get("color_scheme") or cfg.get("colormap") or default_scheme).strip().lower()
+    if (
+        raw_cs in ("blue_white_red", "bwr", "diverging", "coolwarm", "diverging_blue_white_red")
+        or "diverging" in raw_cs
+        or "blue_white_red" in raw_cs
+    ):
+        color_scheme = "diverging_blue_white_red"
+    elif raw_cs in ("pseudocolor_zero_white", "zero_white", "pseudocolor"):
+        color_scheme = "pseudocolor_zero_white"
+    elif raw_cs in ot.VALID_COLOR_SCHEMES:
+        color_scheme = raw_cs
+    else:
+        color_scheme = default_scheme if default_scheme in ot.VALID_COLOR_SCHEMES else "pseudocolor_zero_white"
+
+    implied_diverging = (
+        color_scheme == "diverging_blue_white_red"
+        or "diverging" in raw_cs
+        or "blue_white_red" in raw_cs
+    )
+    if cfg.get("center_zero") is not None:
+        center_zero = bool(cfg.get("center_zero"))
+    elif cfg.get("diverging") is not None:
+        center_zero = bool(cfg.get("diverging"))
+    else:
+        center_zero = bool(implied_diverging)
+
+    raw_custom_stops = cfg.get("palette_colors") or cfg.get("color_stops")
+    custom_stops = (
+        [ot.normalize_hex(str(c)) for c in raw_custom_stops if str(c or "").strip()]
+        if isinstance(raw_custom_stops, (list, tuple)) and len(raw_custom_stops) >= 2
+        else []
+    )
+    if len(custom_stops) >= 2:
+        palette_colors = custom_stops
+    elif color_scheme == "diverging_blue_white_red":
+        palette_colors = list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
+    elif color_scheme == "pseudocolor_zero_white":
+        palette_colors = list(ot.PSEUDOCOLOR_ZERO_WHITE_STOPS)
+    else:
+        palette_colors = ot.resolve_series_colors(6, scheme=color_scheme)
+
+    return color_scheme, palette_colors, center_zero
+
+
 def _compile_contour_pseudocolor_2d(
     cfg: Dict[str, Any],
     theme: Dict[str, Any],
     loaded_tables: Optional[Dict[str, Any]],
 ) -> FigureSpec:
     mat_tbl = _lookup_loaded_table(loaded_tables, cfg.get("table_key"), cfg.get("input_file"), "matrix", "main")
-    mx = cfg.get("matrix_x", cfg.get("x_grid"))
-    my = cfg.get("matrix_y", cfg.get("y_grid"))
-    mz = cfg.get("matrix_z", cfg.get("z_matrix"))
+    raw_series_c2d = cfg.get("series")
+    s0_c2d = raw_series_c2d[0] if (isinstance(raw_series_c2d, list) and raw_series_c2d and isinstance(raw_series_c2d[0], dict)) else {}
+    data_c2d = cfg.get("data") if isinstance(cfg.get("data"), dict) else {}
+
+    mx = cfg.get("matrix_x", cfg.get("x_grid", s0_c2d.get("matrix_x", s0_c2d.get("x_grid", data_c2d.get("matrix_x", data_c2d.get("x_grid"))))))
+    my = cfg.get("matrix_y", cfg.get("y_grid", s0_c2d.get("matrix_y", s0_c2d.get("y_grid", data_c2d.get("matrix_y", data_c2d.get("y_grid"))))))
+    mz = cfg.get(
+        "matrix_z",
+        cfg.get(
+            "z_matrix",
+            cfg.get(
+                "z_grid",
+                s0_c2d.get(
+                    "matrix_z",
+                    s0_c2d.get("z_matrix", s0_c2d.get("z_grid", data_c2d.get("matrix_z", data_c2d.get("z_matrix", data_c2d.get("z_grid"))))),
+                ),
+            ),
+        ),
+    )
 
     if isinstance(mat_tbl, dict):
         if mx is None:
@@ -2217,7 +2286,26 @@ def _compile_contour_pseudocolor_2d(
         if my is None:
             my = mat_tbl.get("matrix_y", mat_tbl.get("y_grid", mat_tbl.get("y")))
         if mz is None:
-            mz = mat_tbl.get("matrix_z", mat_tbl.get("z_matrix"))
+            mz = mat_tbl.get("matrix_z", mat_tbl.get("z_matrix", mat_tbl.get("z_grid")))
+
+    if (cfg.get("input_file") or cfg.get("matrix_file")) and mz is None:
+        try:
+            _et = _lazy_import_sibling("electrochem_transforms")
+            _load_cfg = dict(cfg)
+            if not _load_cfg.get("input_file") and _load_cfg.get("matrix_file"):
+                _load_cfg["input_file"] = _load_cfg["matrix_file"]
+            _m_res = _et.load_2d_field_matrix(_load_cfg)
+            if mz is None and _m_res.get("matrix_z") is not None:
+                _mz = _m_res["matrix_z"]
+                mz = _mz.tolist() if hasattr(_mz, "tolist") else _mz
+            if mx is None and _m_res.get("matrix_x") is not None:
+                _mx = _m_res["matrix_x"]
+                mx = _mx.tolist() if hasattr(_mx, "tolist") else list(_mx)
+            if my is None and _m_res.get("matrix_y") is not None:
+                _my = _m_res["matrix_y"]
+                my = _my.tolist() if hasattr(_my, "tolist") else list(_my)
+        except Exception:
+            pass
 
     src_ref = None
     if cfg.get("input_file") or cfg.get("matrix_file"):
@@ -2227,44 +2315,18 @@ def _compile_contour_pseudocolor_2d(
             "transpose": bool(cfg.get("transpose", False)),
         }
 
-    is_diverging = bool(cfg.get("center_zero", cfg.get("diverging", False)))
-    raw_c2d = str(
-        cfg.get(
-            "color_scheme",
-            "diverging_blue_white_red" if is_diverging else "pseudocolor_zero_white",
-        )
-        or ""
-    ).strip().lower()
-    if raw_c2d in ("blue_white_red", "bwr", "diverging", "coolwarm", "diverging_blue_white_red") or "diverging" in raw_c2d or "blue_white_red" in raw_c2d:
-        cmap_scheme = "diverging_blue_white_red"
-    elif raw_c2d in ("pseudocolor_zero_white", "zero_white", "pseudocolor"):
-        cmap_scheme = "pseudocolor_zero_white"
-    elif raw_c2d in ot.VALID_COLOR_SCHEMES:
-        cmap_scheme = raw_c2d
-    else:
-        cmap_scheme = "diverging_blue_white_red" if is_diverging else "pseudocolor_zero_white"
-    raw_custom_stops = cfg.get("palette_colors") or cfg.get("color_stops")
-    custom_stops_2d = (
-        [ot.normalize_hex(str(c)) for c in raw_custom_stops if str(c or "").strip()]
-        if isinstance(raw_custom_stops, (list, tuple)) and len(raw_custom_stops) >= 2
-        else []
+    default_c2d_scheme = (
+        "diverging_blue_white_red"
+        if bool(cfg.get("center_zero", cfg.get("diverging", False)))
+        else "pseudocolor_zero_white"
     )
-    cmap_stops = (
-        custom_stops_2d
-        if len(custom_stops_2d) >= 2
-        else (
-            list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
-            if cmap_scheme == "diverging_blue_white_red"
-            else (
-                list(ot.PSEUDOCOLOR_ZERO_WHITE_STOPS)
-                if cmap_scheme == "pseudocolor_zero_white"
-                else ot.resolve_series_colors(6, scheme=cmap_scheme)
-            )
-        )
+    cmap_scheme, cmap_stops, is_diverging = _resolve_2d_continuous_colormap(
+        cfg,
+        default_scheme=default_c2d_scheme,
     )
 
     mat_series = SeriesSpec(
-        name=cfg.get("field_name", "2D_Field"),
+        name=cfg.get("field_name", s0_c2d.get("name", "2D_Field")),
         matrix_x=mx,
         matrix_y=my,
         matrix_z=mz,
@@ -2273,7 +2335,11 @@ def _compile_contour_pseudocolor_2d(
         y_unit=cfg.get("y_unit"),
         z_unit=cfg.get("z_unit"),
         source_ref=src_ref,
-        meta={"state_labels": cfg.get("state_labels") or (mat_tbl.get("state_labels") if isinstance(mat_tbl, dict) else None)},
+        meta={
+            "state_labels": cfg.get("state_labels") or (mat_tbl.get("state_labels") if isinstance(mat_tbl, dict) else None),
+            "color_scheme": cmap_scheme,
+            "center_zero": is_diverging,
+        },
     )
     contour_layer = LayerSpec(
         layer_id="contour_2d",
@@ -2286,16 +2352,34 @@ def _compile_contour_pseudocolor_2d(
         hide_contour_lines=bool(cfg.get("hide_contour_lines", True)),
         origin_template="CONTOUR",
         origin_plot_type=226,
+        style_overrides={"center_zero": is_diverging},
     )
 
     x_scale = "log10" if cfg.get("log_x", False) else cfg.get("x_scale", "linear")
     y_scale = "log10" if cfg.get("log_y", False) else cfg.get("y_scale", "linear")
+    z_lims_c2d: Optional[Tuple[float, float]] = None
+    if cfg.get("z_limits") is not None:
+        z_lims_c2d = (float(cfg["z_limits"][0]), float(cfg["z_limits"][1]))
+    elif cfg.get("z_min") is not None or cfg.get("z_max") is not None:
+        flat_z_c2d = [float(v) for row in (mat_series.matrix_z or []) for v in row]
+        min_z_c2d = min(flat_z_c2d) if flat_z_c2d else -1.0
+        max_z_c2d = max(flat_z_c2d) if flat_z_c2d else 1.0
+        z_abs_c2d = max(abs(min_z_c2d), abs(max_z_c2d), 1e-6)
+        z_lims_c2d = (
+            float(cfg.get("z_min", -z_abs_c2d if is_diverging else min_z_c2d)),
+            float(cfg.get("z_max", z_abs_c2d if is_diverging else max_z_c2d)),
+        )
+    elif is_diverging and mat_series.matrix_z:
+        flat_z_c2d = [float(v) for row in mat_series.matrix_z for v in row]
+        z_abs_c2d = max((abs(v) for v in flat_z_c2d), default=0.0)
+        z_lims_c2d = (-z_abs_c2d, z_abs_c2d) if z_abs_c2d > 0.0 else (-1.0, 1.0)
+
     z_ax = AxisSpec(
         which="z",
         label=cfg.get("z_label", "Intensity (a.u.)"),
         unit=cfg.get("z_unit"),
         axis_kind="quantitative",
-        limits=tuple(cfg["z_limits"]) if cfg.get("z_limits") is not None else None,
+        limits=z_lims_c2d,
     )
 
     side_cfg = cfg.get("side_panel")
@@ -2609,6 +2693,7 @@ def _compile_universal_chart_grammar(
             raise ValueError(f"Panel '{pid}' in 'chart_grammar' must specify `layers` or `panel_mode`.")
 
         p_layers: List[LayerSpec] = []
+        sub_z_ax: Optional[AxisSpec] = None
         cats_found: Optional[List[str]] = None
         has_bar_bg = any("bar" in str(l_item.get("mark", "")).lower() for l_item in raw_layers)
         y2_cfg = p_cfg.get("y2_axis")
@@ -2635,11 +2720,14 @@ def _compile_universal_chart_grammar(
                 ly.layer_id = lid
                 cats_found = cats_found or ly.categories
                 p_layers.append(ly)
-            elif mark == "contour_pseudocolor":
+            elif mark in ("contour_pseudocolor", "contour_2d"):
                 sub_c = _compile_contour_pseudocolor_2d(l_cfg, theme, loaded_tables)
-                ly = sub_c.panels[0].layers[0]
+                sub_pnl_c = next((pn for pn in sub_c.panels if pn.z_axis is not None), sub_c.panels[0])
+                ly = sub_pnl_c.layers[0]
                 ly.y_axis = ya
                 ly.layer_id = lid
+                if sub_z_ax is None and sub_pnl_c.z_axis is not None:
+                    sub_z_ax = sub_pnl_c.z_axis
                 p_layers.append(ly)
             elif mark == "line_scatter":
                 ly = _compile_line_scatter_layer(
@@ -2699,7 +2787,7 @@ def _compile_universal_chart_grammar(
             breaks=y1_cfg.get("breaks", p_cfg.get("y_breaks", [])),
         )
         z_cfg = p_cfg.get("z_axis")
-        z_ax = AxisSpec.from_dict({**z_cfg, "which": "z"}) if isinstance(z_cfg, dict) else None
+        z_ax = AxisSpec.from_dict({**z_cfg, "which": "z"}) if isinstance(z_cfg, dict) else sub_z_ax
         y2_ax = None
         if has_y2 or y2_cfg is not None:
             y2_d = y2_cfg or {}
@@ -3457,31 +3545,10 @@ def _compile_matrix_heatmap_new(
     output_dir = cfg.get("output_dir")
     build_opju = bool(cfg.get("build_opju", True))
 
-    raw_cs = str(cfg.get("color_scheme") or cfg.get("colormap") or "diverging_blue_white_red").strip().lower()
-    if raw_cs in ("blue_white_red", "bwr", "diverging", "coolwarm", "diverging_blue_white_red") or "diverging" in raw_cs or "blue_white_red" in raw_cs:
-        color_scheme = "diverging_blue_white_red"
-        palette_colors = list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
-        default_center_zero = True
-    elif raw_cs in ("pseudocolor_zero_white", "zero_white", "pseudocolor"):
-        color_scheme = "pseudocolor_zero_white"
-        palette_colors = list(ot.PSEUDOCOLOR_ZERO_WHITE_STOPS)
-        default_center_zero = False
-    elif raw_cs in ot.VALID_COLOR_SCHEMES:
-        color_scheme = raw_cs
-        palette_colors = ot.resolve_series_colors(6, scheme=color_scheme)
-        default_center_zero = False
-    else:
-        color_scheme = "diverging_blue_white_red"
-        palette_colors = list(ot.DIVERGING_BLUE_WHITE_RED_STOPS)
-        default_center_zero = True
-
-    raw_hm_stops = cfg.get("palette_colors") or cfg.get("color_stops")
-    if isinstance(raw_hm_stops, (list, tuple)) and len(raw_hm_stops) >= 2:
-        custom_hm_stops = [ot.normalize_hex(str(c)) for c in raw_hm_stops if str(c or "").strip()]
-        if len(custom_hm_stops) >= 2:
-            palette_colors = custom_hm_stops
-
-    center_zero = bool(cfg.get("center_zero", default_center_zero))
+    color_scheme, palette_colors, center_zero = _resolve_2d_continuous_colormap(
+        cfg,
+        default_scheme="diverging_blue_white_red",
+    )
     show_value_labels = bool(cfg.get("show_value_labels", cfg.get("show_values", True)))
     value_format = str(cfg.get("value_format", ".2f")).lstrip(":").strip("{}")
 

@@ -921,7 +921,10 @@ def _apply_native_grobj_on_layer(
     """
     Create or update a native `GraphObject` under the canonical dual-anchor contract:
       - 2D Cartesian axis titles (`XB`, `XT`, `YL`, `YR`): strip template-born `AutoPos` (`label -r` + recreate)
-        and bind exact `attach=0` layer data coordinates via `ls.frac_to_axis_data` (linear/inverted/log10).
+        and bind exact `attach=0` layer data coordinates via `ls.frac_to_axis_data` (linear/inverted/log10) when
+        both axes have non-degenerate spans, or bind exact `attach=1` (`UNITS_PAGE`) Page-% coordinates when an
+        axis span is degenerate (never emitting `attach=0` layer-fraction on a 2D Cartesian layer).
+      - Non-Cartesian axis titles (Polar / RADAR / Ternary / PIE): bind `attach=0` `[0..1]` Layer-Frame fraction.
       - Floating annotations (`Callout*`, `Note*`, `PnlTitle*`, `SigBrk_*`, etc.): place via `oc.set_grobj_page_pct`
         (`attach=1`, `UNITS_PAGE`) with horizontal margin clamping to eliminate LabTalk grid quantization.
     """
@@ -950,9 +953,11 @@ def _apply_native_grobj_on_layer(
     use_axis_data_anchor = False
     axis_xy_data: Tuple[float, float] = (0.0, 0.0)
     use_page_pct_anchor = False
+    is_2d_cart_axis_title = False
     if x_lf is not None and y_lf is not None and op is not None and gp is not None and obj_name not in ("Legend", "ZF", "ZB"):
         if obj_name in ("XB", "XT", "YL", "YR"):
             if oc.is_2d_cartesian_layer(op, getattr(gp, "name", ""), lay_n - 1):
+                is_2d_cart_axis_title = True
                 xf = oc.lt_float_safe(op, "layer.x.from")
                 xt = oc.lt_float_safe(op, "layer.x.to")
                 yf = oc.lt_float_safe(op, "layer.y.from")
@@ -963,14 +968,16 @@ def _apply_native_grobj_on_layer(
                 y_log = (ytype is not None) and math.isfinite(ytype) and int(round(ytype)) == 2
                 valid_x = ls.has_valid_axis_span(xf, xt, is_log=x_log)
                 valid_y = ls.has_valid_axis_span(yf, yt, is_log=y_log)
+                gl.lt_exec(f"if (exist({obj_name}, 16)) {{ label -r {obj_name}; }};")
+                gl.lt_exec(f'label -{obj_name.lower()} "_";')
                 if valid_x and valid_y:
-                    gl.lt_exec(f"if (exist({obj_name}, 16)) {{ label -r {obj_name}; }};")
-                    gl.lt_exec(f'label -{obj_name.lower()} "_";')
                     axis_xy_data = (
                         ls.frac_to_axis_data(float(x_lf), float(xf), float(xt), is_log=x_log),
                         ls.frac_to_axis_data(1.0 - float(y_lf), float(yf), float(yt), is_log=y_log),
                     )
                     use_axis_data_anchor = True
+                else:
+                    use_page_pct_anchor = True
         else:
             use_page_pct_anchor = True
 
@@ -1017,7 +1024,7 @@ def _apply_native_grobj_on_layer(
     font_cl = f"{obj_name}.font={f_id}; " if f_id > 0 else ""
     if use_axis_data_anchor:
         pos_cl = f"{obj_name}.attach=0; {obj_name}.x={axis_xy_data[0]:.17g}; {obj_name}.y={axis_xy_data[1]:.17g};"
-    elif x_lf is not None and y_lf is not None and not use_page_pct_anchor:
+    elif x_lf is not None and y_lf is not None and not use_page_pct_anchor and not is_2d_cart_axis_title:
         pos_cl = f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};"
     else:
         pos_cl = ""
@@ -1032,38 +1039,47 @@ def _apply_native_grobj_on_layer(
         l_p, t_p, w_p, h_p, _u, _ysl = _query_layer_rect_page_pct(op, gp, lay_n, rcache)
         xp_pct = l_p + float(x_lf) * w_p
         y_top_pct = t_p + float(y_lf) * h_p
-        active_spec = get_active_spec()
-        tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
-        pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(gp.obj, "Width", 8.0)))
-        upi = _origin_units_per_inch(active_spec)
-        unit_to_pct_w = 100.0 / (pw_in * upi)
-        em_len = max(1.5, ls.estimate_origin_rich_text_em(str(rich_text)))
-        est_w_pct = (em_len + 0.35) * float(physical_pt) * unit_to_pct_w
-        if int(h_align) == 0:
-            if xp_pct + est_w_pct > 98.5:
-                xp_pct = max(1.5, 98.5 - est_w_pct)
-            xp_pct = max(1.5, xp_pct)
-        elif int(h_align) == 2:
-            if xp_pct - est_w_pct < 1.5:
-                xp_pct = min(98.5, 1.5 + est_w_pct)
-            xp_pct = min(98.5, xp_pct)
+        if is_2d_cart_axis_title:
+            y_page_use = float(y_top_pct)
         else:
-            half_w = 0.5 * est_w_pct
-            if xp_pct - half_w < 1.5:
-                xp_pct = 1.5 + half_w
-            elif xp_pct + half_w > 98.5:
-                xp_pct = 98.5 - half_w
+            active_spec = get_active_spec()
+            tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
+            pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(gp.obj, "Width", 8.0)))
+            upi = _origin_units_per_inch(active_spec)
+            unit_to_pct_w = 100.0 / (pw_in * upi)
+            em_len = max(1.5, ls.estimate_origin_rich_text_em(str(rich_text)))
+            est_w_pct = (em_len + 0.35) * float(physical_pt) * unit_to_pct_w
+            if int(h_align) == 0:
+                if xp_pct + est_w_pct > 98.5:
+                    xp_pct = max(1.5, 98.5 - est_w_pct)
+                xp_pct = max(1.5, xp_pct)
+            elif int(h_align) == 2:
+                if xp_pct - est_w_pct < 1.5:
+                    xp_pct = min(98.5, 1.5 + est_w_pct)
+                xp_pct = min(98.5, xp_pct)
+            else:
+                half_w = 0.5 * est_w_pct
+                if xp_pct - half_w < 1.5:
+                    xp_pct = 1.5 + half_w
+                elif xp_pct + half_w > 98.5:
+                    xp_pct = 98.5 - half_w
+            y_page_use = float(max(1.5, min(98.5, y_top_pct)))
         ok_set = oc.set_grobj_page_pct(
             op,
             gp.name,
             lay_n - 1,
             obj_name,
             float(xp_pct),
-            float(max(1.5, min(98.5, y_top_pct))),
+            y_page_use,
             left_pct=float(xp_pct),
         )
         if not ok_set:
-            gl.lt_exec(f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};")
+            if is_2d_cart_axis_title:
+                gl.lt_exec(f"{obj_name}.attach=1;")
+            else:
+                gl.lt_exec(
+                    f"{obj_name}.attach=1; {obj_name}.x={float(xp_pct) / 100.0:.6f}; {obj_name}.y={y_page_use / 100.0:.6f};"
+                )
 
 
 def style_origin_native_axis_title(
@@ -2455,16 +2471,20 @@ def _shield_native_grobj_texts_for_com_export(
                             xp_pct, y_top_pct = pg_xy_1
                             coords_resolved = True
                         elif (
-                            x_raw is not None
+                            not (is_2d_cart_sh and gnm_u in {"XB", "XT", "YL", "YR"})
+                            and x_raw is not None
                             and y_raw is not None
                             and math.isfinite(x_raw)
                             and math.isfinite(y_raw)
-                            and -1.0 <= float(x_raw) <= 2.0
-                            and -1.0 <= float(y_raw) <= 2.0
                         ):
-                            xp_pct = float(x_raw) * 100.0
-                            y_top_pct = float(y_raw) * 100.0
-                            coords_resolved = True
+                            if -1.0 <= float(x_raw) <= 2.0 and -1.0 <= float(y_raw) <= 2.0:
+                                xp_pct = float(x_raw) * 100.0
+                                y_top_pct = float(y_raw) * 100.0
+                                coords_resolved = True
+                            elif -10.0 <= float(x_raw) <= 110.0 and -10.0 <= float(y_raw) <= 110.0:
+                                xp_pct = float(x_raw)
+                                y_top_pct = float(y_raw)
+                                coords_resolved = True
                     elif (
                         orig_att == 0
                         and is_2d_cart_sh
@@ -2488,6 +2508,7 @@ def _shield_native_grobj_texts_for_com_export(
                     if (
                         not coords_resolved
                         and orig_att == 0
+                        and not (is_2d_cart_sh and gnm_u in {"XB", "XT", "YL", "YR"})
                         and x_raw is not None
                         and y_raw is not None
                         and math.isfinite(x_raw)
@@ -2505,7 +2526,10 @@ def _shield_native_grobj_texts_for_com_export(
                         except Exception:
                             pass
                         pg_xy = oc.query_grobj_page_pct(op, g_item.name, l_idx, gnm)
-                        if pg_xy is not None:
+                        if pg_xy is not None and (
+                            gnm_u not in {"XB", "YL", "YR", "XT"}
+                            or (-10.0 <= float(pg_xy[0]) <= 110.0 and -10.0 <= float(pg_xy[1]) <= 110.0)
+                        ):
                             xp_pct, y_top_pct = pg_xy
                             coords_resolved = True
                         elif (

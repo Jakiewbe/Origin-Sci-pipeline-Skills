@@ -5,9 +5,10 @@ import copy
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -86,6 +87,7 @@ try:
     import origin_builder
     import origin_compat
     import origin_extension as _origin_ext_mod
+    import origin_project_io
     import origin_renderer
     import origin_theme
     import tabular_core as tc
@@ -1980,6 +1982,90 @@ def _validate_delivery_and_reference_cfg(
     return eff_stage, eff_overwrite, eff_batch_id
 
 
+def _check_native_source_alias_against_target(
+    cfg: Mapping[str, Any],
+    mode: str,
+    *,
+    base_dir: Path,
+    target_out_dir: Path,
+) -> None:
+    """Enforce `ERR_SOURCE_ALIAS` / `ERR_COMPOSE_SOURCE_ALIAS` against final `target_out_dir` before sandbox execution."""
+    if mode == "update_existing":
+        raw_src = cfg.get("source_opju")
+        if isinstance(raw_src, str) and raw_src.strip():
+            src_p = tc.resolve_asset_path(raw_src, base_dir)
+            if src_p is not None and not src_p.exists() and Path(raw_src.strip()).parent == Path("."):
+                src_p = (
+                    origin_compat.resolve_local_origin_asset(
+                        raw_src.strip(), base_dir=base_dir, expected_exts=(".opju", ".opj")
+                    )
+                    or src_p
+                )
+            if src_p is not None and src_p.exists() and src_p.suffix.lower() in (".opju", ".opj"):
+                raw_out_name = cfg.get("output_opju_name")
+                if raw_out_name is not None and str(raw_out_name).strip():
+                    out_name = Path(str(raw_out_name).strip().replace("\\", "/")).name
+                    if Path(out_name).suffix.lower() not in (".opju", ".opj"):
+                        out_name = f"{out_name}{src_p.suffix}"
+                else:
+                    out_name = f"{src_p.stem}_updated{src_p.suffix}"
+                src_resolved = src_p.resolve()
+                working_p = (target_out_dir / out_name).resolve()
+                src_norm_ci = os.path.normcase(str(src_resolved))
+                for cand_p in (working_p, working_p.with_suffix(".opju"), working_p.with_suffix(".opj")):
+                    if (
+                        cand_p == src_resolved
+                        or os.path.normcase(str(cand_p)) == src_norm_ci
+                        or (cand_p.exists() and os.path.samefile(src_resolved, cand_p))
+                    ):
+                        raise ValueError(
+                            f"ERR_SOURCE_ALIAS: Working copy {working_p} (or its .opj/.opju sibling redirect {cand_p}) "
+                            f"aliases source_opju {src_p}; choose a distinct output_dir or output_opju_name."
+                        )
+    elif mode == "compose_figure":
+        raw_panels = cfg.get("panels")
+        if isinstance(raw_panels, list):
+            norm_title = str(cfg.get("title") or "ComposeFig").strip() or "ComposeFig"
+            file_stem = origin_renderer._sanitize_file_stem(norm_title, default="ComposeFig")
+            raw_out_name = cfg.get("output_opju_name")
+            if raw_out_name is not None and str(raw_out_name).strip():
+                out_name = Path(str(raw_out_name).strip().replace("\\", "/")).name
+                if Path(out_name).suffix.lower() not in (".opju", ".opj"):
+                    out_name = f"{out_name}.opju"
+            else:
+                out_name = f"{file_stem}.opju"
+            out_opju_p = (target_out_dir / out_name).resolve()
+            out_candidates: List[Path] = [
+                out_opju_p,
+                out_opju_p.with_suffix(".opju"),
+                out_opju_p.with_suffix(".opj"),
+                (target_out_dir / f"{file_stem}.tif").resolve(),
+                (target_out_dir / f"{file_stem}.tiff").resolve(),
+                (target_out_dir / f"{file_stem}.png").resolve(),
+                (target_out_dir / f"{file_stem}.pdf").resolve(),
+                (target_out_dir / "_qa_previews" / f"{file_stem}_preview.jpg").resolve(),
+            ]
+            for p_raw in raw_panels:
+                if not isinstance(p_raw, dict):
+                    continue
+                for src_kind, raw_val in (("source_opju", p_raw.get("source_opju")), ("source_image", p_raw.get("source_image"))):
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        src_p = tc.resolve_asset_path(raw_val, base_dir)
+                        if src_p is not None and src_p.exists() and src_p.is_file():
+                            src_res = src_p.resolve()
+                            src_ci = os.path.normcase(str(src_res))
+                            for cand in out_candidates:
+                                if (
+                                    cand == src_res
+                                    or os.path.normcase(str(cand)) == src_ci
+                                    or (cand.exists() and os.path.samefile(src_res, cand))
+                                ):
+                                    raise ValueError(
+                                        f"ERR_COMPOSE_SOURCE_ALIAS: Composed output artifact {cand} aliases {src_kind} {src_p}; "
+                                        f"choose a distinct output_dir, title, or output_opju_name."
+                                    )
+
+
 def cmd_run_config(
     config_path: str | Path,
     skip_origin: bool = False,
@@ -2001,22 +2087,27 @@ def cmd_run_config(
         cli_overwrite=overwrite,
         cli_batch_id=batch_id,
     )
+    if not eff_stage:
+        _check_native_source_alias_against_target(cfg, mode, base_dir=cfg_p.parent, target_out_dir=target_out_dir)
 
-    findings: List[Dict[str, str]] = []
-    ow_backup: Optional[Dict[str, Any]] = None
-    eff_bid_used: Optional[str] = None
+    with origin_project_io.delivery_dir_lock(target_out_dir):
+        findings: List[Dict[str, str]] = []
+        ow_backup: Optional[Dict[str, Any]] = None
+        ow_receipt_finalized = False
+        eff_bid_used: Optional[str] = None
+        sandbox_dir: Optional[Path] = None
 
-    if eff_stage:
-        eff_bid_used, out_dir = origin_builder.prepare_staging_batch_dir(target_out_dir, batch_id=eff_batch_id)
-        cfg["output_dir"] = str(out_dir)
-        if isinstance(cfg.get("writeback"), dict) and cfg["writeback"].get("enabled") is True:
-            cfg["writeback"] = {**cfg["writeback"], "enabled": False}
-    else:
-        guard_res = origin_builder.evaluate_delivery_target_guard(cfg, mode, target_out_dir, config_path=cfg_p)
-        if guard_res.get("sibling_warning"):
-            findings.append(guard_res["sibling_warning"])
-        if guard_res.get("blocked"):
-            if not eff_overwrite:
+        if eff_stage:
+            eff_bid_used, out_dir = origin_builder.prepare_staging_batch_dir(target_out_dir, batch_id=eff_batch_id)
+            cfg["output_dir"] = str(out_dir)
+            if isinstance(cfg.get("writeback"), dict) and cfg["writeback"].get("enabled") is True:
+                cfg["writeback"] = {**cfg["writeback"], "enabled": False}
+            pre_run_sigs = origin_builder.snapshot_dir_file_signatures(out_dir)
+        else:
+            guard_res = origin_builder.evaluate_delivery_target_guard(cfg, mode, target_out_dir, config_path=cfg_p)
+            if guard_res.get("sibling_warning"):
+                findings.append(guard_res["sibling_warning"])
+            if (not eff_overwrite) and guard_res.get("blocked"):
                 return {
                     "status": "error",
                     "execution_mode": "error",
@@ -2029,134 +2120,194 @@ def cmd_run_config(
                     "opju": None,
                     "figures": {},
                 }
-        if eff_overwrite and target_out_dir.is_dir():
-            ow_backup = origin_builder.snapshot_pre_overwrite_backup(
-                target_out_dir,
-                guard_res.get("protected_files") or (),
-                batch_id=eff_batch_id,
-            )
-        out_dir = target_out_dir
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-    pre_run_sigs = origin_builder.snapshot_dir_file_signatures(out_dir)
-
-    run_res: Optional[Dict[str, Any]] = None
-    try:
-        ext_plan: Optional[Dict[str, Any]] = None
-        if cfg.get("origin_extension") is not None:
-            wb_raw = cfg.get("writeback")
-            wb_enabled = (
-                tc.require_strict_bool(wb_raw, "enabled", default=False, label="writeback.enabled")
-                if isinstance(wb_raw, dict)
-                else False
-            )
-            src_opju_hint: Optional[Path] = None
-            if isinstance(cfg.get("source_opju"), str) and cfg["source_opju"].strip():
-                src_opju_hint = tc.resolve_asset_path(cfg["source_opju"], cfg_p.parent)
-            try:
-                ext_plan = parse_and_prepare_origin_extension(
-                    cfg["origin_extension"],
-                    mode=mode,
-                    base_dir=cfg_p.parent,
-                    allow_origin_extension=allow_origin_extension,
-                    skip_origin=skip_origin,
-                    writeback_enabled=wb_enabled,
-                    source_opju=src_opju_hint,
+            if eff_overwrite:
+                ow_backup = origin_builder.snapshot_pre_overwrite_backup(
+                    target_out_dir,
+                    guard_res.get("protected_files") or (),
+                    batch_id=eff_batch_id,
                 )
-            except OriginExtensionError as exc:
-                findings.append(
-                    {
-                        "level": "ERROR_ORIGIN_EXTENSION",
-                        "code": exc.code,
-                        "region": "Origin_Extension",
+            sandbox_dir = origin_project_io.create_delivery_sandbox_dir(target_out_dir)
+            out_dir = sandbox_dir
+            cfg["output_dir"] = str(out_dir)
+            pre_run_sigs = {}
+
+        run_res: Optional[Dict[str, Any]] = None
+        try:
+            ext_plan: Optional[Dict[str, Any]] = None
+            if cfg.get("origin_extension") is not None:
+                wb_raw = cfg.get("writeback")
+                wb_enabled = (
+                    tc.require_strict_bool(wb_raw, "enabled", default=False, label="writeback.enabled")
+                    if isinstance(wb_raw, dict)
+                    else False
+                )
+                src_opju_hint: Optional[Path] = None
+                if isinstance(cfg.get("source_opju"), str) and cfg["source_opju"].strip():
+                    src_opju_hint = tc.resolve_asset_path(cfg["source_opju"], cfg_p.parent)
+                try:
+                    ext_plan = parse_and_prepare_origin_extension(
+                        cfg["origin_extension"],
+                        mode=mode,
+                        base_dir=cfg_p.parent,
+                        allow_origin_extension=allow_origin_extension,
+                        skip_origin=skip_origin,
+                        writeback_enabled=wb_enabled,
+                        source_opju=src_opju_hint,
+                    )
+                except OriginExtensionError as exc:
+                    findings.append(
+                        {
+                            "level": "ERROR_ORIGIN_EXTENSION",
+                            "code": exc.code,
+                            "region": "Origin_Extension",
+                            "detail": exc.detail,
+                        }
+                    )
+                    err_payload: Dict[str, Any] = {
+                        "status": "error",
+                        "mode": mode,
+                        "title": str(cfg.get("title") or f"SciOrigin_{mode}"),
+                        "error_code": exc.code,
                         "detail": exc.detail,
+                        "opju": None,
+                        "figures": {},
                     }
-                )
-                err_payload: Dict[str, Any] = {
-                    "status": "error",
-                    "mode": mode,
-                    "title": str(cfg.get("title") or f"SciOrigin_{mode}"),
-                    "error_code": exc.code,
-                    "detail": exc.detail,
-                    "opju": None,
-                    "figures": {},
-                }
-                run_res = _finalize_audit(
-                    out_dir,
-                    err_payload,
-                    [],
-                    findings,
-                    do_origin=False,
-                    fail_on_semantic_errors=True,
-                    rendered_audit=_skipped_rendered_audit(),
-                    origin_extension_receipt=exc.receipt,
-                )
-                return run_res
+                    run_res = _finalize_audit(
+                        out_dir,
+                        err_payload,
+                        [],
+                        findings,
+                        do_origin=False,
+                        fail_on_semantic_errors=True,
+                        rendered_audit=_skipped_rendered_audit(),
+                        origin_extension_receipt=exc.receipt,
+                    )
+                    if sandbox_dir is not None:
+                        origin_project_io.sync_non_success_sandbox_audit_to_target(
+                            sandbox_dir=sandbox_dir,
+                            target_out_dir=target_out_dir,
+                            run_payload=run_res,
+                            overwrite=eff_overwrite,
+                        )
+                    return run_res
 
-        # 0. Native Origin template/project/layout workflows (0/6 discipline imports)
-        if mode == "render_template":
-            run_res = native_workflows.run_render_template_mode(
-                cfg, out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
-            )
-        elif mode == "update_existing":
-            run_res = native_workflows.run_update_existing_mode(
-                cfg, out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
-            )
-        elif mode == "compose_figure":
-            run_res = native_workflows.run_compose_figure_mode(
-                cfg, out_dir, skip_origin=skip_origin, findings=findings, preload_grammar_fn=_preload_grammar_config_data
-            )
-        else:
-            raw_out_dir = out_dir / "原始数据"
-            raw_out_dir.mkdir(parents=True, exist_ok=True)
-
-            # 1. Declarative Chart Grammar modes & subtype/shorthand aliases (27 canonical + 39 aliases)
-            if chart_grammar.resolve_grammar_mode_alias(mode) is not None:
-                run_res = _run_grammar_mode(
-                    cfg, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
+            # 0. Native Origin template/project/layout workflows (0/6 discipline imports)
+            if mode == "render_template":
+                run_res = native_workflows.run_render_template_mode(
+                    cfg, out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
                 )
-            # 2. Procedural domain characterization modes (including waterfall adaptive default_step = 1.24)
-            elif mode in domain_workflows.DOMAIN_TEMPLATES:
-                _resolve_config_relative_paths_in_place(cfg, cfg_p.parent, findings)
-                run_res = domain_workflows.run_domain_mode(
-                    cfg, mode, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings
+            elif mode == "update_existing":
+                run_res = native_workflows.run_update_existing_mode(
+                    cfg, out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
+                )
+            elif mode == "compose_figure":
+                run_res = native_workflows.run_compose_figure_mode(
+                    cfg, out_dir, skip_origin=skip_origin, findings=findings, preload_grammar_fn=_preload_grammar_config_data
                 )
             else:
-                raise ValueError(f"Unsupported pipeline mode: {mode}. Supported: {list(CANONICAL_ALL_MODES)}")
+                raw_out_dir = out_dir / "原始数据"
+                raw_out_dir.mkdir(parents=True, exist_ok=True)
 
-        if isinstance(run_res, dict):
-            if str(run_res.get("status") or "").strip().lower() == "success":
-                origin_builder.sync_emitted_deliverable_hashes(out_dir, pre_run_sigs, run_res)
-            if str(run_res.get("status") or "").strip().lower() == "success" and (
-                eff_stage or cfg.get("reference_image") or cfg.get("source_opju")
-            ):
-                diff_1to1 = origin_builder.build_run_1to1_visual_diff(
-                    cfg,
-                    run_res,
-                    exec_out_dir=out_dir,
-                    target_out_dir=target_out_dir,
-                    base_dir=cfg_p.parent,
-                    skip_origin=skip_origin,
-                )
-                if diff_1to1 is not None:
-                    run_res["visual_diff_1to1"] = diff_1to1
-            if eff_stage and eff_bid_used is not None:
-                run_res["staging"] = origin_builder.finalize_staged_batch_run(
-                    target_out_dir=target_out_dir,
-                    stage_dir=out_dir,
-                    batch_id=eff_bid_used,
-                    run_payload=run_res,
-                )
-        return run_res
-    finally:
-        if ow_backup is not None:
-            ow_rec = origin_builder.finalize_overwrite_deploy_receipt(
-                target_out_dir=target_out_dir,
-                backup_info=ow_backup,
-                run_payload=run_res,
-            )
+                # 1. Declarative Chart Grammar modes & subtype/shorthand aliases (27 canonical + 39 aliases)
+                if chart_grammar.resolve_grammar_mode_alias(mode) is not None:
+                    run_res = _run_grammar_mode(
+                        cfg, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
+                    )
+                # 2. Procedural domain characterization modes (including waterfall adaptive default_step = 1.24)
+                elif mode in domain_workflows.DOMAIN_TEMPLATES:
+                    _resolve_config_relative_paths_in_place(cfg, cfg_p.parent, findings)
+                    run_res = domain_workflows.run_domain_mode(
+                        cfg, mode, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings
+                    )
+                else:
+                    raise ValueError(f"Unsupported pipeline mode: {mode}. Supported: {list(CANONICAL_ALL_MODES)}")
+
             if isinstance(run_res, dict):
-                run_res["overwrite_backup"] = ow_rec
+                run_ok = str(run_res.get("status") or "").strip().lower() == "success"
+                if eff_stage:
+                    if run_ok:
+                        origin_builder.sync_emitted_deliverable_hashes(out_dir, pre_run_sigs, run_res)
+                        diff_1to1 = origin_builder.build_run_1to1_visual_diff(
+                            cfg,
+                            run_res,
+                            exec_out_dir=out_dir,
+                            target_out_dir=target_out_dir,
+                            base_dir=cfg_p.parent,
+                            skip_origin=skip_origin,
+                        )
+                        if diff_1to1 is not None:
+                            run_res["visual_diff_1to1"] = diff_1to1
+                    if eff_bid_used is not None:
+                        run_res["staging"] = origin_builder.finalize_staged_batch_run(
+                            target_out_dir=target_out_dir,
+                            stage_dir=out_dir,
+                            batch_id=eff_bid_used,
+                            run_payload=run_res,
+                        )
+                elif sandbox_dir is not None:
+                    if run_ok:
+                        origin_builder.sync_emitted_deliverable_hashes(sandbox_dir, pre_run_sigs, run_res)
+                        if cfg.get("reference_image") or cfg.get("source_opju"):
+                            diff_1to1 = origin_builder.build_run_1to1_visual_diff(
+                                cfg,
+                                run_res,
+                                exec_out_dir=sandbox_dir,
+                                target_out_dir=(target_out_dir if eff_overwrite else sandbox_dir),
+                                base_dir=cfg_p.parent,
+                                skip_origin=skip_origin,
+                            )
+                            if diff_1to1 is not None:
+                                run_res["visual_diff_1to1"] = diff_1to1
+                        prom_res = origin_project_io.promote_sandbox_run_to_target(
+                            sandbox_dir=sandbox_dir,
+                            target_out_dir=target_out_dir,
+                            run_payload=run_res,
+                            overwrite=eff_overwrite,
+                            backup_info=ow_backup,
+                        )
+                        if prom_res.get("blocked"):
+                            return {
+                                "status": "error",
+                                "execution_mode": "error",
+                                "native_origin_executed": bool(run_res.get("native_origin_executed", False)),
+                                "mode": mode,
+                                "title": str(cfg.get("title") or f"SciOrigin_{mode}"),
+                                "error_code": str(prom_res.get("error_code") or "ERR_TARGET_EXISTS_PROTECTED"),
+                                "detail": str(prom_res.get("detail") or ""),
+                                "protected_files": list(prom_res.get("protected_files") or []),
+                                "opju": None,
+                                "figures": {},
+                            }
+                        if eff_overwrite and isinstance(prom_res.get("overwrite_receipt"), dict):
+                            run_res["overwrite_backup"] = prom_res["overwrite_receipt"]
+                            ow_receipt_finalized = True
+                    else:
+                        origin_project_io.sync_non_success_sandbox_audit_to_target(
+                            sandbox_dir=sandbox_dir,
+                            target_out_dir=target_out_dir,
+                            run_payload=run_res,
+                            overwrite=eff_overwrite,
+                        )
+            return run_res
+        finally:
+            if sandbox_dir is not None:
+                stg_parent = sandbox_dir.parent
+                if sandbox_dir.exists():
+                    shutil.rmtree(sandbox_dir, ignore_errors=True)
+                try:
+                    if stg_parent.is_dir() and not any(stg_parent.iterdir()):
+                        stg_parent.rmdir()
+                except OSError:
+                    pass
+            if ow_backup is not None and (not ow_receipt_finalized):
+                ow_rec = origin_project_io.finalize_overwrite_deploy_receipt(
+                    target_out_dir=target_out_dir,
+                    backup_info=ow_backup,
+                    run_payload=run_res,
+                    emitted_rels=(),
+                )
+                if isinstance(run_res, dict):
+                    run_res["overwrite_backup"] = ow_rec
 
 
 def _format_cli_exception(
@@ -2264,6 +2415,13 @@ def cmd_validate_config(
     try:
         cfg, mode, out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
         del_stage, del_ow, del_bid = _validate_delivery_and_reference_cfg(cfg, cfg_p.parent)
+        if del_stage:
+            origin_project_io.assert_no_symlink_lineage(out_dir / "_staging", label="_staging")
+            if del_bid is not None:
+                stg_cand = out_dir / "_staging" / del_bid
+                origin_project_io.assert_no_symlink_lineage(stg_cand, label="stage_dir")
+                if stg_cand.exists():
+                    origin_project_io._assert_tree_no_symlinks(stg_cand, label="stage_dir")
         eff_val_out_dir = (out_dir / "_staging" / (del_bid or "staged_preview")) if del_stage else out_dir
         if del_stage and isinstance(cfg.get("writeback"), dict) and cfg["writeback"].get("enabled") is True:
             cfg = {**cfg, "writeback": {**cfg["writeback"], "enabled": False}}
