@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero_banner.svg" alt="SciOrigin v9.3 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
+  <img src="assets/hero_banner.jpg" alt="OriginSci v9.3 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 
 <p align="center">
@@ -31,7 +31,7 @@
 
 ## 设计起点：四个不可退让的交付事实
 
-SciOrigin 从第一天起只有一条约束：把原始数据在一次无头 OriginPro 会话中，直接变成「原生可编辑工程 + 可印刷交付 + 可复现溯源 + 可机械审计的零冲突结果」。其余所有模块，都是围绕这四个交付事实反向推导出来的，而不是事后打补丁。
+OriginSci 从第一天起只有一条约束：把原始数据在一次无头 OriginPro 会话中，直接变成「原生可编辑工程 + 可印刷交付 + 可复现溯源 + 可机械审计的零冲突结果」。其余所有模块，都是围绕这四个交付事实反向推导出来的，而不是事后打补丁。
 
 | 交付事实 | 机制保证 | 不可妥协的边界 |
 | :--- | :--- | :--- |
@@ -45,7 +45,7 @@ SciOrigin 从第一天起只有一条约束：把原始数据在一次无头 Ori
 <a id="hero"></a>
 
 <p align="center">
-  <img src="assets/gallery/composite_tnr_characterization.jpg" alt="SciOrigin v9.3 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
+  <img src="assets/gallery/composite_tnr_characterization.jpg" alt="OriginSci v9.3 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
   <sub><strong>拼版 1 · 材料表征与谱学分峰</strong>（<code>mode: "compose_figure"</code> 原生 <code>LayoutPage</code> · 3×3 画框对齐紧凑网格 · <code>183.0 × 128.5 mm</code> · <code>margin = 1.2 mm, gap = 1.6 / 2.0 mm</code> · Times New Roman Bold <code>(a)–(i)</code>；<a href="#gallery">查看全部 7 组拼版</a>）</sub><br/>
@@ -53,7 +53,7 @@ SciOrigin 从第一天起只有一条约束：把原始数据在一次无头 Ori
 </p>
 
 <p align="center">
-  <img src="assets/workflow_banner.svg" alt="SciOrigin v9.3 三路安全入口、确定性沙箱与四重像素门禁架构" width="100%" />
+  <img src="assets/workflow_banner.svg" alt="OriginSci v9.3 三路安全入口、确定性沙箱与四重像素门禁架构" width="100%" />
 </p>
 
 ---
@@ -174,7 +174,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 ## 核心能力（v9.3）
 
 <p align="center">
-  <img src="assets/compose_and_style.svg" alt="SciOrigin v9.3 五层样式解析优先级与跨 OPJU 原生组图架构" width="100%" />
+  <img src="assets/compose_and_style.svg" alt="OriginSci v9.3 五层样式解析优先级与跨 OPJU 原生组图架构" width="100%" />
 </p>
 
 1. **三路安全入口，路由从第一天就确定**：① 新数据从零画（`CSV / XLSX` + `extract-style`）——`0/6` 学科包懒加载，并复刻个人模板的绘图区占比 `plot_area_ratio`、四边距 `margins_pct` 与线框粗细比 `stroke_ratios`；② 存量工程分诊更新（`audit-opju` + `update_existing`）——五态原生体检后只做公式 / 锁保护的局部手术；③ 模板与跨工程组图（`render_template` / `compose_figure`）——复用 `.otpu` / `.oth` 并保留原生 `LayoutPage` 实时链接。批处理则走 `run --stage --batch-id` → `deploy` / `rollback` 的 3 图样板门禁。
@@ -348,7 +348,8 @@ origin-sci-pipeline/
 ├── plugin.json                                     # 插件清单 (v9.3.0)
 ├── README.md
 ├── assets/
-│   ├── hero_banner.svg                             # README 顶部宽幅门头图（v9.3）
+│   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.3 实体光影版）
+│   ├── hero_banner.svg                             # 顶部门头图纯矢量版本（v9.3）
 │   ├── logo.svg                                    # 套件矢量徽标
 │   ├── workflow_banner.svg                         # v9.3 三路安全入口、确定性沙箱与四重像素门禁架构图
 │   ├── compose_and_style.svg                       # 五层样式解析与跨 OPJU 组图架构图

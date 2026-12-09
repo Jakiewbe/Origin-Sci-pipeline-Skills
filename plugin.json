@@ -1,6 +1,6 @@
 {
   "name": "origin-sci-pipeline",
-  "displayName": "SciOrigin v9.3 · 跨 Agent OriginPro 原生出图与全学科科研套件",
+  "displayName": "OriginSci v9.3 · 跨 Agent OriginPro 原生出图与全学科科研套件",
   "version": "9.3.0",
   "description": "面向全科研领域与国内外主流 AI Agent 的 OriginPro 原生出图与可选分析套件（v9.3）：支持 5 步防幻觉工作流（doctor/inspect/init-template -o/validate/run）、L0–L4 五层样式解析与 paper_style.json、统一多面板 layout 与跨 OPJU 原生组图（compose_figure）、模板复用（render_template）与副本安全更新（update_existing）、存量 .opju 五态分级（audit-opju）与批处理安全暂存/发布/回滚（--stage/deploy/rollback）、无 Origin 环境下的高质量离线预览与可复现 repro_config.json、出图后自动视觉审计与 aesthetics_hints，以及按需懒加载的 6 大学科包与 44 种模式（普通 CSV 零学科依赖）。",
   "logo": "assets/logo.svg",

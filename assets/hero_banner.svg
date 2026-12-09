@@ -1,222 +1,293 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 220" width="1160" height="220" role="img" aria-label="SciOrigin v9.3 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 272" width="1200" height="272" role="img" aria-label="OriginSci v9.3 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎">
   <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0F172A"/>
-      <stop offset="60%" stop-color="#111C33"/>
-      <stop offset="100%" stop-color="#162340"/>
+    <style>
+      .display { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', system-ui, sans-serif; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', Inter, sans-serif; }
+      .serif { font-family: 'Times New Roman', Georgia, 'Songti SC', serif; }
+      .mono { font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace; }
+    </style>
+
+    <!-- Porcelain pearl outer canvas (harmonized with assets/logo.svg #F8F8FA) -->
+    <linearGradient id="stageBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#FAFBFD"/>
+      <stop offset="100%" stop-color="#F2F4F8"/>
     </linearGradient>
-    <linearGradient id="accentBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#3B82F6"/>
-      <stop offset="55%" stop-color="#0F766E"/>
-      <stop offset="100%" stop-color="#E11D48"/>
+
+    <!-- Whisper-soft sapphire optical mist behind emblem and right instrument plate -->
+    <radialGradient id="mistLeft" cx="14%" cy="46%" r="34%">
+      <stop offset="0%" stop-color="#2997FF" stop-opacity="0.11"/>
+      <stop offset="55%" stop-color="#2997FF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#2997FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="mistRight" cx="84%" cy="48%" r="38%">
+      <stop offset="0%" stop-color="#0066CC" stop-opacity="0.075"/>
+      <stop offset="60%" stop-color="#2997FF" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#2997FF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Precision top metallic-sapphire hairline accent -->
+    <linearGradient id="topHairline" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0066CC" stop-opacity="0"/>
+      <stop offset="14%" stop-color="#0066CC" stop-opacity="0.85"/>
+      <stop offset="48%" stop-color="#2997FF" stop-opacity="0.55"/>
+      <stop offset="86%" stop-color="#0D9488" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#0D9488" stop-opacity="0"/>
     </linearGradient>
+
+    <!-- Vertical hairline separator fade -->
+    <linearGradient id="sepFade" gradientUnits="userSpaceOnUse" x1="720" y1="34" x2="720" y2="238">
+      <stop offset="0%" stop-color="#D2D2D7" stop-opacity="0"/>
+      <stop offset="22%" stop-color="#D2D2D7" stop-opacity="0.9"/>
+      <stop offset="78%" stop-color="#D2D2D7" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#D2D2D7" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Subtle scientific dot-matrix backdrop pattern -->
+    <pattern id="microDots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.9" fill="#1D1D1F" fill-opacity="0.065"/>
+    </pattern>
+
+    <!-- Publication bar gradients (Nature-grade restrained sapphire / teal / rose) -->
     <linearGradient id="barBlue" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#60A5FA"/>
-      <stop offset="100%" stop-color="#1D4ED8"/>
+      <stop offset="0%" stop-color="#3898FF"/>
+      <stop offset="100%" stop-color="#0066CC"/>
     </linearGradient>
     <linearGradient id="barTeal" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#2DD4BF"/>
+      <stop offset="0%" stop-color="#22B8A6"/>
       <stop offset="100%" stop-color="#0F766E"/>
     </linearGradient>
     <linearGradient id="barRose" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#FB7185"/>
-      <stop offset="100%" stop-color="#BE123C"/>
+      <stop offset="0%" stop-color="#E56B7E"/>
+      <stop offset="100%" stop-color="#BE344B"/>
     </linearGradient>
-    <clipPath id="cardClip">
-      <rect x="2" y="2" width="1156" height="216" rx="16"/>
+
+    <!-- Floating logo & LayoutPage Apple-style soft elevation shadows -->
+    <filter id="logoShadow" x="-18%" y="-14%" width="136%" height="142%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#0F172A" flood-opacity="0.10"/>
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <filter id="sheetShadow" x="-8%" y="-10%" width="118%" height="128%">
+      <feDropShadow dx="0" dy="8" stdDeviation="11" flood-color="#0F172A" flood-opacity="0.08"/>
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+
+    <clipPath id="stageClip">
+      <rect x="4" y="4" width="1192" height="264" rx="22"/>
+    </clipPath>
+    <clipPath id="sheetClip">
+      <rect x="0" y="0" width="424" height="212" rx="14"/>
     </clipPath>
   </defs>
 
-  <!-- Outer architectural card with crisp rim on both GitHub Light (#FFFFFF) and Dark (#0D1117) -->
-  <rect x="2" y="2" width="1156" height="216" rx="16" fill="url(#bgGrad)" stroke="#475569" stroke-opacity="0.85" stroke-width="1.5"/>
+  <!-- Outer architectural porcelain stage (crisp on both GitHub Light #FFFFFF and Dark #0D1117) -->
+  <rect x="4" y="4" width="1192" height="264" rx="22" fill="url(#stageBg)" stroke="#D2D2D7" stroke-width="1.4"/>
 
-  <g clip-path="url(#cardClip)">
-    <!-- Subtle top hairline accent rule -->
-    <rect x="2" y="2" width="1156" height="3" fill="url(#accentBar)" opacity="0.92"/>
+  <g clip-path="url(#stageClip)">
+    <!-- Atmospheric optical light fields & precision micro-dot grid -->
+    <rect x="4" y="4" width="1192" height="264" fill="url(#mistLeft)"/>
+    <rect x="4" y="4" width="1192" height="264" fill="url(#mistRight)"/>
+    <rect x="4" y="4" width="1192" height="264" fill="url(#microDots)"/>
 
-    <!-- Delicate background engineering grid -->
-    <g stroke="#1E293B" stroke-width="1" opacity="0.65">
-      <line x1="0" y1="56" x2="1160" y2="56"/>
-      <line x1="0" y1="112" x2="1160" y2="112"/>
-      <line x1="0" y1="168" x2="1160" y2="168"/>
-      <line x1="176" y1="0" x2="176" y2="220"/>
-      <line x1="352" y1="0" x2="352" y2="220"/>
-      <line x1="528" y1="0" x2="528" y2="220"/>
-      <line x1="704" y1="0" x2="704" y2="220"/>
-      <line x1="880" y1="0" x2="880" y2="220"/>
-      <line x1="1056" y1="0" x2="1056" y2="220"/>
+    <!-- Inner specular porcelain rim highlight -->
+    <rect x="5.5" y="5.5" width="1189" height="261" rx="20.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="1.5"/>
+
+    <!-- Subtle top optical sapphire hairline -->
+    <rect x="4" y="4" width="1192" height="2.5" fill="url(#topHairline)"/>
+
+    <!-- ==================== LEFT: 1:1 SCALED NEW LOGO EMBLEM (x=42..182, 140x140) ==================== -->
+    <g filter="url(#logoShadow)">
+      <g transform="translate(42, 66) scale(0.304348) translate(-26, -26)">
+        <!-- Apple continuous-corner pearl pedestal (exact geometry from assets/logo.svg) -->
+        <path d="M 166.40 26.00 L 345.60 26.00 C 396.56 26.00, 486.00 50.96, 486.00 166.40 L 486.00 345.60 C 486.00 396.56, 461.04 486.00, 345.60 486.00 L 166.40 486.00 C 115.44 486.00, 26.00 461.04, 26.00 345.60 L 26.00 166.40 C 26.00 115.44, 50.96 26.00, 166.40 26.00 Z"
+              fill="#F8F8FA" stroke="#D5D5DC" stroke-width="3.2"/>
+        <path d="M 165.53 28.50 L 346.47 28.50 C 396.21 28.50, 483.50 52.86, 483.50 165.53 L 483.50 346.47 C 483.50 396.21, 459.14 483.50, 346.47 483.50 L 165.53 483.50 C 115.79 483.50, 28.50 459.14, 28.50 346.47 L 28.50 165.53 C 28.50 115.79, 52.86 28.50, 165.53 28.50 Z"
+              fill="none" stroke="#FFFFFF" stroke-width="3"/>
+        <!-- Translucent 95% confidence interval band -->
+        <path d="M 152.0 310.0 C 229.3 187.8, 306.7 167.7, 384.0 128.4 L 384.0 200.4 C 306.7 210.6, 229.3 228.1, 152.0 374.0 Z"
+              fill="#2997FF" fill-opacity="0.20"/>
+        <!-- Fitted regression / kinetics curve -->
+        <path d="M 152.0 342.0 C 229.3 207.9, 306.7 189.1, 384.0 164.4"
+              fill="none" stroke="#0066CC" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+        <!-- Observation nodes strictly on curve -->
+        <g>
+          <circle cx="196.07" cy="277.22" r="11.5" fill="#0066CC"/>
+          <circle cx="196.07" cy="277.22" r="5" fill="#FFFFFF"/>
+          <circle cx="274.96" cy="207.90" r="11.5" fill="#0066CC"/>
+          <circle cx="274.96" cy="207.90" r="5" fill="#FFFFFF"/>
+          <circle cx="351.53" cy="174.76" r="11.5" fill="#0066CC"/>
+          <circle cx="351.53" cy="174.76" r="5" fill="#FFFFFF"/>
+        </g>
+        <!-- Rounded L-shaped publication axes with Origin inward ticks -->
+        <path d="M 122 122 L 122 364 Q 122 382 140 382 L 396 382"
+              fill="none" stroke="#1D1D1F" stroke-opacity="0.78" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+        <g stroke="#1D1D1F" stroke-opacity="0.55" stroke-width="8" stroke-linecap="round">
+          <line x1="122" y1="196" x2="138" y2="196"/>
+          <line x1="122" y1="284" x2="138" y2="284"/>
+          <line x1="222" y1="382" x2="222" y2="366"/>
+          <line x1="316" y1="382" x2="316" y2="366"/>
+        </g>
+      </g>
     </g>
 
-    <!-- Left Brand Emblem (scaled geometric echo of assets/logo.svg) -->
-    <g transform="translate(42, 52)">
-      <rect x="0" y="0" width="116" height="116" rx="26" fill="#0B1324" stroke="#3B4D6B" stroke-width="1.5"/>
-      <g stroke="#1E293B" stroke-width="1">
-        <line x1="22" y1="44" x2="94" y2="44"/>
-        <line x1="22" y1="67" x2="94" y2="67"/>
-        <line x1="47" y1="22" x2="47" y2="90"/>
-        <line x1="72" y1="22" x2="72" y2="90"/>
-      </g>
-      <path d="M 24 89 C 35 88 42 33 52 33 C 62 33 69 86 93 89 L 93 90 L 24 90 Z" fill="#3B82F6" fill-opacity="0.22"/>
-      <path d="M 24 89 C 35 88 42 33 52 33 C 62 33 69 86 93 89" fill="none" stroke="#3B82F6" stroke-width="3.4" stroke-linecap="round"/>
-      <path d="M 27 82 C 43 81 58 70 67 60 C 73 54 76 49 80 49 C 85 49 90 61 94 74" fill="none" stroke="#E11D48" stroke-width="2.9" stroke-linecap="round"/>
-      <circle cx="52" cy="33" r="4.2" fill="#0B1324" stroke="#60A5FA" stroke-width="2"/>
-      <circle cx="52" cy="33" r="1.2" fill="#FFFFFF"/>
-      <circle cx="67" cy="60" r="3.6" fill="#0B1324" stroke="#FB7185" stroke-width="1.8"/>
-      <circle cx="67" cy="60" r="1.1" fill="#FFFFFF"/>
-      <circle cx="80" cy="49" r="3.8" fill="#0B1324" stroke="#FB7185" stroke-width="1.8"/>
-      <circle cx="80" cy="49" r="1.1" fill="#FFFFFF"/>
-      <path d="M 22 22 L 22 90 L 95 90" fill="none" stroke="#CBD5E1" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-      <g stroke="#94A3B8" stroke-width="1.6" stroke-linecap="round">
-        <line x1="22" y1="38" x2="27" y2="38"/>
-        <line x1="22" y1="55" x2="27" y2="55"/>
-        <line x1="22" y1="72" x2="27" y2="72"/>
-        <line x1="43" y1="90" x2="43" y2="85"/>
-        <line x1="65" y1="90" x2="65" y2="85"/>
-        <line x1="87" y1="90" x2="87" y2="85"/>
-      </g>
-    </g>
-
-    <!-- Primary Brand Typography -->
+    <!-- ==================== CENTER: EDITORIAL BRAND TYPOGRAPHY (x=212..710) ==================== -->
     <g>
-      <text x="184" y="96" fill="#F8FAFC" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="44" font-weight="700" letter-spacing="-0.8">SciOrigin</text>
-      <!-- Version badge pill cleanly positioned right of wordmark -->
-      <rect x="384" y="66" width="66" height="28" rx="14" fill="#1E3A8A" stroke="#3B82F6" stroke-width="1"/>
-      <text x="417" y="85" text-anchor="middle" fill="#DBEAFE" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="600">v9.3</text>
+      <!-- Micro kicker with signature sapphire indicator -->
+      <circle cx="218" cy="64" r="3.5" fill="#0066CC"/>
+      <text x="229" y="68" class="display" font-size="11" font-weight="600" letter-spacing="1.6" fill="#6E6E73">ORIGINPRO NATIVE SCIENTIFIC ENGINE</text>
+
+      <!-- Hero display wordmark + frosted sapphire version capsule -->
+      <text x="212" y="122" class="display" font-size="48" font-weight="700" letter-spacing="-1.4" fill="#1D1D1F">OriginSci</text>
+      <rect x="414" y="90" width="66" height="28" rx="14" fill="#EEF5FF" stroke="#BCD9FA" stroke-width="1"/>
+      <text x="447" y="108.5" text-anchor="middle" class="mono" font-size="13" font-weight="600" fill="#0066CC">v9.3</text>
 
       <!-- Clean CJK primary subtitle -->
-      <text x="184" y="132" fill="#E2E8F0" font-family="'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="18.5" font-weight="600">OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎</text>
+      <text x="214" y="160" class="sans" font-size="18.5" font-weight="600" fill="#1D1D1F">OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎</text>
 
-      <!-- High-legibility technical capability line -->
-      <text x="184" y="164" fill="#B8C5D6" font-family="'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif" font-size="13" font-weight="400">44 种模式  ·  沙箱防覆盖与一键回滚  ·  像素级碰撞审图  ·  双击可编辑 .opju + 300/600 DPI TIFF/PDF</text>
+      <!-- Capability specification pills (balanced 4-chip technical strip) -->
+      <g transform="translate(214, 184)">
+        <rect x="0" y="0" width="96" height="28" rx="14" fill="#FFFFFF" stroke="#DCDCE2" stroke-width="1"/>
+        <text x="48" y="18" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#3A3A3C">44 种规范模式</text>
+
+        <rect x="104" y="0" width="114" height="28" rx="14" fill="#FFFFFF" stroke="#DCDCE2" stroke-width="1"/>
+        <text x="161" y="18" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#3A3A3C">沙箱事务与回滚</text>
+
+        <rect x="226" y="0" width="104" height="28" rx="14" fill="#FFFFFF" stroke="#DCDCE2" stroke-width="1"/>
+        <text x="278" y="18" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#3A3A3C">四重像素门禁</text>
+
+        <rect x="338" y="0" width="142" height="28" rx="14" fill="#EEF5FF" stroke="#C5DFFA" stroke-width="1"/>
+        <text x="409" y="18" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#0066CC">.opju + 300/600 DPI</text>
+      </g>
+
+      <!-- Quiet bottom provenance note -->
+      <text x="215" y="234" class="sans" font-size="11.5" fill="#6E6E73">100% 双击可编辑原生对象 · 零伪覆盖层 · 9 种顶刊栏宽规格 · 支持离线 --skip-origin 预览</text>
     </g>
 
-    <!-- Vertical hairline separator -->
-    <line x1="724" y1="34" x2="724" y2="186" stroke="#334155" stroke-opacity="0.75" stroke-width="1"/>
+    <!-- Soft faded vertical hairline separator -->
+    <line x1="720" y1="34" x2="720" y2="238" stroke="url(#sepFade)" stroke-width="1.2"/>
 
-    <!-- Right Editorial Graphic: Miniature 2x2 Origin LayoutPage Preview -->
-    <g transform="translate(752, 26)">
-      <!-- LayoutPage Sheet Frame -->
-      <rect x="0" y="0" width="366" height="168" rx="10" fill="#0B1324" stroke="#3B4D6B" stroke-width="1.3"/>
-      <!-- Sheet header micro-label -->
-      <text x="14" y="16" fill="#94A3B8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="9.5" font-weight="600" letter-spacing="0.6">ORIGINPRO NATIVE LAYOUTPAGE · 183 MM</text>
-      <circle cx="334" cy="12" r="3" fill="#3B82F6"/>
-      <circle cx="344" cy="12" r="3" fill="#14B8A6"/>
-      <circle cx="354" cy="12" r="3" fill="#E11D48"/>
+    <!-- ==================== RIGHT: FLOATING PUBLICATION LAYOUTPAGE INSTRUMENT (x=742..1166) ==================== -->
+    <g transform="translate(742, 30)" filter="url(#sheetShadow)">
+      <rect x="0" y="0" width="424" height="212" rx="14" fill="#FFFFFF" stroke="#D2D2D7" stroke-width="1.2"/>
 
-      <!-- Panel (a): XPS Translucent Area-Fill + Peak Arrows -->
-      <g transform="translate(12, 24)">
-        <rect x="0" y="0" width="166" height="64" rx="5" fill="#111C33" stroke="#26354F" stroke-width="1"/>
-        <text x="8" y="14" fill="#CBD5E1" font-family="'Times New Roman', Georgia, serif" font-size="11" font-weight="700">(a)</text>
-        <path d="M 26 54 C 45 53 58 18 75 18 C 92 18 106 52 148 54 L 148 54 L 26 54 Z" fill="#3B82F6" fill-opacity="0.22"/>
-        <path d="M 26 54 C 45 53 58 18 75 18 C 92 18 106 52 148 54" fill="none" stroke="#60A5FA" stroke-width="1.8" stroke-linecap="round"/>
-        <path d="M 64 54 C 82 53 96 29 109 29 C 122 29 133 52 152 54" fill="none" stroke="#FB7185" stroke-width="1.6" stroke-linecap="round"/>
-        <!-- Baseline reference -->
-        <line x1="26" y1="54" x2="152" y2="54" stroke="#475569" stroke-width="0.8" stroke-dasharray="2 2"/>
-        <!-- Peak assignment arrows -->
-        <g stroke="#93C5FD" stroke-width="1" fill="#93C5FD">
-          <line x1="75" y1="49" x2="75" y2="26"/>
-          <polygon points="75,22 71.5,28 78.5,28"/>
-          <line x1="109" y1="49" x2="109" y2="35"/>
-          <polygon points="109,31 105.5,37 112.5,37"/>
-        </g>
-        <path d="M 24 14 L 24 54 L 156 54" fill="none" stroke="#64748B" stroke-width="1.2"/>
-        <g stroke="#64748B" stroke-width="0.9">
-          <line x1="24" y1="38" x2="27" y2="38"/>
-          <line x1="24" y1="26" x2="27" y2="26"/>
-          <line x1="48" y1="54" x2="48" y2="51"/>
-          <line x1="90" y1="54" x2="90" y2="51"/>
-          <line x1="132" y1="54" x2="132" y2="51"/>
-        </g>
-      </g>
+      <g clip-path="url(#sheetClip)">
+        <!-- Porcelain instrument header bar -->
+        <rect x="0" y="0" width="424" height="28" fill="#F6F7FA"/>
+        <line x1="0" y1="28" x2="424" y2="28" stroke="#E5E5EA" stroke-width="1"/>
+        <text x="14" y="18" class="mono" font-size="9.5" font-weight="600" letter-spacing="0.5" fill="#515154">ORIGINPRO LAYOUTPAGE · 183 MM · 300 DPI</text>
+        <circle cx="386" cy="14" r="3" fill="#0066CC"/>
+        <circle cx="397" cy="14" r="3" fill="#0F766E"/>
+        <circle cx="408" cy="14" r="3" fill="#C43E52"/>
 
-      <!-- Panel (b): Gradient Bars + Error Whiskers + Bar-Top Values -->
-      <g transform="translate(188, 24)">
-        <rect x="0" y="0" width="166" height="64" rx="5" fill="#111C33" stroke="#26354F" stroke-width="1"/>
-        <text x="8" y="14" fill="#CBD5E1" font-family="'Times New Roman', Georgia, serif" font-size="11" font-weight="700">(b)</text>
-        <rect x="32" y="34" width="17" height="20" rx="1.5" fill="url(#barBlue)"/>
-        <rect x="57" y="26" width="17" height="28" rx="1.5" fill="url(#barBlue)"/>
-        <rect x="82" y="20" width="17" height="34" rx="1.5" fill="url(#barTeal)"/>
-        <rect x="107" y="28" width="17" height="26" rx="1.5" fill="url(#barRose)"/>
-        <rect x="132" y="16" width="17" height="38" rx="1.5" fill="url(#barRose)"/>
-        <g fill="#F1F5F9" font-family="Inter, 'Segoe UI', sans-serif" font-size="6.4" font-weight="600" text-anchor="middle">
-          <text x="40.5" y="44">12</text>
-          <text x="65.5" y="36">18</text>
-          <text x="90.5" y="30">26</text>
-          <text x="115.5" y="38">21</text>
-          <text x="140.5" y="26">31</text>
-        </g>
-        <g stroke="#CBD5E1" stroke-width="1">
-          <line x1="40.5" y1="29" x2="40.5" y2="34"/><line x1="37.5" y1="29" x2="43.5" y2="29"/>
-          <line x1="65.5" y1="21" x2="65.5" y2="26"/><line x1="62.5" y1="21" x2="68.5" y2="21"/>
-          <line x1="90.5" y1="15" x2="90.5" y2="20"/><line x1="87.5" y1="15" x2="93.5" y2="15"/>
-          <line x1="115.5" y1="23" x2="115.5" y2="28"/><line x1="112.5" y1="23" x2="118.5" y2="23"/>
-          <line x1="140.5" y1="11" x2="140.5" y2="16"/><line x1="137.5" y1="11" x2="143.5" y2="11"/>
-        </g>
-        <path d="M 24 14 L 24 54 L 156 54" fill="none" stroke="#64748B" stroke-width="1.2"/>
-        <g stroke="#64748B" stroke-width="0.9">
-          <line x1="24" y1="44" x2="27" y2="44"/>
-          <line x1="24" y1="34" x2="27" y2="34"/>
-          <line x1="24" y1="24" x2="27" y2="24"/>
-        </g>
-      </g>
-
-      <!-- Panel (c): Dual-Y Kinetics + 95% CI Band -->
-      <g transform="translate(12, 96)">
-        <rect x="0" y="0" width="166" height="62" rx="5" fill="#111C33" stroke="#26354F" stroke-width="1"/>
-        <text x="8" y="14" fill="#CBD5E1" font-family="'Times New Roman', Georgia, serif" font-size="11" font-weight="700">(c)</text>
-        <path d="M 28 45 C 54 42 80 28 112 20 C 130 15 142 14 150 14 L 150 22 C 140 23 126 25 112 29 C 80 37 54 49 28 51 Z" fill="#14B8A6" fill-opacity="0.22"/>
-        <path d="M 28 48 C 54 45 80 32 112 24 C 130 19 142 18 150 18" fill="none" stroke="#2DD4BF" stroke-width="1.8" stroke-linecap="round"/>
-        <path d="M 32 28 C 64 31 98 38 150 47" fill="none" stroke="#FB7185" stroke-width="1.5" stroke-dasharray="3.5 2.5"/>
-        <circle cx="56" cy="40" r="2.2" fill="#2DD4BF"/>
-        <circle cx="94" cy="29" r="2.2" fill="#2DD4BF"/>
-        <circle cx="130" cy="20" r="2.2" fill="#2DD4BF"/>
-        <path d="M 24 14 L 24 52 L 154 52" fill="none" stroke="#64748B" stroke-width="1.2"/>
-        <!-- Right Y axis (dual-Y) with ticks -->
-        <line x1="154" y1="14" x2="154" y2="52" stroke="#FB7185" stroke-width="1.1" opacity="0.85"/>
-        <g stroke="#FB7185" stroke-width="0.9" opacity="0.85">
-          <line x1="154" y1="18" x2="157" y2="18"/>
-          <line x1="154" y1="30" x2="157" y2="30"/>
-          <line x1="154" y1="42" x2="157" y2="42"/>
-        </g>
-        <g stroke="#64748B" stroke-width="0.9">
-          <line x1="24" y1="30" x2="27" y2="30"/>
-          <line x1="24" y1="42" x2="27" y2="42"/>
-          <line x1="60" y1="52" x2="60" y2="49"/>
-          <line x1="108" y1="52" x2="108" y2="49"/>
-        </g>
-      </g>
-
-      <!-- Panel (d): 2D Correlation Heatmap + Tight Colorbar -->
-      <g transform="translate(188, 96)">
-        <rect x="0" y="0" width="166" height="62" rx="5" fill="#111C33" stroke="#26354F" stroke-width="1"/>
-        <text x="8" y="14" fill="#CBD5E1" font-family="'Times New Roman', Georgia, serif" font-size="11" font-weight="700">(d)</text>
-        <g transform="translate(28, 12)">
-          <rect x="0" y="0" width="21" height="12" fill="#1D4ED8"/><rect x="23" y="0" width="21" height="12" fill="#3B82F6"/><rect x="46" y="0" width="21" height="12" fill="#64748B"/><rect x="69" y="0" width="21" height="12" fill="#FB7185"/><rect x="92" y="0" width="21" height="12" fill="#E11D48"/>
-          <rect x="0" y="14" width="21" height="12" fill="#3B82F6"/><rect x="23" y="14" width="21" height="12" fill="#60A5FA"/><rect x="46" y="14" width="21" height="12" fill="#CBD5E1"/><rect x="69" y="14" width="21" height="12" fill="#F43F5E"/><rect x="92" y="14" width="21" height="12" fill="#BE123C"/>
-          <rect x="0" y="28" width="21" height="12" fill="#1E3A8A"/><rect x="23" y="28" width="21" height="12" fill="#2563EB"/><rect x="46" y="28" width="21" height="12" fill="#93C5FD"/><rect x="69" y="28" width="21" height="12" fill="#FDA4AF"/><rect x="92" y="28" width="21" height="12" fill="#E11D48"/>
-          <!-- Crisp cell grid + outer frame -->
-          <g stroke="#0B1324" stroke-width="0.6" opacity="0.85">
-            <line x1="22" y1="0" x2="22" y2="40"/><line x1="45" y1="0" x2="45" y2="40"/><line x1="68" y1="0" x2="68" y2="40"/><line x1="91" y1="0" x2="91" y2="40"/>
-            <line x1="0" y1="13" x2="113" y2="13"/><line x1="0" y1="27" x2="113" y2="27"/>
+        <!-- Panel (a): XPS Translucent Voigt Deconvolution + Peak Arrows -->
+        <g transform="translate(12, 36)">
+          <rect x="0" y="0" width="194" height="74" rx="7" fill="#FAFAFC" stroke="#E5E5EA" stroke-width="1"/>
+          <text x="9" y="14" class="serif" font-size="11.5" font-weight="700" fill="#1D1D1F">(a)</text>
+          <text x="184" y="13" text-anchor="end" class="sans" font-size="8.5" font-weight="600" fill="#86868B">XPS C 1s</text>
+          <!-- Filled Voigt sub-peaks -->
+          <path d="M 32 62 C 52 61 68 22 86 22 C 104 22 120 60 166 62 Z" fill="#2997FF" fill-opacity="0.22"/>
+          <path d="M 78 62 C 98 61 112 34 128 34 C 144 34 156 60 176 62 Z" fill="#E56B7E" fill-opacity="0.20"/>
+          <!-- Fitted curves -->
+          <path d="M 32 62 C 52 61 68 22 86 22 C 104 22 120 60 166 62" fill="none" stroke="#0066CC" stroke-width="1.6" stroke-linecap="round"/>
+          <path d="M 78 62 C 98 61 112 34 128 34 C 144 34 156 60 176 62" fill="none" stroke="#C43E52" stroke-width="1.4" stroke-linecap="round"/>
+          <!-- Shirley baseline -->
+          <line x1="30" y1="62" x2="178" y2="62" stroke="#86868B" stroke-width="0.7" stroke-dasharray="2.5 2"/>
+          <!-- Delicate peak assignment arrows -->
+          <g stroke="#0066CC" stroke-width="0.95" fill="#0066CC">
+            <line x1="86" y1="56" x2="86" y2="30"/>
+            <polygon points="86,26.5 83.2,31.5 88.8,31.5"/>
           </g>
-          <rect x="0" y="0" width="113" height="40" fill="none" stroke="#475569" stroke-width="0.7"/>
-          <!-- Tight colorbar with ticks -->
-          <rect x="120" y="1" width="6" height="12" fill="#E11D48"/>
-          <rect x="120" y="13" width="6" height="14" fill="#94A3B8"/>
-          <rect x="120" y="27" width="6" height="12" fill="#1D4ED8"/>
-          <rect x="120" y="1" width="6" height="38" fill="none" stroke="#475569" stroke-width="0.6"/>
-          <g stroke="#94A3B8" stroke-width="0.7">
-            <line x1="126" y1="1" x2="128" y2="1"/>
-            <line x1="126" y1="20" x2="128" y2="20"/>
-            <line x1="126" y1="39" x2="128" y2="39"/>
+          <g stroke="#C43E52" stroke-width="0.95" fill="#C43E52">
+            <line x1="128" y1="56" x2="128" y2="41"/>
+            <polygon points="128,37.5 125.2,42.5 130.8,42.5"/>
+          </g>
+          <!-- Crisp publication frame & inward ticks -->
+          <rect x="26" y="18" width="156" height="44" fill="none" stroke="#1D1D1F" stroke-opacity="0.72" stroke-width="1.1"/>
+          <g stroke="#1D1D1F" stroke-opacity="0.55" stroke-width="0.9">
+            <line x1="26" y1="32" x2="29.5" y2="32"/><line x1="26" y1="47" x2="29.5" y2="47"/>
+            <line x1="65" y1="62" x2="65" y2="58.5"/><line x1="104" y1="62" x2="104" y2="58.5"/><line x1="143" y1="62" x2="143" y2="58.5"/>
           </g>
         </g>
-        <g stroke="#64748B" stroke-width="0.9">
-          <line x1="24" y1="52" x2="27" y2="52"/>
-          <line x1="42" y1="54" x2="42" y2="51"/>
-          <line x1="64" y1="54" x2="64" y2="51"/>
-          <line x1="86" y1="54" x2="86" y2="51"/>
+
+        <!-- Panel (b): Grouped Gradient Bars + Error Whiskers + Significance -->
+        <g transform="translate(218, 36)">
+          <rect x="0" y="0" width="194" height="74" rx="7" fill="#FAFAFC" stroke="#E5E5EA" stroke-width="1"/>
+          <text x="9" y="14" class="serif" font-size="11.5" font-weight="700" fill="#1D1D1F">(b)</text>
+          <text x="184" y="13" text-anchor="end" class="sans" font-size="8.5" font-weight="600" fill="#86868B">ANOVA</text>
+          <!-- Bars -->
+          <rect x="38" y="42" width="18" height="20" rx="2" fill="url(#barBlue)"/>
+          <rect x="65" y="34" width="18" height="28" rx="2" fill="url(#barBlue)"/>
+          <rect x="92" y="27" width="18" height="35" rx="2" fill="url(#barTeal)"/>
+          <rect x="119" y="36" width="18" height="26" rx="2" fill="url(#barRose)"/>
+          <rect x="146" y="23" width="18" height="39" rx="2" fill="url(#barRose)"/>
+          <!-- Whiskers -->
+          <g stroke="#1D1D1F" stroke-opacity="0.72" stroke-width="1">
+            <line x1="47" y1="37" x2="47" y2="42"/><line x1="44" y1="37" x2="50" y2="37"/>
+            <line x1="74" y1="29" x2="74" y2="34"/><line x1="71" y1="29" x2="77" y2="29"/>
+            <line x1="101" y1="22" x2="101" y2="27"/><line x1="98" y1="22" x2="104" y2="22"/>
+            <line x1="128" y1="31" x2="128" y2="36"/><line x1="125" y1="31" x2="131" y2="31"/>
+            <line x1="155" y1="19" x2="155" y2="23"/><line x1="152" y1="19" x2="158" y2="19"/>
+          </g>
+          <!-- Frame & inward ticks -->
+          <rect x="26" y="18" width="156" height="44" fill="none" stroke="#1D1D1F" stroke-opacity="0.72" stroke-width="1.1"/>
+          <g stroke="#1D1D1F" stroke-opacity="0.55" stroke-width="0.9">
+            <line x1="26" y1="31" x2="29.5" y2="31"/><line x1="26" y1="46" x2="29.5" y2="46"/>
+          </g>
         </g>
+
+        <!-- Panel (c): Kinetics + 95% CI Band & Dual-Y (Direct Echo of New Logo) -->
+        <g transform="translate(12, 118)">
+          <rect x="0" y="0" width="194" height="72" rx="7" fill="#FAFAFC" stroke="#E5E5EA" stroke-width="1"/>
+          <text x="9" y="14" class="serif" font-size="11.5" font-weight="700" fill="#1D1D1F">(c)</text>
+          <text x="184" y="13" text-anchor="end" class="sans" font-size="8.5" font-weight="600" fill="#86868B">95% CI</text>
+          <!-- Translucent CI band echoing logo.svg -->
+          <path d="M 34 49 C 68 32 106 25 168 18 L 168 29 C 106 34 68 42 34 57 Z" fill="#2997FF" fill-opacity="0.22"/>
+          <!-- Primary sapphire curve -->
+          <path d="M 34 53 C 68 37 106 30 168 23" fill="none" stroke="#0066CC" stroke-width="1.9" stroke-linecap="round"/>
+          <!-- White-cored observation nodes -->
+          <circle cx="66" cy="41.5" r="2.8" fill="#0066CC"/><circle cx="66" cy="41.5" r="1.2" fill="#FFFFFF"/>
+          <circle cx="106" cy="31.5" r="2.8" fill="#0066CC"/><circle cx="106" cy="31.5" r="1.2" fill="#FFFFFF"/>
+          <circle cx="148" cy="25.2" r="2.8" fill="#0066CC"/><circle cx="148" cy="25.2" r="1.2" fill="#FFFFFF"/>
+          <!-- Secondary dashed dual-Y trace -->
+          <path d="M 36 30 C 76 34 118 42 168 52" fill="none" stroke="#C43E52" stroke-width="1.4" stroke-dasharray="3.2 2.2"/>
+          <!-- Frame with colored right Y spine -->
+          <path d="M 26 16 L 26 60 L 178 60" fill="none" stroke="#1D1D1F" stroke-opacity="0.72" stroke-width="1.1"/>
+          <line x1="26" y1="16" x2="178" y2="16" stroke="#1D1D1F" stroke-opacity="0.45" stroke-width="0.9"/>
+          <line x1="178" y1="16" x2="178" y2="60" stroke="#C43E52" stroke-width="1.2"/>
+          <g stroke="#1D1D1F" stroke-opacity="0.55" stroke-width="0.9">
+            <line x1="26" y1="30" x2="29.5" y2="30"/><line x1="26" y1="45" x2="29.5" y2="45"/>
+            <line x1="76" y1="60" x2="76" y2="56.5"/><line x1="128" y1="60" x2="128" y2="56.5"/>
+          </g>
+          <g stroke="#C43E52" stroke-width="0.9">
+            <line x1="178" y1="28" x2="174.5" y2="28"/><line x1="178" y1="44" x2="174.5" y2="44"/>
+          </g>
+        </g>
+
+        <!-- Panel (d): 2D Correlation Heatmap + Tight Colorbar -->
+        <g transform="translate(218, 118)">
+          <rect x="0" y="0" width="194" height="72" rx="7" fill="#FAFAFC" stroke="#E5E5EA" stroke-width="1"/>
+          <text x="9" y="14" class="serif" font-size="11.5" font-weight="700" fill="#1D1D1F">(d)</text>
+          <text x="184" y="13" text-anchor="end" class="sans" font-size="8.5" font-weight="600" fill="#86868B">2D Matrix</text>
+          <g transform="translate(30, 17)">
+            <!-- 5x3 publication cool-warm matrix -->
+            <rect x="0" y="0" width="24" height="13" fill="#0055B3"/><rect x="26" y="0" width="24" height="13" fill="#2997FF"/><rect x="52" y="0" width="24" height="13" fill="#DDE6F2"/><rect x="78" y="0" width="24" height="13" fill="#E88B9A"/><rect x="104" y="0" width="24" height="13" fill="#C43E52"/>
+            <rect x="0" y="15" width="24" height="13" fill="#2997FF"/><rect x="26" y="15" width="24" height="13" fill="#8EC5FC"/><rect x="52" y="15" width="24" height="13" fill="#F2F4F8"/><rect x="78" y="15" width="24" height="13" fill="#D96578"/><rect x="104" y="15" width="24" height="13" fill="#A62B40"/>
+            <rect x="0" y="30" width="24" height="13" fill="#003E85"/><rect x="26" y="30" width="24" height="13" fill="#0066CC"/><rect x="52" y="30" width="24" height="13" fill="#B6DAFE"/><rect x="78" y="30" width="24" height="13" fill="#F2B8C2"/><rect x="104" y="30" width="24" height="13" fill="#C43E52"/>
+            <rect x="0" y="0" width="128" height="43" fill="none" stroke="#1D1D1F" stroke-opacity="0.65" stroke-width="0.9"/>
+            <!-- Slender precision colorbar -->
+            <rect x="136" y="1" width="7" height="14" fill="#C43E52"/>
+            <rect x="136" y="15" width="7" height="13" fill="#E6ECF5"/>
+            <rect x="136" y="28" width="7" height="14" fill="#0066CC"/>
+            <rect x="136" y="1" width="7" height="41" fill="none" stroke="#1D1D1F" stroke-opacity="0.6" stroke-width="0.7"/>
+            <g stroke="#515154" stroke-width="0.7">
+              <line x1="143" y1="1" x2="146" y2="1"/><line x1="143" y1="21.5" x2="146" y2="21.5"/><line x1="143" y1="42" x2="146" y2="42"/>
+            </g>
+          </g>
+        </g>
+
+        <!-- Bottom precision QA status bar inside sheet -->
+        <text x="14" y="203" class="mono" font-size="8.5" fill="#6E6E73">TNR Bold (a)–(d) · Shared LU Alignment</text>
+        <text x="410" y="203" text-anchor="end" class="mono" font-size="8.5" font-weight="600" fill="#0F766E">● 0 Collisions · Native Editable</text>
       </g>
     </g>
   </g>

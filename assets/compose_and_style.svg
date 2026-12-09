@@ -1,147 +1,281 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 316" width="1160" height="316" role="img" aria-label="SciOrigin v9.3 5-Layer Style Precedence and Cross-OPJU Composition Architecture">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 388" width="1200" height="388" role="img" aria-label="OriginSci v9.3 — 五层样式解析优先级与跨 OPJU 原生组图架构">
   <defs>
     <style>
-      .sans { font-family: Inter, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif; }
-      .mono { font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace; }
+      .display { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, 'Segoe UI', system-ui, sans-serif; }
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', Inter, sans-serif; }
+      .serif { font-family: 'Times New Roman', Georgia, 'Songti SC', serif; }
+      .mono { font-family: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', Consolas, monospace; }
     </style>
+
+    <!-- Unified Apple-Porcelain stage canvas -->
+    <linearGradient id="csStageBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="52%" stop-color="#FAFBFD"/>
+      <stop offset="100%" stop-color="#F2F4F8"/>
+    </linearGradient>
+
+    <radialGradient id="csMist" cx="76%" cy="42%" r="48%">
+      <stop offset="0%" stop-color="#2997FF" stop-opacity="0.065"/>
+      <stop offset="65%" stop-color="#0F766E" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#2997FF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Top precision optical hairline -->
+    <linearGradient id="csTopLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0066CC" stop-opacity="0"/>
+      <stop offset="16%" stop-color="#0066CC" stop-opacity="0.80"/>
+      <stop offset="50%" stop-color="#2997FF" stop-opacity="0.50"/>
+      <stop offset="84%" stop-color="#0F766E" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#0F766E" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Vertical precedence rail gradient (graphite -> sapphire -> teal -> crimson) -->
+    <linearGradient id="railGrad" gradientUnits="userSpaceOnUse" x1="48" y1="90" x2="48" y2="332">
+      <stop offset="0%" stop-color="#AEAEB2"/>
+      <stop offset="45%" stop-color="#0066CC"/>
+      <stop offset="76%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#C43E52"/>
+    </linearGradient>
+
+    <!-- Faded center divider -->
+    <linearGradient id="midFade" gradientUnits="userSpaceOnUse" x1="600" y1="30" x2="600" y2="358">
+      <stop offset="0%" stop-color="#D2D2D7" stop-opacity="0"/>
+      <stop offset="18%" stop-color="#D2D2D7" stop-opacity="0.9"/>
+      <stop offset="82%" stop-color="#D2D2D7" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#D2D2D7" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Subtle scientific dot-matrix backdrop -->
+    <pattern id="csDots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.85" fill="#1D1D1F" fill-opacity="0.05"/>
+    </pattern>
+
+    <!-- Soft Apple elevation shadows -->
+    <filter id="csCardShadow" x="-6%" y="-14%" width="112%" height="140%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4.5" flood-color="#0F172A" flood-opacity="0.055"/>
+      <feDropShadow dx="0" dy="1" stdDeviation="1.2" flood-color="#0F172A" flood-opacity="0.04"/>
+    </filter>
+    <filter id="csSheetShadow" x="-8%" y="-8%" width="118%" height="122%">
+      <feDropShadow dx="0" dy="7" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.085"/>
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+
+    <clipPath id="csStageClip">
+      <rect x="4" y="4" width="1192" height="380" rx="22"/>
+    </clipPath>
+    <clipPath id="lpClip">
+      <rect x="0" y="0" width="184" height="242" rx="12"/>
+    </clipPath>
   </defs>
 
-  <!-- Outer editorial light card (legible on GitHub Light & Dark) -->
-  <rect x="8" y="8" width="1144" height="300" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+  <!-- Outer porcelain architectural stage -->
+  <rect x="4" y="4" width="1192" height="380" rx="22" fill="url(#csStageBg)" stroke="#D2D2D7" stroke-width="1.4"/>
 
-  <!-- ==================== LEFT PLATE: 5-LAYER STYLE PRECEDENCE (x=28..560) ==================== -->
-  <text x="32" y="42" class="sans" font-size="15" font-weight="700" fill="#0F172A">五层样式解析优先级</text>
-  <rect x="412" y="24" width="144" height="24" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
-  <text x="484" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#1D4ED8">style_provenance</text>
+  <g clip-path="url(#csStageClip)">
+    <rect x="4" y="4" width="1192" height="380" fill="url(#csMist)"/>
+    <rect x="4" y="4" width="1192" height="380" fill="url(#csDots)"/>
+    <rect x="5.5" y="5.5" width="1189" height="377" rx="20.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.92" stroke-width="1.5"/>
+    <rect x="4" y="4" width="1192" height="2.5" fill="url(#csTopLine)"/>
 
-  <!-- Vertical precedence axis on left (x=42) -->
-  <text x="42" y="76" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#64748B">低</text>
-  <line x1="42" y1="84" x2="42" y2="254" stroke="#94A3B8" stroke-width="1.75"/>
-  <polygon points="42,262 37,252 47,252" fill="#A02333"/>
-  <text x="42" y="280" text-anchor="middle" class="sans" font-size="12" font-weight="700" fill="#A02333">高</text>
+    <!-- ==================== LEFT PLATE: 5-LAYER STYLE PRECEDENCE (x=34..574) ==================== -->
+    <g>
+      <circle cx="40" cy="40" r="3.5" fill="#0066CC"/>
+      <text x="52" y="45" class="display" font-size="16" font-weight="700" fill="#1D1D1F">五层样式解析优先级</text>
+      <rect x="424" y="26" width="148" height="26" rx="13" fill="#EEF5FF" stroke="#C5DFFA" stroke-width="1"/>
+      <text x="498" y="43" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#0066CC">style_provenance</text>
 
-  <!-- Ascending priority bars (x_start shifts gently right, generous inner width) -->
-  <g>
-    <!-- L0 -->
-    <rect x="66" y="64" width="388" height="34" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
-    <text x="80" y="86" class="mono" font-size="12" font-weight="700" fill="#475569">L0</text>
-    <text x="108" y="86" class="sans" font-size="12.5" font-weight="600" fill="#0F172A">引擎默认基线</text>
-    <text x="440" y="86" text-anchor="end" class="mono" font-size="12" fill="#475569">UNIFIED_SPEC</text>
+      <!-- Precedence rail with logo-echo hollow observation nodes -->
+      <text x="48" y="80" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#86868B">低</text>
+      <line x1="48" y1="90" x2="48" y2="332" stroke="url(#railGrad)" stroke-width="2.2" stroke-linecap="round"/>
+      <polygon points="48,342 43,331 53,331" fill="#C43E52"/>
+      <text x="48" y="360" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#C43E52">高</text>
 
-    <!-- L1 -->
-    <rect x="86" y="106" width="396" height="34" rx="7" fill="#F1F5F9" stroke="#94A3B8" stroke-width="1"/>
-    <text x="100" y="128" class="mono" font-size="12" font-weight="700" fill="#334155">L1</text>
-    <text x="128" y="128" class="sans" font-size="12.5" font-weight="600" fill="#0F172A">基础预设 · extract-style</text>
-    <text x="468" y="128" text-anchor="end" class="mono" font-size="12" fill="#334155">minimal / arial_clean</text>
+      <!-- Horizontal micro-ticks connecting rail nodes to stepped tiers -->
+      <g stroke="#D2D2D7" stroke-width="1.1">
+        <line x1="53" y1="103" x2="74" y2="103"/>
+        <line x1="53" y1="153" x2="90" y2="153"/>
+        <line x1="53" y1="203" x2="106" y2="203"/>
+        <line x1="53" y1="253" x2="122" y2="253"/>
+        <line x1="53" y1="303" x2="138" y2="303"/>
+      </g>
 
-    <!-- Paper Style -->
-    <rect x="106" y="148" width="404" height="34" rx="7" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.25"/>
-    <text x="120" y="170" class="sans" font-size="12.5" font-weight="700" fill="#1D4ED8">跨图统一</text>
-    <text x="184" y="170" class="sans" font-size="12" fill="#475569">样品色 / 线型 / 命名</text>
-    <text x="496" y="170" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#1D4ED8">paper_style.json</text>
+      <!-- 5 Stepped Floating Porcelain Tiers -->
+      <g filter="url(#csCardShadow)">
+        <!-- L0 -->
+        <rect x="74" y="83" width="434" height="40" rx="10" fill="#FAFAFC" stroke="#E0E1E8" stroke-width="1"/>
+        <rect x="86" y="93" width="32" height="20" rx="6" fill="#EBEBF0"/>
+        <text x="102" y="107" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#515154">L0</text>
+        <text x="128" y="107.5" class="sans" font-size="12.8" font-weight="600" fill="#1D1D1F">引擎默认基线</text>
+        <text x="494" y="107" text-anchor="end" class="mono" font-size="11.2" fill="#6E6E73">UNIFIED_SPEC</text>
 
-    <!-- L2 Journal Spec -->
-    <rect x="126" y="190" width="412" height="34" rx="7" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1.25"/>
-    <text x="140" y="212" class="mono" font-size="12" font-weight="700" fill="#0F766E">L2</text>
-    <text x="168" y="212" class="sans" font-size="12.5" font-weight="700" fill="#0F766E">期刊栏宽</text>
-    <text x="524" y="212" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#0F766E">journal_spec (9 specs)</text>
+        <!-- L1 -->
+        <rect x="90" y="133" width="434" height="40" rx="10" fill="#FFFFFF" stroke="#DCDDE5" stroke-width="1"/>
+        <rect x="102" y="143" width="32" height="20" rx="6" fill="#E5E5EA"/>
+        <text x="118" y="157" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#3A3A3C">L1</text>
+        <text x="144" y="157.5" class="sans" font-size="12.8" font-weight="600" fill="#1D1D1F">基础预设 · extract-style</text>
+        <text x="510" y="157" text-anchor="end" class="mono" font-size="11.2" fill="#515154">minimal / arial_clean</text>
 
-    <!-- L3 Style Overrides -->
-    <rect x="146" y="232" width="410" height="34" rx="7" fill="#FDF2F4" stroke="#F3C6CE" stroke-width="1.25"/>
-    <text x="160" y="254" class="mono" font-size="12" font-weight="700" fill="#A02333">L3</text>
-    <text x="188" y="254" class="sans" font-size="12.5" font-weight="700" fill="#A02333">单图覆写</text>
-    <text x="542" y="254" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#A02333">style_overrides</text>
+        <!-- Paper Style -->
+        <rect x="106" y="183" width="434" height="40" rx="10" fill="#F4F8FF" stroke="#BCD9FA" stroke-width="1.15"/>
+        <rect x="118" y="193" width="32" height="20" rx="6" fill="#0066CC"/>
+        <text x="134" y="207" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#FFFFFF">PS</text>
+        <text x="160" y="207.5" class="sans" font-size="12.8" font-weight="700" fill="#0055B3">跨图统一</text>
+        <text x="220" y="207.5" class="sans" font-size="11.5" fill="#515154">样品色 · 线型 · 命名</text>
+        <text x="526" y="207" text-anchor="end" class="mono" font-size="11.2" font-weight="600" fill="#0066CC">paper_style.json</text>
+
+        <!-- L2 Journal Spec -->
+        <rect x="122" y="233" width="434" height="40" rx="10" fill="#F2FBF9" stroke="#B4E2D7" stroke-width="1.15"/>
+        <rect x="134" y="243" width="32" height="20" rx="6" fill="#0F766E"/>
+        <text x="150" y="257" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#FFFFFF">L2</text>
+        <text x="176" y="257.5" class="sans" font-size="12.8" font-weight="700" fill="#0F766E">期刊栏宽</text>
+        <text x="236" y="257.5" class="sans" font-size="11.5" fill="#515154">55 / 89 / 183 mm</text>
+        <text x="542" y="257" text-anchor="end" class="mono" font-size="11.2" font-weight="600" fill="#0F766E">journal_spec (9 specs)</text>
+
+        <!-- L3 Style Overrides -->
+        <rect x="138" y="283" width="434" height="40" rx="10" fill="#FFF7F8" stroke="#EBC9D0" stroke-width="1.2"/>
+        <rect x="150" y="293" width="32" height="20" rx="6" fill="#C43E52"/>
+        <text x="166" y="307" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#FFFFFF">L3</text>
+        <text x="192" y="307.5" class="sans" font-size="12.8" font-weight="700" fill="#B42B41">单图显式覆写</text>
+        <text x="558" y="307" text-anchor="end" class="mono" font-size="11.2" font-weight="600" fill="#B42B41">style_overrides</text>
+      </g>
+
+      <!-- Hollow observation dots on rail -->
+      <g>
+        <circle cx="48" cy="103" r="4.5" fill="#8E8E93"/><circle cx="48" cy="103" r="2" fill="#FFFFFF"/>
+        <circle cx="48" cy="153" r="4.5" fill="#636366"/><circle cx="48" cy="153" r="2" fill="#FFFFFF"/>
+        <circle cx="48" cy="203" r="4.8" fill="#0066CC"/><circle cx="48" cy="203" r="2.1" fill="#FFFFFF"/>
+        <circle cx="48" cy="253" r="4.8" fill="#0F766E"/><circle cx="48" cy="253" r="2.1" fill="#FFFFFF"/>
+        <circle cx="48" cy="303" r="4.8" fill="#C43E52"/><circle cx="48" cy="303" r="2.1" fill="#FFFFFF"/>
+      </g>
+
+      <!-- Clean Left Plate Footer -->
+      <text x="74" y="348" class="sans" font-size="11.2" fill="#6E6E73">单中心顺序覆盖并记录字段级溯源 · 显式单曲线颜色始终优先于 paper_style</text>
+      <text x="74" y="366" class="sans" font-size="11.2" fill="#6E6E73">extract-style 深层复刻几何特征 · plot_area_ratio / margins_pct / stroke_ratios</text>
+    </g>
+
+    <!-- Soft faded vertical hairline divider -->
+    <line x1="600" y1="30" x2="600" y2="358" stroke="url(#midFade)" stroke-width="1.25"/>
+
+    <!-- ==================== RIGHT PLATE: CROSS-OPJU COMPOSE_FIGURE (x=626..1168) ==================== -->
+    <g>
+      <circle cx="632" cy="40" r="3.5" fill="#0F766E"/>
+      <text x="644" y="45" class="display" font-size="16" font-weight="700" fill="#1D1D1F">跨 OPJU 原生组图架构</text>
+      <rect x="990" y="26" width="178" height="26" rx="13" fill="#EDF9F6" stroke="#B4E2D7" stroke-width="1"/>
+      <text x="1079" y="43" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#0F766E">mode: compose_figure</text>
+
+      <!-- Column A: 4 Source Input Cards (x=626..774, w=148, h=52, pitch=63) -->
+      <g filter="url(#csCardShadow)">
+        <rect x="626" y="83" width="148" height="52" rx="10" fill="#FFFFFF" stroke="#D5E4F7" stroke-width="1.1"/>
+        <circle cx="640" cy="101" r="3.2" fill="#0066CC"/>
+        <text x="650" y="105" class="mono" font-size="11.5" font-weight="700" fill="#0066CC">figA.opju</text>
+        <text x="638" y="123.5" class="sans" font-size="11.2" fill="#6E6E73">外部图页 · 副本导入</text>
+
+        <rect x="626" y="146" width="148" height="52" rx="10" fill="#FFFFFF" stroke="#D5E4F7" stroke-width="1.1"/>
+        <circle cx="640" cy="164" r="3.2" fill="#2997FF"/>
+        <text x="650" y="168" class="mono" font-size="11.5" font-weight="700" fill="#0066CC">figB.opju</text>
+        <text x="638" y="186.5" class="sans" font-size="11.2" fill="#6E6E73">同名去重 · 按需裁剪</text>
+
+        <rect x="626" y="209" width="148" height="52" rx="10" fill="#FFFFFF" stroke="#DCDDE5" stroke-width="1.1"/>
+        <circle cx="640" cy="227" r="3.2" fill="#1D1D1F"/>
+        <text x="650" y="231" class="mono" font-size="11.2" font-weight="700" fill="#1D1D1F">inline_grammar</text>
+        <text x="638" y="249.5" class="sans" font-size="11.2" fill="#6E6E73">行内现绘 · 继承样式</text>
+
+        <rect x="626" y="272" width="148" height="52" rx="10" fill="#FFFFFF" stroke="#C5E6DE" stroke-width="1.1"/>
+        <circle cx="640" cy="290" r="3.2" fill="#0F766E"/>
+        <text x="650" y="294" class="mono" font-size="11.2" font-weight="700" fill="#0F766E">PNG / TIF / SVG</text>
+        <text x="638" y="312.5" class="sans" font-size="11.2" fill="#6E6E73">显微/示意图 · 锁比例</text>
+      </g>
+
+      <!-- Smooth Cubic Bézier Merge Bus (echoing logo curve elegance, x=774..816) -->
+      <g fill="none" stroke="#8E9BAE" stroke-width="1.5" stroke-linecap="round">
+        <path d="M 774 109 C 796 109, 788 204, 808 204"/>
+        <path d="M 774 172 C 792 172, 792 204, 808 204"/>
+        <path d="M 774 235 C 792 235, 792 204, 808 204"/>
+        <path d="M 774 298 C 796 298, 788 204, 808 204"/>
+      </g>
+      <circle cx="798" cy="204" r="4" fill="#0066CC"/>
+      <circle cx="798" cy="204" r="1.8" fill="#FFFFFF"/>
+      <polygon points="815,204 806,199 806,209" fill="#0066CC"/>
+
+      <!-- Column B: Isolation & Layout Solver Pillar (x=816..956, w=140, h=242) -->
+      <g filter="url(#csCardShadow)">
+        <rect x="816" y="83" width="140" height="242" rx="12" fill="#F4F5F8" stroke="#CFD5E2" stroke-width="1.2"/>
+        <rect x="832" y="83" width="108" height="3" rx="1.5" fill="#0066CC"/>
+
+        <text x="886" y="114" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#1D1D1F">doc -a</text>
+        <text x="886" y="133" text-anchor="middle" class="sans" font-size="11.5" fill="#515154">PE 目录隔离</text>
+
+        <line x1="836" y1="149" x2="936" y2="149" stroke="#DFE2EA" stroke-width="1"/>
+
+        <text x="886" y="175" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#0066CC">page.unit=1</text>
+        <text x="886" y="194" text-anchor="middle" class="sans" font-size="11.5" fill="#515154">共享边 LU 量化</text>
+
+        <line x1="836" y1="210" x2="936" y2="210" stroke="#DFE2EA" stroke-width="1"/>
+
+        <text x="886" y="236" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#0F766E">InsertGraph</text>
+        <text x="886" y="255" text-anchor="middle" class="sans" font-size="11.5" fill="#515154">实时链接 · 零上划线</text>
+
+        <!-- Bottom safety badge -->
+        <rect x="832" y="280" width="108" height="26" rx="13" fill="#FFF5F6" stroke="#EBC9D0" stroke-width="1"/>
+        <text x="886" y="297" text-anchor="middle" class="sans" font-size="11" font-weight="700" fill="#B42B41">源文件零改写</text>
+      </g>
+
+      <!-- Connector Pillar -> LayoutPage (x=956..982) -->
+      <line x1="956" y1="204" x2="974" y2="204" stroke="#0F766E" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="956" cy="204" r="4" fill="#0F766E"/>
+      <circle cx="956" cy="204" r="1.8" fill="#FFFFFF"/>
+      <polygon points="982,204 973,199 973,209" fill="#0F766E"/>
+
+      <!-- Column C: Floating Publication LayoutPage Preview Sheet (x=984..1168, w=184, h=242) -->
+      <g transform="translate(984, 83)" filter="url(#csSheetShadow)">
+        <rect x="0" y="0" width="184" height="242" rx="12" fill="#FFFFFF" stroke="#C8CCD6" stroke-width="1.3"/>
+        <g clip-path="url(#lpClip)">
+          <rect x="0" y="0" width="184" height="30" fill="#F5F6FA"/>
+          <line x1="0" y1="30" x2="184" y2="30" stroke="#E5E5EA" stroke-width="1"/>
+          <text x="92" y="19.5" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#1D1D1F">LayoutPage (183 mm)</text>
+
+          <!-- Panel (a): XPS peak curve -->
+          <rect x="10" y="40" width="78" height="84" rx="6" fill="#FAFAFC" stroke="#DFE3EC" stroke-width="1"/>
+          <text x="16" y="54" class="serif" font-size="11" font-weight="700" fill="#1D1D1F">(a)</text>
+          <path d="M 18 112 C 30 110 40 68 52 72 C 62 75 68 104 80 112 Z" fill="#2997FF" fill-opacity="0.20"/>
+          <path d="M 18 112 C 30 110 40 68 52 72 C 62 75 68 104 80 112" fill="none" stroke="#0066CC" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M 17 58 L 17 112 L 81 112" fill="none" stroke="#1D1D1F" stroke-opacity="0.6" stroke-width="1"/>
+
+          <!-- Panel (b): Multi-series bars -->
+          <rect x="96" y="40" width="78" height="84" rx="6" fill="#FAFAFC" stroke="#DFE3EC" stroke-width="1"/>
+          <text x="102" y="54" class="serif" font-size="11" font-weight="700" fill="#1D1D1F">(b)</text>
+          <rect x="109" y="88" width="11" height="24" rx="1.5" fill="#0066CC"/>
+          <rect x="124" y="72" width="11" height="40" rx="1.5" fill="#2997FF"/>
+          <rect x="139" y="80" width="11" height="32" rx="1.5" fill="#0F766E"/>
+          <rect x="154" y="65" width="11" height="47" rx="1.5" fill="#C43E52"/>
+          <path d="M 104 58 L 104 112 L 168 112" fill="none" stroke="#1D1D1F" stroke-opacity="0.6" stroke-width="1"/>
+
+          <!-- Panel (c): Dual-Y kinetics + CI band (logo echo) -->
+          <rect x="10" y="132" width="96" height="88" rx="6" fill="#FAFAFC" stroke="#DFE3EC" stroke-width="1"/>
+          <text x="16" y="146" class="serif" font-size="11" font-weight="700" fill="#1D1D1F">(c)</text>
+          <path d="M 20 198 C 40 176 62 164 96 156 L 96 168 C 62 175 40 186 20 206 Z" fill="#2997FF" fill-opacity="0.22"/>
+          <path d="M 20 202 C 40 181 62 170 96 162" fill="none" stroke="#0066CC" stroke-width="1.8" stroke-linecap="round"/>
+          <circle cx="48" cy="180" r="2.5" fill="#0066CC"/><circle cx="48" cy="180" r="1.1" fill="#FFFFFF"/>
+          <circle cx="78" cy="166" r="2.5" fill="#0066CC"/><circle cx="78" cy="166" r="1.1" fill="#FFFFFF"/>
+          <path d="M 20 166 Q 56 186 96 202" fill="none" stroke="#C43E52" stroke-width="1.4" stroke-dasharray="3 2" stroke-linecap="round"/>
+          <path d="M 18 152 L 18 208 L 98 208" fill="none" stroke="#1D1D1F" stroke-opacity="0.6" stroke-width="1"/>
+
+          <!-- Panel (d): Micrograph + scale bar -->
+          <rect x="114" y="132" width="60" height="88" rx="6" fill="#F2F4F8" stroke="#DFE3EC" stroke-width="1"/>
+          <text x="120" y="146" class="serif" font-size="11" font-weight="700" fill="#1D1D1F">(d)</text>
+          <circle cx="139" cy="176" r="12" fill="#FFFFFF" stroke="#8E8E93" stroke-width="1.2"/>
+          <circle cx="152" cy="190" r="8.5" fill="#E8ECF4" stroke="#6E6E73" stroke-width="1.2"/>
+          <circle cx="135" cy="194" r="5" fill="#D5DDEA" stroke="#6E6E73" stroke-width="1"/>
+          <line x1="146" y1="210" x2="166" y2="210" stroke="#1D1D1F" stroke-width="2" stroke-linecap="round"/>
+
+          <!-- Tiny bottom spec strip -->
+          <text x="92" y="234" text-anchor="middle" class="mono" font-size="8.2" font-weight="600" fill="#0F766E">24-bit RGB · LZW · 300 DPI</text>
+        </g>
+      </g>
+
+      <!-- Clean Right Plate Footer -->
+      <text x="626" y="348" class="sans" font-size="11.2" fill="#6E6E73">合成 .opju 保留全部 live 链接子图（双击可编辑）· 共享边严格整数 LU 零缝对齐</text>
+      <text x="626" y="366" class="sans" font-size="11.2" fill="#6E6E73">强制导出 24-bit RGB 无损 LZW TIFF · 源文件只读副本导入，原工程零改动</text>
+    </g>
   </g>
-
-  <text x="66" y="288" class="sans" font-size="11.5" fill="#475569">单中心顺序覆盖并输出字段级溯源 · 显式单曲线颜色优先于 paper_style</text>
-  <text x="66" y="304" class="sans" font-size="11.5" fill="#475569">extract-style 复刻几何 · plot_area_ratio / margins_pct / stroke_ratios</text>
-
-  <!-- Vertical divider between left & right plates -->
-  <line x1="580" y1="28" x2="580" y2="292" stroke="#E2E8F0" stroke-width="1.25"/>
-
-  <!-- ==================== RIGHT PLATE: CROSS-OPJU COMPOSE_FIGURE (x=604..1128) ==================== -->
-  <text x="604" y="42" class="sans" font-size="15" font-weight="700" fill="#0F172A">跨 OPJU 原生组图架构</text>
-  <rect x="954" y="24" width="174" height="24" rx="12" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
-  <text x="1041" y="40" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#0F766E">mode: compose_figure</text>
-
-  <!-- Source inputs (x=604..756, w=152) -->
-  <g>
-    <rect x="604" y="66" width="152" height="42" rx="7" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
-    <text x="616" y="84" class="mono" font-size="12" font-weight="700" fill="#1D4ED8">figA.opju</text>
-    <text x="616" y="101" class="sans" font-size="12" fill="#475569">外部图页 · 副本导入</text>
-
-    <rect x="604" y="118" width="152" height="42" rx="7" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
-    <text x="616" y="136" class="mono" font-size="12" font-weight="700" fill="#1D4ED8">figB.opju</text>
-    <text x="616" y="153" class="sans" font-size="12" fill="#475569">同名不冲突 · 按需裁剪</text>
-
-    <rect x="604" y="170" width="152" height="42" rx="7" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
-    <text x="616" y="188" class="mono" font-size="12" font-weight="700" fill="#0F172A">inline_grammar</text>
-    <text x="616" y="205" class="sans" font-size="12" fill="#475569">行内现绘 · 继承样式</text>
-
-    <rect x="604" y="222" width="152" height="42" rx="7" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
-    <text x="616" y="240" class="mono" font-size="12" font-weight="700" fill="#0F766E">PNG / TIF / SVG</text>
-    <text x="616" y="257" class="sans" font-size="12" fill="#475569">显微/示意图 · 比例锁定</text>
-  </g>
-
-  <!-- Arrows from sources to Isolation Pillar (x=756..796) -->
-  <g stroke="#94A3B8" stroke-width="1.5" fill="none">
-    <line x1="756" y1="87" x2="778" y2="87"/>
-    <line x1="756" y1="139" x2="778" y2="139"/>
-    <line x1="756" y1="191" x2="778" y2="191"/>
-    <line x1="756" y1="243" x2="778" y2="243"/>
-    <line x1="778" y1="87" x2="778" y2="243"/>
-    <line x1="778" y1="165" x2="790" y2="165"/>
-  </g>
-  <polygon points="797,165 788,160 788,170" fill="#64748B"/>
-
-  <!-- Isolation & Layout Solver Pillar (x=798..934, w=136, h=198) -->
-  <rect x="798" y="66" width="136" height="198" rx="8" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.25"/>
-  <text x="866" y="92" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#0F172A">doc -a</text>
-  <text x="866" y="114" text-anchor="middle" class="sans" font-size="12" fill="#475569">PE 目录隔离</text>
-  <line x1="816" y1="128" x2="916" y2="128" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="866" y="150" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#1D4ED8">page.unit=1</text>
-  <text x="866" y="172" text-anchor="middle" class="sans" font-size="12" fill="#475569">共享边 LU 量化</text>
-  <line x1="816" y1="186" x2="916" y2="186" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="866" y="208" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#0F766E">InsertGraph</text>
-  <text x="866" y="230" text-anchor="middle" class="sans" font-size="12" fill="#475569">实时链接 · 零上划线</text>
-  <text x="866" y="250" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#A02333">源文件零改写</text>
-
-  <!-- Arrow Pillar -> LayoutPage (x=934..954) -->
-  <line x1="935" y1="165" x2="946" y2="165" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
-  <polygon points="953,165 944,160 944,170" fill="#64748B"/>
-
-  <!-- Composite LayoutPage preview schematic (x=954..1128, w=174, h=198) -->
-  <rect x="954" y="66" width="174" height="198" rx="8" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.5"/>
-  <path d="M 962 66 L 1120 66 Q 1128 66 1128 74 L 1128 92 L 954 92 L 954 74 Q 954 66 962 66 Z" fill="#F1F5F9"/>
-  <line x1="954" y1="92" x2="1128" y2="92" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="1041" y="84" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#0F172A">LayoutPage (183mm)</text>
-
-  <!-- Panel (a) (top-left) -->
-  <rect x="964" y="102" width="74" height="70" rx="4" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1"/>
-  <text x="970" y="116" class="sans" font-size="12" font-weight="700" fill="#0F172A" font-family="'Times New Roman', Georgia, serif">(a)</text>
-  <path d="M 974 162 C 986 160 996 122 1008 126 C 1018 130 1024 156 1032 162" fill="none" stroke="#1D4ED8" stroke-width="2" stroke-linecap="round"/>
-
-  <!-- Panel (b) (top-right) -->
-  <rect x="1044" y="102" width="74" height="70" rx="4" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="1"/>
-  <text x="1050" y="116" class="sans" font-size="12" font-weight="700" fill="#0F172A" font-family="'Times New Roman', Georgia, serif">(b)</text>
-  <rect x="1060" y="142" width="10" height="20" rx="1.5" fill="#0F766E"/>
-  <rect x="1074" y="128" width="10" height="34" rx="1.5" fill="#1D4ED8"/>
-  <rect x="1088" y="136" width="10" height="26" rx="1.5" fill="#A02333"/>
-  <rect x="1102" y="122" width="10" height="40" rx="1.5" fill="#334155"/>
-
-  <!-- Panel (c) (bottom-left wider) -->
-  <rect x="964" y="178" width="90" height="76" rx="4" fill="#FDF2F4" stroke="#F3C6CE" stroke-width="1"/>
-  <text x="970" y="192" class="sans" font-size="12" font-weight="700" fill="#0F172A" font-family="'Times New Roman', Georgia, serif">(c)</text>
-  <path d="M 974 242 Q 1004 204 1044 200" fill="none" stroke="#1D4ED8" stroke-width="2" stroke-linecap="round"/>
-  <path d="M 974 208 Q 1008 232 1044 242" fill="none" stroke="#A02333" stroke-width="2" stroke-dasharray="3,2" stroke-linecap="round"/>
-
-  <!-- Panel (d) (bottom-right micrograph schematic) -->
-  <rect x="1060" y="178" width="58" height="76" rx="4" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="1066" y="192" class="sans" font-size="12" font-weight="700" fill="#0F172A" font-family="'Times New Roman', Georgia, serif">(d)</text>
-  <circle cx="1086" cy="220" r="10" fill="#CBD5E1" stroke="#475569" stroke-width="1.2"/>
-  <circle cx="1098" cy="232" r="7" fill="#E2E8F0" stroke="#475569" stroke-width="1.2"/>
-  <line x1="1096" y1="246" x2="1112" y2="246" stroke="#0F172A" stroke-width="2"/>
-
-  <!-- Right plate caption -->
-  <text x="604" y="290" class="sans" font-size="12" fill="#475569">合成 .opju 保留全部 live 链接子图（双击可编辑）· 强制导出 24-bit RGB LZW TIFF</text>
 </svg>
