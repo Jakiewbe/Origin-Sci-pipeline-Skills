@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 364" width="1160" height="364" role="img" aria-label="SciOrigin v9.2 Architecture Pipeline">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 364" width="1160" height="364" role="img" aria-label="SciOrigin v9.3 OriginPro 原生科研绘图、三路安全分流与像素审图引擎">
   <defs>
     <style>
       .sans { font-family: Inter, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', Arial, sans-serif; }
@@ -10,110 +10,110 @@
   <rect x="8" y="8" width="1144" height="348" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
 
   <!-- Top bar -->
-  <text x="32" y="43" class="sans" font-size="18" font-weight="700" fill="#0F172A">SciOrigin v9.2</text>
+  <text x="32" y="43" class="sans" font-size="18" font-weight="700" fill="#0F172A">SciOrigin v9.3</text>
   <circle cx="176" cy="37" r="2.5" fill="#94A3B8"/>
-  <text x="190" y="43" class="sans" font-size="14" font-weight="500" fill="#475569">OriginPro 原生科研绘图与跨 OPJU 组图工作流</text>
+  <text x="190" y="43" class="sans" font-size="14" font-weight="500" fill="#475569">OriginPro 原生科研绘图、三路安全分流与像素审图引擎</text>
 
   <rect x="854" y="23" width="274" height="28" rx="14" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="991" y="41" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#334155">44 Modes · 9-Key doctor · 0/6 CSV</text>
+  <text x="991" y="41" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#334155">44 Modes · Sandbox Tx · 4-Gate Pixel QA</text>
 
   <line x1="32" y1="64" x2="1128" y2="64" stroke="#E2E8F0" stroke-width="1"/>
 
-  <!-- ==================== COLUMN 1: INPUTS (x=32..356, w=324) ==================== -->
+  <!-- ==================== COLUMN 1: 三路安全入口 (x=32..356, w=324) ==================== -->
   <rect x="32" y="80" width="324" height="256" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.25"/>
   <path d="M 42 80 L 346 80 Q 356 80 356 90 L 356 112 L 32 112 L 32 90 Q 32 80 42 80 Z" fill="#EFF6FF"/>
   <line x1="32" y1="112" x2="356" y2="112" stroke="#BFDBFE" stroke-width="1"/>
-  <text x="48" y="101" class="sans" font-size="13.5" font-weight="700" fill="#1D4ED8">01  输入入口</text>
-  <text x="340" y="100" text-anchor="end" class="mono" font-size="12" fill="#475569">4 Entry Paths</text>
+  <text x="48" y="101" class="sans" font-size="13.5" font-weight="700" fill="#1D4ED8">01  三路安全入口</text>
+  <text x="340" y="100" text-anchor="end" class="mono" font-size="11" fill="#475569">3-Way Entry · 44 Modes</text>
 
   <!-- Col 1 Cards -->
   <g>
     <rect x="46" y="122" width="296" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="58" y="140" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">普通 CSV / XLSX</text>
-    <text x="330" y="140" text-anchor="end" class="mono" font-size="12" fill="#1D4ED8">data contract</text>
-    <text x="58" y="157" class="sans" font-size="12" fill="#475569">只读数据契约 · 零学科包加载 (0/6)</text>
+    <text x="58" y="140" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">新数据从零画</text>
+    <text x="330" y="140" text-anchor="end" class="mono" font-size="10.5" fill="#1D4ED8">CSV / XLSX + extract-style</text>
+    <text x="58" y="157" class="sans" font-size="11.5" fill="#475569">0/6 学科包懒加载 · 绘图区占比 / 线框比复刻</text>
 
     <rect x="46" y="174" width="296" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="58" y="192" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">模板复用</text>
-    <text x="330" y="192" text-anchor="end" class="mono" font-size="12" fill="#1D4ED8">render_template</text>
-    <text x="58" y="209" class="sans" font-size="12" fill="#475569">复用已有 .otpu / .otp 模板与 .oth 主题</text>
+    <text x="58" y="192" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">存量工程分诊</text>
+    <text x="330" y="192" text-anchor="end" class="mono" font-size="10.5" fill="#1D4ED8">audit-opju + update_existing</text>
+    <text x="58" y="209" class="sans" font-size="11.5" fill="#475569">五态原生体检 · 公式 / 锁保护局部手术</text>
 
     <rect x="46" y="226" width="296" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="58" y="244" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">副本更新</text>
-    <text x="330" y="244" text-anchor="end" class="mono" font-size="12" fill="#1D4ED8">update_existing</text>
-    <text x="58" y="261" class="sans" font-size="12" fill="#475569">公式与锁保护 · 审计通过后可选回写</text>
+    <text x="58" y="244" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">模板与组图</text>
+    <text x="330" y="244" text-anchor="end" class="mono" font-size="10.5" fill="#1D4ED8">render_template / compose_figure</text>
+    <text x="58" y="261" class="sans" font-size="11.5" fill="#475569">.otpu / .oth 复用 · 原生 LayoutPage 实时链接</text>
 
     <rect x="46" y="278" width="296" height="44" rx="7" fill="#FDF2F4" stroke="#F3C6CE" stroke-width="1"/>
-    <text x="58" y="296" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">跨 OPJU 组图</text>
-    <text x="330" y="296" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#A02333">compose_figure</text>
-    <text x="58" y="313" class="sans" font-size="12" fill="#475569">多 .opju 子图 + 外部图像 + 行内语法图</text>
+    <text x="58" y="296" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">批处理样板门禁</text>
+    <text x="330" y="296" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#A02333">run --stage · 1:1 diff</text>
+    <text x="58" y="313" class="sans" font-size="11.5" fill="#475569">3 图样板 · deploy 备份晋升 · rollback 无损回滚</text>
   </g>
 
   <!-- Connector 1 -> 2 -->
   <line x1="358" y1="208" x2="387" y2="208" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
   <polygon points="395,208 384,202 384,214" fill="#64748B"/>
 
-  <!-- ==================== COLUMN 2: ENGINE (x=396..764, w=368) ==================== -->
+  <!-- ==================== COLUMN 2: 确定性沙箱与原生渲染 (x=396..764, w=368) ==================== -->
   <rect x="396" y="80" width="368" height="256" rx="10" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.25"/>
   <path d="M 406 80 L 754 80 Q 764 80 764 90 L 764 112 L 396 112 L 396 90 Q 396 80 406 80 Z" fill="#F1F5F9"/>
   <line x1="396" y1="112" x2="764" y2="112" stroke="#CBD5E1" stroke-width="1"/>
-  <text x="412" y="101" class="sans" font-size="13.5" font-weight="700" fill="#0F172A">02  确定性 OriginPro 引擎</text>
-  <text x="748" y="100" text-anchor="end" class="mono" font-size="12" fill="#475569">Origin COM</text>
+  <text x="412" y="101" class="sans" font-size="13.5" font-weight="700" fill="#0F172A">02  确定性沙箱与原生渲染</text>
+  <text x="748" y="100" text-anchor="end" class="mono" font-size="11" fill="#475569">Sandbox + Origin COM</text>
 
   <!-- Col 2 Cards -->
   <g>
     <rect x="410" y="122" width="340" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="422" y="140" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">L0–L3 样式解析</text>
-    <text x="738" y="140" text-anchor="end" class="mono" font-size="12" fill="#1D4ED8">paper_style.json</text>
-    <text x="422" y="157" class="sans" font-size="12" fill="#475569">双预设 × 9 种顶刊栏宽 × style_overrides</text>
+    <text x="422" y="140" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">沙箱防覆盖事务</text>
+    <text x="738" y="140" text-anchor="end" class="mono" font-size="10.5" fill="#1D4ED8">deliverable_hashes + 锁</text>
+    <text x="422" y="157" class="sans" font-size="11.5" fill="#475569">手改 .opju 零副作用拦截 ERR_TARGET_EXISTS_PROTECTED</text>
 
     <rect x="410" y="174" width="340" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="422" y="192" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">多面板与组图求解</text>
-    <text x="738" y="192" text-anchor="end" class="mono" font-size="12" fill="#1D4ED8">layout / LayoutPage</text>
-    <text x="422" y="209" class="sans" font-size="12" fill="#475569">plot_area 精准对齐 · 共享边整数 LU 量化</text>
+    <text x="422" y="192" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">五层样式与版面求解</text>
+    <text x="738" y="192" text-anchor="end" class="mono" font-size="10.5" fill="#1D4ED8">paper_style.json</text>
+    <text x="422" y="209" class="sans" font-size="11.5" fill="#475569">layout_solver.py · 图例选角 · 四角拥挤升顶栏 · 整数 LU</text>
 
     <rect x="410" y="226" width="340" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="422" y="244" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">版本适配与诊断</text>
-    <text x="738" y="244" text-anchor="end" class="mono" font-size="12" fill="#0F766E">doctor (9-Key)</text>
-    <text x="422" y="261" class="sans" font-size="12" fill="#475569">Origin 9.0–2026+ · 2024 live_verified</text>
+    <text x="422" y="244" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">顶刊声明式原生原语</text>
+    <text x="738" y="244" text-anchor="end" class="mono" font-size="10.5" fill="#0F766E">2024 live_verified</text>
+    <text x="422" y="261" class="sans" font-size="11.5" fill="#475569">两步原生标签 · XPS 面积填充指峰箭头 · 3D 饼图 · EIS 宏</text>
 
     <rect x="410" y="278" width="340" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="422" y="296" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">受控 L3 扩展</text>
-    <text x="738" y="296" text-anchor="end" class="mono" font-size="12" fill="#475569">origin_extension</text>
-    <text x="422" y="313" class="sans" font-size="12" fill="#475569">SHA-256 锁定 · 17 项白名单 · -I -S 隔离</text>
+    <text x="422" y="296" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">受控扩展与兼容</text>
+    <text x="738" y="296" text-anchor="end" class="mono" font-size="10.5" fill="#475569">doctor 9-Key</text>
+    <text x="422" y="313" class="sans" font-size="11.5" fill="#475569">origin_extension · 9.0–2026+ · 24px 紧边距 · SHA-256</text>
   </g>
 
   <!-- Connector 2 -> 3 -->
   <line x1="766" y1="208" x2="795" y2="208" stroke="#64748B" stroke-width="2" stroke-linecap="round"/>
   <polygon points="803,208 792,202 792,214" fill="#64748B"/>
 
-  <!-- ==================== COLUMN 3: OUTPUTS & QA (x=804..1128, w=324) ==================== -->
+  <!-- ==================== COLUMN 3: 交付产物与四重像素门禁 (x=804..1128, w=324) ==================== -->
   <rect x="804" y="80" width="324" height="256" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.25"/>
   <path d="M 814 80 L 1118 80 Q 1128 80 1128 90 L 1128 112 L 804 112 L 804 90 Q 804 80 814 80 Z" fill="#F0FDFA"/>
   <line x1="804" y1="112" x2="1128" y2="112" stroke="#99F6E4" stroke-width="1"/>
-  <text x="820" y="101" class="sans" font-size="13.5" font-weight="700" fill="#0F766E">03  交付产物与审计门禁</text>
-  <text x="1112" y="100" text-anchor="end" class="mono" font-size="12" fill="#475569">QA Gate</text>
+  <text x="820" y="101" class="sans" font-size="13.5" font-weight="700" fill="#0F766E">03  交付产物与像素门禁</text>
+  <text x="1112" y="100" text-anchor="end" class="mono" font-size="11" fill="#475569">Deliverables · Pixel QA</text>
 
   <!-- Col 3 Cards -->
   <g>
     <rect x="818" y="122" width="296" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="830" y="140" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">可编辑工程</text>
-    <text x="1102" y="140" text-anchor="end" class="mono" font-size="12" fill="#0F766E">.opju / .opj</text>
-    <text x="830" y="157" class="sans" font-size="12" fill="#475569">双击可改子图与数据 · 只读重开校验</text>
+    <text x="830" y="140" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">100% 原生可编辑工程</text>
+    <text x="1102" y="140" text-anchor="end" class="mono" font-size="10.5" fill="#0F766E">.opju</text>
+    <text x="830" y="157" class="sans" font-size="11.5" fill="#475569">零伪覆盖层 · :.17g 坐标零漂移 · 只读重开核验</text>
 
     <rect x="818" y="174" width="296" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="830" y="192" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">出版级图像</text>
-    <text x="1102" y="192" text-anchor="end" class="mono" font-size="12" fill="#0F766E">.tif / .pdf / .png</text>
-    <text x="830" y="209" class="sans" font-size="12" fill="#475569">24-bit RGB LZW 300/600 DPI · 矢量导出</text>
+    <text x="830" y="192" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">出版级印刷图</text>
+    <text x="1102" y="192" text-anchor="end" class="mono" font-size="10.5" fill="#0F766E">.tif / .pdf / .png</text>
+    <text x="830" y="209" class="sans" font-size="11.5" fill="#475569">24-bit RGB LZW 300/600 DPI · trim_pad_px 匀边裁切</text>
 
     <rect x="818" y="226" width="296" height="44" rx="7" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
-    <text x="830" y="244" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">数据与预览</text>
-    <text x="1102" y="244" text-anchor="end" class="mono" font-size="12" fill="#0F766E">Source_Data.xlsx</text>
-    <text x="830" y="261" class="sans" font-size="12" fill="#475569">960 px QA 预览图 · 零残留进程守卫</text>
+    <text x="830" y="244" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">溯源与 1:1 对照</text>
+    <text x="1102" y="244" text-anchor="end" class="mono" font-size="10.5" fill="#0F766E">Source_Data.xlsx</text>
+    <text x="830" y="261" class="sans" font-size="11.5" fill="#475569">_diff_1to1.jpg · --skip-origin 预览 · *_repro_config.json</text>
 
     <rect x="818" y="278" width="296" height="44" rx="7" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
-    <text x="830" y="296" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">出图后闭环审计</text>
-    <text x="1102" y="296" text-anchor="end" class="mono" font-size="12" font-weight="600" fill="#0F766E">quality_audit.json</text>
-    <text x="830" y="313" class="sans" font-size="12" fill="#475569">完整性 / DPI / 裁切杂线 / 布局零重叠</text>
+    <text x="830" y="296" class="sans" font-size="12.5" font-weight="700" fill="#0F172A">零 COM 四重像素审计</text>
+    <text x="1102" y="296" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#0F766E">quality_audit.json</text>
+    <text x="830" y="313" class="sans" font-size="11.5" fill="#475569">穿图例 / 文字重叠 / 越框裁切 / 画框缩水硬阻断</text>
   </g>
 </svg>

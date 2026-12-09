@@ -5972,7 +5972,7 @@ def _compile_kaplan_meier_plot(
         label=str(cfg.get("y_label", "Survival (%)" if y_scale_pct else "Survival Probability")),
         unit="%" if y_scale_pct else None,
         axis_kind="quantitative",
-        limits=tuple(cfg["y_limits"]) if cfg.get("y_limits") is not None else (0.0, 105.0 if y_scale_pct else 1.05),
+        limits=tuple(cfg["y_limits"]) if cfg.get("y_limits") is not None else (0.0, 122.0 if y_scale_pct else 1.22),
         major_step=20.0 if y_scale_pct else 0.2,
     )
 
@@ -7196,6 +7196,7 @@ def _compile_vector_quiver_field(
             label=str(cfg.get("z_label", "Velocity Magnitude")),
             unit=cfg.get("z_unit"),
             axis_kind="quantitative",
+            limits=tuple(cfg["z_limits"]) if cfg.get("z_limits") is not None else None,
         )
 
     default_vec_col = "#FFFFFF" if (has_bg and str(cfg.get("color_scheme", "")) in ("viridis", "magma", "cividis")) else "#111111"

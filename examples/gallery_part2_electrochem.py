@@ -265,7 +265,7 @@ def _make_rate_galvanostatic_spec() -> cg.FigureSpec:
             which="y1",
             label="Voltage (V)",
             axis_kind="quantitative",
-            limits=(1.4, 3.85),
+            limits=(1.4, 3.60),
             major_step=0.5,
         ),
         layers=[
@@ -404,7 +404,7 @@ def _make_dqdv_coupled_spec() -> cg.FigureSpec:
     p_dq.x_axis.major_step = 0.5
     p_dq.y1_axis.limits = (-380.0, 440.0)
     p_dq.y1_axis.major_step = 200.0
-    p_dq.legend_style = "corner_upper_left"
+    p_dq.legend_style = "none"
     return spec
 
 
@@ -456,8 +456,8 @@ def _make_pulse_align_spec() -> cg.FigureSpec:
         "x_label": "Time (s)",
         "y_label": "Voltage (V)",
         "x_limits": [-3.2, 10.5],
-        "y_limits": [1.45, 3.45],
-        "legend_style": "corner_lower_right",
+        "y_limits": [1.55, 3.88],
+        "legend_style": "interior_top",
         "series": series_cfg,
         "guides": [
             {
@@ -627,8 +627,9 @@ def _make_operando_contour_side_spec() -> cg.FigureSpec:
         "matrix_x": np.round(two_theta, 4).tolist(),
         "matrix_y": np.round(states_y, 3).tolist(),
         "matrix_z": np.round(z_mat, 3).tolist(),
+        "meta": {"hide_panel_tags": True},
         "side_panel": {
-            "position": "right",
+            "position": "left",
             "name": "Cell Voltage",
             "x_label": "Voltage (V)",
             "y_label": "Operando State",
@@ -639,7 +640,7 @@ def _make_operando_contour_side_spec() -> cg.FigureSpec:
         },
     }
     spec = cg.compile_config_to_figure_spec(cfg)
-    p_cnt, p_side = spec.panels[0], spec.panels[1]
+    p_side, p_cnt = spec.panels[0], spec.panels[1]
     p_cnt.x_axis.limits = (24.5, 29.5)
     p_cnt.x_axis.major_step = 1.0
     p_cnt.y1_axis.limits = (0.0, 20.0)
@@ -735,13 +736,13 @@ def generate_part2(
                 "demo_hero_composite_2x2",
                 make_qa_preview=False,
             )
-        return Path(exported["png"])
+        return Path(exported.get("tif") or exported["png"])
 
     def _make_spec_runner(spec_factory: Callable[[], cg.FigureSpec]) -> Callable[[Path], Path]:
         def _runner(tmp_dir: Path) -> Path:
             spec = spec_factory()
             res = ornd.render_figure_spec_origin(spec, out_dir=tmp_dir, export_images=True)
-            return Path(res["primary_figures"]["png"])
+            return Path(res["primary_figures"].get("tif") or res["primary_figures"]["png"])
 
         return _runner
 

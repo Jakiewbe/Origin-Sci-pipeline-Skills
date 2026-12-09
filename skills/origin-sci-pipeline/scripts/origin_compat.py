@@ -2874,6 +2874,21 @@ def destroy_layer_graph_objects(
     return removed
 
 
+def _has_native_colorscale_obj(gp: Any) -> bool:
+    """Return True if any layer on `gp` carries a native `SPECTRUM1` / `ColorScale` object."""
+    try:
+        if gp is not None and hasattr(gp, "obj") and hasattr(gp.obj, "Layers"):
+            n_lay = int(gp.obj.Layers.Count)
+            for li in range(n_lay):
+                lay = gp.obj.Layers(li)
+                for go in lay.GraphObjects:
+                    if str(getattr(go, "Name", "") or "").strip().upper() in ("SPECTRUM1", "COLORSCALE"):
+                        return True
+    except Exception:
+        pass
+    return False
+
+
 def safe_expgraph_tif_and_png(
     op: Any,
     gp: Any,
@@ -2905,7 +2920,13 @@ def safe_expgraph_tif_and_png(
     gp_name = str(getattr(gp, "name", "") or "")
     req_margin: Optional[int] = int(margin_mode) if margin_mode is not None else int(c.default_expgraph_margin)
     req_width_in: Optional[float] = float(width_in) if (width_in and float(width_in) > 0.0) else None
-    margins = _build_expgraph_margin_cascade(margin_mode, c, warn_unsupported_tight_in_page=True)
+    # Origin 2024 `expGraph tr.Margin:=3` omits `SPECTRUM1` rotated axis titles from its tight bbox when no 0..100%
+    # shield layer exists (slicing vertical colorbar titles in half). Export full page (`Margin:=2`) so Pillow's
+    # pixel-accurate `trim_raster_uniform_pad` (when requested) or fixed `page_sq` canvas preserves 100% of title ink.
+    if req_margin in (1, 3) and _has_native_colorscale_obj(gp):
+        margins = [2, 0]
+    else:
+        margins = _build_expgraph_margin_cascade(margin_mode, c, warn_unsupported_tight_in_page=True)
 
     size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
     dpi_val = int(tif_dpi)
@@ -3944,7 +3965,24 @@ int sciorigin_style_polar_radial(string strGraph, int nLayer0)
     if (pos1.IsValid())
     {
         TreeNode tnOff = pos1.GetNode("Offset");
-        if (tnOff.IsValid()) tnOff.dVal = 36.0;
+        if (tnOff.IsValid()) tnOff.dVal = 0.0;
+    }
+    TreeNode ax2 = rt.GetNode("DimAxes").GetNode("DimAxis2").GetNode("NewAxes").GetNode("NewAxis2");
+    if (ax2.IsValid())
+    {
+        _so_set_int_child(ax2.GetNode("Line"), "Show", 0);
+        TreeNode tk2p = ax2.GetNode("Ticks");
+        if (tk2p.IsValid())
+        {
+            _so_set_int_child(tk2p.GetNode("MajorTicks"), "Type", 0);
+            _so_set_int_child(tk2p.GetNode("MinorTicks"), "Type", 0);
+        }
+        TreeNode ml2p = ax2.GetNode("Labels").GetNode("MajorLabels");
+        if (ml2p.IsValid())
+        {
+            _so_set_int_child(ml2p, "Show", 0);
+            _so_set_int_child(ml2p, "ShowEx", 0);
+        }
     }
     TreeNode ln1 = ax1.GetNode("Line");
     _so_set_int_child(ln1, "Show", 1);

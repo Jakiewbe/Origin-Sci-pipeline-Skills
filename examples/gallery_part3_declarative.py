@@ -422,7 +422,7 @@ def _render_single_job_inprocess(out_name: str, gallery_dir: Path) -> Path:
                 time.sleep(6)
 
         assert res is not None
-        png_path = Path(res["primary_figures"]["png"])
+        png_path = Path(res["primary_figures"].get("tif") or res["primary_figures"]["png"])
         dst_jpg = gallery_dir / f"{out_name}.jpg"
         out_w, out_h = _downscale_png_to_gallery_jpg(png_path, dst_jpg, long_edge_px=1440)
         print(
@@ -448,7 +448,7 @@ def generate_part3(gallery_dir: Path = GALLERY_DIR, only_names: List[str] | None
         dst_jpg = gallery_dir / f"{out_name}.jpg"
         for attempt in range(5):
             proc = subprocess.run(
-                [sys.executable, script_path, "--single", out_name, "--gallery-dir", str(gallery_dir)],
+                [sys.executable, "-B", script_path, "--single", out_name, "--gallery-dir", str(gallery_dir)],
                 capture_output=True,
                 text=True,
             )

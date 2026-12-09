@@ -2009,7 +2009,7 @@ def pack_horizontal_legend_rows(
         tok_s = f"\\l({p_tok}) {rl}"
         if cur_tokens and (cur_w_acc + eff_w > max_row_span_pct):
             max_row_w = max(max_row_w, max(0.0, cur_w_acc - inter_gap_pct))
-            rows_str.append("   ".join(cur_tokens))
+            rows_str.append("     ".join(cur_tokens))
             cur_tokens = [tok_s]
             cur_w_acc = iw
         else:
@@ -2017,7 +2017,7 @@ def pack_horizontal_legend_rows(
             cur_w_acc += iw
     if cur_tokens:
         max_row_w = max(max_row_w, max(0.0, cur_w_acc - inter_gap_pct))
-        rows_str.append("   ".join(cur_tokens))
+        rows_str.append("     ".join(cur_tokens))
     return rows_str, max_row_w
 
 
@@ -2027,7 +2027,7 @@ def split_horizontal_legend_swatch_segments(
     phys_fs_pt: float,
     w_pct: float,
     unit_to_pct_w: float,
-    inter_gap_pct: float = 2.4,
+    inter_gap_pct: float = 2.7,
 ) -> Tuple[List[str], List[float], float]:
     """
     Split a multi-swatch horizontal legend row (`\\l(1.1) A   \\l(1.2) B`) into individual swatch

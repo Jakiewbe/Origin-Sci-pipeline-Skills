@@ -1229,6 +1229,7 @@ def style_origin_native_axis_title(
     align_group: Optional[str] = None,
     rotate: Optional[int] = None,
     pos_page_pct: Optional[Tuple[float, float]] = None,
+    allow_oversize: bool = False,
     op: Optional[Any] = None,
     gp: Optional[Any] = None,
     layer_num_1based: Optional[int] = None,
@@ -1300,6 +1301,7 @@ def style_origin_native_axis_title(
                 "offset_in": off_clean,
                 "align_group": ag_clean,
                 "rotate": rot_use,
+                "allow_oversize": bool(allow_oversize),
                 "pos_page_pct": (
                     (float(pos_page_pct[0]), float(pos_page_pct[1]))
                     if (pos_page_pct is not None and len(pos_page_pct) >= 2)
@@ -1661,7 +1663,10 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             layer_h_in = max(0.65 * sy_j, ph_in * (h_p / 100.0))
             cy_in = ph_in * ((t_p + 0.5 * h_p) / 100.0)
             edge_safe_span_in = max(0.55 * sy_j, 2.0 * min(cy_in - 0.30 * sy_j, ph_in - cy_in - 0.30 * sy_j))
-            max_span_in = min(edge_safe_span_in, layer_h_in * (0.94 if h_p < 42.0 else 1.22))
+            if ax.get("allow_oversize"):
+                max_span_in = edge_safe_span_in
+            else:
+                max_span_in = min(edge_safe_span_in, layer_h_in * (0.94 if h_p < 42.0 else 1.22))
             max_pts_fit = (max_span_in * upi) / (0.55 * n_ch)
             min_fs_floor = 12.5 if is_slide_scale else max(5.0, min(12.5, 0.55 * active_ax_pt))
             fs = min(fs, max(min_fs_floor, max_pts_fit))
@@ -1756,9 +1761,22 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
         else:
             l_p, t_p, w_p, h_p = lay_l_p, lay_t_p, lay_w_p, lay_h_p
 
+        def _norm_leg_tuple4(raw_it: Sequence[Any], idx_fallback: int = 1) -> Tuple[str, str, str, str]:
+            r0 = raw_it[0] if len(raw_it) >= 1 else idx_fallback
+            p_t = str(r0).strip() if isinstance(r0, str) and "." in str(r0) else f"{ln}.{r0}"
+            lb = str(raw_it[1]) if len(raw_it) >= 2 else str(r0)
+            ch = str(raw_it[2] or "#3E86DE") if len(raw_it) >= 3 else "#3E86DE"
+            sk = str(raw_it[3] or "line_sphere") if len(raw_it) >= 4 else "line_sphere"
+            return (p_t, lb, ch, sk)
+
         fs = float(lg["fontsize"])
-        ents: List[Tuple[str, str, str, str]] = list(lg["entries"])
-        extra_row_groups: List[List[Tuple[str, str, str, str]]] = list(lg.get("extra_rows") or [])
+        ents: List[Tuple[str, str, str, str]] = [
+            _norm_leg_tuple4(it, i_e) for i_e, it in enumerate(lg["entries"], start=1)
+        ]
+        extra_row_groups: List[List[Tuple[str, str, str, str]]] = [
+            [_norm_leg_tuple4(it, i_e) for i_e, it in enumerate(grp, start=1)]
+            for grp in (lg.get("extra_rows") or [])
+        ]
         n_e = len(ents)
         if n_e == 0:
             continue
@@ -1813,7 +1831,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 fs = 20.0
                 row_step = max(4.1, fs * step_mult * cap_to_pct_h)
 
-            inter_gap = 3.0 if is_grid_hdr else (2.2 if is_shared_band else (1.6 if w_p < 40.0 else (1.9 if n_e >= 5 else 2.2)))
+            inter_gap = 3.0 if is_grid_hdr else (2.2 if is_shared_band else (1.6 if w_p < 40.0 else (1.9 if n_e >= 5 else 2.7)))
             txt_w_floor = 3.0 if is_slide_scale else 2.0
             max_row_span = (
                 min(90.0, max(w_p + 8.0, 74.0))
@@ -2487,7 +2505,13 @@ def _shield_native_grobj_texts_for_com_export(
             op.lt_exec("del -vs __so_sh_cd$;")
         except Exception:
             pass
-    elif primary_gp is not None and hasattr(primary_gp, "obj") and hasattr(primary_gp.obj, "Layers"):
+    elif (
+        primary_gp is not None
+        and hasattr(primary_gp, "add_layer")
+        and hasattr(primary_gp, "__getitem__")
+        and hasattr(primary_gp, "obj")
+        and hasattr(primary_gp.obj, "Layers")
+    ):
         target_records.append((prev_pe, primary_gp))
 
     if not target_records:
@@ -2922,7 +2946,7 @@ def _shield_native_grobj_texts_for_com_export(
                             phys_fs_pt=phys_fs,
                             w_pct=box_w_p,
                             unit_to_pct_w=unit_to_pct_w,
-                            inter_gap_pct=2.4,
+                            inter_gap_pct=2.7,
                         )
                         if len(sw_parts) >= 2:
                             if leg_xp_is_left:

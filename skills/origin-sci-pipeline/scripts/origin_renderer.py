@@ -3126,8 +3126,12 @@ def _render_guides_into_glayer(
             else:
                 seg_cols.append((f"GX{idx+1}", [xv, xv], f"GY{idx+1}", [y_lo, y_hi], c_hex, w_units, d_code))
                 if rich_lbl:
-                    pos_sc = 1 if g.label_side == "left" else 2
-                    dx_p = -0.9 if pos_sc == 1 else 0.9
+                    _side_left = g.label_side == "left"
+                    pos_sc = 1 if _side_left else 2
+                    # Offset by 2.2% of the X span (page-%) so the text anchor never
+                    # straddles the dashed guide line: left-aligned on the right side,
+                    # right-aligned on the left side.
+                    dx_p = (0.022 * w_p) * (-1.0 if _side_left else 1.0)
                     ly = y_lo + float(g.shoulder_y_frac or 0.80) * y_span
                     callouts.append((xv, ly, rich_lbl, c_int, fs, pos_sc, dx_p, 0.0, False))
 
@@ -5546,17 +5550,21 @@ def _render_contour_2d_page(
         page_w, page_h = 11.4, 6.9
         ob.set_graph_page_inches(gp, page_w, page_h)
         side_on_left = side_panel.col <= contour_panel.col
+        _c_w2d = 40.0
+        _s_w2d = 18.5
         if side_on_left:
-            s_rect = (15.5 if has_long_state_y else 11.5, 10.5, 20.0, 68.0)
-            c_rect = (38.5 if has_long_state_y else 35.0, 10.5, 41.0, 68.0)
-            spec_x_pct = c_rect[0] + c_rect[2] + 1.2
+            _s_left2d = 14.0 if has_long_state_y else 10.5
+            s_rect = (_s_left2d, 10.5, _s_w2d, 68.0)
+            c_rect = (_s_left2d + _s_w2d + 4.8, 10.5, _c_w2d, 68.0)
+            spec_x_pct = c_rect[0] + _c_w2d + 0.7
         else:
-            c_rect = (17.5 if has_long_state_y else 12.5, 10.5, 42.0, 68.0)
-            s_rect = (62.0, 10.5, 19.0, 68.0)
-            spec_x_pct = s_rect[0] + s_rect[2] + 1.2
+            _c_left2d = 15.5 if has_long_state_y else 11.5
+            c_rect = (_c_left2d, 10.5, _c_w2d, 68.0)
+            s_rect = (_c_left2d + _c_w2d + 3.8, 10.5, _s_w2d, 68.0)
+            spec_x_pct = s_rect[0] + _s_w2d + 1.0
         spec_top_pct = 10.5
         spec_h_pct = 68.0
-        bar_w_pct = 2.4
+        bar_w_pct = 2.2
         cb_box_in = None
 
         _apply_single_axis_layer_style(
@@ -5566,8 +5574,8 @@ def _render_contour_2d_page(
             1,
             contour_panel,
             rect_pct=c_rect,
-            axis_title_pt=22.0,
-            tick_label_pt=18.0,
+            axis_title_pt=26.0,
+            tick_label_pt=21.0,
             hide_y_override=side_on_left,
             wb=wb_aux,
             used_sheets=used_sheets,
@@ -5595,8 +5603,8 @@ def _render_contour_2d_page(
             2,
             side_panel,
             rect_pct=s_rect,
-            axis_title_pt=22.0,
-            tick_label_pt=18.0,
+            axis_title_pt=26.0,
+            tick_label_pt=21.0,
             hide_y_override=(not side_on_left),
             wb=wb_aux,
             used_sheets=used_sheets,
@@ -5612,12 +5620,14 @@ def _render_contour_2d_page(
         c_rect_pct = c_rect
         y_lbl_rect_pct = s_rect if side_on_left else c_rect
         left_r, right_r = (s_rect, c_rect) if side_on_left else (c_rect, s_rect)
-        ob.add_page_text_label(
-            op, gp, gl_c, 1, "TagA", "a", max(2.0, left_r[0] - 4.2), max(2.5, left_r[1] - 4.8), fontsize=23.0, pos_scatter=0, format_math=False
-        )
-        ob.add_page_text_label(
-            op, gp, gl_c, 1, "TagB", "b", max(2.0, right_r[0] - 2.8), max(2.5, right_r[1] - 4.8), fontsize=23.0, pos_scatter=0, format_math=False
-        )
+        panel_tags_mode_fb = str(getattr(layout_spec, "panel_tags", "top_left") or "top_left").strip().lower()
+        if panel_tags_mode_fb != "none" and not bool(fig_spec.meta.get("hide_panel_tags", False)):
+            ob.add_page_text_label(
+                op, gp, gl_c, 1, "TagA", "a", max(2.0, left_r[0] - 4.2), max(2.5, left_r[1] - 4.8), fontsize=23.0, pos_scatter=0, format_math=False
+            )
+            ob.add_page_text_label(
+                op, gp, gl_c, 1, "TagB", "b", max(2.0, right_r[0] - 2.8), max(2.5, right_r[1] - 4.8), fontsize=23.0, pos_scatter=0, format_math=False
+            )
 
     # Bind genuine native Origin categorical Y/X tick labels (`layer.*.label.type=2; dataset$=...`)
     f_id_2d = ob.get_font_id(op)
@@ -5716,7 +5726,7 @@ def _render_contour_2d_page(
         zd2["minors"] = 16
         lvls_adj2 = list(maj_levels)
         if not is_heatmap:
-            lvls_adj2[0] = z_lo - 1e-5 * z_span
+            lvls_adj2[0] = 0.0 if abs(z_lo) < 1e-12 else (z_lo - 1e-5 * z_span)
             lvls_adj2[-1] = z_hi + 1e-5 * z_span
         zd2["levels"] = lvls_adj2
         p_c.zlevels = zd2
@@ -5741,6 +5751,8 @@ def _render_contour_2d_page(
     comp_cb_tk = ob._compute_compensated_layer_pt(op, gp, 1, cbar_tick_fs)
     comp_cb_tit = ob._compute_compensated_layer_pt(op, gp, 1, cbar_title_fs)
     cs_thick_pct = max(42.0, min(115.0, 92.0 * (float(cbar_tick_fs) / max(comp_cb_tk, 1.0))))
+    cbar_has_sup = "\\+(" in (z_rich or "")
+    cbar_native_title = "" if (cbar_has_sup and z_rich) else (ob.prepare_plot_label_rich_text(z_rich, format_math=True) if z_rich else "")
     oc.style_native_colorscale(
         op,
         gp.name,
@@ -5756,10 +5768,29 @@ def _render_contour_2d_page(
         bold_int=bold_2d,
         ink_int=ink_int,
         border_width=cb_bt,
-        title_rich=(ob.prepare_plot_label_rich_text(z_rich, format_math=True) if z_rich else ""),
+        title_rich=cbar_native_title,
         dec_places=cs_dec,
         gl_fallback=gl_c,
     )
+    if cbar_has_sup and z_rich:
+        max_cb_chars = max((len(f"{lv:.{cs_dec}f}") for lv in maj_levels), default=3)
+        cb_tit_x_pct = min(94.5, float(spec_x_pct) + float(bar_w_pct) + 1.55 * max_cb_chars + 6.4)
+        cb_tit_y_pct = float(spec_top_pct) + 0.50 * float(spec_h_pct)
+        ob.add_page_text_label(
+            op,
+            gp,
+            gl_c,
+            1,
+            "CBarTitle",
+            ob.prepare_plot_label_rich_text(z_rich, format_math=True),
+            cb_tit_x_pct,
+            cb_tit_y_pct,
+            fontsize=cbar_title_fs,
+            color_int=ink_int,
+            rotate=90,
+            pos_scatter=0,
+            format_math=False,
+        )
 
     # Render any non-contour overlay layers on `contour_panel` (e.g. `vector_quiver` velocity arrows or streamlines)
     ov_layers_2d = [ly for ly in contour_panel.layers if ly.mark not in ("contour_pseudocolor", "matrix_heatmap")]
@@ -5983,24 +6014,37 @@ def _render_ternary_page(
     bold_i = int(spec["bold_int"])
     tk_base = min(float(spec["tick_label_pt"]), 21.0 * (ph / 7.8))
     comp_tk = ot.compensate_origin_layer_pt(tk_base, side_in, side_in, pw, ph)
-    try:
-        x_to_tern = float(op.po.LT_evaluate("layer.x.to"))
-    except Exception:
-        x_to_tern = 1.0
-    tern_inc = 20 if x_to_tern > 5.0 else 0.2
+    # Scientific consistency: ternary data is compiled as `0..100` percentages carrying `(%)`
+    # component labels, so force Origin's ternary axes onto a matching `0..100` scale. This
+    # guarantees the tick numbers (20/40/.../100) never contradict the `(%)` axis titles.
+    # Fall back to a normalized `0..1` scale only when the data is genuinely fractional.
+    pct_scale = any("%" in str(lbl) for lbl in comp_labels)
+    if not pct_scale:
+        for _pi, _pt, _s, _ch, _lm in plotted_info:
+            _vals = [float(v) for v in (_s.x or [])] + [float(v) for v in (_s.y or [])]
+            if _vals and max(_vals) > 1.5:
+                pct_scale = True
+                break
+    # Origin's Ternary template normalizes `(A, B, C)` internally onto `[0, 1]` (`inc=0.2`).
+    # When `pct_scale` is active (`(%)` labels or `0..100` data), set `label.divideBy=0.01` on all
+    # ternary sub-axes so `0.2, 0.4, 0.6, 0.8` display natively as `20, 40, 60, 80`!
+    tern_inc = 0.2
+    tern_div = 0.01 if pct_scale else 1.0
+    gl.lt_exec("layer.x.from=0; layer.x.to=1; layer.y.from=0; layer.y.to=1; layer.z.from=0; layer.z.to=1;")
 
     sub_ax_cmds: List[str] = ["layer.x.grid.show=0; layer.y.grid.show=0; layer.z.grid.show=0;"]
     for sax in ("x", "x2", "y", "y2", "z", "z2"):
         sub_ax_cmds.append(
             f"layer.{sax}.thickness={bt}; layer.{sax}.color={ink_int}; "
             f"layer.{sax}.ticks=1; layer.{sax}.showMinorTicks=0; "
+            f"layer.{sax}.label.divideBy={tern_div:g}; "
             f"layer.{sax}.label.pt={comp_tk}; layer.{sax}.label.bold={bold_i}; layer.{sax}.label.color={ink_int};"
         )
         if f_id > 0:
             sub_ax_cmds.append(f"layer.{sax}.label.font={f_id};")
     sub_ax_cmds.append(
-        f"layer.x.inc={tern_inc}; layer.y.inc={tern_inc}; layer.z.inc={tern_inc}; "
-        f"layer.x.firstTick={tern_inc}; layer.y.firstTick={tern_inc}; layer.z.firstTick={tern_inc};"
+        f"layer.x.inc={tern_inc:g}; layer.y.inc={tern_inc:g}; layer.z.inc={tern_inc:g}; "
+        f"layer.x.firstTick={tern_inc:g}; layer.y.firstTick={tern_inc:g}; layer.z.firstTick={tern_inc:g};"
     )
     sub_ax_cmds.append(
         "if (exist(YL, 16)) { label -r YL; }; if (exist(ZB, 16)) { label -r ZB; }; "
@@ -6014,7 +6058,7 @@ def _render_ternary_page(
             except Exception:
                 pass
     for side_t in ("x", "y2", "z"):
-        oc.hide_axis_end_tick_labels(op, gp.name, 0, axis=side_t, hide_begin=True, hide_end=False)
+        oc.hide_axis_end_tick_labels(op, gp.name, 0, axis=side_t, hide_begin=True, hide_end=True)
 
     try:
         u_t = int(round(float(op.po.LT_evaluate("layer.unit"))))
@@ -6033,7 +6077,7 @@ def _render_ternary_page(
     tri_top_in = tri_bot_in - 0.866025 * lw_in
     tri_mid_y_in = 0.50 * (tri_top_in + tri_bot_in)
 
-    ax_fs = min(float(spec["axis_title_pt"]), 24.5 * (ph / 7.8))
+    ax_fs = min(float(spec["axis_title_pt"]) * 1.18, 26.0 * (ph / 7.8))
     d_edge = 0.90 * (ph / 7.8)
     d_bot = 0.88 * (ph / 7.8)
     # Native TERNARY (`XYZ`) axes: Bottom (`XB` = X = comp_labels[0]), Right (`YR` = Y = comp_labels[1]), Left (`ZF` = Z = comp_labels[2])
@@ -6061,7 +6105,7 @@ def _render_ternary_page(
         ob.configure_custom_legend(
             gl,
             leg_entries,
-            fontsize=min(float(spec["legend_pt"]), 19.5 * (ph / 7.8)),
+            fontsize=min(float(spec["legend_pt"]) * 1.18, 21.0 * (ph / 7.8)),
             horizontal=False,
             pos_mode="page_upper_right",
             layer_rect_pct=(64.0, 14.0, 26.0, 20.0),
@@ -6208,7 +6252,7 @@ def _render_polar_radar_page(
                 leg_entries.append((p_idx_1, s.name, c_hex, sw_k))
 
         scale_min = min(pw / 10.4, ph / 7.8)
-        side_in = round(4.45 * scale_min, 4)
+        side_in = round(4.90 * scale_min, 4)
         left_in = round(0.5 * (pw - side_in), 4)
         top_in = round(1.22 * (ph / 7.8), 4)
         ob.set_graph_page_inches(gp, pw, ph)
@@ -6239,6 +6283,7 @@ def _render_polar_radar_page(
         gl.lt_exec(
             f"layer.unit=2; layer.left={left_in}; layer.top={top_in}; layer.width={side_in}; layer.height={side_in}; "
             f"layer.x.from=0; layer.x.to=360; layer.x.inc=45; layer.x2.inc=45; "
+            f'layer.x.label.suffix$="°"; '
             f"layer.x.thickness={bt}; layer.x2.thickness={bt}; layer.x.color={ink_int}; layer.x2.color={ink_int}; "
             f"layer.x.label.pt={comp_tk}; layer.x2.label.pt={comp_tk}; "
             f"layer.x.label.bold={bold_i}; layer.x2.label.bold={bold_i}; "
@@ -6293,7 +6338,7 @@ def _render_polar_radar_page(
                 fontsize=min(float(spec["legend_pt"]), 19.5 * (ph / 7.8)),
                 horizontal=False,
                 pos_mode="page_upper_right",
-                layer_rect_pct=(68.0, 10.0, 25.0, 20.0),
+                layer_rect_pct=(71.5, 8.0, 25.0, 20.0),
                 op=op,
                 gp=gp,
                 layer_num_1based=1,
@@ -6307,7 +6352,7 @@ def _render_polar_radar_page(
     ob.activate_layer(op, gp, 1)
 
     scale_min = min(pw / 10.4, ph / 7.8)
-    side_in = round(4.80 * scale_min, 4)
+    side_in = round(5.30 * scale_min, 4)
     left_in = round(0.5 * (pw - side_in) - 0.20 * (pw / 10.4), 4)
     top_in = round(1.22 * (ph / 7.8), 4)
     rect_rad_pct = ot.rect_in_to_page_pct(left_in, top_in, side_in, side_in, pw, ph)
@@ -6436,13 +6481,22 @@ def _render_polar_radar_page(
     for rf in (0.50, 1.00):
         rv_val = r_min_v + rf * r_span_v
         rv_txt = f"{int(round(rv_val))}" if r_max_v >= 10.0 else f"{rv_val:.2g}"
-        xf_r = (0.04 - (-1.35)) / 2.70
-        yf_r = (1.35 - rf) / 2.70
+        if rf < 0.75:
+            # Center inner ring scale (`0.5`) on the vertical 90° spoke just below the 0.5 ring (`r=0.41`),
+            # safely inside all polygons and away from sloped edges.
+            xf_r = 0.50
+            yf_r = (1.35 - 0.41) / 2.70
+            pos_sc_r = 0
+        else:
+            # Place outer ring scale (`1` / `1.0`) outside the 1.0 ring to the right of the top spoke label.
+            xf_r = ((+0.24) - (-1.35)) / 2.70
+            yf_r = (1.35 - 1.02) / 2.70
+            pos_sc_r = 2
         ob.add_page_text_label(
             op, gp, gl, 1, f"RadTick_{rf}", rv_txt,
             rect_rad_pct[0] + xf_r * rect_rad_pct[2],
             rect_rad_pct[1] + yf_r * rect_rad_pct[3],
-            fontsize=ring_fs, color_int=slate_int, pos_scatter=2, format_math=False,
+            fontsize=ring_fs, color_int=slate_int, pos_scatter=pos_sc_r, format_math=False,
         )
 
     spoke_fs = min(float(spec["tick_label_pt"]) * 0.90, 21.0 * (ph / 7.8))
@@ -6631,8 +6685,12 @@ def _render_multi_track_page(
             _plot_layer_into_glayer(op, gp, gl_t, cur_lay, ly_t, pnl, wb, used_sheets, pal_tmp_dir)
 
         vis_xb = re.sub(r"\\[A-Za-z+-]+\(([^()]*)\)", r"\1", str(pnl.x_axis.label or ""))
+        # Multi-line X titles (e.g. `Dissolved O_2\n(mmol kg^-1)`) are sized by their longest
+        # single line so Track 3 keeps the full uniform point size instead of collapsing.
+        _xb_lines = [ln for ln in re.split(r"\r\n|\r|\n", vis_xb) if ln]
+        vis_xb_fit = max(_xb_lines, key=len) if len(_xb_lines) > 1 else vis_xb
         if pl_t is not None:
-            max_xb_fit = ((cur_track_w + 0.16 * s_font_mt) * upi_mt) / (0.55 * max(len(vis_xb), 4))
+            max_xb_fit = ((cur_track_w + 0.16 * s_font_mt) * upi_mt) / (0.55 * max(len(vis_xb_fit), 4))
             xb_pt_track = min(yl_pt_mt, max(5.5 if yl_pt_mt < 14.0 else 14.5, max_xb_fit))
             x_b, y_b = _apply_single_axis_layer_style(
                 op,
@@ -6659,7 +6717,7 @@ def _render_multi_track_page(
                     op=op, gp=gp, layer_num_1based=1,
                 )
         else:
-            max_xb_fit = ((track_w_in + 0.24 * sx) * upi_mt) / (0.55 * max(len(vis_xb), 4))
+            max_xb_fit = ((track_w_in + 0.24 * sx) * upi_mt) / (0.55 * max(len(vis_xb_fit), 4))
             xb_pt_track = min(float(spec["axis_title_pt"]), 20.5 * sy, max(6.0 if ph < 4.8 else 14.5, max_xb_fit))
 
             x_b, y_b = _apply_single_axis_layer_style(
@@ -7150,7 +7208,7 @@ def _render_single_panel_page(
             round(left_ar, 4),
             round(0.72 * sy_pg, 4),
             round(w_ar, 4),
-            round(3.65 * sy_pg, 4),
+            round(4.05 * sy_pg, 4),
         )
     elif has_linked_top:
         box_in = (
@@ -7315,6 +7373,19 @@ def _render_single_panel_page(
             lt_relock.append(f"layer.y.from={yf0}; layer.y.to={yf1};")
         gl.lt_exec(" ".join(lt_relock))
         _apply_axis_breaks_if_any(gl, panel, x_bounds, y_bounds)
+        has_km_sp = any(ly.mark == "km_step" for ly in panel.layers)
+        if has_km_sp and not panel.y1_axis.invert and panel.y1_axis.scale != "log10":
+            km_cap = 100.0 if y_bounds[1] > 2.5 else 1.0
+            if y_bounds[0] <= 0.0 < km_cap < y_bounds[1]:
+                km_step = 20.0 if km_cap > 2.5 else 0.2
+                km_tks = [round(i * km_step, 4) for i in range(int(round(km_cap / km_step)) + 1)]
+                km_sh = ob.unique_origin_short_name("KMYTicks", used_sheets, default="KMTks")
+                wks_kmt = wb.add_sheet(km_sh)
+                wks_kmt.cols = 1
+                wks_kmt.from_list(0, km_tks, lname="SurvivalTicks", axis="Y")
+                oc.set_axis_ticks_dataset(
+                    op, gp.name, 0, axis="y", dataset_range=f"[{wb.name}]{wks_kmt.name}!A"
+                )
 
     # Nonlinear Formula-Linked Top X Axis (`panel.x_axis.linked_top`)
     if has_linked_top and isinstance(linked_top, dict):
@@ -7443,9 +7514,9 @@ def _render_single_panel_page(
 
     km_sum_lines = panel.meta.get("km_summary_lines")
     if isinstance(km_sum_lines, list) and km_sum_lines:
-        sum_fs = min(float(spec["callout_pt"]) * 0.86, 17.5 * sy_pg)
+        sum_fs = min(float(spec["callout_pt"]) * 0.80, 16.0 * sy_pg)
         sum_ink = ot.hex_to_origin_rgb_int("#1E293B")
-        line_dy_pct = max(3.6, (0.36 * sy_pg / ph) * 100.0)
+        line_dy_pct = max(3.4, (0.33 * sy_pg / ph) * 100.0)
         # Check lower-left occupancy (`fx < 0.46, fy < 0.36`): KM curves start at `(0, 1.0)` top-left, so lower-left is almost always pristine!
         ll_hits = 0
         for ly_k in panel.layers:
@@ -7457,8 +7528,9 @@ def _render_single_panel_page(
                         if fx_k < 0.46 and fy_k < 0.34:
                             ll_hits += 1
         if ll_hits == 0 and chosen_leg_corner != "corner_lower_left":
-            sx_pct = rect_for_leg[0] + 2.4
-            sy0_pct = rect_for_leg[1] + rect_for_leg[3] - (len(km_sum_lines) - 1) * line_dy_pct - 4.4
+            _h_leg = max(rect_for_leg[3], 1e-6)
+            sx_pct = rect_for_leg[0] + 0.035 * rect_for_leg[2]
+            sy0_pct = rect_for_leg[1] + _h_leg * (1.0 - (0.15 if len(km_sum_lines) <= 2 else 0.19))
             pos_km = 2
         else:
             sx_pct = rect_for_leg[0] + rect_for_leg[2] - 2.2
@@ -8553,8 +8625,8 @@ def _render_bode_dual_panel_page(
         ax_pt_use = float(spec["axis_title_pt"])
         leg_pt_use = float(spec["legend_pt"])
         tag_pt_use = float(spec.get("panel_tag_pt", ax_pt_use))
-        top_yl_fs = 25.0
-        bot_yl_fs = 25.0
+        top_yl_fs = ax_pt_use
+        bot_yl_fs = ax_pt_use
         bot_xb_fs = float(spec["axis_title_pt"])
 
     gp = op.new_graph(lname=page_lname)
@@ -8656,7 +8728,7 @@ def _render_bode_dual_panel_page(
     elif y_is_log_top and zmag_vals:
         z0 = 10.0 ** math.floor(math.log10(min(zmag_vals) * 0.85))
         # Extra decade headroom at top so in-box horizontal legend sits cleanly inside upper box!
-        z1 = 10.0 ** math.ceil(math.log10(max(zmag_vals) * 4.5))
+        z1 = 10.0 ** math.ceil(math.log10(max(zmag_vals) * 5.5))
         if z1 <= z0:
             z1 = z0 * 10.0
         n_dec_z = round(math.log10(max(z1 / max(z0, 1e-12), 10.0)))
@@ -8683,6 +8755,7 @@ def _render_bode_dual_panel_page(
         fontsize=top_yl_fs,
         color_int=ink_int,
         align_group=(pl_top.yl_align_group if pl_top is not None else None),
+        allow_oversize=True,
         op=op,
         gp=gp,
         layer_num_1based=1,
@@ -8761,6 +8834,7 @@ def _render_bode_dual_panel_page(
         fontsize=bot_yl_fs,
         color_int=ink_int,
         align_group=(pl_bot.yl_align_group if pl_bot is not None else None),
+        allow_oversize=True,
         op=op,
         gp=gp,
         layer_num_1based=2,
@@ -8787,13 +8861,14 @@ def _render_bode_dual_panel_page(
                 layer_num_1based=1,
             )
         else:
-            bode_leg_fs = leg_pt_use if layout_plan is not None else (20.0 if len(all_leg) >= 3 else float(spec["legend_pt"]))
+            bode_leg_fs = leg_pt_use if layout_plan is not None else (18.5 if len(all_leg) >= 3 else float(spec["legend_pt"]))
+            use_bode_ur = len(all_leg) >= 3
             ob.configure_custom_legend(
                 gl_top,
                 all_leg,
                 fontsize=bode_leg_fs,
-                horizontal=True,
-                pos_mode="interior_top",
+                horizontal=(not use_bode_ur),
+                pos_mode=("corner_upper_right" if use_bode_ur else "interior_top"),
                 layer_rect_pct=r_top,
                 op=op,
                 gp=gp,

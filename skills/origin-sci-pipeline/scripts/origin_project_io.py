@@ -1151,7 +1151,7 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
                                 phys_fs_pt=phys_lg_pt,
                                 w_pct=w_pct,
                                 unit_to_pct_w=unit_to_pct_w,
-                                inter_gap_pct=2.4,
+                                inter_gap_pct=2.7,
                             )
                             if len(sw_parts_lg) >= 2:
                                 base_ws_lg.append(tot_rw_lg)

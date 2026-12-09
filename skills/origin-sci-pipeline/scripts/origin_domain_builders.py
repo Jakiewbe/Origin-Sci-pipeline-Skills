@@ -86,6 +86,7 @@ def solve_and_render_repulsive_peak_arrows(
     log_y: bool = False,
     top_reserved_pct: float = 10.5,
     obstacle_boxes_pct: Sequence[Tuple[float, float, float, float]] = (),
+    envelope_xy: Optional[Tuple[Sequence[float], Sequence[float]]] = None,
     fontsize_pt: Optional[float] = None,
     arrow_lw_pt: Optional[float] = None,
     id_prefix: str = "Peak",
@@ -165,6 +166,27 @@ def solve_and_render_repulsive_peak_arrows(
     max_h_lbl = max(nd["h"] for nd in nodes)
     y_max_box = max(y_min_box + max_h_lbl + 1.0, t_p + h_p - max(6.5, max_h_lbl + 2.5))
 
+    env_pts_pct: List[Tuple[float, float]] = []
+    if envelope_xy is not None and len(envelope_xy) == 2:
+        ex_arr = np.asarray(envelope_xy[0], dtype=float)
+        ey_arr = np.asarray(envelope_xy[1], dtype=float)
+        if ex_arr.size >= 2 and ex_arr.size == ey_arr.size:
+            step_e = max(1, int(ex_arr.size // 180))
+            for ex_v, ey_v in zip(ex_arr[::step_e], ey_arr[::step_e]):
+                if not (math.isfinite(float(ex_v)) and math.isfinite(float(ey_v))):
+                    continue
+                xf_e = max(0.0, min(1.0, ls.axis_data_to_frac(float(ex_v), x_lo, x_hi, invert=invert_x, is_log=log_x)))
+                yf_e_raw = max(0.0, min(1.0, ls.axis_data_to_frac(float(ey_v), y_lo, y_hi, invert=False, is_log=log_y)))
+                yf_e = (1.0 - yf_e_raw) if invert_y else yf_e_raw
+                env_pts_pct.append((l_p + xf_e * w_p, t_p + (1.0 - yf_e) * h_p))
+            env_pts_pct.sort(key=lambda pt: pt[0])
+
+    def _envelope_top_py_in_span(x_left_p: float, x_right_p: float) -> Optional[float]:
+        if not env_pts_pct:
+            return None
+        ys_in = [py_e for px_e, py_e in env_pts_pct if (x_left_p - 1.0) <= px_e <= (x_right_p + 1.0)]
+        return min(ys_in) if ys_in else None
+
     n_nd = len(nodes)
     for rank, nd in enumerate(nodes):
         half_w = 0.5 * nd["w"]
@@ -225,6 +247,20 @@ def solve_and_render_repulsive_peak_arrows(
                 if min(br0, or0 + 1.0) > max(bl0, ol0 - 1.0) and min(bb0, ob0 + 1.0) > max(bt0, ot0 - 1.0):
                     ni["ty"] = max(y_min_box, min(y_max_box - ni["h"], ob0 + 1.4))
                     moved = True
+
+            # Repel away from spectrum envelope shoulders (e.g. small C-O peak adjacent to tall C-C main peak)
+            env_top_i = _envelope_top_py_in_span(ni["cx"] - hwi, ni["cx"] + hwi)
+            if env_top_i is not None and (ni["ty"] + ni["h"] + 1.4) > env_top_i:
+                cand_up_ty = env_top_i - ni["h"] - 1.6
+                if cand_up_ty >= y_min_box:
+                    ni["ty"] = cand_up_ty
+                else:
+                    env_l = _envelope_top_py_in_span(max(x_min_box, ni["cx"] - ni["w"] - 3.0), ni["cx"] - 1.0) or env_top_i
+                    env_r = _envelope_top_py_in_span(ni["cx"] + 1.0, min(x_max_box, ni["cx"] + ni["w"] + 3.0)) or env_top_i
+                    dir_s = -1.0 if env_l > env_r else 1.0
+                    ni["cx"] = max(lo_cxi, min(hi_cxi, ni["cx"] + dir_s * 2.2))
+                    ni["ty"] = y_min_box
+                moved = True
 
             # Repel away from peak apices so text never covers a peak tip
             for pk in nodes:
@@ -438,7 +474,10 @@ def _populate_deconv_layer(
     ymax = float(np.max(np.maximum(res["y_raw"], res["y_fit"])))
     yspan = max(ymax - ymin, 1e-6)
     n_comp_vis = len(leg_final)
-    top_headroom = 0.32 if is_small_cell else (0.94 if n_comp_vis >= 6 else (0.72 if n_comp_vis >= 4 else 0.56))
+    if res.get("top_headroom_override") is not None:
+        top_headroom = float(res["top_headroom_override"])
+    else:
+        top_headroom = 0.32 if is_small_cell else (1.14 if n_comp_vis >= 6 else (0.76 if n_comp_vis >= 4 else 0.58))
     gl.set_ylim(ymin - 0.08 * yspan, ymax + top_headroom * yspan)
     x_min_v, x_max_v = float(np.min(x)), float(np.max(x))
     rx_dec = ot.compute_nice_axis_range(x_min_v, x_max_v, axis_kind="quantitative", reversed_axis=invert_x, zero_anchor=False, zero_breath_frac=0.0)
@@ -567,6 +606,12 @@ def _populate_deconv_layer(
             x_lim_sorted = (min(float(rx_dec["from"]), float(rx_dec["to"])), max(float(rx_dec["from"]), float(rx_dec["to"])))
             y_lim_sorted = (ymin - 0.08 * yspan, ymax + top_headroom * yspan)
             top_res_pct = 18.5 if n_comp_vis >= 6 else (14.5 if n_comp_vis >= 3 else 10.5)
+            all_obs_boxes = list(title_obs_boxes) + [
+                tuple(float(v) for v in ob_b[:4])
+                for ob_b in (res.get("obstacle_boxes_pct") or [])
+                if isinstance(ob_b, (list, tuple)) and len(ob_b) >= 4
+            ]
+            env_y_arr = np.maximum(np.asarray(res["y_raw"], dtype=float), np.asarray(res["y_fit"], dtype=float))
             solve_and_render_repulsive_peak_arrows(
                 op,
                 gp,
@@ -578,7 +623,8 @@ def _populate_deconv_layer(
                 (l_p, t_p, w_p, h_p_use),
                 invert_x=invert_x,
                 top_reserved_pct=top_res_pct,
-                obstacle_boxes_pct=title_obs_boxes,
+                obstacle_boxes_pct=all_obs_boxes,
+                envelope_xy=(x, env_y_arr),
             )
 
     return leg_final
@@ -788,17 +834,18 @@ def build_deconv_grid_opju(
         _ob.set_graph_page_inches(gp, 4.8 * ncols_eff, 4.1 * nrows_eff)
 
         cell_w = 88.0 / ncols_eff
-        cell_h = 84.0 / nrows_eff
+        cell_h = 79.0 / nrows_eff
+        top_grid_pct = 14.0
 
         first_cell_leg: List[Tuple[Any, ...]] = []
         for idx, item in enumerate(panel_items):
             r_i = idx // ncols_eff
             c_i = idx % ncols_eff
             rect = (
-                7.5 + c_i * cell_w + cell_w * 0.08,
-                7.5 + r_i * cell_h + cell_h * 0.11,
-                cell_w * 0.83,
-                cell_h * 0.66,
+                8.0 + c_i * cell_w + cell_w * 0.08,
+                top_grid_pct + r_i * cell_h + cell_h * 0.11,
+                cell_w * 0.89,
+                cell_h * 0.79,
             )
             sh_wks = _create_deconv_sheet(
                 op,
@@ -826,12 +873,21 @@ def build_deconv_grid_opju(
                 minimal_ticks=minimal_ticks,
                 box_thickness=box_thickness,
                 layer_rect_pct=rect,
-                axis_title_pt=14.5,
-                tick_label_pt=12.0,
+                axis_title_pt=18.0,
+                tick_label_pt=15.0,
                 panel_title=("Component Fraction (%)" if item["name"].lower().replace(" ", "_") in ("firstorder", "first_order") else item["name"]),
             )
             if idx == 0:
                 first_cell_leg = list(leg)
+            # Shared axes: hide redundant inner titles (Y on right columns, X on upper rows)
+            if c_i > 0:
+                _ob.style_origin_native_axis_title(
+                    gl, "YL", "", op=op, gp=gp, layer_num_1based=lay_num
+                )
+            if r_i < nrows_eff - 1:
+                _ob.style_origin_native_axis_title(
+                    gl, "XB", "", op=op, gp=gp, layer_num_1based=lay_num
+                )
             # No per-cell legend: shared legend added after all cells
             gl.lt_exec("label -r Legend;")
             # Bold no-paren corner label (a, b, c...)
@@ -840,8 +896,8 @@ def build_deconv_grid_opju(
                 op, gp, gl, lay_num,
                 f"CellLbl{lay_num}",
                 cell_letter,
-                max(1.0, rect[0] - 4.5),
-                max(1.0, rect[1] - 2.8),
+                max(3.0, rect[0] - 3.2),
+                max(3.0, rect[1] - 2.4),
                 fontsize=14.0,
                 pos_scatter=0,
                 format_math=False,
@@ -851,18 +907,18 @@ def build_deconv_grid_opju(
         if panel_items and first_cell_leg:
             gl_first = gp[0]
             first_rect = (
-                7.5 + 0 * (88.0 / ncols_eff) + (88.0 / ncols_eff) * 0.08,
-                7.5 + 0 * (84.0 / nrows_eff) + (84.0 / nrows_eff) * 0.11,
-                (88.0 / ncols_eff) * 0.83,
-                (84.0 / nrows_eff) * 0.66,
+                8.0 + (88.0 / ncols_eff) * 0.08,
+                top_grid_pct + (79.0 / nrows_eff) * 0.11,
+                (88.0 / ncols_eff) * 0.89,
+                (79.0 / nrows_eff) * 0.79,
             )
             _ob.configure_custom_legend(
                 gl_first,
                 first_cell_leg,
-                fontsize=14.0,
+                fontsize=12.6,
                 horizontal=True,
-                pos_mode="above_frame",
-                layer_rect_pct=first_rect,
+                pos_mode="above_frame_grid",
+                layer_rect_pct=(11.5, first_rect[1], 79.5, first_rect[3]),
                 op=op,
                 gp=gp,
                 layer_num_1based=1,
@@ -1235,11 +1291,11 @@ def build_waterfall_opju(
         else:
             y_lo = ymin_g - 0.06 * yspan_g
 
-        # Balanced interior headroom for peak tags + horizontal in-box legend (avoids 30%+ empty top band)
+        # Balanced interior headroom for peak tags + 2-row horizontal in-box legend (zero overlap with peak labels)
         if n_curves >= 5:
-            y_hi = ymax_g + max((0.75 if markers else 0.26) * yspan_g, 0.90 if markers else 0.46)
+            y_hi = ymax_g + max((1.15 if markers else 0.34) * yspan_g, 1.15 if markers else 0.52)
         else:
-            y_hi = ymax_g + max((0.54 if markers else 0.22) * yspan_g, 0.72 if markers else 0.42)
+            y_hi = ymax_g + max((0.82 if markers else 0.26) * yspan_g, 0.88 if markers else 0.46)
         x_span_wf = max(x_hi_all - x_lo_all, 1e-6)
 
         def _local_top_curve_y(pos_x: float) -> float:
@@ -1361,11 +1417,11 @@ def build_waterfall_opju(
 
                 loc_pk = _local_top_curve_y(float(mk["pos"]))
                 if n_curves >= 5:
-                    tier0_y = max(ymax_g + 0.20 * yspan_g, loc_pk + 0.20 * yspan_g)
-                    y_sh = (ymax_g + 0.44 * yspan_g) if tier == 1 else min(ymax_g + 0.34 * yspan_g, tier0_y)
+                    tier0_y = max(ymax_g + 0.16 * yspan_g, loc_pk + 0.17 * yspan_g)
+                    y_sh = (ymax_g + 0.33 * yspan_g) if tier == 1 else min(ymax_g + 0.26 * yspan_g, tier0_y)
                 else:
-                    tier0_y = max(ymax_g + 0.14 * yspan_g, loc_pk + 0.15 * yspan_g)
-                    y_sh = (ymax_g + 0.30 * yspan_g) if tier == 1 else min(ymax_g + 0.24 * yspan_g, tier0_y)
+                    tier0_y = max(ymax_g + 0.13 * yspan_g, loc_pk + 0.14 * yspan_g)
+                    y_sh = (ymax_g + 0.26 * yspan_g) if tier == 1 else min(ymax_g + 0.20 * yspan_g, tier0_y)
                 est_half_fx = min(0.22, 0.0115 * max(len(m_lbl), 4))
                 clamped_fx = max(est_half_fx + 0.02, min(1.0 - est_half_fx - 0.02, vis_fx))
                 pos_sc_m = 0
@@ -2015,7 +2071,7 @@ def build_particle_size_opju(
             used_ps_sh,
             x_lo,
             x_hi,
-            ylim_top=128.0,
+            ylim_top=136.0,
             max_tick_val=100.0,
             step_val=20.0,
             side="right",

@@ -75,7 +75,7 @@ def _make_clinical_kaplan_meier_spec(rng: np.random.Generator) -> cg.FigureSpec:
         "x_label": "Time (months)",
         "y_label": "Survival Probability",
         "x_limits": [0.0, 36.0],
-        "y_limits": [0.0, 1.18],
+        "y_limits": [0.0, 1.22],
         "x_major_step": 6.0,
         "risk_times": [0.0, 6.0, 12.0, 18.0, 24.0, 30.0, 36.0],
         "show_ci": True,
@@ -190,8 +190,8 @@ def _make_chem_nmr_spectrum_spec(rng: np.random.Generator) -> cg.FigureSpec:
         "x_label": "Chemical Shift \\g(d) (ppm)",
         "y_label": "Intensity (a.u.)",
         "invert_x": True,
-        "x_limits": [-0.85, 9.2],
-        "y_limits": [-0.05, 1.30],
+        "x_limits": [-0.85, 9.35],
+        "y_limits": [-0.05, 1.65],
         "legend_style": "corner_upper_left",
         "series": [
             {
@@ -208,13 +208,13 @@ def _make_chem_nmr_spectrum_spec(rng: np.random.Generator) -> cg.FigureSpec:
             }
         ],
         "guides": [
-            {"kind": "text", "x": 6.92, "y": 0.89, "label": "4H", "color": "#D84B5C"},
-            {"kind": "text", "x": 3.92, "y": 0.89, "label": "2H", "color": "#D84B5C"},
-            {"kind": "text", "x": 0.88, "y": 0.89, "label": "3H", "color": "#D84B5C"},
-            {"kind": "peak_tag", "x": 7.72, "y": 1.04, "label": "Ar-H (m)", "color": "#111111"},
-            {"kind": "peak_tag", "x": 4.48, "y": 1.04, "label": "-OCH_2- (q)", "color": "#111111"},
-            {"kind": "peak_tag", "x": 1.48, "y": 1.14, "label": "-CH_3 (t)", "color": "#111111"},
-            {"kind": "peak_tag", "x": 0.00, "y": 0.48, "label": "TMS", "color": "#111111"},
+            {"kind": "text", "x": 6.75, "y": 0.94, "label": "4H", "color": "#D84B5C", "font_size_pt": 17.5},
+            {"kind": "text", "x": 3.75, "y": 0.94, "label": "2H", "color": "#D84B5C", "font_size_pt": 17.5},
+            {"kind": "text", "x": 0.68, "y": 0.94, "label": "3H", "color": "#D84B5C", "font_size_pt": 17.5},
+            {"kind": "peak_tag", "x": 7.68, "y": 1.22, "label": "Ar-H (m)", "color": "#111111", "font_size_pt": 17.5},
+            {"kind": "peak_tag", "x": 4.46, "y": 1.22, "label": "-OCH_2- (q)", "color": "#111111", "font_size_pt": 17.5},
+            {"kind": "peak_tag", "x": 1.42, "y": 1.22, "label": "-CH_3 (t)", "color": "#111111", "font_size_pt": 17.5},
+            {"kind": "peak_tag", "x": 0.00, "y": 0.50, "label": "TMS", "color": "#111111", "font_size_pt": 17.5},
         ],
     }
     return cg.compile_config_to_figure_spec(cfg)
@@ -226,8 +226,8 @@ def _make_physics_broken_x_ta_spec(rng: np.random.Generator) -> cg.FigureSpec:
        Ultrafast transient absorption kinetics (`Time Delay (ps)` vs `-\\g(D)A (mOD)`) for `Pristine Film`
        vs `Passivated Film`, spanning `-2..18 ps` and `120..4800 ps` across an X-axis break (`20..100 ps`).
     """
-    t_pre = np.array([-2.0, -1.2, -0.5, -0.1, 0.2, 0.5, 0.9, 1.5, 2.4, 3.6, 5.2, 7.2, 9.8, 12.6, 15.4, 18.0])
-    t_post = np.array([120.0, 260.0, 520.0, 880.0, 1350.0, 1900.0, 2550.0, 3250.0, 4000.0, 4800.0])
+    t_pre = np.array([-2.0, -1.2, -0.5, -0.1, 0.2, 0.5, 0.9, 1.5, 2.4, 3.6, 5.2, 7.2, 9.8, 12.6, 14.8, 17.0])
+    t_post = np.array([150.0, 290.0, 540.0, 900.0, 1360.0, 1910.0, 2560.0, 3260.0, 4000.0, 4800.0])
     t_all = np.concatenate([t_pre, t_post])
 
     # Smooth instrument-response rise (erf-like logistic turn-on around t = 0 ps)
@@ -401,10 +401,10 @@ def _make_chem_ternary_phase_spec(rng: np.random.Generator) -> cg.FigureSpec:
             },
             {
                 "name": "Phase-Separated",
-                "color": "#D84B5C",
+                "color": "#991B1B",
                 "marker_style": "open_circle",
                 "line_style": "none",
-                "marker_size_pt": 7.2,
+                "marker_size_pt": 8.0,
                 "a": ps_a,
                 "b": ps_b,
                 "c": ps_c,
@@ -443,7 +443,7 @@ def _make_optics_polar_radiation_spec(rng: np.random.Generator) -> cg.FigureSpec
         "build_opju": False,
         "locale": "en",
         "y_label": "Normalized Intensity (a.u.)",
-        "r_limits": [0.0, 1.05],
+        "r_limits": [0.0, 1.0],
         "series": [
             {
                 "name": "SHG Parallel",
@@ -549,13 +549,13 @@ def _make_geo_multitrack_depth_spec(rng: np.random.Generator) -> cg.FigureSpec:
                 "name": "Salinity",
                 "x_label": "Salinity (PSU)",
                 "color": "#2B6CB0",
-                "x_limits": [34.0, 35.4],
+                "x_limits": [33.85, 35.45],
                 "x": np.round(sal_psu, 3).tolist(),
                 "depth": depths.tolist(),
             },
             {
                 "name": "Dissolved O\\-(2)",
-                "x_label": "Dissolved O_2 (\\g(m)mol kg\\+(-1))",
+                "x_label": "Dissolved O_2\n(\\g(m)mol kg\\+(-1))",
                 "color": "#009E73",
                 "x_limits": [60.0, 245.0],
                 "x": np.round(do_umol, 1).tolist(),
@@ -614,6 +614,7 @@ def _make_physics_vector_quiver_spec(rng: np.random.Generator) -> cg.FigureSpec:
         "z_label": "|v| (m s\\+(-1))",
         "x_limits": [-2.0, 2.0],
         "y_limits": [-2.0, 2.0],
+        "z_limits": [0.0, 1.5],
         "equal_aspect": True,
         "vector_color": "#FFFFFF",
         "matrix_x": np.round(gx, 4).tolist(),
@@ -681,7 +682,7 @@ def _render_single_job_inprocess(out_name: str, gallery_dir: Path) -> Path:
                 time.sleep(6)
 
         assert res is not None
-        png_path = Path(res["primary_figures"]["png"])
+        png_path = Path(res["primary_figures"].get("tif") or res["primary_figures"]["png"])
         dst_jpg = gallery_dir / f"{out_name}.jpg"
         out_w, out_h = _downscale_png_to_gallery_jpg(png_path, dst_jpg, long_edge_px=1440)
         print(
@@ -705,7 +706,7 @@ def generate_part5(gallery_dir: Path = GALLERY_DIR, only_names: List[str] | None
         dst_jpg = gallery_dir / f"{out_name}.jpg"
         for attempt in range(5):
             proc = subprocess.run(
-                [sys.executable, script_path, "--single", out_name, "--gallery-dir", str(gallery_dir)],
+                [sys.executable, "-B", script_path, "--single", out_name, "--gallery-dir", str(gallery_dir)],
                 capture_output=True,
                 text=True,
             )

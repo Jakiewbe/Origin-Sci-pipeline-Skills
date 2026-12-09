@@ -288,6 +288,7 @@ def _make_ml_forest_ablation_spec(rng: np.random.Generator) -> cg.FigureSpec:
         "build_opju": False,
         "locale": "en",
         "x_label": "\\g(D)AUROC (95% CI)",
+        "x_limits": [-0.128, 0.235],
         "y_label": "",
         "null_value": 0.0,
         "value_format": "{:+.3f}",
@@ -347,7 +348,7 @@ def _render_single_job_inprocess(out_name: str, gallery_dir: Path) -> Path:
                 time.sleep(6)
 
         assert res is not None
-        png_path = Path(res["primary_figures"]["png"])
+        png_path = Path(res["primary_figures"].get("tif") or res["primary_figures"]["png"])
         dst_jpg = gallery_dir / f"{out_name}.jpg"
         out_w, out_h = _downscale_png_to_gallery_jpg(png_path, dst_jpg, long_edge_px=1440)
         print(
@@ -371,7 +372,7 @@ def generate_part4(gallery_dir: Path = GALLERY_DIR, only_names: List[str] | None
         dst_jpg = gallery_dir / f"{out_name}.jpg"
         for attempt in range(5):
             proc = subprocess.run(
-                [sys.executable, script_path, "--single", out_name, "--gallery-dir", str(gallery_dir)],
+                [sys.executable, "-B", script_path, "--single", out_name, "--gallery-dir", str(gallery_dir)],
                 capture_output=True,
                 text=True,
             )

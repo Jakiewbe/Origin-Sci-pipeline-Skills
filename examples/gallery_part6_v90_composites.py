@@ -37,7 +37,7 @@ V90_COMPOSITE_PLATES: List[Dict[str, Any]] = [
         "title": "TNR_Characterization_9Panel",
         "tag_spec": {
             "enabled": True, "auto": True, "style": "paren_lower",
-            "font": "Times New Roman", "bold": True, "size_pt": 10.5,
+            "font": "Times New Roman", "bold": True, "size_pt": 11.5,
             "color": "#000000", "anchor": "slot_top_left", "offset_mm": [0.5, 0.2],
         },
         "canvas": {"width_mm": 183.0, "height_mm": 158.6, "margin_mm": 2.0, "gap_mm": 2.0},
@@ -59,7 +59,7 @@ V90_COMPOSITE_PLATES: List[Dict[str, Any]] = [
         "title": "TNR_Electrochem_8Panel",
         "tag_spec": {
             "enabled": True, "auto": True, "style": "paren_lower",
-            "font": "Times New Roman", "bold": True, "size_pt": 10.5,
+            "font": "Times New Roman", "bold": True, "size_pt": 11.5,
             "color": "#000000", "anchor": "slot_top_left", "offset_mm": [0.5, 0.2],
         },
         "canvas": {"width_mm": 183.0, "height_mm": 151.6, "margin_mm": 2.0, "gap_mm": 2.0},
@@ -88,7 +88,7 @@ V90_COMPOSITE_PLATES: List[Dict[str, Any]] = [
         "title": "TNR_Stats_Bars_9Panel",
         "tag_spec": {
             "enabled": True, "auto": True, "style": "paren_lower",
-            "font": "Times New Roman", "bold": True, "size_pt": 10.5,
+            "font": "Times New Roman", "bold": True, "size_pt": 11.5,
             "color": "#000000", "anchor": "slot_top_left", "offset_mm": [0.5, 0.2],
         },
         "canvas": {"width_mm": 183.0, "height_mm": 155.6, "margin_mm": 2.0, "gap_mm": 2.0},
@@ -110,7 +110,7 @@ V90_COMPOSITE_PLATES: List[Dict[str, Any]] = [
         "title": "TNR_Chem_Optics_Physics_6Panel",
         "tag_spec": {
             "enabled": True, "auto": True, "style": "paren_lower",
-            "font": "Times New Roman", "bold": True, "size_pt": 10.5,
+            "font": "Times New Roman", "bold": True, "size_pt": 11.5,
             "color": "#000000", "anchor": "slot_top_left", "offset_mm": [0.5, 0.2],
         },
         "canvas": {"width_mm": 183.0, "height_mm": 107.4, "margin_mm": 2.0, "gap_mm": 2.0},
@@ -129,7 +129,7 @@ V90_COMPOSITE_PLATES: List[Dict[str, Any]] = [
         "title": "Arial_Biomed_ML_Geo_6Panel",
         "tag_spec": {
             "enabled": True, "auto": True, "style": "upper",
-            "font": "Arial", "bold": False, "size_pt": 10.5,
+            "font": "Arial", "bold": True, "size_pt": 12.0,
             "color": "#000000", "anchor": "slot_top_left", "offset_mm": [0.6, 0.2],
         },
         "canvas": {"width_mm": 183.0, "height_mm": 100.4, "margin_mm": 2.0, "gap_mm": 2.0},
@@ -148,7 +148,7 @@ V90_COMPOSITE_PLATES: List[Dict[str, Any]] = [
         "title": "Arial_Physics_Electrochem_4Panel",
         "tag_spec": {
             "enabled": True, "auto": True, "style": "upper",
-            "font": "Arial", "bold": False, "size_pt": 11.0,
+            "font": "Arial", "bold": True, "size_pt": 12.5,
             "color": "#000000", "anchor": "slot_top_left", "offset_mm": [0.8, 0.3],
         },
         "canvas": {"width_mm": 183.0, "height_mm": 144.9, "margin_mm": 2.0, "gap_mm": 2.0},
@@ -164,7 +164,8 @@ V90_COMPOSITE_PLATES: List[Dict[str, Any]] = [
 
 
 def generate_part6(gallery_dir: Path = GALLERY_DIR, target_width_px: int = 2200) -> List[Path]:
-    """Assemble all 6 v9.0 composite showcase plates via native OriginPro `compose_figure`."""
+    """Assemble all 6 v9.3 composite showcase plates via native OriginPro `compose_figure`."""
+    import origin_compat as oc
     import run_pipeline as rp
 
     gallery_dir = Path(gallery_dir).resolve()
@@ -218,6 +219,7 @@ def generate_part6(gallery_dir: Path = GALLERY_DIR, target_width_px: int = 2200)
             tifs = [Path(f) for f in fig_vals if str(f).lower().endswith((".tif", ".tiff"))]
             if not tifs:
                 raise RuntimeError(f"No primary TIFF emitted for {plate['title']}: {payload}")
+            oc.trim_raster_uniform_pad(tifs[0], 34, expected_dpi=300)
             with Image.open(tifs[0]) as im:
                 rgb = im.convert("RGB")
                 if rgb.width > target_width_px:

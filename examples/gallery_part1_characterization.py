@@ -50,11 +50,11 @@ def _pre_export_hook(hook_fn: Optional[Callable[[Any, Any], None]]) -> Iterator[
         gp: Any,
         out_dir: str | Path,
         stem: str,
-        width_in: float = 0.0,
-        make_qa_preview: bool = True,
+        *args: Any,
+        **kwargs: Any,
     ) -> Dict[str, str]:
         hook_fn(op, gp)
-        return orig_export(op, gp, out_dir, stem, width_in=width_in, make_qa_preview=make_qa_preview)
+        return orig_export(op, gp, out_dir, stem, *args, **kwargs)
 
     ob.export_origin_publication_figures = _wrapped_export  # type: ignore[assignment]
     try:
@@ -185,7 +185,12 @@ def _render_xps_deconv(tmp_dir: Path) -> Path:
         legs = ob._PENDING_LEGENDS.get(gp.name, [])
         if legs and legs[0].get("entries"):
             e0 = legs[0]["entries"][0]
-            legs[0]["entries"][0] = ("Exp. Data", e0[1], e0[2])
+            legs[0]["entries"][0] = (
+                e0[0],
+                "Exp. Data",
+                e0[2] if len(e0) > 2 else "#111111",
+                e0[3] if len(e0) > 3 else "scatter",
+            )
 
     figs_out: Dict[str, Dict[str, str]] = {}
     with _pre_export_hook(_xps_hook):
@@ -198,7 +203,7 @@ def _render_xps_deconv(tmp_dir: Path) -> Path:
             region_titles={"C1s": "Sample A  (XPS C 1s)"},
             exported_figures_out=figs_out,
         )
-    return Path(figs_out["C1s"]["png"])
+    return Path(figs_out["C1s"].get("tif") or figs_out["C1s"]["png"])
 
 
 # ---------------------------------------------------------------------------
@@ -317,33 +322,33 @@ def _render_model_sensitivity(tmp_dir: Path) -> Path:
         legs = ob._PENDING_LEGENDS.get(gp.name, [])
         if legs:
             legs[0]["pos_mode"] = "above_frame_grid"
-            legs[0]["fallback_rect_pct"] = (11.02, 11.20, 80.52, 27.72)
-            legs[0]["fontsize"] = 13.5
+            legs[0]["fallback_rect_pct"] = (11.5, 18.35, 79.5, 31.2)
+            legs[0]["fontsize"] = 12.6
 
         # Expand top Y-headroom in each subplot and place compact audit badges cleanly above the peak envelope
-        cell_w, cell_h = 44.0, 42.0
+        cell_w, cell_h = 44.0, 39.5
         for idx, (b_l1, b_l2, b_hex) in enumerate(badge_specs):
             res_i = panel_items[idx]["fit"]
             ymin_i = float(np.min(np.minimum(res_i["y_raw"], res_i["baseline"])))
             ymax_i = float(np.max(np.maximum(res_i["y_raw"], res_i["y_fit"])))
             yspan_i = max(ymax_i - ymin_i, 1e-6)
             ob.activate_layer(op, gp, idx + 1)
-            gp[idx].set_ylim(ymin_i - 0.08 * yspan_i, ymax_i + 0.64 * yspan_i)
+            gp[idx].set_ylim(ymin_i - 0.08 * yspan_i, ymax_i + 0.72 * yspan_i)
 
             r_i, c_i = idx // 2, idx % 2
-            l_p = 7.5 + c_i * cell_w + cell_w * 0.08
-            t_p = 7.5 + r_i * cell_h + cell_h * 0.11
+            l_p = 8.0 + c_i * cell_w + cell_w * 0.08
+            t_p = 14.0 + r_i * cell_h + cell_h * 0.11
             c_int = ot.hex_to_origin_rgb_int(b_hex)
             ink_sub = ot.hex_to_origin_rgb_int("#222222")
             ob.add_page_text_label(
                 op, gp, gp[idx], idx + 1, f"AudBdgA_{idx+1}",
-                b_l1, l_p + 1.8, t_p + 3.4,
-                fontsize=11.2, color_int=c_int, pos_scatter=2, format_math=False,
+                b_l1, l_p + 1.6, t_p + 2.8,
+                fontsize=12.6, color_int=c_int, pos_scatter=2, format_math=False,
             )
             ob.add_page_text_label(
                 op, gp, gp[idx], idx + 1, f"AudBdgB_{idx+1}",
-                b_l2, l_p + 1.8, t_p + 7.0,
-                fontsize=10.8, color_int=ink_sub, pos_scatter=2, format_math=False,
+                b_l2, l_p + 1.6, t_p + 6.8,
+                fontsize=11.8, color_int=ink_sub, pos_scatter=2, format_math=False,
             )
 
     figs_out: Dict[str, str] = {}
@@ -358,7 +363,7 @@ def _render_model_sensitivity(tmp_dir: Path) -> Path:
             export_stem="demo_model_sensitivity",
             exported_figures_out=figs_out,
         )
-    return Path(figs_out["png"])
+    return Path(figs_out.get("tif") or figs_out["png"])
 
 
 # ---------------------------------------------------------------------------
@@ -366,18 +371,18 @@ def _render_model_sensitivity(tmp_dir: Path) -> Path:
 # ---------------------------------------------------------------------------
 def _render_raman_deconv(tmp_dir: Path) -> Path:
     rng = np.random.default_rng(202603)
-    x = np.linspace(1000.0, 1800.0, 321)
+    x = np.linspace(920.0, 1840.0, 369)
     net_true = (
         fitting.pseudo_voigt_area(x, area=26000.0, center=1190.0, fwhm=128.0, eta=0.0)
         + fitting.pseudo_voigt_area(x, area=158000.0, center=1348.0, fwhm=94.0, eta=0.75)
         + fitting.pseudo_voigt_area(x, area=44000.0, center=1505.0, fwhm=108.0, eta=0.0)
         + fitting.pseudo_voigt_area(x, area=108000.0, center=1590.0, fwhm=72.0, eta=0.65)
     )
-    bg_true = 680.0 + 0.28 * (x - 1000.0)
+    bg_true = 680.0 + 0.28 * np.maximum(x - 1000.0, 0.0)
     y_raw = bg_true + net_true + rng.normal(0.0, 26.0, size=len(x))
 
     raman_preset: Dict[str, Any] = {
-        "x_window": [1000.0, 1800.0],
+        "x_window": [920.0, 1840.0],
         "invert_x": False,
         "x_label": "Raman Shift (cm^-1)",
         "y_label": "Intensity (a.u.)",
@@ -391,6 +396,9 @@ def _render_raman_deconv(tmp_dir: Path) -> Path:
         ],
     }
     fit_res = fitting.deconvolve_spectrum(x, y_raw, raman_preset, laser_nm=532.0)
+    # Elevate headroom + reserve upper-left flat-baseline callout zone (`920..1240 cm^-1`) cleanly left of & above the 1348 cm^-1 D peak
+    fit_res["top_headroom_override"] = 1.42
+    fit_res["obstacle_boxes_pct"] = [(20.0, 26.0, 48.0, 46.5)]
     id_ig = float(fit_res["extra_ratios"]["H_D_H_G_deconv"])
     ad_ag = float(fit_res["extra_ratios"]["A_D_A_G_area"])
 
@@ -398,7 +406,12 @@ def _render_raman_deconv(tmp_dir: Path) -> Path:
         legs = ob._PENDING_LEGENDS.get(gp.name, [])
         if legs and legs[0].get("entries"):
             e0 = legs[0]["entries"][0]
-            legs[0]["entries"][0] = ("Exp. Data", e0[1], e0[2])
+            legs[0]["entries"][0] = (
+                e0[0],
+                "Exp. Data",
+                e0[2] if len(e0) > 2 else "#111111",
+                e0[3] if len(e0) > 3 else "scatter",
+            )
 
         spec = ob.get_active_spec()
         pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
@@ -412,8 +425,8 @@ def _render_raman_deconv(tmp_dir: Path) -> Path:
         ob.add_page_text_label(
             op, gp, gp[0], 1, "RamanRatioA",
             f"\\i(I)\\-(D) / \\i(I)\\-(G) = {id_ig:.2f}",
-            l_p + 2.6, t_p + 27.6,
-            fontsize=float(spec["callout_pt"]) * 0.94,
+            l_p + 2.2, t_p + 25.8,
+            fontsize=float(spec["callout_pt"]) * 0.80,
             color_int=ot.hex_to_origin_rgb_int("#A02333"),
             pos_scatter=2,
             format_math=False,
@@ -421,8 +434,8 @@ def _render_raman_deconv(tmp_dir: Path) -> Path:
         ob.add_page_text_label(
             op, gp, gp[0], 1, "RamanRatioB",
             f"\\i(A)\\-(D) / \\i(A)\\-(G) = {ad_ag:.2f}",
-            l_p + 2.6, t_p + 33.4,
-            fontsize=float(spec["callout_pt"]) * 0.90,
+            l_p + 2.2, t_p + 30.8,
+            fontsize=float(spec["callout_pt"]) * 0.78,
             color_int=ot.hex_to_origin_rgb_int("#2B6CB0"),
             pos_scatter=2,
             format_math=False,
@@ -439,7 +452,7 @@ def _render_raman_deconv(tmp_dir: Path) -> Path:
             region_titles={"FirstOrder": "Sample B  (532 nm)"},
             exported_figures_out=figs_out,
         )
-    return Path(figs_out["FirstOrder"]["png"])
+    return Path(figs_out["FirstOrder"].get("tif") or figs_out["FirstOrder"]["png"])
 
 
 # ---------------------------------------------------------------------------
@@ -493,14 +506,14 @@ def _render_xrd_waterfall(tmp_dir: Path) -> Path:
     ymax_g = float(max(np.max(c["y_offset"]) for c in processed_curves))
     yspan_g = ymax_g - ymin_g
     y_lo = ymin_g - 0.06 * yspan_g
-    y_hi = ymax_g + 1.24 * yspan_g
-    y_sh24 = float(top_y[int(np.argmin(np.abs(x - 23.6)))]) + 0.075 * yspan_g
-    y_sh56 = float(top_y[int(np.argmin(np.abs(x - 55.8)))]) + 0.075 * yspan_g
+    y_hi = ymax_g + 1.15 * yspan_g
+    y_sh24 = float(top_y[int(np.argmin(np.abs(x - 23.6)))]) + 0.115 * yspan_g
+    y_sh56 = float(top_y[int(np.argmin(np.abs(x - 55.8)))]) + 0.115 * yspan_g
 
     def _xrd_hook(op: Any, gp: Any) -> None:
         sh_col = ot.hex_to_origin_rgb_int("#6579BE")
         ob.queue_overlay_data_text(
-            op, gp, 1, 21.2, y_sh24, (10.0, 80.0), (y_lo, y_hi),
+            op, gp, 1, 22.0, y_sh24, (10.0, 80.0), (y_lo, y_hi),
             rich_text="sh.", fontsize=16.5, color_int=sh_col, pos_scatter=0, format_math=False, no_repel=True,
         )
         ob.queue_overlay_data_text(
@@ -522,7 +535,7 @@ def _render_xrd_waterfall(tmp_dir: Path) -> Path:
             export_stem="demo_xrd_waterfall",
             exported_figures_out=figs_out,
         )
-    return Path(figs_out["png"])
+    return Path(figs_out.get("tif") or figs_out["png"])
 
 
 # ---------------------------------------------------------------------------
@@ -530,12 +543,12 @@ def _render_xrd_waterfall(tmp_dir: Path) -> Path:
 # ---------------------------------------------------------------------------
 def _render_ftir_waterfall(tmp_dir: Path) -> Path:
     rng = np.random.default_rng(202605)
-    x = np.linspace(600.0, 1800.0, 1201)
+    x = np.linspace(555.0, 1860.0, 1306)
     n_states = 5
     raw_curves: List[np.ndarray] = []
     for idx in range(n_states):
         p = idx / float(n_states - 1)
-        y_bg = 0.04 + 0.025 * ((x - 600.0) / 1200.0) ** 1.4
+        y_bg = 0.04 + 0.025 * (np.maximum(x - 600.0, 0.0) / 1200.0) ** 1.4
         b_co = (0.18 + 0.62 * p) * np.exp(-0.5 * ((x - 1718.0) / 22.0) ** 2)
         b_cc = (0.14 + 0.54 * p) * np.exp(-0.5 * ((x - 1585.0) / 26.0) ** 2)
         b_cov = (0.95 * (1.0 - 0.72 * p)) * (32.0 ** 2 / ((x - 1218.0) ** 2 + 32.0 ** 2))
@@ -579,7 +592,7 @@ def _render_ftir_waterfall(tmp_dir: Path) -> Path:
         export_stem="demo_ftir_waterfall",
         exported_figures_out=figs_out,
     )
-    return Path(figs_out["png"])
+    return Path(figs_out.get("tif") or figs_out["png"])
 
 
 # ---------------------------------------------------------------------------
@@ -636,7 +649,7 @@ def _render_bet_porosity(tmp_dir: Path) -> Path:
         ob.activate_layer(op, gp, 1)
         gp[0].set_ylim(-18.0, 740.0)
         ob.activate_layer(op, gp, 2)
-        gp[1].lt_exec("layer.unit=7; layer.left=28; layer.top=22; layer.width=45; layer.height=31;")
+        gp[1].lt_exec("layer.unit=7; layer.left=31; layer.top=24; layer.width=44; layer.height=31;")
 
     figs_out: Dict[str, str] = {}
     with _pre_export_hook(_bet_hook):
@@ -650,7 +663,7 @@ def _render_bet_porosity(tmp_dir: Path) -> Path:
             export_stem="demo_bet_porosity",
             exported_figures_out=figs_out,
         )
-    return Path(figs_out["png"])
+    return Path(figs_out.get("tif") or figs_out["png"])
 
 
 # ---------------------------------------------------------------------------
@@ -743,7 +756,7 @@ def _render_particle_size(tmp_dir: Path) -> Path:
             export_stem="demo_particle_size",
             exported_figures_out=figs_out,
         )
-    return Path(figs_out["png"])
+    return Path(figs_out.get("tif") or figs_out["png"])
 
 
 # ---------------------------------------------------------------------------
@@ -790,7 +803,7 @@ def _render_epr_derivative(tmp_dir: Path) -> Path:
             export_stem="demo_epr_derivative",
             exported_figures_out=figs_out,
         )
-    return Path(figs_out["png"])
+    return Path(figs_out.get("tif") or figs_out["png"])
 
 
 # ---------------------------------------------------------------------------
@@ -833,7 +846,7 @@ def _render_conductivity_pressure(tmp_dir: Path) -> Path:
             export_stem="demo_conductivity_pressure",
             exported_figures_out=figs_out,
         )
-    return Path(figs_out["png"])
+    return Path(figs_out.get("tif") or figs_out["png"])
 
 
 # ---------------------------------------------------------------------------
