@@ -2091,7 +2091,7 @@ def estimate_legend_block_pct(
 
     if horizontal:
         n_e = len(clean_labels)
-        inter_gap = 1.6 if eff_w < 40.0 else (1.9 if n_e >= 5 else 2.2)
+        inter_gap = 1.6 if eff_w < 40.0 else (1.9 if n_e >= 5 else 2.7)
         txt_w_floor = 3.0 if is_slide_scale else 2.0
         max_row_span = max(12.0, eff_w - 3.2)
         rich_entries = [(f"1.{idx}", lbl) for idx, lbl in enumerate(clean_labels, start=1)]
@@ -2215,3 +2215,34 @@ def axis_data_to_frac(
         la, lb, lv = math.log10(a), math.log10(b), math.log10(v)
         return (lv - la) / (lb - la)
     return (v - a) / (b - a)
+
+
+def compute_colorbar_title_x_pct(
+    spec_x_pct: float,
+    bar_w_pct: float,
+    *,
+    max_cb_chars: int,
+    cbar_tick_fs: float,
+    cbar_title_fs: float,
+    page_w_in: float,
+    upi: float = 72.0,
+    n_lines: int = 1,
+    max_right_pct: float = 98.5,
+) -> float:
+    """
+    Compute the physical page-% X center for a rotated 90° `CBarTitle` beside `SPECTRUM1`,
+    scaled from actual tick/title point sizes and page width so both 10.4 in single-panel
+    presentations and compact multi-panel journal layouts clear ticks without encroaching
+    on adjacent columns.
+    """
+    unit_to_pct_w = 100.0 / max(1.0, float(page_w_in) * max(1.0, float(upi)))
+    tk_pt = max(1.0, float(cbar_tick_fs))
+    tit_pt = max(1.0, float(cbar_title_fs))
+    n_ch = max(1, int(max_cb_chars))
+    lines_i = max(1, int(n_lines))
+    tick_gap_pct = 0.55 * tk_pt * unit_to_pct_w
+    tick_text_pct = n_ch * 0.56 * tk_pt * unit_to_pct_w
+    title_gap_and_half_pct = (0.85 + 0.65 * lines_i) * tit_pt * unit_to_pct_w
+    raw_x = float(spec_x_pct) + float(bar_w_pct) + tick_gap_pct + tick_text_pct + title_gap_and_half_pct
+    right_cap = float(max_right_pct) - (0.68 * lines_i) * tit_pt * unit_to_pct_w
+    return float(min(right_cap, raw_x))

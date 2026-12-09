@@ -5777,7 +5777,17 @@ def _render_contour_2d_page(
     )
     if cbar_has_sup and z_rich:
         max_cb_chars = max((len(f"{lv:.{cs_dec}f}") for lv in maj_levels), default=3)
-        cb_tit_x_pct = min(94.5, float(spec_x_pct) + float(bar_w_pct) + 1.55 * max_cb_chars + 6.4)
+        eff_spec_x_pct = float(c_rect_pct[0]) + (cs_left_pct / 100.0) * c_w_pct_use
+        cb_tit_x_pct = ls.compute_colorbar_title_x_pct(
+            eff_spec_x_pct,
+            float(bar_w_pct),
+            max_cb_chars=max_cb_chars,
+            cbar_tick_fs=float(cbar_tick_fs),
+            cbar_title_fs=float(cbar_title_fs),
+            page_w_in=float(page_w),
+            upi=float(ob._origin_units_per_inch(spec)),
+            n_lines=max(1, str(z_rich).count("\n") + 1),
+        )
         cb_tit_y_pct = float(spec_top_pct) + 0.50 * float(spec_h_pct)
         ob.add_page_text_label(
             op,

@@ -1181,25 +1181,19 @@ def _apply_native_grobj_on_layer(
             active_spec = get_active_spec()
             tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
             pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(gp.obj, "Width", 8.0)))
+            ph_in = tgt_wh[1] if tgt_wh else max(1.5, float(getattr(gp.obj, "Height", 6.0)))
             upi = _origin_units_per_inch(active_spec)
-            unit_to_pct_w = 100.0 / (pw_in * upi)
-            em_len = max(1.5, ls.estimate_origin_rich_text_em(str(rich_text)))
-            est_w_pct = (em_len + 0.35) * float(physical_pt) * unit_to_pct_w
-            if int(h_align) == 0:
-                if xp_pct + est_w_pct > 98.5:
-                    xp_pct = max(1.5, 98.5 - est_w_pct)
-                xp_pct = max(1.5, xp_pct)
-            elif int(h_align) == 2:
-                if xp_pct - est_w_pct < 1.5:
-                    xp_pct = min(98.5, 1.5 + est_w_pct)
-                xp_pct = min(98.5, xp_pct)
-            else:
-                half_w = 0.5 * est_w_pct
-                if xp_pct - half_w < 1.5:
-                    xp_pct = 1.5 + half_w
-                elif xp_pct + half_w > 98.5:
-                    xp_pct = 98.5 - half_w
-            y_page_use = float(max(1.5, min(98.5, y_top_pct)))
+            xp_pct, y_page_use = _clamp_grobj_page_pct(
+                xp_pct,
+                y_top_pct,
+                rich_text=str(rich_text),
+                physical_pt=float(physical_pt),
+                pw_in=pw_in,
+                ph_in=ph_in,
+                upi=upi,
+                h_align=int(h_align),
+                rotate_deg=int(rotate_deg),
+            )
         ok_set = oc.set_grobj_page_pct(
             op,
             gp.name,
@@ -1216,6 +1210,90 @@ def _apply_native_grobj_on_layer(
                 gl.lt_exec(
                     f"{obj_name}.attach=1; {obj_name}.x={float(xp_pct) / 100.0:.6f}; {obj_name}.y={y_page_use / 100.0:.6f};"
                 )
+
+
+def _clamp_grobj_page_pct(
+    xp_pct: float,
+    y_top_pct: float,
+    *,
+    rich_text: str,
+    physical_pt: float,
+    pw_in: float,
+    ph_in: float,
+    upi: float,
+    h_align: int,
+    rotate_deg: int = 0,
+    margin_pct: float = 1.5,
+) -> Tuple[float, float]:
+    """
+    Clamp a page-% text anchor `(xp_pct, y_top_pct)` inside `[margin_pct, 100 - margin_pct]` using
+    rotation-aware bounding-box extents (so 90°/270° rotated labels like `CBarTitle` clamp horizontally
+    by perpendicular line thickness instead of unrotated horizontal string length, and vertically by
+    rotated string span).
+    """
+    pw_use = max(1.5, float(pw_in))
+    ph_use = max(1.5, float(ph_in))
+    upi_use = max(1.0, float(upi))
+    pt_use = max(1.0, float(physical_pt))
+    lo = float(margin_pct)
+    hi = 100.0 - lo
+    half_cap = 0.5 * (hi - lo)
+
+    lines = str(rich_text or "").splitlines() or [str(rich_text or "")]
+    n_lines = max(1, len(lines))
+    em_len = max(1.5, max((ls.estimate_origin_rich_text_em(ln) for ln in lines), default=1.5))
+    text_len_in = (em_len + 0.35) * pt_use / upi_use
+    text_h_in = (1.35 * n_lines) * pt_use / upi_use
+
+    rot_norm = int(rotate_deg) % 360
+    rot_rad = math.radians(float(rot_norm))
+    cos_a = abs(math.cos(rot_rad))
+    sin_a = abs(math.sin(rot_rad))
+
+    bbox_w_pct = ((cos_a * text_len_in + sin_a * text_h_in) / pw_use) * 100.0
+    bbox_h_pct = ((sin_a * text_len_in + cos_a * text_h_in) / ph_use) * 100.0
+
+    xp = float(xp_pct)
+    yp = float(y_top_pct)
+
+    if sin_a >= cos_a:
+        half_w = min(half_cap, 0.5 * bbox_w_pct)
+        if xp - half_w < lo:
+            xp = lo + half_w
+        elif xp + half_w > hi:
+            xp = hi - half_w
+
+        span_h = min(hi - lo, bbox_h_pct)
+        half_h = 0.5 * span_h
+        is_ccw = 0 < rot_norm < 180
+        if int(h_align) == 0:
+            yp = min(hi, max(lo + span_h, yp)) if is_ccw else max(lo, min(hi - span_h, yp))
+        elif int(h_align) == 2:
+            yp = max(lo, min(hi - span_h, yp)) if is_ccw else min(hi, max(lo + span_h, yp))
+        else:
+            if yp - half_h < lo:
+                yp = lo + half_h
+            elif yp + half_h > hi:
+                yp = hi - half_h
+    else:
+        est_w = min(hi - lo, bbox_w_pct)
+        if int(h_align) == 0:
+            if xp + est_w > hi:
+                xp = max(lo, hi - est_w)
+            xp = max(lo, xp)
+        elif int(h_align) == 2:
+            if xp - est_w < lo:
+                xp = min(hi, lo + est_w)
+            xp = min(hi, xp)
+        else:
+            half_w = min(half_cap, 0.5 * est_w)
+            if xp - half_w < lo:
+                xp = lo + half_w
+            elif xp + half_w > hi:
+                xp = hi - half_w
+        yp = float(max(lo, min(hi, yp)))
+
+    return float(xp), float(yp)
 
 
 def style_origin_native_axis_title(

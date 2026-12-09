@@ -539,6 +539,7 @@ def generate_part6(
             tifs = [Path(f) for f in fig_vals if str(f).lower().endswith((".tif", ".tiff"))]
             if not tifs:
                 raise RuntimeError(f"No primary TIFF emitted for {plate['title']}: {payload}")
+            # Tighten outer whitespace solely for compact README preview JPEG display (compose_figure already audited the full 183 mm page TIFF).
             oc.trim_raster_uniform_pad(tifs[0], 20, expected_dpi=300)
             with Image.open(tifs[0]) as im:
                 rgb = im.convert("RGB")

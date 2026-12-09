@@ -2920,16 +2920,27 @@ def safe_expgraph_tif_and_png(
     gp_name = str(getattr(gp, "name", "") or "")
     req_margin: Optional[int] = int(margin_mode) if margin_mode is not None else int(c.default_expgraph_margin)
     req_width_in: Optional[float] = float(width_in) if (width_in and float(width_in) > 0.0) else None
-    # Origin 2024 `expGraph tr.Margin:=3` omits `SPECTRUM1` rotated axis titles from its tight bbox when no 0..100%
-    # shield layer exists (slicing vertical colorbar titles in half). Export full page (`Margin:=2`) so Pillow's
-    # pixel-accurate `trim_raster_uniform_pad` (when requested) or fixed `page_sq` canvas preserves 100% of title ink.
-    if req_margin in (1, 3) and _has_native_colorscale_obj(gp):
+    # Origin 2024 `expGraph tr.Margin:=3` / `1` omits `SPECTRUM1` rotated axis titles from its tight bbox when no
+    # 0..100% shield layer exists (slicing vertical colorbar titles in half). Export full page (`Margin:=2`) and
+    # apply Pillow's pixel-accurate tight trim post-export so 100% of title ink and tight-crop semantics are preserved.
+    colorscale_margin_bypass = bool(req_margin in (1, 3) and _has_native_colorscale_obj(gp))
+    if colorscale_margin_bypass:
         margins = [2, 0]
     else:
         margins = _build_expgraph_margin_cascade(margin_mode, c, warn_unsupported_tight_in_page=True)
 
-    size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
     dpi_val = int(tif_dpi)
+    req_w_px: Optional[int] = (
+        max(1, int(round(float(req_width_in) * float(dpi_val))))
+        if (req_width_in is not None and req_width_in > 0.0)
+        else None
+    )
+    if colorscale_margin_bypass and req_width_in is not None and req_width_in > 0.0:
+        pw_in_cs = _graph_page_width_in_safe(gp, fallback_in=8.0)
+        exp_w_in_cs = max(pw_in_cs, float(req_width_in))
+        size_clause = f"tr1.Unit:=0 tr1.Width:={exp_w_in_cs} "
+    else:
+        size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
     if trim_pad_px is not None and req_width_in is not None and req_width_in > 0.0:
         req_w_px_guard = int(round(float(req_width_in) * float(dpi_val)))
         if req_w_px_guard <= 2 * max(0, int(trim_pad_px)):
@@ -3110,7 +3121,7 @@ def safe_expgraph_tif_and_png(
                                 exported_tif = tif_path.resolve()
                                 tif_backend = "expgraph"
                                 eff_tif_margin = int(m_val)
-                                if m_val != (margin_mode if margin_mode is not None else c.default_expgraph_margin):
+                                if m_val != req_margin and not (colorscale_margin_bypass and m_val == 2):
                                     record_compat_warning(
                                         f"expGraph TIFF fell back to tr.Margin:={m_val} (overwrite:={ow_val}) on {c.release_name}."
                                     )
@@ -3172,7 +3183,22 @@ def safe_expgraph_tif_and_png(
                 raise err_dim
 
         tif_trim_meta: Dict[str, Any] = {}
-        if trim_pad_px is not None:
+        if colorscale_margin_bypass:
+            eff_cs_pad = (
+                max(0, int(trim_pad_px))
+                if trim_pad_px is not None
+                else (min(36, max(1, int(req_w_px) // 6)) if req_w_px is not None else 36)
+            )
+            tif_trim_meta = _trim_and_fit_raster_exact_pad(
+                exported_tif,
+                eff_cs_pad,
+                target_width_px=req_w_px,
+                expected_dpi=dpi_val,
+                tif_compression=comp_key,
+            )
+            fw, fh = int(tif_trim_meta["post_trim_size_px"][0]), int(tif_trim_meta["post_trim_size_px"][1])
+            eff_tif_margin = None
+        elif trim_pad_px is not None:
             tif_trim_meta = trim_raster_uniform_pad(
                 exported_tif,
                 int(trim_pad_px),
@@ -3180,6 +3206,8 @@ def safe_expgraph_tif_and_png(
                 tif_compression=comp_key,
             )
             fw, fh = int(tif_trim_meta["post_trim_size_px"][0]), int(tif_trim_meta["post_trim_size_px"][1])
+            if eff_tif_margin == 2 and req_margin != 2:
+                eff_tif_margin = None
 
         res["tif"] = str(exported_tif)
         if comp_key == "lzw":
@@ -3274,7 +3302,22 @@ def safe_expgraph_tif_and_png(
                         except OSError:
                             pass
         png_trim_meta: Dict[str, Any] = {}
-        if trim_pad_px is not None:
+        if colorscale_margin_bypass:
+            eff_cs_pad_p = (
+                max(0, int(trim_pad_px))
+                if trim_pad_px is not None
+                else (min(36, max(1, int(req_w_px) // 6)) if req_w_px is not None else 36)
+            )
+            png_trim_meta = _trim_and_fit_raster_exact_pad(
+                exported_png,
+                eff_cs_pad_p,
+                target_width_px=req_w_px,
+                expected_dpi=dpi_val,
+                tif_compression=comp_key,
+            )
+            pw_px, ph_px = int(png_trim_meta["post_trim_size_px"][0]), int(png_trim_meta["post_trim_size_px"][1])
+            eff_png_margin = None
+        elif trim_pad_px is not None:
             png_trim_meta = trim_raster_uniform_pad(
                 exported_png,
                 int(trim_pad_px),
@@ -3282,6 +3325,8 @@ def safe_expgraph_tif_and_png(
                 tif_compression=comp_key,
             )
             pw_px, ph_px = int(png_trim_meta["post_trim_size_px"][0]), int(png_trim_meta["post_trim_size_px"][1])
+            if eff_png_margin == 2 and req_margin != 2:
+                eff_png_margin = None
         else:
             with Image.open(io.BytesIO(exported_png.read_bytes())) as ip_final:
                 pw_px, ph_px = ip_final.size
@@ -3325,7 +3370,12 @@ def safe_expgraph_pdf(
     gp_name = str(getattr(gp, "name", "") or "")
     req_margin: Optional[int] = int(margin_mode) if margin_mode is not None else int(c.default_expgraph_margin)
     req_width_in: Optional[float] = float(width_in) if (width_in and float(width_in) > 0.0) else None
-    margins = _build_expgraph_margin_cascade(margin_mode, c, warn_unsupported_tight_in_page=False)
+    # Preserve rotated `SPECTRUM1` colorbar titles on vector PDF export (Origin `tr.Margin:=3`/`1` clips them).
+    colorscale_margin_bypass_pdf = bool(req_margin in (1, 3) and _has_native_colorscale_obj(gp))
+    if colorscale_margin_bypass_pdf:
+        margins = [2, 0]
+    else:
+        margins = _build_expgraph_margin_cascade(margin_mode, c, warn_unsupported_tight_in_page=False)
 
     size_clause = f"tr1.Unit:=0 tr1.Width:={float(width_in)} " if (width_in and float(width_in) > 0.0) else ""
     if trim_pad_px is not None and req_width_in is not None and req_width_in > 0.0:
