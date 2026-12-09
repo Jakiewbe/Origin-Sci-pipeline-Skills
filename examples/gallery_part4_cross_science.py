@@ -66,7 +66,7 @@ def _make_bio_bar_dot_sig_spec(rng: np.random.Generator) -> cg.FigureSpec:
         "x_label": "Treatment Group",
         "y_label": "Relative Expression (fold)",
         "error_bar": "SD",
-        "color_scheme": "paired_semantic",
+        "color_scheme": "tol_muted",
         "hide_ns": True,
         "max_brackets": 4,
         "groups": groups,

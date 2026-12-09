@@ -390,21 +390,21 @@ def _make_chem_ternary_phase_spec(rng: np.random.Generator) -> cg.FigureSpec:
         "component_labels": ["Metal A (%)", "Metal B (%)", "Support C (%)"],
         "series": [
             {
-                "name": "Single-Phase Solid Solution",
-                "color": "#2B6CB0",
+                "name": "Solid Solution",
+                "color": "#0072B2",
                 "marker_style": "circle",
                 "line_style": "none",
-                "marker_size_pt": 7.2,
+                "marker_size_pt": 9.0,
                 "a": sp_a,
                 "b": sp_b,
                 "c": sp_c,
             },
             {
                 "name": "Phase-Separated",
-                "color": "#991B1B",
+                "color": "#B91C1C",
                 "marker_style": "open_circle",
                 "line_style": "none",
-                "marker_size_pt": 8.0,
+                "marker_size_pt": 9.5,
                 "a": ps_a,
                 "b": ps_b,
                 "c": ps_c,
@@ -414,6 +414,7 @@ def _make_chem_ternary_phase_spec(rng: np.random.Generator) -> cg.FigureSpec:
                 "color": "#111111",
                 "marker_style": "none",
                 "line_style": "solid",
+                "line_width_pt": 3.0,
                 "a": np.round(a_bound, 3).tolist(),
                 "b": np.round(b_bound, 3).tolist(),
                 "c": np.round(c_dome, 3).tolist(),
@@ -449,6 +450,7 @@ def _make_optics_polar_radiation_spec(rng: np.random.Generator) -> cg.FigureSpec
                 "name": "SHG Parallel",
                 "color": "#D84B5C",
                 "line_style": "solid",
+                "line_width_pt": 3.0,
                 "marker_style": "none",
                 "theta": np.round(theta_deg, 2).tolist(),
                 "r": np.round(r_shg, 5).tolist(),
@@ -457,13 +459,16 @@ def _make_optics_polar_radiation_spec(rng: np.random.Generator) -> cg.FigureSpec
                 "name": "Quadrupole Mode",
                 "color": "#2B6CB0",
                 "line_style": "solid",
+                "line_width_pt": 3.0,
                 "marker_style": "none",
                 "theta": np.round(theta_deg, 2).tolist(),
                 "r": np.round(r_quad, 5).tolist(),
             },
         ],
     }
-    return cg.compile_config_to_figure_spec(cfg)
+    spec = cg.compile_config_to_figure_spec(cfg)
+    spec.panels[0].y1_axis.major_step = 0.25
+    return spec
 
 
 def _make_ml_radar_benchmark_spec(rng: np.random.Generator) -> cg.FigureSpec:
@@ -625,7 +630,10 @@ def _make_physics_vector_quiver_spec(rng: np.random.Generator) -> cg.FigureSpec:
         "u": np.round(qu.ravel(), 4).tolist(),
         "v": np.round(qv.ravel(), 4).tolist(),
     }
-    return cg.compile_config_to_figure_spec(cfg)
+    spec = cg.compile_config_to_figure_spec(cfg)
+    spec.panels[0].x_axis.major_step = 1.0
+    spec.panels[0].y1_axis.major_step = 1.0
+    return spec
 
 
 def build_part5_jobs() -> Dict[str, cg.FigureSpec]:

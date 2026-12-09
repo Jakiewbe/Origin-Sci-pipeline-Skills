@@ -3965,7 +3965,7 @@ int sciorigin_style_polar_radial(string strGraph, int nLayer0)
     if (pos1.IsValid())
     {
         TreeNode tnOff = pos1.GetNode("Offset");
-        if (tnOff.IsValid()) tnOff.dVal = 0.0;
+        if (tnOff.IsValid()) tnOff.dVal = 28.0;
     }
     TreeNode ax2 = rt.GetNode("DimAxes").GetNode("DimAxis2").GetNode("NewAxes").GetNode("NewAxis2");
     if (ax2.IsValid())

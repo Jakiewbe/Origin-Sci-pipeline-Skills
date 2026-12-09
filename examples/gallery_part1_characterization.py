@@ -28,13 +28,16 @@ GALLERY_DIR = REPO_ROOT / "assets" / "gallery"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import chart_grammar as cg  # noqa: E402
 import fitting  # noqa: E402
 import origin_builder as ob  # noqa: E402
+import origin_compat as oc  # noqa: E402
+import origin_renderer as ornd  # noqa: E402
 import origin_theme as ot  # noqa: E402
 import validator  # noqa: E402
 
 SINGLE_LONG_EDGE_PX = 1440
-GRID_LONG_EDGE_PX = 1800
+GRID_LONG_EDGE_PX = 2200
 
 
 @contextmanager
@@ -119,7 +122,7 @@ def _synthesise_shirley_step(x: np.ndarray, net_signal: np.ndarray, y_low_be: fl
 # ---------------------------------------------------------------------------
 def _render_xps_deconv(tmp_dir: Path) -> Path:
     rng = np.random.default_rng(202601)
-    x = np.linspace(282.0, 296.0, 281)
+    x = np.linspace(282.0, 294.0, 241)
     net_true = (
         fitting.pseudo_voigt_area(x, area=21500.0, center=284.80, fwhm=1.18, eta=0.25)
         + fitting.pseudo_voigt_area(x, area=8600.0, center=286.32, fwhm=1.30, eta=0.25)
@@ -130,7 +133,7 @@ def _render_xps_deconv(tmp_dir: Path) -> Path:
     y_raw = bg_true + net_true + rng.normal(0.0, 145.0, size=len(x))
 
     c1s_preset: Dict[str, Any] = {
-        "x_window": [282.0, 296.0],
+        "x_window": [282.0, 294.0],
         "invert_x": True,
         "x_label": "Binding Energy (eV)",
         "y_label": "Intensity (a.u.)",
@@ -181,7 +184,9 @@ def _render_xps_deconv(tmp_dir: Path) -> Path:
     }
     fit_res = fitting.deconvolve_spectrum(x, y_raw, c1s_preset)
 
-    def _xps_hook(_op: Any, gp: Any) -> None:
+    def _xps_hook(op: Any, gp: Any) -> None:
+        ob.activate_layer(op, gp, 1)
+        gp[0].lt_exec("layer.x.from=294; layer.x.to=282; layer.x.firstTick=294; layer.x.inc=-3;")
         legs = ob._PENDING_LEGENDS.get(gp.name, [])
         if legs and legs[0].get("entries"):
             e0 = legs[0]["entries"][0]
@@ -318,14 +323,35 @@ def _render_model_sensitivity(tmp_dir: Path) -> Path:
         badge_specs.append((badge_line1, badge_line2, badge_col))
 
     def _grid_hook(op: Any, gp: Any) -> None:
-        # Place shared legend cleanly across the top grid header (`above_frame_grid`)
+        # Place shared legend cleanly on ONE single horizontal row across the top grid header (`above_frame_grid`)
         legs = ob._PENDING_LEGENDS.get(gp.name, [])
         if legs:
-            legs[0]["pos_mode"] = "above_frame_grid"
-            legs[0]["fallback_rect_pct"] = (11.5, 18.35, 79.5, 31.2)
-            legs[0]["fontsize"] = 12.6
+            if legs[0].get("entries"):
+                e0 = legs[0]["entries"][0]
+                legs[0]["entries"][0] = (
+                    e0[0],
+                    "Exp. Data",
+                    e0[2] if len(e0) > 2 else "#111111",
+                    e0[3] if len(e0) > 3 else "scatter",
+                )
+            legs[0]["pos_mode"] = "shared_band"
+            legs[0]["fallback_rect_pct"] = (2.0, 8.2, 96.0, 4.5)
+            legs[0]["fontsize"] = 11.4
 
-        # Expand top Y-headroom in each subplot and place compact audit badges cleanly above the peak envelope
+        # Upgrade corner tags `CellLbl1..4` to Times New Roman Bold `(a)`..`(d)` matching all TNR plates
+        for txt_item in ob._PENDING_TEXT_ITEMS.get(gp.name, []):
+            oname = str(txt_item.get("obj_name") or "")
+            if oname.startswith("CellLbl") and oname[7:].isdigit():
+                c_idx = int(oname[7:]) - 1
+                if 0 <= c_idx < len(panel_items):
+                    txt_item["text"] = f"({chr(ord('a') + c_idx)})"
+                    txt_item["fontsize"] = 15.0
+                    txt_item["x_pct"] = max(2.2, float(txt_item["x_pct"]) - 0.8)
+                    if c_idx >= 2:
+                        txt_item["y_top_pct"] = float(txt_item["y_top_pct"]) + 0.5
+
+        # Lock clean inverted Binding Energy range (693.5..682.5 eV, ticks 692/690/688/686/684 inside frame,
+        # zero corner overhang between columns), expand top Y-headroom & place audit badges cleanly
         cell_w, cell_h = 44.0, 39.5
         for idx, (b_l1, b_l2, b_hex) in enumerate(badge_specs):
             res_i = panel_items[idx]["fit"]
@@ -333,6 +359,7 @@ def _render_model_sensitivity(tmp_dir: Path) -> Path:
             ymax_i = float(np.max(np.maximum(res_i["y_raw"], res_i["y_fit"])))
             yspan_i = max(ymax_i - ymin_i, 1e-6)
             ob.activate_layer(op, gp, idx + 1)
+            gp[idx].lt_exec("layer.x.from=693.5; layer.x.to=682.5; layer.x.firstTick=692; layer.x.inc=-2;")
             gp[idx].set_ylim(ymin_i - 0.08 * yspan_i, ymax_i + 0.72 * yspan_i)
 
             r_i, c_i = idx // 2, idx % 2
@@ -363,7 +390,9 @@ def _render_model_sensitivity(tmp_dir: Path) -> Path:
             export_stem="demo_model_sensitivity",
             exported_figures_out=figs_out,
         )
-    return Path(figs_out.get("tif") or figs_out["png"])
+    out_img = Path(figs_out.get("tif") or figs_out["png"])
+    oc.trim_raster_uniform_pad(out_img, 24, expected_dpi=300)
+    return out_img
 
 
 # ---------------------------------------------------------------------------
@@ -371,7 +400,7 @@ def _render_model_sensitivity(tmp_dir: Path) -> Path:
 # ---------------------------------------------------------------------------
 def _render_raman_deconv(tmp_dir: Path) -> Path:
     rng = np.random.default_rng(202603)
-    x = np.linspace(920.0, 1840.0, 369)
+    x = np.linspace(950.0, 1850.0, 361)
     net_true = (
         fitting.pseudo_voigt_area(x, area=26000.0, center=1190.0, fwhm=128.0, eta=0.0)
         + fitting.pseudo_voigt_area(x, area=158000.0, center=1348.0, fwhm=94.0, eta=0.75)
@@ -382,7 +411,7 @@ def _render_raman_deconv(tmp_dir: Path) -> Path:
     y_raw = bg_true + net_true + rng.normal(0.0, 26.0, size=len(x))
 
     raman_preset: Dict[str, Any] = {
-        "x_window": [920.0, 1840.0],
+        "x_window": [950.0, 1850.0],
         "invert_x": False,
         "x_label": "Raman Shift (cm^-1)",
         "y_label": "Intensity (a.u.)",
@@ -403,6 +432,8 @@ def _render_raman_deconv(tmp_dir: Path) -> Path:
     ad_ag = float(fit_res["extra_ratios"]["A_D_A_G_area"])
 
     def _raman_hook(op: Any, gp: Any) -> None:
+        ob.activate_layer(op, gp, 1)
+        gp[0].lt_exec("layer.x.from=950; layer.x.to=1850; layer.x.firstTick=1000; layer.x.inc=200;")
         legs = ob._PENDING_LEGENDS.get(gp.name, [])
         if legs and legs[0].get("entries"):
             e0 = legs[0]["entries"][0]
@@ -850,10 +881,107 @@ def _render_conductivity_pressure(tmp_dir: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# 10. demo_tga_thermal.jpg (Multi-Sample TGA Thermal Stability Curve)
+# ---------------------------------------------------------------------------
+def _render_tga_thermal(tmp_dir: Path) -> Path:
+    temp = np.linspace(50.0, 800.0, 301)
+
+    def _tga_curve(t_arr: np.ndarray, t1: float, w1: float, t2: float, w2: float, drop1: float, drop2: float) -> np.ndarray:
+        s1 = drop1 / (1.0 + np.exp(-(t_arr - t1) / w1))
+        s2 = drop2 / (1.0 + np.exp(-(t_arr - t2) / w2))
+        evap = 1.8 * (1.0 - np.exp(-np.maximum(t_arr - 50.0, 0.0) / 55.0))
+        return np.clip(100.0 - evap - s1 - s2, 0.0, 100.0)
+
+    w_pristine = _tga_curve(temp, 230.0, 15.0, 390.0, 20.0, 26.0, 44.0)
+    w_coated = _tga_curve(temp, 280.0, 17.0, 440.0, 22.0, 19.0, 36.0)
+    w_comp = _tga_curve(temp, 335.0, 18.0, 475.0, 24.0, 15.0, 28.0)
+
+    cfg = {
+        "mode": "chart_grammar",
+        "title": "demo_tga_thermal",
+        "style_preset": "style_publication_minimal",
+        "build_opju": False,
+        "panels": [
+            {
+                "panel_id": "p_tga",
+                "legend_style": "corner_upper_right",
+                "x_axis": {
+                    "label": "Temperature (°C)",
+                    "limits": [50.0, 800.0],
+                    "major_step": 150.0,
+                },
+                "y1_axis": {
+                    "label": "Weight (%)",
+                    "limits": [20.0, 110.0],
+                    "major_step": 20.0,
+                },
+                "layers": [
+                    {
+                        "mark": "line_scatter",
+                        "series": [
+                            {
+                                "name": "Composite",
+                                "x": np.round(temp, 2).tolist(),
+                                "y": np.round(w_comp, 3).tolist(),
+                                "color": "#2B6CB0",
+                                "line_width_pt": 3.0,
+                                "marker_style": "none",
+                            },
+                            {
+                                "name": "Coated",
+                                "x": np.round(temp, 2).tolist(),
+                                "y": np.round(w_coated, 3).tolist(),
+                                "color": "#6579BE",
+                                "line_width_pt": 3.0,
+                                "marker_style": "none",
+                            },
+                            {
+                                "name": "Pristine",
+                                "x": np.round(temp, 2).tolist(),
+                                "y": np.round(w_pristine, 3).tolist(),
+                                "color": "#D84B5C",
+                                "line_width_pt": 3.0,
+                                "marker_style": "none",
+                            },
+                        ],
+                    }
+                ],
+                "guides": [
+                    {
+                        "kind": "vline",
+                        "value": 230.0,
+                        "label": "230 °C",
+                        "color": "#D84B5C",
+                        "line_style": "dashed",
+                        "label_side": "left",
+                        "shoulder_y_frac": 0.48,
+                        "font_size_pt": 17.5,
+                    },
+                    {
+                        "kind": "vline",
+                        "value": 335.0,
+                        "label": "335 °C",
+                        "color": "#2B6CB0",
+                        "line_style": "dashed",
+                        "label_side": "left",
+                        "shoulder_y_frac": 0.16,
+                        "font_size_pt": 17.5,
+                    },
+                ],
+            }
+        ],
+    }
+    spec = cg.compile_config_to_figure_spec(cfg)
+    spec.panels[0].legend_style = "corner_upper_right"
+    res = ornd.render_figure_spec_origin(spec, out_dir=tmp_dir, export_images=True)
+    return Path(res["primary_figures"].get("tif") or res["primary_figures"]["png"])
+
+
+# ---------------------------------------------------------------------------
 # Public Entrypoint
 # ---------------------------------------------------------------------------
 def generate_part1(gallery_dir: Path = GALLERY_DIR, only_stems: Optional[List[str]] = None) -> List[Path]:
-    """Render all 9 Part-1 characterization & deconvolution gallery JPEGs via headless OriginPro 2024."""
+    """Render all 10 Part-1 characterization & deconvolution gallery JPEGs via headless OriginPro 2024."""
     out_dir = Path(gallery_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -866,6 +994,7 @@ def generate_part1(gallery_dir: Path = GALLERY_DIR, only_stems: Optional[List[st
         ("demo_bet_porosity", _render_bet_porosity, SINGLE_LONG_EDGE_PX),
         ("demo_particle_size", _render_particle_size, SINGLE_LONG_EDGE_PX),
         ("demo_epr_derivative", _render_epr_derivative, SINGLE_LONG_EDGE_PX),
+        ("demo_tga_thermal", _render_tga_thermal, SINGLE_LONG_EDGE_PX),
         ("demo_conductivity_pressure", _render_conductivity_pressure, SINGLE_LONG_EDGE_PX),
     ]
     if only_stems:

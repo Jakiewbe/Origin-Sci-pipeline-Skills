@@ -1,15 +1,15 @@
 """
 generate_synthetic_gallery.py - Unified 100% Synthetic Mathematical Demo Generator for SciOrigin v9.0.
 
-Generates all 43 base showcase figures plus 6 native `compose_figure` composite plates directly in
+Generates all 46 base showcase figures plus 6 native `compose_figure` composite plates directly in
 headless OriginPro 2024 (`skip_origin=False`) across six modular showcase suites — zero external
 or private data files required:
-  - Part 1 (`gallery_part1_characterization.py`): 9 characterization & deconvolution pipelines
-  - Part 2 (`gallery_part2_electrochem.py`): 7 electrochemistry, composite 2x2 & operando 2D pipelines
+  - Part 1 (`gallery_part1_characterization.py`): 10 characterization, deconvolution & TGA thermal pipelines
+  - Part 2 (`gallery_part2_electrochem.py`): 9 electrochemistry, Q-V/dQ-dV, composite 2x2 & operando 2D pipelines
   - Part 3 (`gallery_part3_declarative.py`): 11 dual-theme, statistical, regression & matrix grammar demos
   - Part 4 (`gallery_part4_cross_science.py`): 6 cross-science (bio/omics/pharma/catalysis/ML) grammar demos
   - Part 5 (`gallery_part5_hard_and_noncartesian.py`): 10 clinical survival/ROC, NMR, broken-axis, dual-X, ternary, polar/radar, multi-track & vector-quiver demos
-  - Part 6 (`gallery_part6_v90_composites.py`): 6 native `compose_figure` LayoutPage plates (4 TNR `(a),(b)` + 2 Arial `A,B`)
+  - Part 6 (`gallery_part6_v90_composites.py`): 6 compact native `compose_figure` LayoutPage plates (4 TNR `(a),(b)` + 2 Arial `A,B`)
 
 Usage:
     python examples/generate_synthetic_gallery.py

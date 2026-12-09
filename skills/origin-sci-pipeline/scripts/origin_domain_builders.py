@@ -481,7 +481,9 @@ def _populate_deconv_layer(
     gl.set_ylim(ymin - 0.08 * yspan, ymax + top_headroom * yspan)
     x_min_v, x_max_v = float(np.min(x)), float(np.max(x))
     rx_dec = ot.compute_nice_axis_range(x_min_v, x_max_v, axis_kind="quantitative", reversed_axis=invert_x, zero_anchor=False, zero_breath_frac=0.0)
-    gl.set_xlim(float(rx_dec["from"]), float(rx_dec["to"]))
+    x_from_exact = x_max_v if invert_x else x_min_v
+    x_to_exact = x_min_v if invert_x else x_max_v
+    gl.set_xlim(x_from_exact, x_to_exact)
 
     _ob._style_origin_layer_boxed(
         gl,
@@ -603,7 +605,7 @@ def _populate_deconv_layer(
                     }
                 )
         if pk_items:
-            x_lim_sorted = (min(float(rx_dec["from"]), float(rx_dec["to"])), max(float(rx_dec["from"]), float(rx_dec["to"])))
+            x_lim_sorted = (min(x_min_v, x_max_v), max(x_min_v, x_max_v))
             y_lim_sorted = (ymin - 0.08 * yspan, ymax + top_headroom * yspan)
             top_res_pct = 18.5 if n_comp_vis >= 6 else (14.5 if n_comp_vis >= 3 else 10.5)
             all_obs_boxes = list(title_obs_boxes) + [

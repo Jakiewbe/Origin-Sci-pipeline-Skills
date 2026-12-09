@@ -286,11 +286,9 @@ def _make_rate_galvanostatic_spec() -> cg.FigureSpec:
     )
 
 
-def _make_dqdv_coupled_spec() -> cg.FigureSpec:
-    """1x2 coupled charge/discharge Q-V profile + smoothed differential capacity `dQ/dV` redox peaks."""
+def _synthesize_galvanostatic_dqdv_curves() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Thermodynamically self-consistent Charge/Discharge Q(V) and differential capacity dQ/dV(V)."""
     v_grid = np.linspace(2.55, 4.35, 360)
-
-    # Analytical anodic (charge > 0) and cathodic (discharge < 0) differential capacity peaks
     dqdv_chg = (
         18.0
         + _pseudo_voigt(v_grid, 3.45, 0.16, 315.0, eta=0.25)
@@ -301,8 +299,6 @@ def _make_dqdv_coupled_spec() -> cg.FigureSpec:
         + _pseudo_voigt(v_grid, 3.35, 0.17, 290.0, eta=0.25)
         + _pseudo_voigt(v_grid, 3.82, 0.19, 232.0, eta=0.25)
     )
-
-    # Integrate dQ/dV analytically so Q(V) and dQ/dV(V) are 100% thermodynamically self-consistent!
     dv = float(v_grid[1] - v_grid[0])
     q_chg = np.cumsum(dqdv_chg) * dv
     q_chg = q_chg - float(q_chg[0])
@@ -311,6 +307,12 @@ def _make_dqdv_coupled_spec() -> cg.FigureSpec:
     dqdv_dis_mag = -dqdv_dis[::-1]
     q_dis = np.cumsum(dqdv_dis_mag) * dv
     q_dis = q_dis - float(q_dis[0])
+    return v_grid, q_chg, v_dis_desc, q_dis, dqdv_chg, dqdv_dis
+
+
+def _make_dqdv_coupled_spec() -> cg.FigureSpec:
+    """1x2 coupled charge/discharge Q-V profile + smoothed differential capacity `dQ/dV` redox peaks."""
+    v_grid, q_chg, v_dis_desc, q_dis, dqdv_chg, dqdv_dis = _synthesize_galvanostatic_dqdv_curves()
 
     cfg = {
         "mode": "electrochem_kinetics",
@@ -406,6 +408,149 @@ def _make_dqdv_coupled_spec() -> cg.FigureSpec:
     p_dq.y1_axis.major_step = 200.0
     p_dq.legend_style = "none"
     return spec
+
+
+def _make_qv_charge_discharge_spec() -> cg.FigureSpec:
+    """Single-panel 4:3 galvanostatic Charge/Discharge Q-V profile for unnested composite Plate 2."""
+    v_grid, q_chg, v_dis_desc, q_dis, _, _ = _synthesize_galvanostatic_dqdv_curves()
+    cfg = {
+        "mode": "chart_grammar",
+        "style_preset": "style_publication_minimal",
+        "title": "demo_qv_charge_discharge",
+        "build_opju": False,
+        "panels": [
+            {
+                "panel_id": "p_qv",
+                "legend_style": "corner_upper_left",
+                "x_axis": {
+                    "label": "Specific Capacity (mAh g^-1)",
+                    "limits": [0.0, 150.0],
+                    "major_step": 30.0,
+                },
+                "y1_axis": {
+                    "label": "Voltage (V)",
+                    "limits": [2.4, 4.9],
+                    "major_step": 0.5,
+                },
+                "layers": [
+                    {
+                        "mark": "line_scatter",
+                        "series": [
+                            {
+                                "name": "Charge",
+                                "x": np.round(q_chg, 3).tolist(),
+                                "y": np.round(v_grid, 4).tolist(),
+                                "color": "#2B6CB0",
+                                "line_width_pt": 3.0,
+                                "marker_style": "none",
+                            },
+                            {
+                                "name": "Discharge",
+                                "x": np.round(q_dis, 3).tolist(),
+                                "y": np.round(v_dis_desc, 4).tolist(),
+                                "color": "#D84B5C",
+                                "line_width_pt": 3.0,
+                                "marker_style": "none",
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    return cg.compile_config_to_figure_spec(cfg)
+
+
+def _make_dqdv_differential_spec() -> cg.FigureSpec:
+    """Single-panel 4:3 differential capacity dQ/dV redox profile for unnested composite Plate 2."""
+    v_grid, _, _, _, dqdv_chg, dqdv_dis = _synthesize_galvanostatic_dqdv_curves()
+    cfg = {
+        "mode": "chart_grammar",
+        "style_preset": "style_publication_minimal",
+        "style_overrides": {"legend_pt": 18.0},
+        "title": "demo_dqdv_differential",
+        "build_opju": False,
+        "panels": [
+            {
+                "panel_id": "p_dqdv",
+                "legend_style": "corner_upper_left",
+                "x_axis": {
+                    "label": "Voltage (V)",
+                    "limits": [2.35, 4.45],
+                    "major_step": 0.5,
+                },
+                "y1_axis": {
+                    "label": "dQ/dV (mAh g^-1 V^-1)",
+                    "limits": [-380.0, 440.0],
+                    "major_step": 200.0,
+                },
+                "layers": [
+                    {
+                        "mark": "line_scatter",
+                        "series": [
+                            {
+                                "name": "Charge",
+                                "x": np.round(v_grid, 4).tolist(),
+                                "y": np.round(dqdv_chg, 3).tolist(),
+                                "color": "#2B6CB0",
+                                "line_width_pt": 3.0,
+                                "marker_style": "none",
+                            },
+                            {
+                                "name": "Discharge",
+                                "x": np.round(v_grid, 4).tolist(),
+                                "y": np.round(dqdv_dis, 3).tolist(),
+                                "color": "#D84B5C",
+                                "line_width_pt": 3.0,
+                                "marker_style": "none",
+                            },
+                        ],
+                    }
+                ],
+                "guides": [
+                    {
+                        "kind": "hline",
+                        "value": 0.0,
+                        "label": "",
+                        "color": "#666666",
+                        "line_style": "dotted",
+                        "line_width_pt": 1.6,
+                    },
+                    {
+                        "kind": "vline",
+                        "value": 3.45,
+                        "label": "3.45 V",
+                        "color": "#2B6CB0",
+                        "line_style": "dashed",
+                        "label_side": "right",
+                        "shoulder_y_frac": 0.90,
+                        "font_size_pt": 17.5,
+                    },
+                    {
+                        "kind": "vline",
+                        "value": 3.92,
+                        "label": "3.92 V",
+                        "color": "#2B6CB0",
+                        "line_style": "dashed",
+                        "label_side": "right",
+                        "shoulder_y_frac": 0.80,
+                        "font_size_pt": 17.5,
+                    },
+                    {
+                        "kind": "vline",
+                        "value": 3.35,
+                        "label": "3.35 V",
+                        "color": "#D84B5C",
+                        "line_style": "dashed",
+                        "label_side": "left",
+                        "shoulder_y_frac": 0.14,
+                        "font_size_pt": 17.5,
+                    },
+                ],
+            }
+        ],
+    }
+    return cg.compile_config_to_figure_spec(cfg)
 
 
 def _make_pulse_align_spec() -> cg.FigureSpec:
@@ -750,6 +895,8 @@ def generate_part2(
         ("demo_hero_composite_2x2", 1800, _run_hero),
         ("demo_rate_galvanostatic", 1440, _make_spec_runner(_make_rate_galvanostatic_spec)),
         ("demo_dqdv_coupled", 1440, _make_spec_runner(_make_dqdv_coupled_spec)),
+        ("demo_qv_charge_discharge", 1440, _make_spec_runner(_make_qv_charge_discharge_spec)),
+        ("demo_dqdv_differential", 1440, _make_spec_runner(_make_dqdv_differential_spec)),
         ("demo_pulse_align", 1440, _make_spec_runner(_make_pulse_align_spec)),
         ("demo_ragone_loglog", 1440, _make_spec_runner(_make_ragone_loglog_spec)),
         ("demo_bode_dual_panel", 1440, _make_spec_runner(_make_bode_dual_panel_spec)),

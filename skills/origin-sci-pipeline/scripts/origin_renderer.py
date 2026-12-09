@@ -5503,13 +5503,15 @@ def _render_contour_2d_page(
         cb_box_in: Optional[Tuple[float, float, float, float]] = (cb_left, c_box_in[1], cb_w, c_box_in[3])
         spec_x_pct, spec_top_pct, bar_w_pct, spec_h_pct = ot.rect_in_to_page_pct(*cb_box_in, page_w, page_h)
     elif side_panel is None:
-        # Exact unified `10.40 x 7.80 in` (`3120 x 2339 px`) 4:3 page canvas with `4.80 x 4.80 in` 1:1 square box
+        # Exact unified `10.40 x 7.80 in` (`3120 x 2339 px`) 4:3 page canvas:
+        # Keep 1:1 `4.80 x 4.80 in` square box for matrix heatmaps or explicit `equal_aspect=True` spatial fields;
+        # use clean wider `5.55 x 4.80 in` box when `equal_aspect=False` (e.g., DRT log10(tau) vs Sample 1..N).
         page_w, page_h = float(spec["page_sq_w_in"]), float(spec["page_sq_h_in"])
-        sq_side = float(spec["box_sq_side_in"])
+        sq_h = float(spec["box_sq_side_in"])
+        sq_w = sq_h if (is_heatmap or bool(contour_panel.equal_aspect)) else min(float(spec["box_rect_w_in"]) - 0.85, sq_h * 1.18)
         sq_top = float(spec["box_sq_top_in"])
-        # Shift 4.80 in square 0.40 in left (to 2.40 in) so [square + 0.24 gap + 0.24 colorbar + ~0.55 labels] centers optically on 10.40 in page
-        sq_left = max(2.15, float(spec["box_sq_left_in"]) - 0.40)
-        sq_box_in = (sq_left, sq_top, sq_side, sq_side)
+        sq_left = max(2.10, (float(spec["box_sq_left_in"]) - 0.40) if abs(sq_w - sq_h) < 1e-3 else float(spec["box_rect_left_in"]))
+        sq_box_in = (sq_left, sq_top, sq_w, sq_h)
         c_box_in_fixed = sq_box_in
         ob.set_graph_page_inches(gp, page_w, page_h)
         _apply_single_axis_layer_style(
@@ -5525,7 +5527,7 @@ def _render_contour_2d_page(
             used_sheets=used_sheets,
         )
         ob.activate_layer(op, gp, 1)
-        gl_c.lt_exec(f"layer.unit=2; layer.left={sq_left}; layer.top={sq_top}; layer.width={sq_side}; layer.height={sq_side};")
+        gl_c.lt_exec(f"layer.unit=2; layer.left={sq_left}; layer.top={sq_top}; layer.width={sq_w}; layer.height={sq_h};")
         if is_heatmap:
             gl_c.set_xlim(x1 - 0.5, x2 + 0.5)
             gl_c.set_ylim(y2 + 0.5, y1 - 0.5)
@@ -5536,15 +5538,16 @@ def _render_contour_2d_page(
         elif has_y_lbls:
             gl_c.set_xlim(x2 if contour_panel.x_axis.invert else x1, x1 if contour_panel.x_axis.invert else x2)
             gl_c.set_ylim(y_map_hi, y_map_lo)
-            gl_c.lt_exec("layer.y.inc=-1; layer.y.ticks=1;")
+            gl_c.lt_exec("layer.x.label.rotate=0; layer.y.inc=-1; layer.y.ticks=1;")
         else:
             gl_c.set_xlim(x2 if contour_panel.x_axis.invert else x1, x1 if contour_panel.x_axis.invert else x2)
             gl_c.set_ylim(y1, y2)
+            gl_c.lt_exec("layer.x.label.rotate=0;")
         gl_c.lt_exec("label -r Legend;")
         c_rect_pct = ot.rect_in_to_page_pct(*sq_box_in, page_w, page_h)
         y_lbl_rect_pct = c_rect_pct
         cb_gap_sq_in = 0.012 * page_w
-        cb_box_in = (sq_left + sq_side + cb_gap_sq_in, sq_top, 0.24, sq_side)
+        cb_box_in = (sq_left + sq_w + cb_gap_sq_in, sq_top, 0.24, sq_h)
         spec_x_pct, spec_top_pct, bar_w_pct, spec_h_pct = ot.rect_in_to_page_pct(*cb_box_in, page_w, page_h)
     else:
         page_w, page_h = 11.4, 6.9
@@ -6105,10 +6108,10 @@ def _render_ternary_page(
         ob.configure_custom_legend(
             gl,
             leg_entries,
-            fontsize=min(float(spec["legend_pt"]) * 1.18, 21.0 * (ph / 7.8)),
+            fontsize=min(float(spec["legend_pt"]) * 1.05, 20.0 * (ph / 7.8)),
             horizontal=False,
             pos_mode="page_upper_right",
-            layer_rect_pct=(64.0, 14.0, 26.0, 20.0),
+            layer_rect_pct=(58.0, 10.0, 38.0, 22.0),
             op=op,
             gp=gp,
             layer_num_1based=1,
@@ -6252,9 +6255,9 @@ def _render_polar_radar_page(
                 leg_entries.append((p_idx_1, s.name, c_hex, sw_k))
 
         scale_min = min(pw / 10.4, ph / 7.8)
-        side_in = round(4.90 * scale_min, 4)
+        side_in = round(5.25 * scale_min, 4)
         left_in = round(0.5 * (pw - side_in), 4)
-        top_in = round(1.22 * (ph / 7.8), 4)
+        top_in = round(0.95 * (ph / 7.8), 4)
         ob.set_graph_page_inches(gp, pw, ph)
         ob.activate_layer(op, gp, 1)
 
@@ -6280,10 +6283,11 @@ def _render_polar_radar_page(
 
         comp_rad_tk = comp_tk * 0.86
         rad_ax_lw = max(1.0, bt * 0.72)
+        # Note: Do NOT include `layer.x.label.suffix$="°"` in this block — on Origin POLAR layers that
+        # invalid LabTalk property aborts the remainder of the statement, leaving radial `layer.y` at 0.5..5.5!
         gl.lt_exec(
             f"layer.unit=2; layer.left={left_in}; layer.top={top_in}; layer.width={side_in}; layer.height={side_in}; "
             f"layer.x.from=0; layer.x.to=360; layer.x.inc=45; layer.x2.inc=45; "
-            f'layer.x.label.suffix$="°"; '
             f"layer.x.thickness={bt}; layer.x2.thickness={bt}; layer.x.color={ink_int}; layer.x2.color={ink_int}; "
             f"layer.x.label.pt={comp_tk}; layer.x2.label.pt={comp_tk}; "
             f"layer.x.label.bold={bold_i}; layer.x2.label.bold={bold_i}; "
@@ -6316,7 +6320,11 @@ def _render_polar_radar_page(
             line_width=rad_ax_lw,
         )
         ob.activate_layer(op, gp, 1)
-        gl.lt_exec(f"layer.unit=2; layer.left={left_in}; layer.top={top_in}; layer.width={side_in}; layer.height={side_in};")
+        first_r_tick = (r_lo + r_step) if (abs(r_lo) < 1e-12 and r_step > 0 and (r_lo + r_step) < r_max) else r_lo
+        gl.lt_exec(
+            f"layer.unit=2; layer.left={left_in}; layer.top={top_in}; layer.width={side_in}; layer.height={side_in}; "
+            f"layer.y.from={r_lo}; layer.y.to={r_max}; layer.y.inc={r_step}; layer.y.firstTick={first_r_tick};"
+        )
 
         ob.style_origin_native_axis_title(
             gl,
@@ -6325,7 +6333,7 @@ def _render_polar_radar_page(
             fontsize=min(float(spec["axis_title_pt"]), 24.0 * (ph / 7.8)),
             color_int=ink_int,
             rotate=0,
-            pos_page_pct=(50.0, 88.5),
+            pos_page_pct=(50.0, 90.0),
             op=op,
             gp=gp,
             layer_num_1based=1,
@@ -6335,10 +6343,10 @@ def _render_polar_radar_page(
             ob.configure_custom_legend(
                 gl,
                 leg_entries,
-                fontsize=min(float(spec["legend_pt"]), 19.5 * (ph / 7.8)),
+                fontsize=min(float(spec["legend_pt"]), 21.0 * (ph / 7.8)),
                 horizontal=False,
                 pos_mode="page_upper_right",
-                layer_rect_pct=(71.5, 8.0, 25.0, 20.0),
+                layer_rect_pct=(66.0, 6.0, 32.0, 20.0),
                 op=op,
                 gp=gp,
                 layer_num_1based=1,
@@ -7042,11 +7050,11 @@ def _render_pie_page(
                     f"{snm}.color={lt_c}; {snm}.linewidth={ldr_lw:.2f};"
                 )
 
-        # Origin 3D/2D Pie starts counterclockwise from ~0 rad (3 o'clock) or tilted ellipse; place callouts around mid-angles
+        # Origin PIE template (`plot:=196/225`) starts at 12 o'clock (+pi/2) and sweeps clockwise (-2*pi*mid_f)
         cx_p = bl + 0.50 * bw
         cy_p = bt + (0.48 if is_3d else 0.50) * bh
         rx_rim = 0.25 * bw
-        ry_rim = (0.19 if is_3d else 0.25) * bh
+        ry_rim = (0.18 if is_3d else 0.25) * bh
         rx_lbl = 0.37 * bw
         ry_lbl = (0.31 if is_3d else 0.36) * bh
 
@@ -7059,7 +7067,7 @@ def _render_pie_page(
             # Skip trace slice callout ONLY if < 1.5% AND already explicitly reported in corner_note
             if frac_s < 0.015 and corner_note_raw and cat_s in corner_note_raw:
                 continue
-            ang = 2.0 * math.pi * mid_f
+            ang = 0.5 * math.pi - 2.0 * math.pi * mid_f
             rim_x = cx_p + rx_rim * math.cos(ang)
             rim_y = cy_p - ry_rim * math.sin(ang)
             pct_val = frac_s * 100.0

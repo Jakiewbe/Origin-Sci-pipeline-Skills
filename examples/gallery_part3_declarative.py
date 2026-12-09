@@ -159,8 +159,8 @@ def _make_synthetic_contour_spec() -> cg.FigureSpec:
 
     panel = cg.PanelSpec(
         panel_id="drt_2d",
-        equal_aspect=True,
-        x_axis=cg.AxisSpec(label="log_10(tau / s)", axis_kind="quantitative", limits=(-5.0, 1.0)),
+        equal_aspect=False,
+        x_axis=cg.AxisSpec(label="log_10(tau / s)", axis_kind="quantitative", limits=(-5.0, 1.0), major_step=1.0),
         y1_axis=cg.AxisSpec(label="", axis_kind="categorical", categories=states),
         z_axis=cg.AxisSpec(label="gamma(tau) (Ohm)", axis_kind="quantitative", limits=(0.0, 200.0)),
         layers=[
@@ -196,16 +196,17 @@ def _make_synthetic_box_jitter_spec() -> cg.FigureSpec:
     centers = [0.92, 1.01, 1.12, 1.24, 1.18, 1.31]
     series_list: List[cg.SeriesSpec] = []
     cats = [f"Sample {i}" for i in range(1, 7)]
+    okabe_cols = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00"]
     for idx, mu in enumerate(centers):
         vals = np.round(mu + rng.normal(0.0, 0.045, size=7), 3).tolist()
-        series_list.append(cg.SeriesSpec(name=cats[idx], y=vals, meta={"label": cats[idx]}))
+        series_list.append(cg.SeriesSpec(name=cats[idx], y=vals, color=okabe_cols[idx], meta={"label": cats[idx]}))
 
     panel = cg.PanelSpec(
         panel_id="box_main",
         legend_style="none",
         x_axis=cg.AxisSpec(label="", axis_kind="categorical", categories=cats),
         y1_axis=cg.AxisSpec(label="Intensity Ratio (I_D / I_G)", axis_kind="quantitative"),
-        layers=[cg.LayerSpec(layer_id="box_jit", mark="stat_distribution", series=series_list)],
+        layers=[cg.LayerSpec(layer_id="box_jit", mark="stat_distribution", color_scheme="okabe_ito", series=series_list)],
     )
     return cg.FigureSpec(
         title="Synthetic_BoxJitter_Distribution",
@@ -219,7 +220,7 @@ def _make_synthetic_box_jitter_spec() -> cg.FigureSpec:
 def _make_synthetic_bar_grouped_spec() -> cg.FigureSpec:
     """Synthetic 5-group semantic vertical column chart with 1.5 pt dark borders, SD error bars, and bold top value labels."""
     cats = ["Group A", "Group B", "Group C", "Group D", "Group E"]
-    bar_colors = ["#2B6CB0", "#3E86DE", "#6579BE", "#D84B5C", "#A02333"]
+    bar_colors = ["#0D9488", "#0284C7", "#2563EB", "#4F46E5", "#7C3AED"]
     cfg = {
         "title": "demo_bar_grouped_gradient",
         "mode": "bar_grouped_gradient",
@@ -257,20 +258,20 @@ def _make_synthetic_bar_stacked_abs_spec() -> cg.FigureSpec:
         "categories": cats,
         "x_label": "",
         "y_label": "Overpotential (mV)",
-        "color_scheme": "sandwich_stack",
+        "color_scheme": "tol_muted",
         "legend_style": "interior_top",
         "stacks": [
-            {"name": "Ohmic Loss", "values": [64.0, 55.0, 46.0, 39.0, 33.0], "color": "#A8C4E8"},
-            {"name": "Charge Transfer", "values": [118.0, 96.0, 76.0, 58.0, 45.0], "color": "#3E86DE"},
-            {"name": "Surface Film", "values": [86.0, 72.0, 58.0, 44.0, 34.0], "color": "#D84B5C"},
-            {"name": "Mass Diffusion", "values": [72.0, 59.0, 48.0, 37.0, 28.0], "color": "#A02333"},
+            {"name": "Ohmic Loss", "values": [64.0, 55.0, 46.0, 39.0, 33.0], "color": "#1E3A5F"},
+            {"name": "Charge Transfer", "values": [118.0, 96.0, 76.0, 58.0, 45.0], "color": "#0D9488"},
+            {"name": "Surface Film", "values": [86.0, 72.0, 58.0, 44.0, 34.0], "color": "#D97706"},
+            {"name": "Mass Diffusion", "values": [72.0, 59.0, 48.0, 37.0, 28.0], "color": "#DC2626"},
         ],
     }
     return cg.compile_config_to_figure_spec(cfg)
 
 
 def _make_synthetic_bar_stacked_100pct_spec() -> cg.FigureSpec:
-    """Synthetic 0..100% normalized chemical species evolution sandwich-palette stacked column chart across 6 states."""
+    """Synthetic 0..100% normalized chemical species evolution stacked column chart (Okabe-Ito palette) across 6 states."""
     states = [f"State {i}" for i in range(1, 7)]
     cfg = {
         "title": "demo_bar_stacked_100pct",
@@ -280,13 +281,13 @@ def _make_synthetic_bar_stacked_100pct_spec() -> cg.FigureSpec:
         "categories": states,
         "x_label": "",
         "y_label": "Species Fraction (%)",
-        "color_scheme": "sandwich_stack",
+        "color_scheme": "okabe_ito",
         "legend_style": "interior_top",
         "stacks": [
-            {"name": "Species I", "values": [48.0, 40.0, 32.0, 25.0, 18.0, 13.0], "color": "#A8C4E8"},
-            {"name": "Species II", "values": [28.0, 30.0, 30.0, 28.0, 25.0, 21.0], "color": "#3E86DE"},
-            {"name": "Species III", "values": [16.0, 19.0, 24.0, 29.0, 34.0, 38.0], "color": "#D84B5C"},
-            {"name": "Species IV", "values": [8.0, 11.0, 14.0, 18.0, 23.0, 28.0], "color": "#A02333"},
+            {"name": "Species I", "values": [48.0, 40.0, 32.0, 25.0, 18.0, 13.0], "color": "#0072B2"},
+            {"name": "Species II", "values": [28.0, 30.0, 30.0, 28.0, 25.0, 21.0], "color": "#009E73"},
+            {"name": "Species III", "values": [16.0, 19.0, 24.0, 29.0, 34.0, 38.0], "color": "#E69F00"},
+            {"name": "Species IV", "values": [8.0, 11.0, 14.0, 18.0, 23.0, 28.0], "color": "#CC79A7"},
         ],
     }
     return cg.compile_config_to_figure_spec(cfg)
