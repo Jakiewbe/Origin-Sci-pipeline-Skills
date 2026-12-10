@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.3.0-1D4ED8?style=flat-square" alt="Version 9.3.0" />
+  <img src="https://img.shields.io/badge/version-9.3.1-1D4ED8?style=flat-square" alt="Version 9.3.1" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-44%20canonical%20%C2%B7%2083%20CLI-334155?style=flat-square" alt="44 canonical modes / 83 CLI entries" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2030%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 30 Modules" />
@@ -65,7 +65,7 @@ OriginSci 从第一天起只有一条约束：把原始数据在一次无头 Ori
 ### 依赖与安装
 
 - **系统与 Origin**：Windows 10/11 + 桌面版 OriginPro（`2024 / 10.1` 已通过实机无头验证，`2018–2026+` 与 `9.0–2017` 提供版本适配；macOS / Linux / 云端沙箱显式传 `--skip-origin` 可输出 300 DPI 离线预览、`_qa_previews`、`Source_Data.xlsx` 与可带回 Windows 复现 `.opju` 的 `*_repro_config.json`）。
-- **Python（3.10–3.12）**：
+- **Python（3.10–3.12）**：请安装至 Python `>= 3.10` 且与 `invoke_sciorigin.ps1` 自动发现（或 `SCIORIGIN_PYTHON` 锁定）一致的同一环境：
   ```powershell
   pip install originpro numpy scipy pandas openpyxl pillow matplotlib
   ```
@@ -82,7 +82,7 @@ OriginSci 从第一天起只有一条约束：把原始数据在一次无头 Ori
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.3.0-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.3.1-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
 
 ### 常用命令（三路入口 · 沙箱事务 · 五步防幻觉）
 
@@ -345,7 +345,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # 插件清单 (v9.3.0)
+├── plugin.json                                     # 插件清单 (v9.3.1)
 ├── README.md
 ├── assets/
 │   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.3 实体光影版）
@@ -366,8 +366,10 @@ origin-sci-pipeline/
         ├── validator.py                            # [L2] data 契约、audit_rendered_deliverables 视觉/OPJU 交付审计、拼错键诊断
         ├── plotter.py                              # [L2] 无 Origin 高质量离线预览渲染器（mathtext 零缺字告警）
         ├── origin_extension.py                     # [L2] 受控 L3 扩展沙箱（SHA-256 锁定、17 项白名单、-I -S 隔离）
-        ├── origin_builder.py                       # [L2] Origin 会话状态、出版级导出与领域工程构建器
-        ├── origin_renderer.py                      # [L2] 声明式图型原生渲染、模板/更新执行与 LayoutPage 合成
+        ├── origin_builder.py                       # [L2] Origin 会话状态（含共享会话）、出版级导出与原生绘图原语
+        ├── origin_domain_builders.py               # [L2] 12 个过程式表征/电化学工程构建器
+        ├── origin_native_ops.py                    # [L2] render_template、update_existing、compose_figure 与 L3 扩展应用
+        ├── origin_renderer.py                      # [L2] 声明式图型原生渲染引擎与面板图例/布局绑定
         ├── layout_solver.py                        # [L1] 多面板 plot_area 求解器、组图 LU 量化与轴标题单位拼接
         ├── origin_project_io.py                    # [L1] PE 目录隔离导入、公式/锁保护副本更新与只读重开快照
         ├── parsers.py / fitting.py / stat_engine.py / electrochem_transforms.py   # [L1] 可选解析、分峰、统计与电化学变换

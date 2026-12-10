@@ -481,88 +481,97 @@ def generate_part6(
     gallery_dir: Path = GALLERY_DIR,
     target_width_px: int = 2200,
     only_outputs: List[str] | None = None,
+    *,
+    reuse_session: bool = False,
 ) -> List[Path]:
     """Assemble all 6 v9.3 frame-aligned compact composite plates via native OriginPro `compose_figure`."""
+    import contextlib
+    import origin_builder as ob
     import origin_compat as oc
     import run_pipeline as rp
 
     gallery_dir = Path(gallery_dir).resolve()
     filter_set = set(only_outputs) if only_outputs else None
     outputs: List[Path] = []
-    for plate in V90_COMPOSITE_PLATES:
-        if filter_set is not None and plate["output_jpg"] not in filter_set:
-            continue
-        out_jpg = gallery_dir / plate["output_jpg"]
-        with tempfile.TemporaryDirectory(prefix=f"sciorigin_p6_{plate['title']}_") as tmp_s:
-            tmp_dir = Path(tmp_s)
-            stage_dir = tmp_dir / "tiles"
-            stage_dir.mkdir(parents=True, exist_ok=True)
-            out_dir = tmp_dir / "out"
+    ctx_mgr = ob.shared_origin_session() if reuse_session else contextlib.nullcontext()
+    with ctx_mgr:
+        for plate in V90_COMPOSITE_PLATES:
+            if filter_set is not None and plate["output_jpg"] not in filter_set:
+                continue
+            ob.set_active_style(None)
+            ob.set_active_export_spec(None)
+            out_jpg = gallery_dir / plate["output_jpg"]
+            with tempfile.TemporaryDirectory(prefix=f"sciorigin_p6_{plate['title']}_") as tmp_s:
+                tmp_dir = Path(tmp_s)
+                stage_dir = tmp_dir / "tiles"
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                out_dir = tmp_dir / "out"
 
-            staged_tiles, canvas_cfg, layout_cfg = _prepare_frame_aligned_tiles(plate, gallery_dir, stage_dir)
-            panels_cfg: List[Dict[str, Any]] = [
-                {
-                    "panel_id": f"p{idx + 1}",
-                    "kind": "image",
-                    "source_image": str(tile_p),
-                    "fit_mode": "contain",
-                    "align": "center",
+                staged_tiles, canvas_cfg, layout_cfg = _prepare_frame_aligned_tiles(plate, gallery_dir, stage_dir)
+                panels_cfg: List[Dict[str, Any]] = [
+                    {
+                        "panel_id": f"p{idx + 1}",
+                        "kind": "image",
+                        "source_image": str(tile_p),
+                        "fit_mode": "contain",
+                        "align": "center",
+                    }
+                    for idx, tile_p in enumerate(staged_tiles)
+                ]
+
+                cfg = {
+                    "mode": "compose_figure",
+                    "title": plate["title"],
+                    "output_dir": str(out_dir),
+                    "journal_spec": "nature_double_183mm",
+                    "canvas": canvas_cfg,
+                    "layout": layout_cfg,
+                    "panel_tags": plate["tag_spec"],
+                    "panels": panels_cfg,
+                    "export": {
+                        "formats": ["tif"],
+                        "dpi": 300,
+                        "compression": "lzw",
+                        "crop": "page",
+                        "build_opju": True,
+                        "make_qa_preview": True,
+                    },
                 }
-                for idx, tile_p in enumerate(staged_tiles)
-            ]
-
-            cfg = {
-                "mode": "compose_figure",
-                "title": plate["title"],
-                "output_dir": str(out_dir),
-                "journal_spec": "nature_double_183mm",
-                "canvas": canvas_cfg,
-                "layout": layout_cfg,
-                "panel_tags": plate["tag_spec"],
-                "panels": panels_cfg,
-                "export": {
-                    "formats": ["tif"],
-                    "dpi": 300,
-                    "compression": "lzw",
-                    "crop": "page",
-                    "build_opju": True,
-                    "make_qa_preview": True,
-                },
-            }
-            cfg_path = tmp_dir / f"{plate['title']}.json"
-            cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
-            payload = rp.cmd_run_config(cfg_path, skip_origin=False)
-            if payload.get("status") != "success":
-                raise RuntimeError(f"compose_figure failed for {plate['title']}: {payload}")
-            raw_figs = payload.get("primary_figures") or payload.get("figures") or {}
-            fig_vals = raw_figs.values() if isinstance(raw_figs, dict) else raw_figs
-            tifs = [Path(f) for f in fig_vals if str(f).lower().endswith((".tif", ".tiff"))]
-            if not tifs:
-                raise RuntimeError(f"No primary TIFF emitted for {plate['title']}: {payload}")
-            # Tighten outer whitespace solely for compact README preview JPEG display (compose_figure already audited the full 183 mm page TIFF).
-            oc.trim_raster_uniform_pad(tifs[0], 20, expected_dpi=300)
-            with Image.open(tifs[0]) as im:
-                rgb = im.convert("RGB")
-                if rgb.width > target_width_px:
-                    new_h = max(1, int(round(rgb.height * (target_width_px / float(rgb.width)))))
-                    rgb = rgb.resize((target_width_px, new_h), Image.Resampling.LANCZOS)
-                rgb.save(out_jpg, format="JPEG", quality=92, subsampling=0, optimize=True)
-            print(
-                f"[Part 6] Rendered {out_jpg.name} "
-                f"({canvas_cfg['width_mm']:.1f}x{canvas_cfg['height_mm']:.1f} mm, "
-                f"{rgb.width}x{rgb.height} px, {out_jpg.stat().st_size:,} B)",
-                flush=True,
-            )
-            outputs.append(out_jpg)
+                cfg_path = tmp_dir / f"{plate['title']}.json"
+                cfg_path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+                payload = rp.cmd_run_config(cfg_path, skip_origin=False)
+                if payload.get("status") != "success":
+                    raise RuntimeError(f"compose_figure failed for {plate['title']}: {payload}")
+                raw_figs = payload.get("primary_figures") or payload.get("figures") or {}
+                fig_vals = raw_figs.values() if isinstance(raw_figs, dict) else raw_figs
+                tifs = [Path(f) for f in fig_vals if str(f).lower().endswith((".tif", ".tiff"))]
+                if not tifs:
+                    raise RuntimeError(f"No primary TIFF emitted for {plate['title']}: {payload}")
+                # Tighten outer whitespace solely for compact README preview JPEG display (compose_figure already audited the full 183 mm page TIFF).
+                oc.trim_raster_uniform_pad(tifs[0], 20, expected_dpi=300)
+                with Image.open(tifs[0]) as im:
+                    rgb = im.convert("RGB")
+                    if rgb.width > target_width_px:
+                        new_h = max(1, int(round(rgb.height * (target_width_px / float(rgb.width)))))
+                        rgb = rgb.resize((target_width_px, new_h), Image.Resampling.LANCZOS)
+                    rgb.save(out_jpg, format="JPEG", quality=92, subsampling=0, optimize=True)
+                print(
+                    f"[Part 6] Rendered {out_jpg.name} "
+                    f"({canvas_cfg['width_mm']:.1f}x{canvas_cfg['height_mm']:.1f} mm, "
+                    f"{rgb.width}x{rgb.height} px, {out_jpg.stat().st_size:,} B)",
+                    flush=True,
+                )
+                outputs.append(out_jpg)
     return outputs
 
 
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Render Part 6 SciOrigin v9.3 native compose_figure plates.")
     parser.add_argument("--gallery-dir", type=Path, default=GALLERY_DIR)
+    parser.add_argument("--reuse-session", action="store_true", help="Reuse one shared OriginPro COM session.")
     parser.add_argument("--only", nargs="*", default=None, help="Optional subset of composite output filenames.")
     args = parser.parse_args(argv)
-    generate_part6(args.gallery_dir, only_outputs=args.only)
+    generate_part6(args.gallery_dir, only_outputs=args.only, reuse_session=bool(args.reuse_session))
     return 0
 
 

@@ -53,8 +53,8 @@ class OriginSessionContext:
     page_target_inches: Dict[str, Tuple[float, float]] = field(default_factory=dict)
     graph_render_meta: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
-    def reset(self) -> None:
-        oc.reset_session_compat_state()
+    def reset(self, *, preserve_live_op: Optional[Any] = None) -> None:
+        oc.reset_session_compat_state(preserve_live_op=preserve_live_op)
         self.font_face_cache.clear()
         self.pending_axis_titles.clear()
         self.pending_text_items.clear()
@@ -193,8 +193,31 @@ def _compute_nyquist_4_3_bounds(
     return (0.0, round(4.0 * step, 6)), (0.0, round(3.0 * step, 6)), step
 
 
-def _reset_session_overlay_state() -> None:
-    _SESSION_CTX.reset()
+def _reset_session_overlay_state(*, preserve_live_op: Optional[Any] = None) -> None:
+    _SESSION_CTX.reset(preserve_live_op=preserve_live_op)
+
+
+_SHARED_ORIGIN_STATE: Dict[str, Any] = {
+    "active": False,
+    "op": None,
+    "strict_isolation": False,
+    "healthy": True,
+    "cold_starts": 0,
+    "reuses": 0,
+    "recoveries": 0,
+}
+
+
+def get_shared_origin_session_stats() -> Dict[str, Any]:
+    """Return a snapshot of shared Origin session lifecycle counters."""
+    return {
+        "active": bool(_SHARED_ORIGIN_STATE.get("active")),
+        "healthy": bool(_SHARED_ORIGIN_STATE.get("healthy")),
+        "strict_isolation": bool(_SHARED_ORIGIN_STATE.get("strict_isolation")),
+        "cold_starts": int(_SHARED_ORIGIN_STATE.get("cold_starts") or 0),
+        "reuses": int(_SHARED_ORIGIN_STATE.get("reuses") or 0),
+        "recoveries": int(_SHARED_ORIGIN_STATE.get("recoveries") or 0),
+    }
 
 
 @contextmanager
@@ -254,9 +277,160 @@ def _safe_origin_exit(op: Any) -> Optional[BaseException]:
     return exit_err
 
 
+def _cleanup_shared_session_labtalk_vars(op: Any) -> None:
+    """Clear known SciOrigin temporary LabTalk variables before reusing a live Origin session."""
+    if op is None or not hasattr(op, "lt_exec"):
+        return
+    str_vars = (
+        "__LASTEXP",
+        "__so_exp_dir$",
+        "__so_sh_cd$",
+        "__so_lres$",
+        "__so_dr_plain$",
+        "__so_dr_rows$",
+        "__so_dr_nonauto$",
+        "__so_dl_fmt$",
+        "__so_dl_coln$",
+        "__so_ql_fmt$",
+        "__sciorigin_oc_src$",
+        "__so_comp_oc$",
+    )
+    num_vars = (
+        "__so_ql_en",
+        "__so_ql_form",
+        "__so_ql_f3d",
+        "__so_ql_col",
+        "__so_ql_yo",
+    )
+    try:
+        op.lt_exec(f"del -vs {' '.join(str_vars)};")
+    except Exception:
+        pass
+    try:
+        op.lt_exec(f"del -v {' '.join(num_vars)};")
+    except Exception:
+        pass
+
+
+def _assert_shared_session_isolated(op: Any, stage: str) -> None:
+    """Verify strict inter-case isolation inside `shared_origin_session(strict_isolation=True)`."""
+    if hasattr(op, "pages"):
+        for kind_lbl, kind_code in (("graph", "g"), ("matrix", "m"), ("layout", "l")):
+            pages_k = list(op.pages(kind_code))
+            if pages_k:
+                names = [str(getattr(p, "name", p)) for p in pages_k]
+                raise AssertionError(
+                    f"Shared Origin session isolation violation at {stage}: leftover {kind_lbl} page(s) after op.new(): {names}"
+                )
+        wbooks = list(op.pages("w"))
+        if len(wbooks) > 1:
+            names = [str(getattr(wb, "name", wb)) for wb in wbooks]
+            raise AssertionError(
+                f"Shared Origin session isolation violation at {stage}: multiple workbooks after op.new(): {names}"
+            )
+        for wb in wbooks:
+            try:
+                sheets = list(wb)
+            except TypeError:
+                sheets = []
+            for ws in sheets:
+                if int(getattr(ws, "rows", 0) or 0) > 0:
+                    raise AssertionError(
+                        f"Shared Origin session isolation violation at {stage}: non-empty workbook "
+                        f"'{getattr(wb, 'name', wb)}'[{getattr(ws, 'name', ws)}] rows={getattr(ws, 'rows', 0)}"
+                    )
+    non_empty_ctx = [
+        name
+        for name in (
+            "pending_axis_titles",
+            "pending_text_items",
+            "pending_data_text_items",
+            "pending_legends",
+            "custom_y_label_layers",
+            "tilted_cat_x_layers",
+            "horiz_cat_x_layers",
+            "flushed_pages",
+            "page_target_inches",
+            "graph_render_meta",
+        )
+        if getattr(_SESSION_CTX, name)
+    ]
+    if non_empty_ctx:
+        raise AssertionError(
+            f"Shared Origin session isolation violation at {stage}: non-empty _SESSION_CTX fields: {non_empty_ctx}"
+        )
+    leftover_compat = []
+    if oc.get_session_compat_warnings():
+        leftover_compat.append("warnings")
+    if oc.get_session_diagnostics():
+        leftover_compat.append("diagnostics")
+    if oc.get_session_export_receipts():
+        leftover_compat.append("export_receipts")
+    if leftover_compat:
+        raise AssertionError(
+            f"Shared Origin session isolation violation at {stage}: non-empty compat state: {leftover_compat}"
+        )
+
+
+def _is_fatal_origin_com_error(exc: BaseException, op: Any) -> bool:
+    po_obj = getattr(op, "po", None)
+    if po_obj is not None and not bool(po_obj):
+        return True
+    cls_name = type(exc).__name__.lower()
+    if "com_error" in cls_name:
+        return True
+    msg = str(exc or "").lower()
+    return any(
+        tok in msg
+        for tok in (
+            "rpc server",
+            "0x800",
+            "disconnected",
+            "originpro com",
+            "coinitialize",
+            "the object invoked has disconnected",
+        )
+    )
+
+
+def _open_fresh_origin_handle(op: Any, *, operation: str = "origin_session") -> None:
+    last_err: Optional[BaseException] = None
+    for attempt in range(3):
+        try:
+            op.set_show(False)
+            op.new()
+            break
+        except Exception as exc:
+            last_err = exc
+            _safe_origin_exit(op)
+            time.sleep(1.5 * (attempt + 1))
+    else:
+        diag = oc.format_origin_failure_report(
+            last_err or RuntimeError("OriginPro COM initialization failed"),
+            stage="session_start",
+            operation=operation,
+        )
+        oc.record_session_diagnostic(diag)
+        raise RuntimeError(
+            f"Failed to initialize OriginPro COM session after 3 attempts [{diag.code}]: {last_err}"
+        )
+    try:
+        oc.detect_live_session_capabilities(op)
+    except Exception:
+        pass
+
+
 @contextmanager
-def origin_session() -> Iterator[Any]:
-    """Context-managed headless OriginPro COM session with inter-process mutex & retry backoff."""
+def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
+    """
+    Hold one headless OriginPro COM session open across multiple `origin_session()` blocks
+    (test suites / batch gallery rendering). Single-CLI behavior is unchanged when unused.
+    Supports nested re-entry and automatic COM recovery on session corruption.
+    """
+    if _SHARED_ORIGIN_STATE.get("active") and _SHARED_ORIGIN_STATE.get("op") is not None:
+        yield _SHARED_ORIGIN_STATE["op"]
+        return
+
     try:
         import originpro as op
     except Exception as exc:
@@ -267,32 +441,105 @@ def origin_session() -> Iterator[Any]:
 
     with _interprocess_origin_lock():
         _reset_session_overlay_state()
-        last_err: Optional[BaseException] = None
-        for attempt in range(3):
+        _SHARED_ORIGIN_STATE.update(
+            {
+                "active": False,
+                "op": None,
+                "strict_isolation": bool(strict_isolation),
+                "healthy": True,
+                "cold_starts": 0,
+                "reuses": 0,
+                "recoveries": 0,
+            }
+        )
+        _open_fresh_origin_handle(op, operation="shared_origin_session")
+        _SHARED_ORIGIN_STATE["active"] = True
+        _SHARED_ORIGIN_STATE["op"] = op
+        _SHARED_ORIGIN_STATE["cold_starts"] = 1
+
+        try:
+            yield op
+        finally:
+            cur_op = _SHARED_ORIGIN_STATE.get("op") or op
+            _SHARED_ORIGIN_STATE["active"] = False
+            _SHARED_ORIGIN_STATE["op"] = None
+            _SHARED_ORIGIN_STATE["strict_isolation"] = False
+            _reset_session_overlay_state()
+            exc_exit = _safe_origin_exit(cur_op)
+            if exc_exit is not None:
+                oc.record_session_diagnostic(
+                    oc.format_origin_failure_report(
+                        exc_exit, stage="session_cleanup", operation="op.exit"
+                    )
+                )
+
+
+@contextmanager
+def origin_session() -> Iterator[Any]:
+    """Context-managed headless OriginPro COM session with inter-process mutex, optional shared reuse & retry backoff."""
+    if _SHARED_ORIGIN_STATE.get("active") and _SHARED_ORIGIN_STATE.get("op") is not None:
+        op = _SHARED_ORIGIN_STATE["op"]
+        need_recover = not bool(_SHARED_ORIGIN_STATE.get("healthy", True))
+        po_obj = getattr(op, "po", None)
+        if po_obj is not None and not bool(po_obj):
+            need_recover = True
+
+        if not need_recover:
+            _reset_session_overlay_state(preserve_live_op=op)
             try:
                 op.set_show(False)
                 op.new()
-                break
-            except Exception as exc:
-                last_err = exc
-                _safe_origin_exit(op)
-                time.sleep(1.5 * (attempt + 1))
-        else:
-            diag = oc.format_origin_failure_report(
-                last_err or RuntimeError("OriginPro COM initialization failed"),
-                stage="session_start",
-                operation="origin_session",
-            )
-            oc.record_session_diagnostic(diag)
-            raise RuntimeError(
-                f"Failed to initialize OriginPro COM session after 3 attempts [{diag.code}]: {last_err}"
-            )
+                _cleanup_shared_session_labtalk_vars(op)
+                if oc.get_session_capabilities().detected_via == "default_unprobed":
+                    try:
+                        oc.detect_live_session_capabilities(op)
+                    except Exception:
+                        pass
+                _SHARED_ORIGIN_STATE["reuses"] = int(_SHARED_ORIGIN_STATE.get("reuses") or 0) + 1
+            except Exception:
+                need_recover = True
+
+        if need_recover:
+            _safe_origin_exit(op)
+            _reset_session_overlay_state()
+            _open_fresh_origin_handle(op, operation="shared_origin_recover")
+            _SHARED_ORIGIN_STATE["healthy"] = True
+            _SHARED_ORIGIN_STATE["cold_starts"] = int(_SHARED_ORIGIN_STATE.get("cold_starts") or 0) + 1
+            _SHARED_ORIGIN_STATE["recoveries"] = int(_SHARED_ORIGIN_STATE.get("recoveries") or 0) + 1
+            _SHARED_ORIGIN_STATE["reuses"] = int(_SHARED_ORIGIN_STATE.get("reuses") or 0) + 1
+
+        if _SHARED_ORIGIN_STATE.get("strict_isolation"):
+            _assert_shared_session_isolated(op, stage="before_yield")
 
         try:
-            try:
-                oc.detect_live_session_capabilities(op)
-            except Exception:
-                pass
+            yield op
+        except BaseException as exc:
+            if _is_fatal_origin_com_error(exc, op):
+                _SHARED_ORIGIN_STATE["healthy"] = False
+            raise
+        finally:
+            _reset_session_overlay_state(preserve_live_op=op)
+            if _SHARED_ORIGIN_STATE.get("healthy", True):
+                try:
+                    # Release any active .opju file lock held by Origin64.exe before callers promote/move saved outputs.
+                    op.new()
+                except Exception:
+                    _SHARED_ORIGIN_STATE["healthy"] = False
+        return
+
+    try:
+        import originpro as op
+    except Exception as exc:
+        oc.record_session_diagnostic(
+            oc.format_origin_failure_report(exc, stage="session_start", operation="import_originpro")
+        )
+        raise
+
+    with _interprocess_origin_lock():
+        _reset_session_overlay_state()
+        _open_fresh_origin_handle(op, operation="origin_session")
+
+        try:
             yield op
         finally:
             _reset_session_overlay_state()

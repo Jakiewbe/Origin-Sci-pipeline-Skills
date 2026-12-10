@@ -21,28 +21,18 @@ if str(SCRIPT_DIR) not in sys.path:
 if __name__ == "__main__":
     _raw_argv = sys.argv[1:]
     _has_help = any(f in _raw_argv for f in ("-h", "--help"))
-    if _raw_argv in (
-        ["doctor"],
-        ["check-origin"],
-        ["--debug-traceback", "doctor"],
-        ["--debug-traceback", "check-origin"],
-    ):
+    _args_no_dbg = [a for a in _raw_argv if a != "--debug-traceback"]
+    if (not _has_help) and _args_no_dbg in (["doctor"], ["check-origin"]):
         import origin_compat as _oc_fast
 
         print(json.dumps(_oc_fast.detect_installed_origins(), ensure_ascii=False, indent=2))
         sys.exit(0)
-    if _raw_argv in (
-        ["list-packs"],
-        ["--debug-traceback", "list-packs"],
-    ):
+    if (not _has_help) and _args_no_dbg == ["list-packs"]:
         import packs as _pk_fast
 
         print(json.dumps({"domain_packs": _pk_fast.list_domain_packs()}, ensure_ascii=False, indent=2))
         sys.exit(0)
-    if (not _has_help) and (
-        (_raw_argv and _raw_argv[0] == "list-templates")
-        or (len(_raw_argv) >= 2 and _raw_argv[0] == "--debug-traceback" and _raw_argv[1] == "list-templates")
-    ):
+    if (not _has_help) and _args_no_dbg and _args_no_dbg[0] == "list-templates":
         import origin_compat as _oc_tpl
 
         _lt_parser = argparse.ArgumentParser(prog="run_pipeline.py list-templates")
@@ -67,12 +57,9 @@ if __name__ == "__main__":
         )
         print(json.dumps(_lt_out, ensure_ascii=False, indent=2))
         sys.exit(0)
-    if (not _has_help) and (
-        (len(_raw_argv) > 1 and _raw_argv[0] in ("doctor", "check-origin", "list-packs"))
-        or (len(_raw_argv) > 2 and _raw_argv[0] == "--debug-traceback" and _raw_argv[1] in ("doctor", "check-origin", "list-packs"))
-    ):
-        _doc_cmd = _raw_argv[1] if _raw_argv[0] == "--debug-traceback" else _raw_argv[0]
-        _extra = _raw_argv[2:] if _raw_argv[0] == "--debug-traceback" else _raw_argv[1:]
+    if (not _has_help) and len(_args_no_dbg) > 1 and _args_no_dbg[0] in ("doctor", "check-origin", "list-packs"):
+        _doc_cmd = _args_no_dbg[0]
+        _extra = _args_no_dbg[1:]
         sys.stderr.write(
             f"usage: run_pipeline.py {_doc_cmd}\nrun_pipeline.py: error: unrecognized arguments: {' '.join(_extra)}\n"
         )
@@ -80,6 +67,53 @@ if __name__ == "__main__":
 
 try:
     import numpy as np
+    if (
+        __name__ == "__main__"
+        and (not _has_help)
+        and _args_no_dbg
+        and _args_no_dbg[0] == "init-template"
+        and ("--from" not in _raw_argv)
+        and not any(a.startswith("--from=") for a in _raw_argv)
+    ):
+        import chart_grammar as _cg_fast
+
+        _it_parser = argparse.ArgumentParser(prog="run_pipeline.py init-template", add_help=False)
+        _it_parser.add_argument("--debug-traceback", action="store_true", default=False)
+        _it_parser.add_argument("cmd", choices=["init-template"])
+        _it_parser.add_argument("mode")
+        _it_parser.add_argument("--data-contract", dest="data_contract", action="store_true", default=False)
+        _it_parser.add_argument("--skip-origin", dest="skip_origin", action="store_true", default=False)
+        _it_parser.add_argument("--data", dest="data_source", default=None)
+        _it_parser.add_argument("-o", "--output", dest="output", default=None)
+        try:
+            _it_args, _it_unk = _it_parser.parse_known_args(_raw_argv)
+        except SystemExit:
+            _it_args, _it_unk = None, ["_"]
+        if (
+            _it_args is not None
+            and not _it_unk
+            and _it_args.mode in _cg_fast.GRAMMAR_MODE_ALIASES
+            and ((not _it_args.data_contract) or _it_args.mode == "chart_grammar")
+        ):
+            _fast_tpl = (
+                _cg_fast.build_data_contract_starter_template()
+                if _it_args.data_contract
+                else _cg_fast.generate_mode_template(_it_args.mode)
+            )
+            if _it_args.output:
+                _fast_out_p = Path(_it_args.output).resolve()
+                _fast_out_p.parent.mkdir(parents=True, exist_ok=True)
+                _fast_out_p.write_text(json.dumps(_fast_tpl, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                _fast_res: Any = {
+                    "status": "success",
+                    "mode": _it_args.mode,
+                    "output_file": str(_fast_out_p),
+                    "encoding": "utf-8",
+                }
+            else:
+                _fast_res = _fast_tpl
+            print(json.dumps(_fast_res, ensure_ascii=False, indent=2))
+            sys.exit(0)
     import chart_grammar
     import domain_workflows
     import excel_exporter
@@ -2976,31 +3010,10 @@ def main() -> None:
                     if args.data_contract:
                         if args.mode != "chart_grammar":
                             raise ValueError(f"--data-contract applies only to 'chart_grammar' (got {args.mode!r}).")
-                        tpl_obj = {
-                            "mode": "chart_grammar",
-                            "title": "Dataset_Figure",
-                            "output_dir": "./out_figure",
-                            "style_preset": style_ref_rebased,
-                            "journal_spec": "presentation_4_3",
-                            "data": {
-                                "source": data_ref_rebased,
-                                "x": "x_col",
-                                "y": "y_col",
-                                "group": "sample_id",
-                                "x_unit": "",
-                                "y_unit": "",
-                                "y_error": None,
-                                "error_type": "sd",
-                                "mark": "line_scatter",
-                            },
-                            "export": {
-                                "formats": ["tif", "pdf"],
-                                "dpi": 300,
-                                "compression": "lzw",
-                                "crop": "tight_in_page",
-                                "build_opju": True,
-                            },
-                        }
+                        tpl_obj = chart_grammar.build_data_contract_starter_template(
+                            style_preset=style_ref_rebased,
+                            data_source=data_ref_rebased,
+                        )
                     elif resolved_gm is not None:
                         tpl_obj = chart_grammar.generate_mode_template(args.mode)
                         tpl_obj["style_preset"] = style_ref_rebased
@@ -3020,31 +3033,7 @@ def main() -> None:
                         f"--data-contract applies only to 'chart_grammar' (got {args.mode!r}); "
                         f"run 'init-template {args.mode}' without --data-contract to get its mode-specific schema."
                     )
-                tpl_obj = {
-                    "mode": "chart_grammar",
-                    "title": "Dataset_Figure",
-                    "output_dir": "./out_figure",
-                    "style_preset": "style_publication_minimal",
-                    "journal_spec": "presentation_4_3",
-                    "data": {
-                        "source": "./processed_data.csv",
-                        "x": "x_col",
-                        "y": "y_col",
-                        "group": "sample_id",
-                        "x_unit": "",
-                        "y_unit": "",
-                        "y_error": None,
-                        "error_type": "sd",
-                        "mark": "line_scatter",
-                    },
-                    "export": {
-                        "formats": ["tif", "pdf"],
-                        "dpi": 300,
-                        "compression": "lzw",
-                        "crop": "tight_in_page",
-                        "build_opju": True,
-                    },
-                }
+                tpl_obj = chart_grammar.build_data_contract_starter_template()
             elif resolved_gm is not None:
                 tpl_obj = chart_grammar.generate_mode_template(args.mode)
             else:

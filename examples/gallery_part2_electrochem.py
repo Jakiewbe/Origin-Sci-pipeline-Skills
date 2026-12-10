@@ -850,8 +850,12 @@ def _render_single_job_with_retry(
 def generate_part2(
     gallery_dir: Path = GALLERY_DIR,
     only_names: List[str] | None = None,
+    *,
+    reuse_session: bool = False,
 ) -> List[Path]:
     """Render all 7 Part 2 electrochemistry, impedance & operando 2D figures into `gallery_dir`."""
+    import contextlib
+
     gallery_dir = Path(gallery_dir).resolve()
     gallery_dir.mkdir(parents=True, exist_ok=True)
 
@@ -905,10 +909,14 @@ def generate_part2(
 
     filter_set = {s.removesuffix(".jpg") for s in only_names} if only_names else None
     outputs: List[Path] = []
-    for out_name, long_edge, fn in jobs:
-        if filter_set is not None and out_name not in filter_set:
-            continue
-        outputs.append(_render_single_job_with_retry(out_name, long_edge, gallery_dir, fn))
+    ctx_mgr = ob.shared_origin_session() if reuse_session else contextlib.nullcontext()
+    with ctx_mgr:
+        for out_name, long_edge, fn in jobs:
+            if filter_set is not None and out_name not in filter_set:
+                continue
+            ob.set_active_style(None)
+            ob.set_active_export_spec(None)
+            outputs.append(_render_single_job_with_retry(out_name, long_edge, gallery_dir, fn))
     return outputs
 
 
@@ -916,9 +924,11 @@ def main() -> int:
     import argparse
 
     parser = argparse.ArgumentParser(description="Render Part 2 synthetic electrochemistry gallery figures.")
+    parser.add_argument("--gallery-dir", type=Path, default=GALLERY_DIR, help="Output gallery directory.")
+    parser.add_argument("--reuse-session", action="store_true", help="Reuse one shared OriginPro COM session.")
     parser.add_argument("--only", nargs="*", default=None, help="Optional subset of figure stems to render.")
     args = parser.parse_args()
-    generated = generate_part2(GALLERY_DIR, only_names=args.only)
+    generated = generate_part2(args.gallery_dir, only_names=args.only, reuse_session=bool(args.reuse_session))
     print(f"Successfully generated {len(generated)} Part 2 gallery figures.", flush=True)
     return 0
 

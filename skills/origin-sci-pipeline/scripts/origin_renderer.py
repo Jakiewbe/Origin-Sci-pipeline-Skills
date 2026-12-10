@@ -1097,8 +1097,8 @@ def _score_panel_legend_corners(
         horizontal=False,
         all_leg=all_leg,
     )
-    box_w_frac = min(0.86, max(0.18, float(est.get("box_w_frac") or 0.36)))
-    box_h_frac = min(0.76, max(0.14, float(est.get("box_h_frac") or 0.24)))
+    box_w_frac = min(0.86, max(0.24, float(est.get("box_w_frac") or 0.36) + 0.06))
+    box_h_frac = min(0.76, max(0.22, float(est.get("box_h_frac") or 0.24) + 0.08))
     series_xy, guide_pts_frac = _build_panel_corner_scoring_inputs(panel, x_bounds, y_bounds)
 
     common_kw: Dict[str, Any] = {

@@ -1,5 +1,5 @@
 """
-generate_synthetic_gallery.py - Unified 100% Synthetic Mathematical Demo Generator for SciOrigin v9.0.
+generate_synthetic_gallery.py - Unified 100% Synthetic Mathematical Demo Generator for OriginSci v9.3.
 
 Generates all 46 base showcase figures plus 6 native `compose_figure` composite plates directly in
 headless OriginPro 2024 (`skip_origin=False`) across six modular showcase suites — zero external
@@ -14,13 +14,15 @@ or private data files required:
 Usage:
     python examples/generate_synthetic_gallery.py
     python examples/generate_synthetic_gallery.py --part 6
-    python examples/generate_synthetic_gallery.py --part all
+    python examples/generate_synthetic_gallery.py --part all --reuse-session
     python examples/generate_synthetic_gallery.py --verify-only
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
+import inspect
 import sys
 from pathlib import Path
 from typing import List
@@ -28,9 +30,12 @@ from typing import List
 EXAMPLES_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EXAMPLES_DIR.parent
 GALLERY_DIR = REPO_ROOT / "assets" / "gallery"
+SCRIPTS_DIR = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
 
 if str(EXAMPLES_DIR) not in sys.path:
     sys.path.insert(0, str(EXAMPLES_DIR))
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 _PART_SPECS = (
     ("1", "gallery_part1_characterization", "generate_part1"),
@@ -51,25 +56,41 @@ _V90_COMPOSITE_PLATES = (
 )
 
 
-def run_gallery_parts(part: str = "all", gallery_dir: Path = GALLERY_DIR) -> List[Path]:
+def run_gallery_parts(
+    part: str = "all",
+    gallery_dir: Path = GALLERY_DIR,
+    *,
+    reuse_session: bool = False,
+) -> List[Path]:
     """Dynamically import and execute the requested synthetic gallery generation part(s)."""
     gallery_dir = Path(gallery_dir).resolve()
     gallery_dir.mkdir(parents=True, exist_ok=True)
     generated: List[Path] = []
 
-    for part_id, mod_name, fn_name in _PART_SPECS:
-        if part not in ("all", part_id):
-            continue
-        try:
-            mod = importlib.import_module(mod_name)
-        except ModuleNotFoundError:
-            if part != part_id:
-                print(f"[Gallery] Skipping missing module {mod_name} ...", flush=True)
+    if reuse_session:
+        import origin_builder as ob
+
+        session_ctx = ob.shared_origin_session()
+    else:
+        session_ctx = contextlib.nullcontext()
+
+    with session_ctx:
+        for part_id, mod_name, fn_name in _PART_SPECS:
+            if part not in ("all", part_id):
                 continue
-            raise
-        gen_fn = getattr(mod, fn_name)
-        paths = gen_fn(gallery_dir)
-        generated.extend(Path(p) for p in paths)
+            try:
+                mod = importlib.import_module(mod_name)
+            except ModuleNotFoundError:
+                if part != part_id:
+                    print(f"[Gallery] Skipping missing module {mod_name} ...", flush=True)
+                    continue
+                raise
+            gen_fn = getattr(mod, fn_name)
+            if "reuse_session" in inspect.signature(gen_fn).parameters:
+                paths = gen_fn(gallery_dir, reuse_session=reuse_session)
+            else:
+                paths = gen_fn(gallery_dir)
+            generated.extend(Path(p) for p in paths)
 
     print(f"[Gallery] Completed {len(generated)} figure(s) in {gallery_dir}", flush=True)
     return generated
@@ -142,7 +163,7 @@ def audit_gallery_nyquist_and_composite_frames(gallery_dir: Path = GALLERY_DIR) 
 
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate 100% synthetic SciOrigin v9.0 showcase figures and native compose_figure plates via headless OriginPro 2024."
+        description="Generate 100% synthetic OriginSci v9.3 showcase figures and native compose_figure plates via headless OriginPro 2024."
     )
     parser.add_argument(
         "--part",
@@ -161,9 +182,14 @@ def main(argv: List[str] | None = None) -> int:
         action="store_true",
         help="Run mechanical frame & composite-plate geometry guard on existing gallery JPEGs without launching OriginPro.",
     )
+    parser.add_argument(
+        "--reuse-session",
+        action="store_true",
+        help="Hold one shared headless OriginPro COM session across all gallery parts/figures to eliminate cold-start overhead.",
+    )
     args = parser.parse_args(argv)
     if not args.verify_only:
-        run_gallery_parts(part=args.part, gallery_dir=args.gallery_dir)
+        run_gallery_parts(part=args.part, gallery_dir=args.gallery_dir, reuse_session=bool(args.reuse_session))
     audit_gallery_nyquist_and_composite_frames(args.gallery_dir)
     return 0
 

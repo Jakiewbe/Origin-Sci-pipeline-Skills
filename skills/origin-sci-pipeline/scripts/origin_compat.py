@@ -1680,7 +1680,7 @@ def get_last_session_compat_snapshot() -> Optional[Dict[str, Any]]:
     }
 
 
-def reset_session_compat_state() -> None:
+def reset_session_compat_state(*, preserve_live_op: Optional[Any] = None) -> None:
     global _LAST_SESSION_COMPAT_SNAPSHOT
     if (
         _COMPAT_STATE.caps is not None
@@ -1689,10 +1689,20 @@ def reset_session_compat_state() -> None:
         or _COMPAT_STATE.export_receipts
     ):
         _LAST_SESSION_COMPAT_SNAPSHOT = snapshot_session_compat_state()
-    _COMPAT_STATE.caps = None
     _COMPAT_STATE.warnings.clear()
     _COMPAT_STATE.diagnostics.clear()
     _COMPAT_STATE.export_receipts.clear()
+    if preserve_live_op is not None:
+        live_id = id(preserve_live_op)
+        kept = {
+            k: v
+            for k, v in _COMPAT_STATE.oc_bridge_state.items()
+            if isinstance(k, tuple) and len(k) >= 1 and k[0] == live_id and v is True
+        }
+        _COMPAT_STATE.oc_bridge_state.clear()
+        _COMPAT_STATE.oc_bridge_state.update(kept)
+        return
+    _COMPAT_STATE.caps = None
     _COMPAT_STATE.oc_bridge_state.clear()
     for fpath in list(_COMPAT_STATE.oc_temp_files):
         try:

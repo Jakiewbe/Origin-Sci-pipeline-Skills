@@ -3582,12 +3582,16 @@ def _compile_universal_chart_grammar(
         guides = list(p_auto_guides) + _build_guides_from_cfg(p_cfg.get("guides", []), theme)
         p_meta_merged = dict(p_cfg.get("meta") or {})
         p_meta_merged.update(p_extra_meta)
-        if ("legend_style" in p_cfg and p_cfg["legend_style"] is not None) or (
-            "legend_style" in cfg and cfg["legend_style"] is not None
-        ):
+        show_leg_val = p_cfg.get("show_legend") if ("show_legend" in p_cfg and p_cfg.get("show_legend") is not None) else cfg.get("show_legend")
+        explicit_panel_leg = p_cfg.get("legend_style") if ("legend_style" in p_cfg and p_cfg.get("legend_style") is not None) else None
+        if show_leg_val is False and explicit_panel_leg is None:
+            eff_leg_st = "none"
             p_meta_merged["explicit_legend_style"] = True
+        else:
+            if explicit_panel_leg is not None or ("legend_style" in cfg and cfg["legend_style"] is not None):
+                p_meta_merged["explicit_legend_style"] = True
+            eff_leg_st = p_cfg.get("legend_style", cfg.get("legend_style", "none" if is_pie_panel else ("interior_top_dual" if has_y2 else "corner_upper_left")))
         eff_coord = "pie" if is_pie_panel else str(p_cfg.get("coord", "cartesian"))
-        default_leg_st = "none" if is_pie_panel else ("interior_top_dual" if has_y2 else "corner_upper_left")
 
         compiled_panels.append(
             PanelSpec(
@@ -3607,7 +3611,7 @@ def _compile_universal_chart_grammar(
                 guides=guides,
                 equal_aspect=bool(p_cfg.get("equal_aspect", False)),
                 align_zero=bool(p_cfg.get("align_zero", has_y2)),
-                legend_style=p_cfg.get("legend_style", cfg.get("legend_style", default_leg_st)),
+                legend_style=eff_leg_st,
                 box_linewidth_pt=float(p_cfg.get("box_linewidth_pt", default_lw)),
                 share_x_with=p_cfg.get("share_x_with"),
                 share_y_with=p_cfg.get("share_y_with"),
@@ -7950,17 +7954,17 @@ def compile_config_to_figure_spec(
         solved_plan = solve_figure_layout_inches(fig_spec, runtime_spec)
         fig_spec.meta["layout_plan"] = solved_plan.to_dict()
 
-    # Stamp explicit_legend_style provenance when raw `cfg` (or `cfg["panels"][i]`) explicitly set `legend_style`
+    # Stamp explicit_legend_style provenance when raw `cfg` (or `cfg["panels"][i]`) explicitly set `legend_style` or `show_legend=False`
     top_has_leg_style = "legend_style" in cfg and cfg["legend_style"] is not None
+    top_hide_leg = cfg.get("show_legend") is False
     raw_cfg_panels = cfg.get("panels") if isinstance(cfg.get("panels"), list) else []
     for idx_pnl, pnl_sp in enumerate(fig_spec.panels):
-        raw_p_has = (
-            idx_pnl < len(raw_cfg_panels)
-            and isinstance(raw_cfg_panels[idx_pnl], dict)
-            and "legend_style" in raw_cfg_panels[idx_pnl]
-            and raw_cfg_panels[idx_pnl]["legend_style"] is not None
-        )
-        if top_has_leg_style or raw_p_has:
+        raw_p = raw_cfg_panels[idx_pnl] if (idx_pnl < len(raw_cfg_panels) and isinstance(raw_cfg_panels[idx_pnl], dict)) else {}
+        raw_p_has = "legend_style" in raw_p and raw_p["legend_style"] is not None
+        raw_p_hide = raw_p.get("show_legend") is False
+        if top_has_leg_style or raw_p_has or raw_p_hide or (top_hide_leg and not raw_p_has):
+            if (raw_p_hide and not raw_p_has) or (top_hide_leg and not raw_p_has and not top_has_leg_style):
+                pnl_sp.legend_style = "none"
             pnl_sp.meta["explicit_legend_style"] = True
 
     # Allow top-level `x_breaks`, `y_breaks`, and `linked_top_x` across any single-panel mode
@@ -8623,3 +8627,36 @@ def generate_mode_template(mode: str) -> Dict[str, Any]:
         else:
             tpl["subtype"] = implied_sub
     return tpl
+
+
+def build_data_contract_starter_template(
+    *,
+    style_preset: str = "style_publication_minimal",
+    data_source: str = "./processed_data.csv",
+) -> Dict[str, Any]:
+    """Return the clean single-table CSV/Excel `data` + `export` starter config for `chart_grammar --data-contract`."""
+    return {
+        "mode": "chart_grammar",
+        "title": "Dataset_Figure",
+        "output_dir": "./out_figure",
+        "style_preset": str(style_preset or "style_publication_minimal"),
+        "journal_spec": "presentation_4_3",
+        "data": {
+            "source": str(data_source or "./processed_data.csv"),
+            "x": "x_col",
+            "y": "y_col",
+            "group": "sample_id",
+            "x_unit": "",
+            "y_unit": "",
+            "y_error": None,
+            "error_type": "sd",
+            "mark": "line_scatter",
+        },
+        "export": {
+            "formats": ["tif", "pdf"],
+            "dpi": 300,
+            "compression": "lzw",
+            "crop": "tight_in_page",
+            "build_opju": True,
+        },
+    }

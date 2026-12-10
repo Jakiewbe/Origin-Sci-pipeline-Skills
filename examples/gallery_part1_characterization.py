@@ -980,8 +980,15 @@ def _render_tga_thermal(tmp_dir: Path) -> Path:
 # ---------------------------------------------------------------------------
 # Public Entrypoint
 # ---------------------------------------------------------------------------
-def generate_part1(gallery_dir: Path = GALLERY_DIR, only_stems: Optional[List[str]] = None) -> List[Path]:
+def generate_part1(
+    gallery_dir: Path = GALLERY_DIR,
+    only_stems: Optional[List[str]] = None,
+    *,
+    reuse_session: bool = False,
+) -> List[Path]:
     """Render all 10 Part-1 characterization & deconvolution gallery JPEGs via headless OriginPro 2024."""
+    import contextlib
+
     out_dir = Path(gallery_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1003,9 +1010,13 @@ def generate_part1(gallery_dir: Path = GALLERY_DIR, only_stems: Optional[List[st
 
     generated: List[Path] = []
     print(f"Generating Part 1 Characterization Gallery ({len(jobs)} figures) -> {out_dir}", flush=True)
-    for stem, fn, target_px in jobs:
-        dst_jpg = out_dir / f"{stem}.jpg"
-        generated.append(_run_with_com_retry(stem, fn, dst_jpg, target_px))
+    ctx_mgr = ob.shared_origin_session() if reuse_session else contextlib.nullcontext()
+    with ctx_mgr:
+        for stem, fn, target_px in jobs:
+            ob.set_active_style(None)
+            ob.set_active_export_spec(None)
+            dst_jpg = out_dir / f"{stem}.jpg"
+            generated.append(_run_with_com_retry(stem, fn, dst_jpg, target_px))
     return generated
 
 
@@ -1013,9 +1024,11 @@ def main() -> int:
     import argparse
 
     ap = argparse.ArgumentParser(description="Render Part 1 Characterization Gallery in headless OriginPro.")
+    ap.add_argument("--gallery-dir", type=Path, default=GALLERY_DIR, help="Output gallery directory.")
+    ap.add_argument("--reuse-session", action="store_true", help="Reuse one shared OriginPro COM session.")
     ap.add_argument("--only", nargs="*", default=None, help="Optional subset of figure stems to render.")
     args = ap.parse_args()
-    paths = generate_part1(GALLERY_DIR, only_stems=args.only)
+    paths = generate_part1(args.gallery_dir, only_stems=args.only, reuse_session=bool(args.reuse_session))
     print(f"Completed Part 1: {len(paths)} JPEG figures written.", flush=True)
     return 0
 

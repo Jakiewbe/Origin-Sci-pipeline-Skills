@@ -358,7 +358,12 @@ def _render_single_job_inprocess(out_name: str, gallery_dir: Path) -> Path:
         return dst_jpg
 
 
-def generate_part4(gallery_dir: Path = GALLERY_DIR, only_names: List[str] | None = None) -> List[Path]:
+def generate_part4(
+    gallery_dir: Path = GALLERY_DIR,
+    only_names: List[str] | None = None,
+    *,
+    reuse_session: bool = False,
+) -> List[Path]:
     """Render all 6 Part 4 cross-science showcase figures natively in headless OriginPro 2024."""
     gallery_dir = Path(gallery_dir).resolve()
     gallery_dir.mkdir(parents=True, exist_ok=True)
@@ -366,6 +371,36 @@ def generate_part4(gallery_dir: Path = GALLERY_DIR, only_names: List[str] | None
     target_names = [k for k in jobs.keys() if (not only_names or k in set(only_names))]
 
     saved_paths: List[Path] = []
+    if reuse_session:
+        import origin_builder as ob
+
+        failed_names: List[str] = []
+        with ob.shared_origin_session():
+            for out_name in target_names:
+                print(f"[Part 4] Rendering native OriginPro cross-science showcase (shared session): {out_name} ...", flush=True)
+                ob.set_active_style(None)
+                ob.set_active_export_spec(None)
+                try:
+                    saved_paths.append(_render_single_job_inprocess(out_name, gallery_dir))
+                except Exception as exc:
+                    print(f"  [Shared session fallback queued] {out_name}: {exc}", flush=True)
+                    if ob._is_fatal_origin_com_error(exc, ob._SHARED_ORIGIN_STATE.get("op")):
+                        ob._SHARED_ORIGIN_STATE["healthy"] = False
+                    failed_names.append(out_name)
+        if not failed_names:
+            return saved_paths
+        if ob._SHARED_ORIGIN_STATE.get("active"):
+            with ob.shared_origin_session():
+                for out_name in failed_names:
+                    ob.set_active_style(None)
+                    ob.set_active_export_spec(None)
+                    try:
+                        saved_paths.append(_render_single_job_inprocess(out_name, gallery_dir))
+                    except Exception as exc_retry:
+                        raise RuntimeError(f"Shared-session retry failed for {out_name}: {exc_retry}") from exc_retry
+            return saved_paths
+        target_names = failed_names
+
     script_path = str(Path(__file__).resolve())
     for out_name in target_names:
         print(f"[Part 4] Rendering native OriginPro cross-science showcase: {out_name} ...", flush=True)
@@ -396,9 +431,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Render Part 4 SciOrigin cross-science showcase figures.")
     parser.add_argument("--single", type=str, default=None, help="Internal single-figure worker target.")
     parser.add_argument("--gallery-dir", type=Path, default=GALLERY_DIR, help="Output gallery directory.")
+    parser.add_argument("--reuse-session", action="store_true", help="Reuse one shared OriginPro COM session.")
     parser.add_argument("names", nargs="*", help="Optional subset of figure stems to render.")
     cli_args = parser.parse_args()
     if cli_args.single:
         _render_single_job_inprocess(cli_args.single, cli_args.gallery_dir)
     else:
-        generate_part4(gallery_dir=cli_args.gallery_dir, only_names=cli_args.names or None)
+        generate_part4(
+            gallery_dir=cli_args.gallery_dir,
+            only_names=cli_args.names or None,
+            reuse_session=bool(cli_args.reuse_session),
+        )
