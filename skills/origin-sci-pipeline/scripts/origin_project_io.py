@@ -8012,16 +8012,26 @@ _EDIT_WS_PROJECT_NAME = "project.opju"
 _EDIT_WS_REV_RE = re.compile(r"^r[0-9]{1,6}$")
 _EDIT_WS_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EDIT_WS_PLAN_RE = re.compile(r"^pl-[0-9a-f]{16}$")
-_EDIT_WS_STAGE_RE = re.compile(r"^r[0-9]{1,6}(?:___[0-9a-f]{16})?$")
+_EDIT_WS_STAGE_RE = re.compile(r"^r[0-9]{1,6}(?:___[0-9a-f]{16}(?:_t[1-9][0-9]{0,2})?)?$")
 
 
-def edit_ws_stage_key(rev_id: str, request_id: Optional[str] = None) -> str:
-    """Collision-free, Windows-safe staging key (triple-underscore hex hash is disjoint from legacy `r<n>__<rid>`)."""
+def edit_ws_stage_key(
+    rev_id: str,
+    request_id: Optional[str] = None,
+    *,
+    attempt: Optional[int] = None,
+) -> str:
+    """Collision-free, Windows-safe, per-attempt immutable staging key."""
     rev = edit_ws_validate_revision_id(rev_id)
     if not request_id:
         return rev
     rid = edit_ws_validate_request_id(request_id)
-    return f"{rev}___{hashlib.sha256(rid.encode('utf-8')).hexdigest()[:16]}"
+    h = hashlib.sha256(rid.encode("utf-8")).hexdigest()[:16]
+    if attempt is not None:
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1 or attempt > 999:
+            raise ValueError(f"ERR_INVALID_STAGE: attempt must be an int in 1..999, got {attempt!r}.")
+        return f"{rev}___{h}_t{attempt}"
+    return f"{rev}___{h}"
 
 
 def edit_ws_request_filename(request_id: str) -> str:
@@ -8482,6 +8492,7 @@ def edit_ws_commit_revision(
     parent: Optional[str] = None,
     request_id: Optional[str] = None,
     plan_id: Optional[str] = None,
+    stage_key: Optional[str] = None,
     set_current: bool = True,
 ) -> Dict[str, Any]:
     """Freeze a staged candidate into `revisions/<rev_id>/` and atomically advance the ledger."""
@@ -8489,8 +8500,23 @@ def edit_ws_commit_revision(
     root = Path(ws_root).resolve()
     paths = edit_ws_paths(root)
     staged_proj = assert_no_symlink_lineage(staged_project, label="staged_project")
-    req_skey = edit_ws_stage_key(rev_id, request_id) if request_id else rev_id
-    expected_skey = req_skey if (request_id and staged_proj.parent.name == req_skey) else rev_id
+    if stage_key is not None:
+        expected_skey = edit_ws_validate_stage_key(stage_key)
+        if request_id:
+            req_prefix = edit_ws_stage_key(rev_id, request_id)
+            if expected_skey != req_prefix and not expected_skey.startswith(f"{req_prefix}_t"):
+                raise ValueError(
+                    f"ERR_INVALID_STAGE: stage_key {expected_skey!r} does not match rev {rev_id!r} and request {request_id!r}."
+                )
+        elif expected_skey != rev_id:
+            raise ValueError(f"ERR_INVALID_STAGE: stage_key {expected_skey!r} does not match rev {rev_id!r}.")
+    else:
+        req_skey = edit_ws_stage_key(rev_id, request_id) if request_id else rev_id
+        parent_name = staged_proj.parent.name
+        if request_id and (parent_name == req_skey or parent_name.startswith(f"{req_skey}_t")):
+            expected_skey = parent_name
+        else:
+            expected_skey = rev_id
     skey = edit_ws_validate_stage_key(expected_skey)
     staged_dir = edit_ws_member_path(root, f"staging/{skey}")
     if staged_proj.parent != staged_dir.resolve() or not staged_proj.is_file():

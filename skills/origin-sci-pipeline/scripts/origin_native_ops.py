@@ -5533,44 +5533,25 @@ def edit_apply_plan(
             }
 
         new_rev = pio.edit_ws_next_revision_id(ws)
-        stage_key = pio.edit_ws_stage_key(new_rev, rid)
-        rid_suffix = stage_key.split("___", 1)[1]
-        prior_stage_key = stage_key
-        if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress":
-            rec_skey = existing.get("stage_key")
-            if (
-                isinstance(rec_skey, str)
-                and pio._EDIT_WS_STAGE_RE.fullmatch(rec_skey.strip())
-                and rec_skey.strip().endswith(f"___{rid_suffix}")
-            ):
-                prior_stage_key = rec_skey.strip()
+        stage_key = pio.edit_ws_stage_key(new_rev, rid, attempt=attempt_count)
+        rid_hash = pio.edit_ws_stage_key(new_rev, rid).split("___", 1)[1]
         preserved_interrupted_rel: Optional[str] = None
         if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress":
-            if prior_stage_key != stage_key:
-                # Different revision prefix (`r1___<hash>` vs `r2___<hash>`): already disjoint, so keep in place.
-                try:
-                    prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{prior_stage_key}")
-                    if prior_staged_dir.is_dir():
-                        preserved_interrupted_rel = f"staging/{prior_stage_key}"
-                except OSError:
-                    pass
-                pio.edit_ws_purge_staging(ws_root, stage_key)
-            else:
-                prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
-                keep_int = f"_interrupted_{stage_key}_try{attempt_count - 1}"
-                keep_int_dir = pio.edit_ws_member_path(ws_root, f"staging/{keep_int}")
-                if prior_staged_dir.is_dir():
-                    if keep_int_dir.exists():
-                        shutil.rmtree(keep_int_dir, ignore_errors=True)
+            rec_skey = existing.get("stage_key")
+            if isinstance(rec_skey, str):
+                cand_skey = rec_skey.strip()
+                if (
+                    cand_skey != stage_key
+                    and pio._EDIT_WS_STAGE_RE.fullmatch(cand_skey)
+                    and "___" in cand_skey
+                    and cand_skey.split("___", 1)[1].split("_t", 1)[0] == rid_hash
+                ):
                     try:
-                        os.rename(str(prior_staged_dir), str(keep_int_dir))
-                        preserved_interrupted_rel = f"staging/{keep_int}"
+                        if pio.edit_ws_member_path(ws_root, f"staging/{cand_skey}").is_dir():
+                            preserved_interrupted_rel = f"staging/{cand_skey}"
                     except OSError:
-                        pio.edit_ws_purge_staging(ws_root, stage_key)
-                elif keep_int_dir.is_dir():
-                    preserved_interrupted_rel = f"staging/{keep_int}"
-        else:
-            pio.edit_ws_purge_staging(ws_root, stage_key)
+                        pass
+        pio.edit_ws_purge_staging(ws_root, stage_key)
         in_prog_receipt: Dict[str, Any] = {
             "schema_version": EDIT_REQUEST_SCHEMA,
             "kind": "apply",
@@ -5813,6 +5794,7 @@ def edit_apply_plan(
             parent=base_rev,
             request_id=rid,
             plan_id=plan_id,
+            stage_key=stage_key,
             set_current=True,
         )
         receipt = _edit_build_apply_receipt(ws_root, ws, new_rev, manifest2, rid, effective_digest)
