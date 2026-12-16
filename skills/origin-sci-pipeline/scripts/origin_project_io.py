@@ -7989,3 +7989,369 @@ def audit_opju_project_or_dir(
         "tif_pass": tif_ok,
         "tif_issues": tif_issues,
     }
+
+
+# ---------------------------------------------------------------------------
+# Edit Workspace: crash-safe revision ledger, plans & request receipts
+# ---------------------------------------------------------------------------
+# A workspace is a self-contained directory that owns immutable `.opju` revision snapshots:
+#   workspace.json                      atomic current-revision pointer + revision ledger
+#   revisions/<rev>/project.opju        frozen project bytes (hash-locked in workspace.json)
+#   revisions/<rev>/manifest.json       inspection inventory, refs, digests, preview hashes
+#   revisions/<rev>/previews/*.jpg|png  per-graph thumbnails for before/after review
+#   staging/<rev>/                      in-progress candidates (never treated as committed)
+#   plans/<plan_id>.json                inspected edit plans bound to one base revision
+#   requests/<request_id>.json          idempotency receipts for apply/undo
+# The original user project is only ever read once (copied into `r0`); nothing here mutates it.
+
+EDIT_WS_SCHEMA_VERSION = 1
+_EDIT_WS_PROJECT_NAME = "project.opju"
+_EDIT_WS_REV_RE = re.compile(r"^r[0-9]{1,6}$")
+_EDIT_WS_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_EDIT_WS_PLAN_RE = re.compile(r"^pl-[0-9a-f]{16}$")
+
+
+def edit_ws_now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def edit_ws_validate_revision_id(raw_rev: Any) -> str:
+    if not isinstance(raw_rev, str) or not _EDIT_WS_REV_RE.fullmatch(raw_rev.strip()):
+        raise ValueError(f"ERR_INVALID_REVISION: Revision id must look like 'r0'..'r999999', got {raw_rev!r}.")
+    return raw_rev.strip()
+
+
+def edit_ws_validate_request_id(raw_req: Any) -> str:
+    if not isinstance(raw_req, str) or not _EDIT_WS_REQ_RE.fullmatch(raw_req.strip()):
+        raise ValueError(
+            f"ERR_INVALID_REQUEST_ID: request_id must be 1..64 chars of [A-Za-z0-9._-], got {raw_req!r}."
+        )
+    return raw_req.strip()
+
+
+def edit_ws_validate_workspace_id(raw_ws: Any) -> str:
+    if not isinstance(raw_ws, str) or not _EDIT_WS_REQ_RE.fullmatch(raw_ws.strip()):
+        raise ValueError(
+            f"ERR_INVALID_WORKSPACE: workspace_id must be 1..64 chars of [A-Za-z0-9._-], got {raw_ws!r}."
+        )
+    return raw_ws.strip()
+
+
+def edit_ws_validate_plan_id(raw_plan: Any) -> str:
+    if not isinstance(raw_plan, str) or not _EDIT_WS_PLAN_RE.fullmatch(raw_plan.strip()):
+        raise ValueError(f"ERR_INVALID_PLAN: plan_id must look like 'pl-<16 hex>', got {raw_plan!r}.")
+    return raw_plan.strip()
+
+
+def edit_ws_paths(ws_dir: str | Path) -> Dict[str, Path]:
+    base = Path(ws_dir).resolve()
+    return {
+        "root": base,
+        "workspace_json": base / "workspace.json",
+        "revisions": base / "revisions",
+        "staging": base / "staging",
+        "plans": base / "plans",
+        "requests": base / "requests",
+    }
+
+
+def edit_ws_atomic_write_json(path: str | Path, payload: Any) -> str:
+    """Write JSON via temp file + `os.replace` so readers never observe a half-written ledger."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{uuid.uuid4().hex}.tmp")
+    data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    tmp.write_text(data, encoding="utf-8")
+    os.replace(tmp, p)
+    return tc.sha256_file(p)
+
+
+def edit_ws_read_json(path: str | Path, *, label: str = "JSON") -> Dict[str, Any]:
+    p = Path(path)
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"ERR_WORKSPACE_MISSING: {label} not found: {p}") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"ERR_WORKSPACE_CORRUPT: Unable to read {label} '{p}': {exc}") from exc
+    if not isinstance(obj, dict):
+        raise ValueError(f"ERR_WORKSPACE_CORRUPT: {label} '{p}' must contain a JSON object.")
+    return obj
+
+
+def edit_ws_member_path(ws_root: str | Path, rel: str) -> Path:
+    """Resolve a workspace-relative path, rejecting traversal, drive prefixes, and symlink components."""
+    root = Path(ws_root).resolve()
+    if not isinstance(rel, str) or not rel.strip():
+        raise ValueError("ERR_PATH_TRAVERSAL: Workspace-relative path must be a non-empty string.")
+    r = rel.replace("\\", "/").strip()
+    if ":" in r or r.startswith("/") or any(seg in ("", ".", "..") for seg in r.split("/")):
+        raise ValueError(f"ERR_PATH_TRAVERSAL: Invalid workspace-relative path {rel!r}.")
+    cur = root
+    for seg in r.split("/"):
+        cur = cur / seg
+        if is_symlink_or_junction(cur):
+            raise ValueError(f"ERR_SYMLINK_REJECTED: Symlink or junction in workspace path: {cur}")
+    try:
+        cur.resolve().relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"ERR_PATH_TRAVERSAL: Path '{rel}' escapes workspace '{root}'.") from exc
+    return cur
+
+
+@contextlib.contextmanager
+def edit_ws_lock(ws_dir: str | Path, *, timeout_sec: float = 5.0) -> Iterator[Path]:
+    """Exclusive OS-kernel lock on a workspace root; raises `ERR_WORKSPACE_BUSY` instead of hanging forever."""
+    root = assert_no_symlink_lineage(ws_dir, label="edit_workspace")
+    if not (root / "workspace.json").is_file():
+        raise FileNotFoundError(f"ERR_WORKSPACE_MISSING: No workspace.json under '{root}'.")
+    try:
+        with delivery_dir_lock(root, timeout_sec=timeout_sec) as locked_root:
+            yield locked_root
+    except RuntimeError as exc:
+        if "ERR_DELIVERY_LOCKED" in str(exc):
+            raise RuntimeError(f"ERR_WORKSPACE_BUSY: Workspace '{root}' is busy with another operation.") from exc
+        raise
+
+
+def edit_ws_create(
+    ws_dir: str | Path,
+    source_project: str | Path,
+    *,
+    workspace_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create an empty (un-inspected) workspace ledger pointing at `source_project` (read-only use)."""
+    src = Path(source_project).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"ERR_SOURCE_NOT_FOUND: Origin project not found: {src}")
+    if src.suffix.lower() not in (".opju", ".opj"):
+        raise ValueError(f"ERR_SOURCE_NOT_FOUND: Expected .opju or .opj project, got '{src.suffix}' for '{src}'.")
+    root = assert_no_symlink_lineage(ws_dir, label="edit_workspace")
+    paths = edit_ws_paths(root)
+    ws_id = edit_ws_validate_workspace_id(workspace_id if workspace_id is not None else root.name)
+    if paths["workspace_json"].exists():
+        return edit_ws_load(root, verify_files=False)
+    for key in ("revisions", "staging", "plans", "requests"):
+        paths[key].mkdir(parents=True, exist_ok=True)
+    ws = {
+        "schema_version": EDIT_WS_SCHEMA_VERSION,
+        "workspace_id": ws_id,
+        "source": {
+            "path": str(src),
+            "sha256": tc.sha256_file(src),
+            "size": int(src.stat().st_size),
+        },
+        "created_at": edit_ws_now_iso(),
+        "updated_at": edit_ws_now_iso(),
+        "current_revision": None,
+        "next_revision": 0,
+        "revisions": {},
+    }
+    edit_ws_atomic_write_json(paths["workspace_json"], ws)
+    return ws
+
+
+def edit_ws_verify_revision_files(ws_root: str | Path, rev_id: str, rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify a revision's project file and manifest still match the hash ledger."""
+    edit_ws_validate_revision_id(rev_id)
+    root = Path(ws_root).resolve()
+    proj_rel = str(rec.get("project_rel") or f"revisions/{rev_id}/{_EDIT_WS_PROJECT_NAME}")
+    man_rel = str(rec.get("manifest_rel") or f"revisions/{rev_id}/manifest.json")
+    proj_p = edit_ws_member_path(root, proj_rel)
+    if not proj_p.is_file():
+        raise FileNotFoundError(f"ERR_REVISION_MISSING: Revision {rev_id} project file is missing: {proj_p}")
+    actual_sha = tc.sha256_file(proj_p)
+    recorded_sha = str(rec.get("project_sha256") or "")
+    if recorded_sha and actual_sha != recorded_sha:
+        raise ValueError(
+            f"ERR_REVISION_TAMPERED: Revision {rev_id} project file '{proj_p.name}' no longer matches the hash ledger "
+            f"({actual_sha} != {recorded_sha}); the revision was modified outside the workspace."
+        )
+    man_p = edit_ws_member_path(root, man_rel)
+    if not man_p.is_file():
+        raise FileNotFoundError(f"ERR_REVISION_MISSING: Revision {rev_id} manifest is missing: {man_p}")
+    recorded_man_sha = str(rec.get("manifest_sha256") or "")
+    if recorded_man_sha and tc.sha256_file(man_p) != recorded_man_sha:
+        raise ValueError(
+            f"ERR_REVISION_TAMPERED: Revision {rev_id} manifest no longer matches the hash ledger."
+        )
+    return {"project_path": proj_p, "manifest_path": man_p, "project_sha256": actual_sha}
+
+
+def edit_ws_load(ws_dir: str | Path, *, verify_files: bool = True) -> Dict[str, Any]:
+    paths = edit_ws_paths(ws_dir)
+    ws = edit_ws_read_json(paths["workspace_json"], label="workspace.json")
+    if ws.get("schema_version") != EDIT_WS_SCHEMA_VERSION:
+        raise ValueError(f"ERR_WORKSPACE_CORRUPT: Unsupported workspace schema_version {ws.get('schema_version')!r}.")
+    revs = ws.get("revisions")
+    if not isinstance(revs, dict):
+        raise ValueError("ERR_WORKSPACE_CORRUPT: workspace.json 'revisions' must be an object.")
+    cur = ws.get("current_revision")
+    if cur is not None and cur not in revs:
+        raise ValueError(f"ERR_WORKSPACE_CORRUPT: current_revision {cur!r} is not registered in 'revisions'.")
+    if verify_files:
+        for rev_id, rec in sorted(revs.items()):
+            if not isinstance(rec, dict):
+                raise ValueError(f"ERR_WORKSPACE_CORRUPT: revision record {rev_id!r} must be an object.")
+            edit_ws_verify_revision_files(paths["root"], rev_id, rec)
+    return ws
+
+
+def edit_ws_next_revision_id(ws: Dict[str, Any]) -> str:
+    return f"r{int(ws.get('next_revision') or 0)}"
+
+
+def edit_ws_revision_project_path(ws_root: str | Path, ws: Dict[str, Any], rev_id: str) -> Path:
+    rec = (ws.get("revisions") or {}).get(rev_id)
+    if not isinstance(rec, dict):
+        raise ValueError(f"ERR_REVISION_MISSING: Unknown revision {rev_id!r}.")
+    return edit_ws_member_path(ws_root, str(rec.get("project_rel") or f"revisions/{rev_id}/{_EDIT_WS_PROJECT_NAME}"))
+
+
+def edit_ws_read_revision_manifest(ws_root: str | Path, ws: Dict[str, Any], rev_id: str) -> Dict[str, Any]:
+    rec = (ws.get("revisions") or {}).get(rev_id)
+    if not isinstance(rec, dict):
+        raise ValueError(f"ERR_REVISION_MISSING: Unknown revision {rev_id!r}.")
+    files = edit_ws_verify_revision_files(ws_root, rev_id, rec)
+    return edit_ws_read_json(files["manifest_path"], label=f"manifest of {rev_id}")
+
+
+def edit_ws_purge_staging(ws_root: str | Path, rev_id: Optional[str] = None) -> None:
+    staging = edit_ws_paths(ws_root)["staging"]
+    if not staging.is_dir():
+        return
+    targets = [staging / rev_id] if rev_id else [p for p in staging.iterdir()]
+    for t in targets:
+        if is_symlink_or_junction(t):
+            continue
+        try:
+            if t.is_dir():
+                shutil.rmtree(t, ignore_errors=True)
+            elif t.exists():
+                t.unlink()
+        except OSError:
+            pass
+
+
+def edit_ws_stage_project(ws_root: str | Path, ws: Dict[str, Any], base_rev: str, new_rev: str) -> Path:
+    """Copy the base revision project into fresh `staging/<new_rev>/project.opju` and verify its hash."""
+    edit_ws_validate_revision_id(new_rev)
+    root = Path(ws_root).resolve()
+    base_rec = (ws.get("revisions") or {}).get(base_rev)
+    if not isinstance(base_rec, dict):
+        raise ValueError(f"ERR_REVISION_MISSING: Unknown base revision {base_rev!r}.")
+    files = edit_ws_verify_revision_files(root, base_rev, base_rec)
+    stages = edit_ws_paths(root)["staging"]
+    staged_dir = stages / new_rev
+    if staged_dir.exists():
+        edit_ws_purge_staging(root, new_rev)
+    staged_dir.mkdir(parents=True, exist_ok=False)
+    dest = staged_dir / _EDIT_WS_PROJECT_NAME
+    shutil.copy2(files["project_path"], dest)
+    try:
+        if os.path.samefile(files["project_path"], dest):
+            raise ValueError("ERR_SOURCE_ALIAS: Staged copy resolved to the base revision file.")
+    except OSError:
+        pass
+    copied_sha = tc.sha256_file(dest)
+    if copied_sha != files["project_sha256"]:
+        raise RuntimeError(
+            f"ERR_SOURCE_BUSY: Staged copy hash mismatch ({copied_sha} != {files['project_sha256']})."
+        )
+    return dest
+
+
+def edit_ws_commit_revision(
+    ws_root: str | Path,
+    ws: Dict[str, Any],
+    *,
+    rev_id: str,
+    staged_project: str | Path,
+    manifest: Dict[str, Any],
+    kind: str,
+    parent: Optional[str] = None,
+    request_id: Optional[str] = None,
+    plan_id: Optional[str] = None,
+    set_current: bool = True,
+) -> Dict[str, Any]:
+    """Freeze a staged candidate into `revisions/<rev_id>/` and atomically advance the ledger."""
+    edit_ws_validate_revision_id(rev_id)
+    root = Path(ws_root).resolve()
+    paths = edit_ws_paths(root)
+    staged_dir = edit_ws_member_path(root, f"staging/{rev_id}")
+    staged_proj = Path(staged_project).resolve()
+    if staged_proj.parent != staged_dir.resolve() or not staged_proj.is_file():
+        raise ValueError(f"ERR_WORKSPACE_CORRUPT: Staged project '{staged_proj}' must live in '{staged_dir}'.")
+    rev_dir = paths["revisions"] / rev_id
+    if rev_dir.exists():
+        raise RuntimeError(f"ERR_REVISION_EXISTS: Revision {rev_id} already exists in '{rev_dir}'.")
+    proj_sha = tc.sha256_file(staged_proj)
+    manifest_path = staged_dir / "manifest.json"
+    man_sha = edit_ws_atomic_write_json(manifest_path, manifest)
+    os.rename(str(staged_dir), str(rev_dir))
+    ws.setdefault("revisions", {})[rev_id] = {
+        "parent": parent,
+        "request_id": request_id,
+        "plan_id": plan_id,
+        "kind": str(kind),
+        "project_rel": f"revisions/{rev_id}/{_EDIT_WS_PROJECT_NAME}",
+        "project_sha256": proj_sha,
+        "manifest_rel": f"revisions/{rev_id}/manifest.json",
+        "manifest_sha256": man_sha,
+        "created_at": edit_ws_now_iso(),
+    }
+    if set_current:
+        ws["current_revision"] = rev_id
+    try:
+        rev_num = int(rev_id[1:])
+        ws["next_revision"] = max(int(ws.get("next_revision") or 0), rev_num + 1)
+    except ValueError:
+        pass
+    ws["updated_at"] = edit_ws_now_iso()
+    edit_ws_atomic_write_json(paths["workspace_json"], ws)
+    return ws
+
+
+def edit_ws_switch_current(ws_root: str | Path, ws: Dict[str, Any], target_rev: str) -> Dict[str, Any]:
+    """Atomically repoint `current_revision` after re-verifying the target revision's hashes."""
+    edit_ws_validate_revision_id(target_rev)
+    recs = ws.get("revisions") or {}
+    if target_rev not in recs:
+        raise ValueError(f"ERR_REVISION_MISSING: Unknown revision {target_rev!r}.")
+    edit_ws_verify_revision_files(Path(ws_root).resolve(), target_rev, recs[target_rev])
+    ws["current_revision"] = target_rev
+    ws["updated_at"] = edit_ws_now_iso()
+    edit_ws_atomic_write_json(edit_ws_paths(ws_root)["workspace_json"], ws)
+    return ws
+
+
+def edit_ws_save_plan(ws_root: str | Path, plan: Dict[str, Any]) -> Path:
+    plan_id = edit_ws_validate_plan_id(plan.get("plan_id"))
+    out = edit_ws_paths(ws_root)["plans"] / f"{plan_id}.json"
+    edit_ws_atomic_write_json(out, plan)
+    return out
+
+
+def edit_ws_load_plan(ws_root: str | Path, plan_id: str) -> Dict[str, Any]:
+    pid = edit_ws_validate_plan_id(plan_id)
+    p = edit_ws_paths(ws_root)["plans"] / f"{pid}.json"
+    if not p.is_file():
+        raise FileNotFoundError(
+            f"ERR_PLAN_NOT_FOUND: Plan {pid!r} does not exist in this workspace; run plan-edit first."
+        )
+    return edit_ws_read_json(p, label=f"plan {pid}")
+
+
+def edit_ws_save_request(ws_root: str | Path, request_id: str, receipt: Dict[str, Any]) -> Path:
+    rid = edit_ws_validate_request_id(request_id)
+    out = edit_ws_paths(ws_root)["requests"] / f"{rid}.json"
+    edit_ws_atomic_write_json(out, receipt)
+    return out
+
+
+def edit_ws_load_request(ws_root: str | Path, request_id: str) -> Optional[Dict[str, Any]]:
+    rid = edit_ws_validate_request_id(request_id)
+    p = edit_ws_paths(ws_root)["requests"] / f"{rid}.json"
+    if not p.is_file():
+        return None
+    return edit_ws_read_json(p, label=f"request receipt {rid}")

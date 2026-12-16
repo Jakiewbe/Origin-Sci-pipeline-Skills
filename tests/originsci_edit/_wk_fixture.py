@@ -1,0 +1,345 @@
+"""COM-free synthetic workspace fixtures for edit-engine state-machine tests.
+
+Builds a real workspace on disk (same ledger / manifest / preview layout as `inspect-project` produces)
+with one or two fake graph pages, a single editable line plot per page and generated preview JPEGs.
+The native COM step is replaced by a stub (`make_stub_execute`) that mimics `_edit_execute_staged_change`
+outputs so commit / receipt / recovery / undo logic can be exercised deterministically without Origin.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from PIL import Image  # noqa: E402
+
+import origin_native_ops as ono  # noqa: E402
+import origin_project_io as pio  # noqa: E402
+
+IMG_W, IMG_H = 200, 150
+# Layer frame: [left, top, width, height] in page % -> x 10..70 %, y 10..70 %.
+# Plot data y-bounds [2, 3] under ylim [0, 10] -> band y 52..58 % (+ stroke pad).
+BAND_ROWS = (79, 87)  # 52.6 % .. 58 % of 150 px
+BAND_X = (24, 136)  # 12 % .. 68 %
+OUTSIDE_X = (150, 190)  # 75 % .. 95 % (outside the layer frame)
+OUTSIDE_ROWS = (100, 112)
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_preview(path: Path, *, w: int = IMG_W, h: int = IMG_H, draw_band: bool = False,
+                  band_rows: Tuple[int, int] = BAND_ROWS, band_x: Tuple[int, int] = BAND_X,
+                  color=(220, 40, 40), extra_bands: Optional[List[Tuple[int, int, int, int]]] = None) -> None:
+    im = Image.new("RGB", (w, h), (255, 255, 255))
+    px = im.load()
+    bands: List[Tuple[int, int, int, int]] = []
+    if draw_band:
+        bands.append((band_rows[0], band_rows[1], band_x[0], band_x[1]))
+    for eb in extra_bands or []:
+        bands.append(eb)
+    for r0, r1, x0, x1 in bands:
+        for y in range(r0, min(r1, h)):
+            for x in range(x0, min(x1, w)):
+                px[x, y] = color
+    path.parent.mkdir(parents=True, exist_ok=True)
+    im.save(path, format="JPEG", quality=92)
+
+
+def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1) -> Dict[str, Any]:
+    pages_out: List[Dict[str, Any]] = []
+    refs: Dict[str, Dict[str, Any]] = {}
+    for pidx in range(1, pages + 1):
+        short = "FakePage" if pidx == 1 else f"FakePage{pidx}"
+        long_name = "Fake Page" if pidx == 1 else f"Fake Page {pidx}"
+        pref = f"{rev}-g{pidx}"
+        plot_ref = f"{pref}-l1-p1"
+        plot = {
+            "plot_num": 1,
+            "ref": plot_ref,
+            "name": "Fake_B",
+            "dataset_name": "Fake_B",
+            "kind": "line",
+            "theme_nodes": ["Line"],
+            "plot_type_code": 0,
+            "range_string": "[FakeBook]Sheet1!(A,B)",
+            "range_with_rows": "[FakeBook]Sheet1!(A,B)[1*:10*]",
+            "binding_fingerprint": f"fp-{pidx}",
+            "book": "FakeBook",
+            "sheet": "Sheet1",
+            "x_col": "A",
+            "y_col": "B",
+            "err_cols": [],
+            "fixed_row_window": None,
+            "data_kind": "worksheet",
+            "binding_status": "ok",
+            "broken": False,
+            "is_error_bar": False,
+            "valid_point_count": 10,
+            "x_data_bounds": [0.0, 270.0],
+            "y_data_bounds": [2.0, 3.0],
+            "line_color": color,
+            "line_width_pt": 0.5,
+            "line_width_raw_units": 250.0,
+            "x_long_name": "X",
+            "y_long_name": "Signal B",
+            "primary_color": color,
+            "fill_color": "#000000",
+            "border_color": None,
+            "shading_mode": None,
+            "line_style_code": 0,
+            "symbol_code": 0,
+            "symbol_size_pt": None,
+            "group_state": 0,
+            "colorinc": 0,
+            "colormap": "Classic",
+            "theme_line_color_int": 0x010000FF,
+            "solid_color_hex": color,
+            "legend_swatch": False,
+            "source_column": {"book": "FakeBook", "sheet": "Sheet1", "y_col": "B", "formula": "",
+                              "has_cell_formula": False, "locked_by_op": False, "connector_locked": False},
+            "editable": True,
+            "reject_reasons": [],
+        }
+        layer = {
+            "layer_num": 1,
+            "is_2d_cartesian": True,
+            "is_typography_overlay": False,
+            "plot_count": 1,
+            "rect_page_pct": [10.0, 10.0, 60.0, 60.0],
+            "rect_in": [0.8, 0.6, 4.8, 3.6],
+            "axis_titles": {},
+            "legend": {"show": False, "raw_text": "", "plain_text": "", "bbox_page_pct": None},
+            "visual_objects": [],
+            "axes": {},
+            "xlim": [0.0, 10.0],
+            "ylim": [0.0, 10.0],
+            "x_scale": "linear",
+            "y_scale": "linear",
+            "x_invert": False,
+            "y_invert": False,
+            "plots": [plot],
+        }
+        pages_out.append(
+            {
+                "page_index": pidx,
+                "ref": pref,
+                "short_name": short,
+                "long_name": long_name,
+                "pe_folder": "/",
+                "width_in": 8.0,
+                "height_in": 6.0,
+                "layer_count": 1,
+                "layers": [layer],
+            }
+        )
+        refs[pref] = {"kind": "page", "revision": rev, "page_index": pidx, "short_name": short, "long_name": long_name}
+        refs[plot_ref] = {
+            "kind": "plot",
+            "revision": rev,
+            "page_index": pidx,
+            "page_short_name": short,
+            "page_long_name": long_name,
+            "layer_num": 1,
+            "plot_num": 1,
+            "dataset_name": "Fake_B",
+            "binding_fingerprint": f"fp-{pidx}",
+            "range_string": "[FakeBook]Sheet1!(A,B)",
+            "line_color": color,
+            "line_width_pt": 0.5,
+            "editable": True,
+            "reject_reasons": [],
+        }
+    inv: Dict[str, Any] = {
+        "schema_version": 1,
+        "revision": rev,
+        "index_bases": {"page_index": 1, "layer_num": 1, "plot_num": 1},
+        "pages": pages_out,
+        "refs": refs,
+        "data_digests": {},
+        "workbooks": {},
+        "operations": [],
+    }
+    inv["content_sha256"] = ono._edit_sha(ono._edit_comparable(inv))
+    return inv
+
+
+def _preview_entries_for(staged_dir: Path, pages: int) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for pidx in range(1, pages + 1):
+        short = "FakePage" if pidx == 1 else f"FakePage{pidx}"
+        rel = f"previews/_qa_previews/{pidx:02d}_{short}_preview.jpg"
+        p = staged_dir / rel
+        write_preview(p)
+        out[short] = {"page_index": pidx, "preview_rel": rel, "preview_sha256": _sha(p)}
+    return out
+
+
+def make_workspace(root: Path, *, pages: int = 1, color: str = "#FF0000",
+                   source_bytes: bytes = b"FAKE-OPJU-BASE") -> Tuple[Path, Path]:
+    """Create `<root>/source.opju` + `<root>/ws` with a committed r0 revision. Returns (ws_dir, source_path)."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    src = root / "source.opju"
+    src.write_bytes(source_bytes)
+    ws_dir = root / "ws"
+    ws = pio.edit_ws_create(ws_dir, src, workspace_id="fakews")
+    staged = ws_dir / "staging" / "r0"
+    staged.mkdir(parents=True)
+    (staged / "project.opju").write_bytes(source_bytes)
+    inv = fake_inventory("r0", color=color, pages=pages)
+    previews = _preview_entries_for(staged, pages)
+    manifest = ono._edit_build_manifest(
+        "r0", kind="source_snapshot", parent=None, ws=ws, inventory=inv, previews=previews
+    )
+    pio.edit_ws_commit_revision(
+        ws_dir,
+        ws,
+        rev_id="r0",
+        staged_project=staged / "project.opju",
+        manifest=manifest,
+        kind="source_snapshot",
+        parent=None,
+        set_current=True,
+    )
+    return ws_dir, src
+
+
+def make_stub_execute(
+    pages: int = 1,
+    *,
+    target_page_index: int = 1,
+    fail: Optional[Tuple[str, str]] = None,
+    audit: Optional[Dict[str, Any]] = None,
+    preview_mode: str = "changed_band",
+    non_target_changed: bool = False,
+    outside_change: bool = False,
+    target_page_index_for_pixels: Optional[int] = None,
+) -> Any:
+    """Return a stub for `origin_native_ops._edit_execute_staged_change`.
+
+    preview_mode: 'changed_band' (normal), 'size_change', 'error', 'missing'.
+    """
+
+    def stub(*, ws_root, ws, base_manifest, plan, new_rev, staged_proj):  # noqa: ANN001
+        staged_proj = Path(staged_proj)
+        if fail is not None:
+            return {"ok": False, "error_code": fail[0], "detail": fail[1], "stage": "apply"}
+        staged_dir = staged_proj.parent
+        base_inv = base_manifest.get("inventory") or {}
+        cand_inv = json.loads(json.dumps(base_inv))
+        cand_inv["revision"] = new_rev
+        target = plan.get("target") or {}
+        applied = False
+        for pg in cand_inv.get("pages") or []:
+            for ly in pg.get("layers") or []:
+                for pl in ly.get("plots") or []:
+                    if (
+                        int(pg.get("page_index") or 0) == int(target.get("page_index") or 0)
+                        and int(ly.get("layer_num") or 0) == int(target.get("layer_num") or 0)
+                        and int(pl.get("plot_num") or 0) == int(target.get("plot_num") or 0)
+                    ):
+                        for ch in plan.get("changes") or []:
+                            if ch["property"] == "line_color":
+                                pl["line_color"] = ch["value"]
+                                pl["primary_color"] = ch["value"]
+                                pl["solid_color_hex"] = ch["value"]
+                            elif ch["property"] == "line_width_pt":
+                                pl["line_width_pt"] = ch["value"]
+                                pl["line_width_raw_units"] = round(float(ch["value"]) * 500.0, 3)
+                            for rk, rv in (cand_inv.get("refs") or {}).items():
+                                if isinstance(rv, dict) and rv.get("kind") == "plot" and rk.endswith(
+                                    f"-g{pg.get('page_index')}-l{ly.get('layer_num')}-p{pl.get('plot_num')}"
+                                ):
+                                    rv[ch["property"]] = ch["value"]
+                        applied = True
+        if not applied:
+            return {"ok": False, "error_code": "ERR_TARGET_NOT_FOUND", "detail": "stub target missing", "stage": "precheck"}
+        old_rev = str(base_manifest.get("revision") or "r0")
+
+        def _reroute(value):
+            if isinstance(value, str) and value.startswith(old_rev + "-g"):
+                return new_rev + value[len(old_rev):]
+            return value
+
+        new_refs = {}
+        for rk, rv in (cand_inv.get("refs") or {}).items():
+            nv = dict(rv) if isinstance(rv, dict) else rv
+            if isinstance(nv, dict):
+                nv["revision"] = new_rev
+            new_refs[_reroute(rk)] = nv
+        cand_inv["refs"] = new_refs
+        for pg in cand_inv.get("pages") or []:
+            pg["ref"] = _reroute(pg.get("ref"))
+            for ly in pg.get("layers") or []:
+                for pl in ly.get("plots") or []:
+                    pl["ref"] = _reroute(pl.get("ref"))
+        cand_inv["content_sha256"] = ono._edit_sha(ono._edit_comparable(cand_inv))
+        staged_proj.write_bytes(staged_proj.read_bytes() + b"-cand")
+        base_previews = base_manifest.get("previews") or {}
+        previews: Dict[str, Dict[str, Any]] = {}
+        pix_page = target_page_index_for_pixels if target_page_index_for_pixels is not None else target_page_index
+        for gname, bpv in base_previews.items():
+            pidx = int(bpv.get("page_index") or 0)
+            rel = bpv["preview_rel"]
+            out_p = staged_dir / rel
+            if preview_mode == "error" and pidx == pix_page:
+                previews[gname] = {"page_index": pidx, "error": "preview export failed: stub"}
+                continue
+            if preview_mode == "missing" and pidx == pix_page:
+                previews[gname] = {"page_index": pidx}
+                continue
+            if preview_mode == "size_change" and pidx == pix_page:
+                write_preview(out_p, w=IMG_W + 10, h=IMG_H)
+            elif pidx == pix_page:
+                extras = [(OUTSIDE_ROWS[0], OUTSIDE_ROWS[1], OUTSIDE_X[0], OUTSIDE_X[1])] if outside_change else None
+                is_width = any(ch.get("property") == "line_width_pt" for ch in plan.get("changes") or [])
+                rows = (BAND_ROWS[0] - 1, BAND_ROWS[1] + 1) if is_width else BAND_ROWS
+                band_color = (220, 40, 40)
+                for ch in plan.get("changes") or []:
+                    if ch.get("property") == "line_color" and isinstance(ch.get("value"), str):
+                        hx = str(ch["value"]).lstrip("#")
+                        band_color = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+                write_preview(out_p, draw_band=True, band_rows=rows, color=band_color, extra_bands=extras)
+            elif non_target_changed:
+                write_preview(out_p, draw_band=True)
+            else:
+                write_preview(out_p)
+
+            previews[gname] = {"page_index": pidx, "preview_rel": rel, "preview_sha256": _sha(out_p)}
+        audit_res = audit if audit is not None else {
+            "passed": True, "status": "pass", "blocking_errors": [], "warnings": [], "warning_count": 0,
+        }
+        return {
+            "ok": True,
+            "candidate_inventory": cand_inv,
+            "candidate_previews": previews,
+            "audit": audit_res,
+            "reopen_verified": True,
+            "saved_project": str(staged_proj),
+            "diff": [{"path": f"pages.{pix_page}.layers.1.plots.1.line_color", "base": "#FF0000", "candidate": "#174A83"}],
+            "in_session_readback": [],
+        }
+
+    return stub
+
+
+def plan_color(ws_dir: Path, *, base_rev: str = "r0", target_ref: str = "r0-g1-l1-p1",
+               expected: str = "#FF0000", value: str = "#174A83") -> Dict[str, Any]:
+    return ono.edit_plan_change(
+        ws_dir, base_rev, target_ref, [{"property": "line_color", "expected": expected, "value": value}]
+    )
+
+
+def plan_width(ws_dir: Path, *, base_rev: str, target_ref: str, expected: float = 0.5, value: float = 2.0) -> Dict[str, Any]:
+    return ono.edit_plan_change(
+        ws_dir, base_rev, target_ref, [{"property": "line_width_pt", "expected": expected, "value": value}]
+    )

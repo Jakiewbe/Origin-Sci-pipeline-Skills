@@ -384,6 +384,27 @@ GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含多宿主原子安装
 
 ---
 
+## 局部改色 / 线宽：编辑工作区 CLI 与可选 MCP 适配器
+
+面向已有 `.opju` 的「只改一条曲线」窄入口：复制为工作区版本，按修订作用域对象引用定位曲线，执行后重开磁盘工程逐页比对并输出前后预览；原始工程只读。首个支持属性为 `line_color`（`#RRGGBB`）与 `line_width_pt`（0.25–20 pt）。
+
+```powershell
+# 1. 检查（复制到工作区 r0，输出图页/曲线/绑定/可编辑原因/预览）
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py inspect-project "D:\Data\Figure.opju" --workspace "D:\Work\ws1"
+# 2. 预览某个图页（工作区相对路径）
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py preview-graph --workspace "D:\Work\ws1" --revision r0 --page r0-g1
+# 3. 生成绑定版本的修改计划（不写工程；拒绝不支持的目标与无效字段）
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target r0-g1-l1-p2 --changes '[{\"property\":\"line_color\",\"expected\":\"#FF0000\",\"value\":\"#174A83\"}]'
+# 4. 执行（暂存副本 → Origin 原生修改 → 另存 → 释放 → 只读重开 → 结构 diff → 审计 → 预览区域校验 → 提交新版本 r1）
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py apply-edit --workspace "D:\Work\ws1" --plan-id pl-<16 hex> --request-id req-001
+# 5. 撤销（只切回已校验父版本，保留全部版本）
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspace "D:\Work\ws1" --expect-current r1 --request-id undo-001
+```
+
+可复建样例：`python -B examples\build_edit_samples.py --out-dir verified_demos\edit_samples`（S1 双图改色/线宽、S2 能力边界、S3 中文复杂路径）。可选 MCP 适配器与独立安装说明见 [integrations/originsci_mcp/README.md](integrations/originsci_mcp/README.md)，专项测试见 `tests/originsci_edit/run_edit_tests.py`。
+
+---
+
 ## License
 
 Released under the MIT License.

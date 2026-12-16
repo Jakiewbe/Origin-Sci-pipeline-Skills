@@ -1,0 +1,23 @@
+# Example snippet for a Hermes `config.yaml` (or an isolated HERMES_HOME/config.yaml copy).
+# Replace every <PLACEHOLDER> with an absolute path on your machine; nothing here is required for the CLI.
+# The adapter speaks MCP stdio only (no network listener, no persistent COM session, no database).
+mcp_servers:
+  originsci:
+    # Interpreter that has `mcp==2.3.0` installed (a dedicated venv is recommended; see README.md).
+    command: '<MCP_VENV>/Scripts/python.exe'
+    args:
+      - '-B'
+      - '<REPO_ROOT>/integrations/originsci_mcp/server.py'
+    env:
+      # Read-only source directory (or ';'-separated directories) that hosts the .opju/.opj projects to inspect.
+      ORIGINSCI_MCP_INPUT_ROOT: '<DIR_WITH_SAVED_OPJU_PROJECTS>'
+      # Writable directory that owns all edit workspaces (revisions, plans, receipts, previews, logs).
+      ORIGINSCI_MCP_WORKSPACE_ROOT: '<DIR_FOR_EDIT_WORKSPACES>'
+      # Scientific interpreter with originpro/OriginPro COM; the adapter launches the existing CLI with it.
+      ORIGINSCI_PYTHON: '<SCIENCE_PYTHON_WITH_ORIGINPRO>'
+      # Optional: seconds to wait for the single native-operation lock (default 0 = return ERR_MCP_BUSY at once).
+      ORIGINSCI_MCP_LOCK_WAIT_S: '0'
+    enabled: true
+
+# Disable / remove: delete the `originsci` entry above (or set `enabled: false`).
+# The OriginSci CLI (`skills/origin-sci-pipeline/scripts/run_pipeline.py`) keeps working with zero MCP dependencies.

@@ -1,0 +1,6 @@
+# Optional MCP adapter dependencies (verified with Python 3.11 on Windows).
+# Install into a dedicated virtual environment, e.g.:
+#   python -m venv mcp_venv
+#   mcp_venv\Scripts\python.exe -m pip install -r integrations/originsci_mcp/requirements.txt
+# The OriginSci CLI itself does NOT need this package; it keeps using its own scientific environment.
+mcp==2.3.0

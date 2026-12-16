@@ -1,0 +1,325 @@
+"""MCP stdio protocol tests for `integrations/originsci_mcp/server.py` (raw JSON-RPC client, no SDK in the client).
+
+Run:  <py311> -B -m unittest tests.originsci_edit.test_originsci_mcp_protocol -v
+Requires ORIGINSCI_MCP_PYTHON (an interpreter with `mcp==2.3.0`) for the server; the native flow additionally
+requires ORIGINSCI_PYTHON (or the test interpreter) to import originpro for the CLI subprocess.
+"""
+from __future__ import annotations
+
+import base64
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+from mcp_stdio_client import McpRpcError, StdioMcpClient, text_payload  # noqa: E402
+
+SERVER_PY = REPO_ROOT / "integrations" / "originsci_mcp" / "server.py"
+
+
+def _mcp_python() -> str | None:
+    env = os.environ.get("ORIGINSCI_MCP_PYTHON", "").strip()
+    if env and Path(env).is_file():
+        return env
+    return None
+
+
+def _cli_python() -> str | None:
+    env = os.environ.get("ORIGINSCI_PYTHON", "").strip()
+    if env and Path(env).is_file():
+        return env
+    try:
+        import originpro  # noqa: F401
+
+        return sys.executable
+    except Exception:
+        return None
+
+
+def _server_cmd() -> list[str]:
+    mcp_py = _mcp_python()
+    assert mcp_py, "ORIGINSCI_MCP_PYTHON not set"
+    return [mcp_py, "-B", str(SERVER_PY)]
+
+
+class _McpBase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if _mcp_python() is None:
+            raise unittest.SkipTest("ORIGINSCI_MCP_PYTHON (mcp==2.3.0 interpreter) is not configured")
+        cls.tmp = Path(tempfile.mkdtemp(prefix="originsci_mcp_proto_"))
+        cls.input_root = cls.tmp / "input"
+        cls.ws_root = cls.tmp / "workspaces"
+        cls.input_root.mkdir(parents=True)
+        cls.ws_root.mkdir(parents=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _start(self, *, cli_python: str | None = None) -> StdioMcpClient:
+        env = dict(os.environ)
+        env["ORIGINSCI_MCP_INPUT_ROOT"] = str(self.input_root)
+        env["ORIGINSCI_MCP_WORKSPACE_ROOT"] = str(self.ws_root)
+        cp = cli_python or _cli_python()
+        if cp:
+            env["ORIGINSCI_PYTHON"] = cp
+        return StdioMcpClient(_server_cmd(), env=env, cwd=str(REPO_ROOT))
+
+
+class TestMcpProtocolAndGuardrails(_McpBase):
+    def test_01_handshake_and_tool_enumeration(self):
+        c = self._start()
+        try:
+            init = c.initialize()
+            self.assertEqual(init.get("protocolVersion"), "2025-06-18")
+            self.assertEqual((init.get("serverInfo") or {}).get("name"), "originsci")
+            self.assertIn("tools", (init.get("capabilities") or {}))
+            tools = c.list_tools()
+            names = sorted(t["name"] for t in tools)
+            self.assertEqual(names, ["apply_edit", "inspect_project", "plan_edit", "preview_graph", "undo_edit"])
+            by_name = {t["name"]: t for t in tools}
+            self.assertEqual(
+                sorted((by_name["plan_edit"]["inputSchema"].get("required") or [])),
+                ["base_revision", "changes", "target_ref", "workspace_id"],
+            )
+            self.assertEqual(
+                sorted((by_name["apply_edit"]["inputSchema"].get("required") or [])),
+                ["plan_id", "request_id", "workspace_id"],
+            )
+            # JSON-RPC error for unknown method (protocol level, not a tool error)
+            with self.assertRaises(McpRpcError) as ctx:
+                c.request("does/not_exist", {})
+            self.assertEqual(ctx.exception.code, -32601)
+        finally:
+            c.close()
+
+    def test_02_path_confinement_and_unknown_fields(self):
+        # put a sentinel file outside the input root that must never be readable
+        outside = self.tmp / "secret.opju"
+        outside.write_bytes(b"SECRET")
+        c = self._start()
+        try:
+            c.initialize()
+            # traversal, absolute, drive-relative, wrong extension, missing file
+            for bad in ("../secret.opju", str(outside), "C:/Windows/win.ini", "notes.txt", "nope.opju", "a\\..\\b.opju"):
+                res = c.call_tool("inspect_project", {"project_path": bad})
+                self.assertTrue(res.get("isError"), bad)
+                pay = text_payload(res)
+                self.assertEqual(pay.get("status"), "error", bad)
+                self.assertIn(pay.get("error_code"), ("ERR_PATH_OUTSIDE_ROOT", "ERR_INVALID_ARGUMENT", "ERR_SOURCE_NOT_FOUND"), bad)
+            # unknown workspace id rejected
+            res = c.call_tool("preview_graph", {"workspace_id": "nosuch_ws", "revision": "r0", "page_ref": "r0-g1"})
+            self.assertTrue(res.get("isError"))
+            self.assertEqual(text_payload(res)["error_code"], "ERR_WORKSPACE_MISSING")
+            # invalid workspace id characters
+            res = c.call_tool("inspect_project", {"workspace_id": "../escape"})
+            self.assertTrue(res.get("isError"))
+            self.assertIn(text_payload(res)["error_code"], ("ERR_INVALID_ARGUMENT", "ERR_PATH_OUTSIDE_ROOT"))
+            # unknown extra argument must be rejected before any CLI call
+            res = c.call_tool("plan_edit", {
+                "workspace_id": "nosuch_ws", "base_revision": "r0", "target_ref": "r0-g1-l1-p1",
+                "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
+                "shell": "whoami",
+            })
+            self.assertTrue(res.get("isError"))
+            self.assertEqual(text_payload(res)["error_code"], "ERR_UNKNOWN_FIELD")
+            # unknown tool
+            res = c.call_tool("run_shell", {"cmd": "whoami"})
+            self.assertTrue(res.get("isError"))
+        finally:
+            c.close()
+
+    def test_03_single_flight_lock_returns_busy(self):
+        ws = self.ws_root / "lockws"
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "workspace.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+        c = self._start()
+        held = False
+        try:
+            c.initialize()
+            import msvcrt
+
+            fd = os.open(str(self.ws_root / ".mcp_native_op.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            if os.fstat(fd).st_size < 1:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, 0)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            held = True
+            res = c.call_tool("preview_graph", {"workspace_id": "lockws", "revision": "r0", "page_ref": "r0-g1"})
+            self.assertTrue(res.get("isError"))
+            pay = text_payload(res)
+            self.assertEqual(pay["error_code"], "ERR_MCP_BUSY", pay)
+            os.lseek(fd, 0, 0)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            held = False
+            # now lock is free: the same call proceeds to the CLI (which fails on the fake workspace, not busy)
+            res2 = c.call_tool("preview_graph", {"workspace_id": "lockws", "revision": "r0", "page_ref": "r0-g1"})
+            self.assertTrue(res2.get("isError"))
+            self.assertNotEqual(text_payload(res2).get("error_code"), "ERR_MCP_BUSY")
+        finally:
+            if held:
+                try:
+                    import msvcrt
+
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    os.close(fd)
+                except Exception:
+                    pass
+            c.close()
+
+
+@unittest.skipUnless(_cli_python() is not None, "CLI python with originpro is not available")
+class TestMcpNativeFlow(_McpBase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        import origin_builder as ob  # noqa: F401  (scripts dir already on sys.path via cli python)
+
+        sys.path.insert(0, str(REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"))
+        import origin_builder as ob
+
+        spec = importlib.util.spec_from_file_location("build_edit_samples", REPO_ROOT / "examples" / "build_edit_samples.py")
+        assert spec and spec.loader
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        cls.s1_rel = "S1/双图工程 [S1].opju"
+        s1_abs = cls.input_root / "S1" / "双图工程 [S1].opju"
+        with ob.origin_session() as op:
+            builder.build_s1(op, s1_abs)
+        cls.s1_sha = __import__("hashlib").sha256(s1_abs.read_bytes()).hexdigest()
+
+    def test_10_full_demo_flow_over_mcp_stdio(self):
+        c = self._start()
+        try:
+            c.initialize()
+            # 1. inspect_project on the Chinese relative path
+            r = c.call_tool("inspect_project", {"project_path": self.s1_rel, "workspace_id": "mcpdemo"}, timeout=180)
+            self.assertFalse(r.get("isError"), r)
+            ins = text_payload(r)
+            self.assertEqual(ins["status"], "success")
+            self.assertEqual(ins["revision"], "r0")
+            self.assertNotIn("workspace_path", ins)
+            self.assertNotIn("path", ins.get("source", {}))
+            self.assertEqual(len(ins["pages"]), 2)
+            self.assertTrue(all(o["editable"] for o in ins["objects"]))
+            # re-read existing workspace via workspace_id only
+            r_re = c.call_tool("inspect_project", {"workspace_id": "mcpdemo"}, timeout=60)
+            self.assertEqual(text_payload(r_re)["revision"], "r0")
+            # 2. preview_graph returns image block + relative path
+            r_pv = c.call_tool("preview_graph", {"workspace_id": "mcpdemo", "revision": "r0", "page_ref": "r0-g2"})
+            self.assertFalse(r_pv.get("isError"), r_pv)
+            blocks = r_pv.get("content") or []
+            img_blocks = [b for b in blocks if b.get("type") == "image"]
+            self.assertEqual(len(img_blocks), 1)
+            self.assertEqual(img_blocks[0].get("mimeType"), "image/jpeg")
+            raw = base64.b64decode(img_blocks[0]["data"])
+            self.assertTrue(raw[:2] == b"\xff\xd8")
+            pv_pay = text_payload(r_pv)
+            self.assertTrue(pv_pay["image_included"])
+            self.assertTrue(pv_pay["preview_rel"].startswith("revisions/r0/previews/"))
+            # 3. plan_edit
+            r_pl = c.call_tool("plan_edit", {
+                "workspace_id": "mcpdemo", "base_revision": "r0", "target_ref": "r0-g1-l1-p2",
+                "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
+            })
+            self.assertFalse(r_pl.get("isError"), r_pl)
+            pl = text_payload(r_pl)
+            self.assertEqual(pl["status"], "success")
+            self.assertEqual(pl["old_values"], {"line_color": "#FF0000"})
+            self.assertEqual(pl["new_values"], {"line_color": "#174A83"})
+            self.assertTrue(pl["linked_objects"][0]["type"] == "legend_line_swatch")
+            plan_id = pl["plan_id"]
+            # 4. apply_edit
+            r_ap = c.call_tool("apply_edit", {"workspace_id": "mcpdemo", "plan_id": plan_id, "request_id": "mcp-req-1"}, timeout=300)
+            self.assertFalse(r_ap.get("isError"), r_ap)
+            ap = text_payload(r_ap)
+            self.assertEqual(ap["status"], "success")
+            self.assertEqual(ap["revision"], "r1")
+            self.assertTrue(ap["reopen_verified"])
+            self.assertTrue(ap["audit"]["passed"])
+            self.assertTrue(ap["preview_comparison"]["CycleA"]["region_audit"]["ok"])
+            self.assertTrue(ap["preview_comparison"]["CycleB"]["byte_identical"])
+            self.assertIn("r1", ap["previews"]["after"]["CycleA"]["preview_rel"])
+            # replay
+            r_ap2 = c.call_tool("apply_edit", {"workspace_id": "mcpdemo", "plan_id": plan_id, "request_id": "mcp-req-1"}, timeout=120)
+            self.assertTrue(text_payload(r_ap2)["idempotent_replay"])
+            # 5. undo_edit + replay
+            r_un = c.call_tool("undo_edit", {"workspace_id": "mcpdemo", "expect_current_revision": "r1", "request_id": "mcp-undo-1"})
+            self.assertFalse(r_un.get("isError"), r_un)
+            un = text_payload(r_un)
+            self.assertEqual(un["revision"], "r0")
+            r_un2 = c.call_tool("undo_edit", {"workspace_id": "mcpdemo", "expect_current_revision": "r1", "request_id": "mcp-undo-1"})
+            un2 = text_payload(r_un2)
+            self.assertTrue(un2["idempotent_replay"])
+            self.assertEqual(un2["current_revision"], "r0")
+            # source project never modified
+            s1_abs = self.input_root / "S1" / "双图工程 [S1].opju"
+            self.assertEqual(__import__("hashlib").sha256(s1_abs.read_bytes()).hexdigest(), self.s1_sha)
+            # server call log recorded the chain
+            log_p = self.ws_root / "_mcp_logs" / "calls.jsonl"
+            self.assertTrue(log_p.is_file())
+            tools_logged = [json.loads(l)["tool"] for l in log_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+            for expected in ("inspect_project", "preview_graph", "plan_edit", "apply_edit", "undo_edit"):
+                self.assertIn(expected, tools_logged)
+        finally:
+            c.close()
+
+    def test_11_concurrent_apply_same_request_single_revision(self):
+        """Two MCP server processes submitting the same request concurrently: exactly one revision, no duplicates."""
+        # prepare an inspected workspace directly through the CLI-independent fixture path (MCP inspect once)
+        c0 = self._start()
+        try:
+            c0.initialize()
+            r = c0.call_tool("inspect_project", {"project_path": self.s1_rel, "workspace_id": "concdemo"}, timeout=180)
+            self.assertFalse(r.get("isError"), r)
+            r_pl = c0.call_tool("plan_edit", {
+                "workspace_id": "concdemo", "base_revision": "r0", "target_ref": "r0-g2-l1-p2",
+                "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#C00000"}],
+            })
+            plan_id = text_payload(r_pl)["plan_id"]
+        finally:
+            c0.close()
+        results = {}
+
+        def worker(tag: str):
+            cl = self._start()
+            try:
+                cl.initialize()
+                res = cl.call_tool("apply_edit", {"workspace_id": "concdemo", "plan_id": plan_id,
+                                                  "request_id": "conc-req-1"}, timeout=240)
+                results[tag] = (res.get("isError"), text_payload(res))
+            except Exception as exc:  # protocol/timeout error
+                results[tag] = ("exc", str(exc))
+            finally:
+                cl.close()
+
+        threads = [threading.Thread(target=worker, args=(f"w{i}",)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=260)
+        self.assertEqual(sorted(results.keys()), ["w0", "w1"])
+        revs = sorted(p.name for p in (self.ws_root / "concdemo" / "revisions").iterdir() if p.is_dir())
+        self.assertEqual(revs, ["r0", "r1"], results)
+        ok_payloads = [p for err, p in results.values() if err is False and isinstance(p, dict) and p.get("status") == "success"]
+        busy_or_stale = [p for err, p in results.values() if isinstance(p, dict) and p.get("status") == "error"
+                         and p.get("error_code") in ("ERR_MCP_BUSY", "ERR_PLAN_STALE", "ERR_WORKSPACE_BUSY")]
+        # either one succeeded and the other was busy/stale, or both returned the same committed revision (replay)
+        self.assertTrue(ok_payloads or busy_or_stale, results)
+        for _, p in results.values():
+            if isinstance(p, dict) and p.get("status") == "error":
+                self.assertIn(p.get("error_code"), ("ERR_MCP_BUSY", "ERR_PLAN_STALE", "ERR_WORKSPACE_BUSY", "ERR_PLAN_NOT_FOUND"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
