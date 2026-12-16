@@ -526,8 +526,8 @@ class TestApplyFaultInjection(_Base):
         self.assertTrue((self.ws / "requests" / pio.edit_ws_request_filename("req-A")).is_file())
         self.assertTrue((self.ws / "requests" / pio.edit_ws_request_filename("req-a")).is_file())
 
-    def test_40e_legacy_receipts_and_stage_keys_upgrade_cleanly(self):
-        """Pre-upgrade legacy `<rid>.json` receipts, `r<n>__<rid>` stage keys, and trailing-dot IDs stay compatible."""
+    def test_40e_legacy_receipts_replay_and_leave_unknown_stage_dirs_untouched(self):
+        """Pre-upgrade `<rid>.json` receipts (incl. trailing-dot `undo-1.`) stay readable while unknown stage dirs are untouched."""
         plan = fx.plan_color(self.ws, value="#174A83")
         eff_digest = ono._edit_sha(
             {
@@ -536,12 +536,12 @@ class TestApplyFaultInjection(_Base):
                 "changes": plan["changes"],
             }
         )
-        # 1. Legacy interrupted `in_progress` receipt at `requests/req-a.json` with legacy `r1__h<16hex>` stage_key
+        # 1. Pre-upgrade legacy `in_progress` receipt at `requests/req-a.json` with non-hashed stage_key
         legacy_skey = f"r1__h{pio.edit_ws_stage_key('r1', 'req-a').split('___')[1]}"
         legacy_stage_dir = self.ws / "staging" / legacy_skey
         legacy_stage_dir.mkdir(parents=True, exist_ok=True)
-        (legacy_stage_dir / "project.opju").write_bytes(b"LEGACY-INTERRUPTED")
-        # Also test a literal request_id matching `h<16hex>` — must NEVER collide with `req-a`'s new `r1___<16hex>`
+        (legacy_stage_dir / "project.opju").write_bytes(b"LEGACY-UNTOUCHED")
+        # Literal `h<16hex>` request_id never collides with `req-a`'s triple-underscore `r1___<16hex>`
         literal_h_rid = legacy_skey.split("__", 1)[1]
         self.assertNotEqual(pio.edit_ws_stage_key("r1", "req-a"), legacy_skey)
         self.assertNotEqual(pio.edit_ws_stage_key("r1", literal_h_rid), pio.edit_ws_stage_key("r1", "req-a"))
@@ -565,22 +565,20 @@ class TestApplyFaultInjection(_Base):
         # Case-distinct `req-A` must NOT read legacy `req-a.json` on Windows NTFS
         self.assertIsNone(pio.edit_ws_load_request(self.ws, "req-A"))
         self.assertEqual(pio.edit_ws_load_request(self.ws, "req-a")["stage_key"], legacy_skey)
-        # Retrying `req-a` must preserve the legacy staging directory under `preserved_staging_rel`
+        # Retrying `req-a` stages into its disjoint `r1___<16hex>` dir without touching/deleting `legacy_stage_dir`
         with mock.patch.object(ono, "_edit_execute_staged_change", fx.make_stub_execute(self.pages)), \
                 mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash retry")):
             with self.assertRaises(RuntimeError):
                 ono.edit_apply_plan(self.ws, plan["plan_id"], "req-a")
         rec_after = _receipt(self.ws, "req-a")
         self.assertEqual(rec_after["attempt_count"], 2)
-        self.assertTrue(rec_after.get("preserved_staging_rel"))
-        self.assertEqual((self.ws / rec_after["preserved_staging_rel"] / "project.opju").read_bytes(), b"LEGACY-INTERRUPTED")
-        self.assertFalse(legacy_stage_dir.exists())
+        self.assertIsNone(rec_after.get("preserved_staging_rel"))
+        self.assertEqual((legacy_stage_dir / "project.opju").read_bytes(), b"LEGACY-UNTOUCHED")
         # 2. Legacy trailing-dot receipt (`undo-1.`) committed at `requests/undo-1..json` replays cleanly
         res_apply = self._apply(plan["plan_id"], "req-dot.")
         self.assertEqual(res_apply["status"], "success", res_apply)
         res_undo = ono.edit_undo_change(self.ws, "r1", "undo-1.")
         self.assertEqual(res_undo["status"], "success", res_undo)
-        # Move the hashed undo receipt to the legacy `<rid>.json` path to simulate a pre-upgrade workspace
         hashed_undo = self.ws / "requests" / pio.edit_ws_request_filename("undo-1.")
         legacy_undo = self.ws / "requests" / "undo-1..json"
         hashed_undo.rename(legacy_undo)
@@ -589,122 +587,72 @@ class TestApplyFaultInjection(_Base):
         self.assertTrue(res_undo_replay["idempotent_replay"])
         self.assertEqual(res_undo_replay["revision"], "r0")
 
-    def test_40f_ambiguous_legacy_stage_dir_untouched_and_trailing_dot_apply_recovers(self):
-        """Ambiguous legacy `r1__h<16hex>` dirs are never stolen/purged; sole-owner Windows trailing-dot apply dirs recover."""
-        plan = fx.plan_color(self.ws, value="#174A83")
-        ws_id = pio.edit_ws_load(self.ws, verify_files=False)["workspace_id"]
-        eff_digest = ono._edit_sha(
-            {"base_revision": "r0", "target_ref": plan["target_ref"], "changes": plan["changes"]}
-        )
-        # (a) Two pre-upgrade receipts (`h<16hex>` and `req-a`) share legacy `r1__h<16hex>` -> MUST stay untouched
-        shared_hex = pio.edit_ws_stage_key("r1", "req-a").split("___")[1]
-        shared_legacy_skey = f"r1__h{shared_hex}"
-        shared_dir = self.ws / "staging" / shared_legacy_skey
-        shared_dir.mkdir(parents=True, exist_ok=True)
-        (shared_dir / "project.opju").write_bytes(b"SHARED-LEGACY-BYTES")
-        (self.ws / "requests").mkdir(parents=True, exist_ok=True)
-        for rid_i in (f"h{shared_hex}", "req-a"):
-            (self.ws / "requests" / f"{rid_i}.json").write_text(
-                json.dumps(
-                    {
-                        "schema_version": ono.EDIT_REQUEST_SCHEMA,
-                        "kind": "apply",
-                        "workspace_id": ws_id,
-                        "request_id": rid_i,
-                        "request_digest": eff_digest,
-                        "plan_id": plan["plan_id"],
-                        "status": "in_progress",
-                        "attempt_count": 1,
-                        "execution_mode": "origin_native",
-                        "base_revision": "r0",
-                        "target_revision": "r1",
-                        "stage_key": shared_legacy_skey,
-                        "started_at": ono._edit_now_iso(),
-                    }
-                ),
-                encoding="utf-8",
-            )
-        with mock.patch.object(ono, "_edit_execute_staged_change", fx.make_stub_execute(self.pages)), \
-                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash shared")):
-            with self.assertRaises(RuntimeError):
-                ono.edit_apply_plan(self.ws, plan["plan_id"], f"h{shared_hex}")
-        rec_h = _receipt(self.ws, f"h{shared_hex}")
-        self.assertIsNone(rec_h.get("preserved_staging_rel"))
-        # Shared legacy staging dir was neither moved nor deleted
-        self.assertEqual((shared_dir / "project.opju").read_bytes(), b"SHARED-LEGACY-BYTES")
+    def test_40f_retry_after_undo_preserves_prior_rev_stage_dir(self):
+        """After A interrupts on r1, B commits r1, and undo returns to r0, A's retry (target r2) preserves r1___<hash>."""
+        plan_a = fx.plan_color(self.ws, value="#174A83")
+        plan_b = fx.plan_color(self.ws, value="#008800")
 
-        # (b) Legacy trailing-dot `apply` receipt (`req-dot-old.`) with sole-owner Windows-normalized dir `r1__req-dot-old`
-        dot_dir = self.ws / "staging" / "r1__req-dot-old"
-        dot_dir.mkdir(parents=True, exist_ok=True)
-        (dot_dir / "project.opju").write_bytes(b"LEGACY-TRAILING-DOT-APPLY")
-        (self.ws / "requests" / "req-dot-old..json").write_text(
-            json.dumps(
-                {
-                    "schema_version": ono.EDIT_REQUEST_SCHEMA,
-                    "kind": "apply",
-                    "workspace_id": ws_id,
-                    "request_id": "req-dot-old.",
-                    "request_digest": eff_digest,
-                    "plan_id": plan["plan_id"],
-                    "status": "in_progress",
-                    "attempt_count": 1,
-                    "execution_mode": "origin_native",
-                    "base_revision": "r0",
-                    "target_revision": "r1",
-                    "stage_key": "r1__req-dot-old.",
-                    "started_at": ono._edit_now_iso(),
-                }
-            ),
-            encoding="utf-8",
-        )
-        with mock.patch.object(ono, "_edit_execute_staged_change", fx.make_stub_execute(self.pages)), \
-                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash dot")):
-            with self.assertRaises(RuntimeError):
-                ono.edit_apply_plan(self.ws, plan["plan_id"], "req-dot-old.")
-        rec_dot = _receipt(self.ws, "req-dot-old.")
-        self.assertTrue(rec_dot.get("preserved_staging_rel"))
-        self.assertEqual((self.ws / rec_dot["preserved_staging_rel"] / "project.opju").read_bytes(), b"LEGACY-TRAILING-DOT-APPLY")
-        self.assertFalse(dot_dir.exists())
+        def make_marker_stub(marker: bytes):
+            base_stub = fx.make_stub_execute(self.pages)
 
-        # (c) Legacy unique dir where `os.rename` raises OSError must NOT be purged
-        locked_dir = self.ws / "staging" / "r1__req-locked"
-        locked_dir.mkdir(parents=True, exist_ok=True)
-        (locked_dir / "project.opju").write_bytes(b"LOCKED-LEGACY")
-        (self.ws / "requests" / "req-locked.json").write_text(
-            json.dumps(
-                {
-                    "schema_version": ono.EDIT_REQUEST_SCHEMA,
-                    "kind": "apply",
-                    "workspace_id": ws_id,
-                    "request_id": "req-locked",
-                    "request_digest": eff_digest,
-                    "plan_id": plan["plan_id"],
-                    "status": "in_progress",
-                    "attempt_count": 1,
-                    "execution_mode": "origin_native",
-                    "base_revision": "r0",
-                    "target_revision": "r1",
-                    "stage_key": "r1__req-locked",
-                    "started_at": ono._edit_now_iso(),
-                }
-            ),
-            encoding="utf-8",
-        )
+            def _wrapped(**kwargs):
+                res = base_stub(**kwargs)
+                Path(kwargs["staged_proj"]).write_bytes(marker)
+                return res
+
+            return _wrapped
+
+        # 1. Request A interrupts on r1 -> stages into `staging/r1___<hash(A)>`
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"A-TRY1-R1")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash A r1")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-undo-retry-a")
+        sk_a_r1 = pio.edit_ws_stage_key("r1", "req-undo-retry-a")
+        self.assertEqual((self.ws / "staging" / sk_a_r1 / "project.opju").read_bytes(), b"A-TRY1-R1")
+        # 2. Request B commits r1, then undo restores r0 (next_revision is now 2 -> r2)
+        res_b = self._apply(plan_b["plan_id"], "req-undo-retry-b")
+        self.assertEqual(res_b["status"], "success", res_b)
+        self.assertEqual(res_b["revision"], "r1")
+        res_undo = ono.edit_undo_change(self.ws, "r1", "undo-for-retry")
+        self.assertEqual(res_undo["status"], "success", res_undo)
+        self.assertEqual(pio.edit_ws_load(self.ws)["current_revision"], "r0")
+        self.assertEqual(pio.edit_ws_next_revision_id(pio.edit_ws_load(self.ws)), "r2")
+        # 3. Retrying A (now targeting r2) must preserve `r1___<hash(A)>` under `preserved_staging_rel`
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"A-TRY2-R2")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash A r2")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-undo-retry-a")
+        rec_a = _receipt(self.ws, "req-undo-retry-a")
+        self.assertEqual(rec_a["attempt_count"], 2)
+        self.assertEqual(rec_a["target_revision"], "r2")
+        self.assertEqual(rec_a["stage_key"], pio.edit_ws_stage_key("r2", "req-undo-retry-a"))
+        self.assertTrue(rec_a.get("preserved_staging_rel"))
+        self.assertEqual((self.ws / rec_a["preserved_staging_rel"] / "project.opju").read_bytes(), b"A-TRY1-R1")
+        self.assertFalse((self.ws / "staging" / sk_a_r1).exists())
+        # 4. If `os.rename` fails on an older-rev stage dir, it must NOT be purged
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"C-TRY1-R2")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash C r2")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-undo-retry-c")
+        sk_c_r2 = pio.edit_ws_stage_key("r2", "req-undo-retry-c")
+        res_d = self._apply(plan_b["plan_id"], "req-undo-retry-d")
+        self.assertEqual(res_d["revision"], "r2")
+        ono.edit_undo_change(self.ws, "r2", "undo-for-retry-2")
         orig_rename = ono.os.rename
 
-        def deny_legacy_rename(src, dst):
-            if str(src).endswith("r1__req-locked"):
-                raise PermissionError("simulated lock on legacy dir")
+        def deny_old_rename(src, dst):
+            if str(src).endswith(sk_c_r2):
+                raise PermissionError("simulated lock on older rev stage dir")
             return orig_rename(src, dst)
 
-        with mock.patch.object(ono.os, "rename", side_effect=deny_legacy_rename), \
-                mock.patch.object(ono, "_edit_execute_staged_change", fx.make_stub_execute(self.pages)), \
-                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash locked")):
+        with mock.patch.object(ono.os, "rename", side_effect=deny_old_rename), \
+                mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"C-TRY2-R3")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash C r3")):
             with self.assertRaises(RuntimeError):
-                ono.edit_apply_plan(self.ws, plan["plan_id"], "req-locked")
-        rec_locked = _receipt(self.ws, "req-locked")
-        self.assertIsNone(rec_locked.get("preserved_staging_rel"))
-        self.assertEqual((locked_dir / "project.opju").read_bytes(), b"LOCKED-LEGACY")
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-undo-retry-c")
+        rec_c = _receipt(self.ws, "req-undo-retry-c")
+        self.assertIsNone(rec_c.get("preserved_staging_rel"))
+        self.assertEqual((self.ws / "staging" / sk_c_r2 / "project.opju").read_bytes(), b"C-TRY1-R2")
 
     def test_41_crash_after_dir_promotion_before_ledger(self):
         plan = fx.plan_color(self.ws)

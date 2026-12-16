@@ -8013,7 +8013,6 @@ _EDIT_WS_REV_RE = re.compile(r"^r[0-9]{1,6}$")
 _EDIT_WS_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EDIT_WS_PLAN_RE = re.compile(r"^pl-[0-9a-f]{16}$")
 _EDIT_WS_STAGE_RE = re.compile(r"^r[0-9]{1,6}(?:___[0-9a-f]{16})?$")
-_EDIT_WS_LEGACY_STAGE_RE = re.compile(r"^r[0-9]{1,6}__[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def edit_ws_stage_key(rev_id: str, request_id: Optional[str] = None) -> str:
