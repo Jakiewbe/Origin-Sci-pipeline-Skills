@@ -7962,8 +7962,9 @@ def compile_config_to_figure_spec(
         raw_p = raw_cfg_panels[idx_pnl] if (idx_pnl < len(raw_cfg_panels) and isinstance(raw_cfg_panels[idx_pnl], dict)) else {}
         raw_p_has = "legend_style" in raw_p and raw_p["legend_style"] is not None
         raw_p_hide = raw_p.get("show_legend") is False
-        if top_has_leg_style or raw_p_has or raw_p_hide or (top_hide_leg and not raw_p_has):
-            if (raw_p_hide and not raw_p_has) or (top_hide_leg and not raw_p_has and not top_has_leg_style):
+        raw_p_show = raw_p.get("show_legend") is True
+        if top_has_leg_style or raw_p_has or raw_p_hide or (top_hide_leg and not raw_p_has and not raw_p_show):
+            if (raw_p_hide and not raw_p_has) or (top_hide_leg and not raw_p_has and not raw_p_show and not top_has_leg_style):
                 pnl_sp.legend_style = "none"
             pnl_sp.meta["explicit_legend_style"] = True
 
