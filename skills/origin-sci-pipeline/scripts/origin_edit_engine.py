@@ -61,18 +61,42 @@ def _edit_tracked_origin_session(state: Dict[str, bool]):
 # Contract (single source shared by CLI and MCP adapter):
 #   * Object refs are issued per revision: `<rev>-g<pageIndex>-l<layerNum>-p<plotNum>`
 #     (all indices 1-based; page index follows the deterministic PE BFS order stored in the manifest).
-#   * First supported property set: `line_color` (hex) and `line_width_pt` (Origin `-w` units = 1/500 pt).
-#   * Only plain 2D, ungrouped, solid line plots bound to unlocked worksheet columns are editable.
+#   * Supported D1 property set:
+#       - `line`: `line_color`, `line_width_pt`, `line_style`
+#       - `scatter`: `symbol_color`, `symbol_size_pt`
+#       - `line_symbol`: `line_color`, `line_width_pt`, `line_style`, `symbol_color`, `symbol_size_pt`
+#   * Only plain 2D, ungrouped, solid-color line / scatter / line_symbol plots bound to unlocked worksheet columns are editable.
 #   * Every mutation runs on a staged copy, is saved, the project handle is released, the candidate is
 #     reopened read-only from disk, re-inspected, structurally diffed against the base revision and audited.
 
 EDIT_INVENTORY_SCHEMA = 1
 EDIT_PLAN_SCHEMA = 1
 EDIT_REQUEST_SCHEMA = 1
-_EDIT_ALLOWED_PROPERTIES = ("line_color", "line_width_pt")
+_EDIT_ALLOWED_PROPERTIES = (
+    "line_color",
+    "line_width_pt",
+    "line_style",
+    "symbol_color",
+    "symbol_size_pt",
+)
+_EDIT_EDITABLE_KINDS = ("line", "scatter", "line_symbol")
+_EDIT_KIND_PROPERTIES: Dict[str, Tuple[str, ...]] = {
+    "line": ("line_color", "line_width_pt", "line_style"),
+    "scatter": ("symbol_color", "symbol_size_pt"),
+    "line_symbol": ("line_color", "line_width_pt", "line_style", "symbol_color", "symbol_size_pt"),
+}
+_EDIT_LINE_STYLE_TO_CODE: Dict[str, int] = {
+    "solid": 0,
+    "dash": 1,
+    "dot": 2,
+    "dash_dot": 3,
+}
+_EDIT_CODE_TO_LINE_STYLE: Dict[int, str] = {v: k for k, v in _EDIT_LINE_STYLE_TO_CODE.items()}
 _EDIT_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _EDIT_LINE_WIDTH_MIN_PT = 0.25
 _EDIT_LINE_WIDTH_MAX_PT = 20.0
+_EDIT_SYMBOL_SIZE_MIN_PT = 1.0
+_EDIT_SYMBOL_SIZE_MAX_PT = 48.0
 _EDIT_PREVIEW_STEM_FALLBACK = "Graph"
 
 _EDIT_DIFF_PAGE_KEYS = ("short_name", "long_name", "pe_folder", "width_in", "height_in", "layer_count")
@@ -115,13 +139,17 @@ _EDIT_DIFF_PLOT_KEYS = (
     "line_color",
     "line_width_pt",
     "line_width_raw_units",
+    "line_style",
     "primary_color",
     "fill_color",
     "border_color",
     "shading_mode",
     "line_style_code",
+    "symbol_color",
     "symbol_code",
     "symbol_size_pt",
+    "symbol_interior",
+    "symbol_shape",
     "group_state",
     "colorinc",
     "colormap",
@@ -228,27 +256,56 @@ def _edit_theme_child(node: Any, name: str) -> Any:
     return None
 
 
-def _edit_theme_line_color_int(dp: Any) -> Optional[int]:
-    """Direct solid RGB/indexed color carried by `Line.Color` theme node (None when color-list driven)."""
+def _edit_theme_node_int(parent: Any, key: str) -> Optional[int]:
+    """Read a known integer child value from a Theme node without probing mismatched getter types."""
+    if parent is None or _edit_theme_child(parent, key) is None:
+        return None
     try:
-        line_node = _edit_theme_child(dp.obj.Theme, "Line")
-        if line_node is None:
-            return None
-        col_node = _edit_theme_child(line_node, "Color")
-        if col_node is None:
-            return None
-        val = line_node.GetIntValue("Color")
+        val = parent.GetIntValue(key)
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             return None
         fv = float(val)
         if not math.isfinite(fv):
             return None
-        iv = int(round(fv))
-        if iv < 0:
+        return int(round(fv))
+    except Exception:
+        return None
+
+
+def _edit_theme_node_double(parent: Any, key: str) -> Optional[float]:
+    """Read a known floating-point child value from a Theme node."""
+    if parent is None or _edit_theme_child(parent, key) is None:
+        return None
+    try:
+        val = parent.GetDoubleValue(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        fv = float(val)
+        if not math.isfinite(fv):
+            return None
+        return fv
+    except Exception:
+        return None
+
+
+def _edit_theme_line_color_int(dp: Any) -> Optional[int]:
+    """Direct solid RGB/indexed color carried by `Line.Color` theme node (None when color-list driven)."""
+    try:
+        line_node = _edit_theme_child(dp.obj.Theme, "Line")
+        iv = _edit_theme_node_int(line_node, "Color")
+        if iv is None or iv < 0:
             return None
         return iv
     except Exception:
         return None
+
+
+def _edit_hex_to_lt_color(hex_color: str) -> int:
+    """Encode `#RRGGBB` for LabTalk `set -c` / `set -cl`, preserving Origin black index `1` for `#000000`."""
+    norm = ot.normalize_hex(hex_color)
+    if norm == "#000000":
+        return 1
+    return int(ot.hex_to_origin_rgb_int(norm))
 
 
 def _edit_plot_kind_from_nodes(nodes: Sequence[str]) -> str:
@@ -281,7 +338,17 @@ def _edit_plot_live_state(dp: Any) -> Dict[str, Any]:
         "colormap": None,
         "color_rgb": None,
         "theme_line_color_int": None,
+        "theme_line_style_code": None,
+        "theme_line_connect": None,
         "solid_color_hex": None,
+        "theme_symbol_edge_color_int": None,
+        "theme_symbol_fill_color_int": None,
+        "theme_symbol_type": None,
+        "theme_symbol_size_unit": None,
+        "theme_symbol_size_pt": None,
+        "theme_symbol_interior": None,
+        "theme_symbol_shape": None,
+        "solid_symbol_color_hex": None,
     }
     nodes = _edit_plot_theme_nodes(dp)
     st["theme_nodes"] = nodes
@@ -305,14 +372,142 @@ def _edit_plot_live_state(dp: Any) -> Dict[str, Any]:
             st["color_rgb"] = ot.rgb_to_hex(int(c[0]), int(c[1]), int(c[2]))
     except Exception:
         st["color_rgb"] = None
-    st["theme_line_color_int"] = _edit_theme_line_color_int(dp)
-    st["solid_color_hex"] = None
-    if st["theme_line_color_int"] is not None:
-        try:
-            st["solid_color_hex"] = oc.decode_origin_color_hex(st["theme_line_color_int"])
-        except Exception:
-            st["solid_color_hex"] = None
+    try:
+        th = dp.obj.Theme
+    except Exception:
+        th = None
+    line_node = _edit_theme_child(th, "Line") if th is not None else None
+    if line_node is not None:
+        l_col = _edit_theme_node_int(line_node, "Color")
+        if l_col is not None and l_col >= 0:
+            st["theme_line_color_int"] = l_col
+            try:
+                st["solid_color_hex"] = oc.decode_origin_color_hex(l_col)
+            except Exception:
+                st["solid_color_hex"] = None
+        st["theme_line_style_code"] = _edit_theme_node_int(line_node, "Style")
+        st["theme_line_connect"] = _edit_theme_node_int(line_node, "Connect")
+    sym_node = _edit_theme_child(th, "Symbol") if th is not None else None
+    if sym_node is not None:
+        edge_int = _edit_theme_node_int(sym_node, "EdgeColor")
+        st["theme_symbol_edge_color_int"] = edge_int
+        st["theme_symbol_fill_color_int"] = _edit_theme_node_int(sym_node, "FillColor")
+        st["theme_symbol_type"] = _edit_theme_node_int(sym_node, "Type")
+        st["theme_symbol_size_unit"] = _edit_theme_node_int(sym_node, "SizeUnit")
+        sz_d = _edit_theme_node_double(sym_node, "Size")
+        if sz_d is not None and sz_d > 0.0:
+            st["theme_symbol_size_pt"] = round(sz_d, 2)
+        st["theme_symbol_interior"] = _edit_theme_node_int(sym_node, "Interior")
+        st["theme_symbol_shape"] = _edit_theme_node_int(sym_node, "Shape")
+        if edge_int is not None and edge_int >= 0:
+            try:
+                st["solid_symbol_color_hex"] = oc.decode_origin_color_hex(edge_int)
+            except Exception:
+                st["solid_symbol_color_hex"] = None
+        elif edge_int == -9:
+            # Origin uses -9 (Auto) for symbol EdgeColor:
+            # - On line_symbol plots, Auto follows Line.Color (solid_color_hex).
+            # - On ungrouped Classic scatter plots with default black, Auto renders #000000.
+            if st["kind"] == "line_symbol" and st["solid_color_hex"] is not None:
+                st["solid_symbol_color_hex"] = st["solid_color_hex"]
+            elif (
+                st["kind"] == "scatter"
+                and st["group_state"] == 0
+                and st["colorinc"] == 0
+                and str(st["colormap"] or "").strip().lower() in ("", "classic")
+                and isinstance(st["color_rgb"], str)
+                and ot.normalize_hex(st["color_rgb"]) == "#000000"
+            ):
+                st["solid_symbol_color_hex"] = "#000000"
     return st
+
+
+def _edit_resolve_plot_props(kind: str, style_rec: Dict[str, Any], live: Dict[str, Any]) -> Dict[str, Any]:
+    """Single source of truth resolving editable line/symbol properties from style snapshot + live Theme state."""
+    has_line = kind in ("line", "line_symbol")
+    has_symbol = kind in ("scatter", "line_symbol")
+    live_color = live.get("color_rgb") if isinstance(live.get("color_rgb"), str) else None
+
+    line_color: Optional[str] = None
+    line_w: Optional[float] = None
+    line_style_code: Optional[int] = None
+    line_style: Optional[str] = None
+    if has_line:
+        line_color = style_rec.get("line_color") if isinstance(style_rec.get("line_color"), str) else None
+        if line_color is None and live_color is not None:
+            line_color = live_color
+        raw_w = style_rec.get("line_width_pt")
+        if isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool) and math.isfinite(float(raw_w)):
+            line_w = float(raw_w)
+        lt_ls = style_rec.get("line_style_code")
+        lt_ls_i = int(lt_ls) if isinstance(lt_ls, int) and not isinstance(lt_ls, bool) else None
+        th_ls_i = live.get("theme_line_style_code")
+        th_ls_i = int(th_ls_i) if isinstance(th_ls_i, int) and not isinstance(th_ls_i, bool) else None
+        if lt_ls_i is not None and th_ls_i is not None:
+            line_style_code = th_ls_i if lt_ls_i == th_ls_i else None
+        else:
+            line_style_code = th_ls_i if th_ls_i is not None else lt_ls_i
+        if line_style_code is not None:
+            line_style = _EDIT_CODE_TO_LINE_STYLE.get(line_style_code)
+    elif not has_symbol:
+        line_color = style_rec.get("line_color") if isinstance(style_rec.get("line_color"), str) else live_color
+        raw_w = style_rec.get("line_width_pt")
+        if isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool) and math.isfinite(float(raw_w)):
+            line_w = float(raw_w)
+        lt_ls = style_rec.get("line_style_code")
+        if isinstance(lt_ls, int) and not isinstance(lt_ls, bool):
+            line_style_code = int(lt_ls)
+            line_style = _EDIT_CODE_TO_LINE_STYLE.get(line_style_code)
+
+    symbol_color: Optional[str] = None
+    symbol_size_pt: Optional[float] = None
+    symbol_interior: Optional[int] = None
+    symbol_shape: Optional[int] = None
+    if has_symbol:
+        edge_int = live.get("theme_symbol_edge_color_int")
+        if isinstance(edge_int, int) and not isinstance(edge_int, bool) and edge_int >= 0:
+            try:
+                symbol_color = oc.decode_origin_color_hex(edge_int)
+            except Exception:
+                symbol_color = None
+        elif edge_int == -9:
+            symbol_color = line_color if kind == "line_symbol" else live_color
+        th_sz = live.get("theme_symbol_size_pt")
+        st_sz = style_rec.get("symbol_size_pt")
+        th_sz_f = float(th_sz) if isinstance(th_sz, (int, float)) and not isinstance(th_sz, bool) and float(th_sz) > 0 else None
+        st_sz_f = float(st_sz) if isinstance(st_sz, (int, float)) and not isinstance(st_sz, bool) and float(st_sz) > 0 else None
+        if th_sz_f is not None and st_sz_f is not None:
+            symbol_size_pt = round(th_sz_f, 2) if abs(th_sz_f - st_sz_f) <= 0.05 else None
+        elif th_sz_f is not None or st_sz_f is not None:
+            symbol_size_pt = round(th_sz_f if th_sz_f is not None else float(st_sz_f), 2)
+        si = live.get("theme_symbol_interior")
+        symbol_interior = int(si) if isinstance(si, int) and not isinstance(si, bool) else None
+        sh = live.get("theme_symbol_shape")
+        symbol_shape = int(sh) if isinstance(sh, int) and not isinstance(sh, bool) else None
+    elif not has_line:
+        st_sz = style_rec.get("symbol_size_pt")
+        if isinstance(st_sz, (int, float)) and not isinstance(st_sz, bool) and float(st_sz) > 0:
+            symbol_size_pt = round(float(st_sz), 2)
+
+    if kind == "scatter":
+        primary_color = symbol_color
+    elif has_line:
+        primary_color = line_color
+    else:
+        primary_color = style_rec.get("primary_color")
+
+    return {
+        "line_color": line_color,
+        "line_width_pt": line_w,
+        "line_width_raw_units": (round(float(line_w) * 500.0, 3) if line_w is not None else None),
+        "line_style_code": line_style_code,
+        "line_style": line_style,
+        "symbol_color": symbol_color,
+        "symbol_size_pt": symbol_size_pt,
+        "symbol_interior": symbol_interior,
+        "symbol_shape": symbol_shape,
+        "primary_color": primary_color,
+    }
 
 
 def _edit_find_graph(op: Any, short_name: str, pe_folder: str = "") -> Any:
@@ -491,22 +686,29 @@ def _edit_plot_gates(
         reasons.append(
             {
                 "code": "ERR_LAYER_NOT_2D_CARTESIAN",
-                "detail": "Layer is not a 2D Cartesian data layer (3D/ternary/polar/overlay layers are not editable in v1).",
+                "detail": "Layer is not a 2D Cartesian data layer (3D/ternary/polar/overlay layers are not editable).",
             }
         )
     kind = str(plot_out.get("kind") or "unknown")
+    has_line = kind in ("line", "line_symbol")
+    has_symbol = kind in ("scatter", "line_symbol")
     if kind == "unknown":
         reasons.append({"code": "ERR_PLOT_KIND_UNKNOWN", "detail": "Curve type could not be read from the plot theme."})
-    elif kind != "line":
+    elif kind not in _EDIT_EDITABLE_KINDS:
         reasons.append(
             {
-                "code": "ERR_PLOT_NOT_LINE",
-                "detail": f"Only plain line plots are editable; this curve is '{kind}'.",
+                "code": "ERR_PLOT_KIND_UNSUPPORTED",
+                "detail": f"Only plain 2D line, scatter, or line_symbol plots are editable; this curve is '{kind}'.",
             }
         )
     if bool(plot_out.get("is_error_bar")):
         reasons.append({"code": "ERR_PLOT_ERROR_BAR", "detail": "Error-bar plot objects are not editable."})
-    unknown = [k for k in ("line_color", "line_width_pt", "group_state", "colorinc", "colormap") if plot_out.get(k) is None]
+    req_keys: List[str] = ["group_state", "colorinc", "colormap"]
+    if has_line:
+        req_keys.extend(["line_color", "line_width_pt", "line_style_code"])
+    if has_symbol:
+        req_keys.extend(["symbol_color", "symbol_size_pt"])
+    unknown = [k for k in req_keys if plot_out.get(k) is None]
     if unknown:
         reasons.append(
             {
@@ -538,32 +740,106 @@ def _edit_plot_gates(
                 "detail": f"Plot carries a non-default color list/map ('{cmap}').",
             }
         )
-    if plot_out.get("theme_line_color_int") is None:
+    if has_line:
+        if plot_out.get("theme_line_connect") == 0:
+            reasons.append(
+                {
+                    "code": "ERR_PLOT_LINE_DISABLED",
+                    "detail": "Plot line connection is disabled (Line.Connect=0).",
+                }
+            )
+        if plot_out.get("theme_line_color_int") is None:
+            reasons.append(
+                {
+                    "code": "ERR_PLOT_COLOR_NOT_SOLID",
+                    "detail": "Line color is not a direct solid RGB value (color-list or group driven).",
+                }
+            )
+        elif isinstance(plot_out.get("line_color"), str) and plot_out.get("solid_color_hex"):
+            try:
+                if ot.normalize_hex(plot_out["line_color"]) != plot_out["solid_color_hex"]:
+                    reasons.append(
+                        {
+                            "code": "ERR_PLOT_COLOR_MISMATCH",
+                            "detail": (
+                                f"Solid line color {plot_out['line_color']} disagrees with theme Line.Color "
+                                f"{plot_out['solid_color_hex']}."
+                            ),
+                        }
+                    )
+            except Exception:
+                reasons.append(
+                    {
+                        "code": "ERR_PLOT_COLOR_UNREADABLE",
+                        "detail": "Line color could not be normalized for verification.",
+                    }
+                )
+    if has_symbol:
+        if plot_out.get("solid_symbol_color_hex") is None:
+            reasons.append(
+                {
+                    "code": "ERR_PLOT_COLOR_NOT_SOLID",
+                    "detail": "Symbol color is not a direct solid RGB value (color-list, column-mapped, or group driven).",
+                }
+            )
+        elif isinstance(plot_out.get("symbol_color"), str):
+            try:
+                if ot.normalize_hex(plot_out["symbol_color"]) != plot_out["solid_symbol_color_hex"]:
+                    reasons.append(
+                        {
+                            "code": "ERR_PLOT_COLOR_MISMATCH",
+                            "detail": (
+                                f"Solid symbol color {plot_out['symbol_color']} disagrees with theme Symbol.EdgeColor "
+                                f"{plot_out['solid_symbol_color_hex']}."
+                            ),
+                        }
+                    )
+            except Exception:
+                reasons.append(
+                    {
+                        "code": "ERR_PLOT_COLOR_UNREADABLE",
+                        "detail": "Symbol color could not be normalized for verification.",
+                    }
+                )
+        sym_fill = plot_out.get("theme_symbol_fill_color_int")
+        if sym_fill is not None and sym_fill != -9:
+            reasons.append(
+                {
+                    "code": "ERR_PLOT_SYMBOL_CUSTOM_FILL",
+                    "detail": (
+                        f"Symbol uses an independent fill color (Symbol.FillColor={sym_fill}); "
+                        "only single-color solid or open symbols (FillColor=Auto/-9) are editable."
+                    ),
+                }
+            )
+        sym_type = plot_out.get("theme_symbol_type")
+        if sym_type is not None and sym_type != 0:
+            reasons.append(
+                {
+                    "code": "ERR_PLOT_SYMBOL_UNSUPPORTED",
+                    "detail": f"Symbol uses a non-standard/custom symbol type (Symbol.Type={sym_type}).",
+                }
+            )
+        sym_unit = plot_out.get("theme_symbol_size_unit")
+        if sym_unit is not None and sym_unit != 0:
+            reasons.append(
+                {
+                    "code": "ERR_PLOT_SYMBOL_SIZE_DYNAMIC",
+                    "detail": f"Symbol size is not in fixed pt units (Symbol.SizeUnit={sym_unit}).",
+                }
+            )
+    if (
+        not has_line
+        and not has_symbol
+        and plot_out.get("theme_line_color_int") is None
+        and plot_out.get("solid_symbol_color_hex") is None
+    ):
         reasons.append(
             {
                 "code": "ERR_PLOT_COLOR_NOT_SOLID",
-                "detail": "Line color is not a direct solid RGB value (color-list or group driven).",
+                "detail": "Plot color is not a direct solid RGB value (color-list, group, or unknown theme driven).",
             }
         )
-    elif isinstance(plot_out.get("line_color"), str) and plot_out.get("solid_color_hex"):
-        try:
-            if ot.normalize_hex(plot_out["line_color"]) != plot_out["solid_color_hex"]:
-                reasons.append(
-                    {
-                        "code": "ERR_PLOT_COLOR_MISMATCH",
-                        "detail": (
-                            f"Solid line color {plot_out['line_color']} disagrees with theme Line.Color "
-                            f"{plot_out['solid_color_hex']}."
-                        ),
-                    }
-                )
-        except Exception:
-            reasons.append(
-                {
-                    "code": "ERR_PLOT_COLOR_UNREADABLE",
-                    "detail": "Line color could not be normalized for verification.",
-                }
-            )
     if (
         str(plot_out.get("binding_status") or "") != "ok"
         or str(plot_out.get("data_kind") or "") != "worksheet"
@@ -648,13 +924,8 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "locked_by_op": bool(col_rec.get("locked_by_op")),
                     "connector_locked": bool(col_rec.get("connector_locked")),
                 }
-                line_color = s.get("line_color") if isinstance(s.get("line_color"), str) else None
-                line_w = s.get("line_width_pt")
-                if not isinstance(line_w, (int, float)) or isinstance(line_w, bool):
-                    line_w = None
-                live_color = lv.get("color_rgb") if isinstance(lv.get("color_rgb"), str) else None
-                if line_color is None and live_color is not None:
-                    line_color = live_color
+                plot_kind = str(lv.get("kind") or "unknown")
+                resolved = _edit_resolve_plot_props(plot_kind, s, lv)
                 dataset_name = str(b.get("dataset_name") or b.get("name") or "")
                 range_string = str(b.get("range_string") or "")
                 binding_fp = _edit_compute_binding_fingerprint(
@@ -673,7 +944,7 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "ref": pref,
                     "name": b.get("name"),
                     "dataset_name": dataset_name,
-                    "kind": lv.get("kind") or "unknown",
+                    "kind": plot_kind,
                     "theme_nodes": lv.get("theme_nodes") or [],
                     "plot_type_code": b.get("plot_type_code"),
                     "plot_type_known": bool(b.get("plot_type_code")),
@@ -693,23 +964,33 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "valid_point_count": b.get("valid_point_count"),
                     "x_data_bounds": b.get("x_data_bounds"),
                     "y_data_bounds": b.get("y_data_bounds"),
-                    "line_color": line_color,
-                    "line_width_pt": line_w,
-                    "line_width_raw_units": (round(float(line_w) * 500.0, 3) if line_w is not None else None),
+                    "line_color": resolved["line_color"],
+                    "line_width_pt": resolved["line_width_pt"],
+                    "line_width_raw_units": resolved["line_width_raw_units"],
+                    "line_style": resolved["line_style"],
                     "x_long_name": str(col_index.get((book, sheet, x_col), {}).get("long_name") or ""),
                     "y_long_name": str(col_rec.get("long_name") or ""),
-                    "primary_color": s.get("primary_color"),
+                    "primary_color": resolved["primary_color"],
                     "fill_color": s.get("fill_color"),
                     "border_color": s.get("border_color"),
                     "shading_mode": s.get("shading_mode"),
-                    "line_style_code": s.get("line_style_code"),
+                    "line_style_code": resolved["line_style_code"],
+                    "symbol_color": resolved["symbol_color"],
                     "symbol_code": s.get("symbol_code"),
-                    "symbol_size_pt": s.get("symbol_size_pt"),
+                    "symbol_size_pt": resolved["symbol_size_pt"],
+                    "symbol_interior": resolved["symbol_interior"],
+                    "symbol_shape": resolved["symbol_shape"],
                     "group_state": lv.get("group_state"),
                     "colorinc": lv.get("colorinc"),
                     "colormap": lv.get("colormap"),
                     "theme_line_color_int": lv.get("theme_line_color_int"),
+                    "theme_line_connect": lv.get("theme_line_connect"),
                     "solid_color_hex": lv.get("solid_color_hex"),
+                    "theme_symbol_edge_color_int": lv.get("theme_symbol_edge_color_int"),
+                    "theme_symbol_fill_color_int": lv.get("theme_symbol_fill_color_int"),
+                    "theme_symbol_type": lv.get("theme_symbol_type"),
+                    "theme_symbol_size_unit": lv.get("theme_symbol_size_unit"),
+                    "solid_symbol_color_hex": lv.get("solid_symbol_color_hex"),
                     "legend_swatch": (f"\\l({pnum})" in legend_raw),
                     "source_column": src_prot,
                 }
@@ -729,6 +1010,9 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                         }
                     )
                 plot_out["editable"] = len(reasons) == 0
+                plot_out["editable_properties"] = (
+                    list(_EDIT_KIND_PROPERTIES.get(plot_kind, ())) if plot_out["editable"] else []
+                )
                 plot_out["reject_reasons"] = reasons
                 plots_out.append(plot_out)
                 refs[pref] = {
@@ -743,9 +1027,14 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "dataset_name": dataset_name,
                     "binding_fingerprint": binding_fp,
                     "range_string": range_string,
-                    "line_color": line_color,
-                    "line_width_pt": line_w,
+                    "curve_kind": plot_kind,
+                    "line_color": resolved["line_color"],
+                    "line_width_pt": resolved["line_width_pt"],
+                    "line_style": resolved["line_style"],
+                    "symbol_color": resolved["symbol_color"],
+                    "symbol_size_pt": resolved["symbol_size_pt"],
                     "editable": bool(plot_out["editable"]),
+                    "editable_properties": plot_out["editable_properties"],
                     "reject_reasons": [r["code"] for r in reasons],
                 }
             layers_out.append(
@@ -869,6 +1158,7 @@ def _edit_parse_plot_diff_path(path: str) -> Optional[Tuple[int, int, int, str]]
 
 def _edit_expected_target_diff_values(plan: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
+    target_kind = str((plan.get("target") or {}).get("kind") or "line")
     for ch in plan.get("changes") or []:
         prop = str(ch.get("property") or "")
         val = ch.get("value")
@@ -878,6 +1168,15 @@ def _edit_expected_target_diff_values(plan: Dict[str, Any]) -> Dict[str, Any]:
         elif prop == "line_width_pt":
             out["line_width_pt"] = val
             out["line_width_raw_units"] = round(float(val) * 500.0, 3)
+        elif prop == "line_style":
+            out["line_style"] = val
+            out["line_style_code"] = _EDIT_LINE_STYLE_TO_CODE[str(val)]
+        elif prop == "symbol_color":
+            out["symbol_color"] = val
+            if target_kind == "scatter":
+                out["primary_color"] = val
+        elif prop == "symbol_size_pt":
+            out["symbol_size_pt"] = val
     return out
 
 
@@ -932,6 +1231,39 @@ def _edit_number_pt(raw: Any, field: str) -> Tuple[Optional[float], Optional[str
     return round(fv, 4), None
 
 
+def _edit_normalize_line_style(raw: Any, field: str) -> Tuple[Optional[str], Optional[str]]:
+    if not isinstance(raw, str):
+        return None, (
+            f"ERR_INVALID_LINE_STYLE: '{field}' must be one of "
+            f"{', '.join(_EDIT_LINE_STYLE_TO_CODE.keys())}, got {raw!r}."
+        )
+    norm = raw.strip().lower()
+    if norm not in _EDIT_LINE_STYLE_TO_CODE:
+        return None, (
+            f"ERR_INVALID_LINE_STYLE: '{field}'={raw!r} is not supported; "
+            f"allowed: {', '.join(_EDIT_LINE_STYLE_TO_CODE.keys())}."
+        )
+    return norm, None
+
+
+def _edit_symbol_size_pt(raw: Any, field: str) -> Tuple[Optional[float], Optional[str]]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None, f"ERR_INVALID_NUMBER: '{field}' must be a number (pt), got {raw!r}."
+    fv = float(raw)
+    if not math.isfinite(fv):
+        return None, f"ERR_INVALID_NUMBER: '{field}' must be finite, got {raw!r}."
+    if fv < _EDIT_SYMBOL_SIZE_MIN_PT or fv > _EDIT_SYMBOL_SIZE_MAX_PT:
+        return None, (
+            f"ERR_OUT_OF_RANGE: '{field}'={fv} pt is outside the supported range "
+            f"[{_EDIT_SYMBOL_SIZE_MIN_PT}, {_EDIT_SYMBOL_SIZE_MAX_PT}] pt."
+        )
+    if abs(fv * 100.0 - round(fv * 100.0)) > 1e-6:
+        return None, (
+            f"ERR_OUT_OF_RANGE: '{field}'={fv} pt must have at most 2 decimal places (0.01 pt precision)."
+        )
+    return round(fv, 2), None
+
+
 def _edit_validate_changes(
     raw_changes: Any,
     target_ref: Dict[str, Any],
@@ -942,6 +1274,8 @@ def _edit_validate_changes(
             "code": "ERR_INVALID_CHANGES",
             "detail": "'changes' must be a non-empty array of change objects.",
         }
+    target_kind = str(target_ref.get("kind") or "line")
+    applicable_props = _EDIT_KIND_PROPERTIES.get(target_kind, ())
     allowed_keys = {"property", "expected", "value"}
     norm: List[Dict[str, Any]] = []
     seen_props: set[str] = set()
@@ -966,10 +1300,18 @@ def _edit_validate_changes(
                 "code": "ERR_UNSUPPORTED_PROPERTY",
                 "detail": f"Unsupported property {prop!r}; allowed: {', '.join(_EDIT_ALLOWED_PROPERTIES)}.",
             }
+        if prop not in applicable_props:
+            return [], {
+                "code": "ERR_PROPERTY_NOT_APPLICABLE",
+                "detail": (
+                    f"Property {prop!r} does not apply to curve kind '{target_kind}'; "
+                    f"applicable properties: {', '.join(applicable_props)}."
+                ),
+            }
         if prop in seen_props:
             return [], {"code": "ERR_DUPLICATE_CHANGE", "detail": f"Property {prop!r} appears more than once."}
         seen_props.add(str(prop))
-        if prop == "line_color":
+        if prop in ("line_color", "symbol_color"):
             exp_n, err_e = _edit_normalize_hex(ch.get("expected"), "expected", allow_pure_black=True)
             if err_e:
                 return [], {"code": err_e.split(":", 1)[0], "detail": err_e}
@@ -978,18 +1320,18 @@ def _edit_validate_changes(
                 return [], {"code": err_v.split(":", 1)[0], "detail": err_v}
             assert exp_n is not None and val_n is not None
             if exp_n == val_n:
-                return [], {"code": "ERR_NO_OP", "detail": "line_color expected value equals requested value (no-op)."}
-            observed = target_ref.get("line_color")
+                return [], {"code": "ERR_NO_OP", "detail": f"{prop} expected value equals requested value (no-op)."}
+            observed = target_ref.get(prop)
             if not isinstance(observed, str) or ot.normalize_hex(observed) != exp_n:
                 return [], {
                     "code": "ERR_EXPECTED_VALUE_MISMATCH",
                     "detail": (
-                        f"line_color expected={exp_n} does not match the inspected value "
+                        f"{prop} expected={exp_n} does not match the inspected value "
                         f"{observed if observed is not None else 'unknown'} of {target_ref.get('ref')}."
                     ),
                 }
-            norm.append({"property": "line_color", "expected": exp_n, "value": val_n})
-        else:
+            norm.append({"property": str(prop), "expected": exp_n, "value": val_n})
+        elif prop == "line_width_pt":
             exp_w, err_we = _edit_number_pt(ch.get("expected"), "expected")
             if err_we:
                 return [], {"code": err_we.split(":", 1)[0], "detail": err_we}
@@ -1009,6 +1351,52 @@ def _edit_validate_changes(
                     ),
                 }
             norm.append({"property": "line_width_pt", "expected": exp_w, "value": val_w})
+        elif prop == "line_style":
+            exp_ls, err_le = _edit_normalize_line_style(ch.get("expected"), "expected")
+            if err_le:
+                return [], {"code": err_le.split(":", 1)[0], "detail": err_le}
+            val_ls, err_lv = _edit_normalize_line_style(ch.get("value"), "value")
+            if err_lv:
+                return [], {"code": err_lv.split(":", 1)[0], "detail": err_lv}
+            assert exp_ls is not None and val_ls is not None
+            if exp_ls == val_ls:
+                return [], {"code": "ERR_NO_OP", "detail": "line_style expected value equals requested value (no-op)."}
+            observed_ls = target_ref.get("line_style")
+            if observed_ls is None and isinstance(target_ref.get("line_style_code"), int):
+                observed_ls = _EDIT_CODE_TO_LINE_STYLE.get(int(target_ref["line_style_code"]))
+            if observed_ls != exp_ls:
+                return [], {
+                    "code": "ERR_EXPECTED_VALUE_MISMATCH",
+                    "detail": (
+                        f"line_style expected={exp_ls!r} does not match the inspected value "
+                        f"{observed_ls!r} of {target_ref.get('ref')}."
+                    ),
+                }
+            norm.append({"property": "line_style", "expected": exp_ls, "value": val_ls})
+        elif prop == "symbol_size_pt":
+            exp_sz, err_se = _edit_symbol_size_pt(ch.get("expected"), "expected")
+            if err_se:
+                return [], {"code": err_se.split(":", 1)[0], "detail": err_se}
+            val_sz, err_sv = _edit_symbol_size_pt(ch.get("value"), "value")
+            if err_sv:
+                return [], {"code": err_sv.split(":", 1)[0], "detail": err_sv}
+            assert exp_sz is not None and val_sz is not None
+            if math.isclose(exp_sz, val_sz, rel_tol=0.0, abs_tol=1e-9):
+                return [], {"code": "ERR_NO_OP", "detail": "symbol_size_pt expected value equals requested value (no-op)."}
+            observed_sz = target_ref.get("symbol_size_pt")
+            if (
+                not isinstance(observed_sz, (int, float))
+                or isinstance(observed_sz, bool)
+                or abs(float(observed_sz) - exp_sz) > 0.05
+            ):
+                return [], {
+                    "code": "ERR_EXPECTED_VALUE_MISMATCH",
+                    "detail": (
+                        f"symbol_size_pt expected={exp_sz} does not match the inspected value "
+                        f"{observed_sz if observed_sz is not None else 'unknown'} of {target_ref.get('ref')}."
+                    ),
+                }
+            norm.append({"property": "symbol_size_pt", "expected": exp_sz, "value": val_sz})
     return norm, None
 
 
@@ -1042,6 +1430,11 @@ def _edit_plan_target_from_ref(inventory: Dict[str, Any], target_ref: str) -> Op
     plot = _edit_find_plot_entry(inventory, rec)
     if plot is None:
         return None
+    pkind = str(plot.get("kind") or "unknown")
+    ls = plot.get("line_style")
+    if ls is None and pkind in ("line", "line_symbol") and isinstance(plot.get("line_style_code"), int):
+        ls = _EDIT_CODE_TO_LINE_STYLE.get(int(plot["line_style_code"]))
+    editable = bool(plot.get("editable"))
     return {
         "ref": target_ref,
         "revision": rec.get("revision"),
@@ -1051,7 +1444,7 @@ def _edit_plan_target_from_ref(inventory: Dict[str, Any], target_ref: str) -> Op
         "layer_num": rec.get("layer_num"),
         "plot_num": rec.get("plot_num"),
         "dataset_name": rec.get("dataset_name"),
-        "kind": plot.get("kind"),
+        "kind": pkind,
         "binding_fingerprint": rec.get("binding_fingerprint"),
         "range_string": rec.get("range_string"),
         "book": plot.get("book"),
@@ -1060,10 +1453,15 @@ def _edit_plan_target_from_ref(inventory: Dict[str, Any], target_ref: str) -> Op
         "y_col": plot.get("y_col"),
         "line_color": plot.get("line_color"),
         "line_width_pt": plot.get("line_width_pt"),
+        "line_style": ls,
+        "line_style_code": plot.get("line_style_code"),
+        "symbol_color": plot.get("symbol_color"),
+        "symbol_size_pt": plot.get("symbol_size_pt"),
         "group_state": plot.get("group_state"),
         "colorinc": plot.get("colorinc"),
         "colormap": plot.get("colormap"),
-        "editable": bool(plot.get("editable")),
+        "editable": editable,
+        "editable_properties": list(_EDIT_KIND_PROPERTIES.get(pkind, ())) if editable else [],
         "reject_reasons": plot.get("reject_reasons") or [],
     }
 
@@ -1151,10 +1549,15 @@ def _edit_build_manifest(
 
 
 def _edit_compact_plot(pl: Dict[str, Any]) -> Dict[str, Any]:
+    pkind = str(pl.get("kind") or "unknown")
+    ls = pl.get("line_style")
+    if ls is None and pkind in ("line", "line_symbol") and isinstance(pl.get("line_style_code"), int):
+        ls = _EDIT_CODE_TO_LINE_STYLE.get(int(pl["line_style_code"]))
+    editable = bool(pl.get("editable"))
     return {
         "ref": pl.get("ref"),
         "plot_num": pl.get("plot_num"),
-        "kind": pl.get("kind"),
+        "kind": pkind,
         "dataset_name": pl.get("dataset_name"),
         "y_long_name": pl.get("y_long_name"),
         "x_long_name": pl.get("x_long_name"),
@@ -1170,10 +1573,14 @@ def _edit_compact_plot(pl: Dict[str, Any]) -> Dict[str, Any]:
         "line_color": pl.get("line_color"),
         "line_width_pt": pl.get("line_width_pt"),
         "line_width_unit": "pt (Origin LabTalk set -w uses 1/500 pt steps)",
+        "line_style": ls,
+        "symbol_color": pl.get("symbol_color"),
+        "symbol_size_pt": pl.get("symbol_size_pt"),
         "group_state": pl.get("group_state"),
         "colorinc": pl.get("colorinc"),
         "colormap": pl.get("colormap"),
-        "editable": bool(pl.get("editable")),
+        "editable": editable,
+        "editable_properties": list(_EDIT_KIND_PROPERTIES.get(pkind, ())) if editable else [],
         "reject_reasons": pl.get("reject_reasons") or [],
     }
 
@@ -1237,7 +1644,11 @@ def _edit_build_inspect_payload(
                         "display_name": pl.get("y_long_name") or pl.get("dataset_name"),
                         "curve_kind": pl.get("kind"),
                         "line_color": pl.get("line_color"),
+                        "line_style": cp.get("line_style"),
+                        "symbol_color": pl.get("symbol_color"),
+                        "symbol_size_pt": pl.get("symbol_size_pt"),
                         "editable": cp["editable"],
+                        "editable_properties": cp["editable_properties"],
                         "reject_reasons": cp["reject_reasons"],
                     }
                 )
@@ -1646,40 +2057,111 @@ def edit_plan_change(
         }
 
 
-def _edit_apply_live_change(op: Any, gp: Any, layer_num: int, plot_num: int, change: Dict[str, Any]) -> None:
+def _edit_apply_live_change(
+    op: Any,
+    gp: Any,
+    layer_num: int,
+    plot_num: int,
+    change: Dict[str, Any],
+    *,
+    kind: str = "line",
+    cur_props: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Apply a single validated change (delegates to `_edit_apply_live_changes`)."""
+    _edit_apply_live_changes(op, gp, layer_num, plot_num, [change], kind=kind, cur_props=cur_props or {})
+
+
+def _edit_apply_live_changes(
+    op: Any,
+    gp: Any,
+    layer_num: int,
+    plot_num: int,
+    changes: Sequence[Dict[str, Any]],
+    *,
+    kind: str,
+    cur_props: Dict[str, Any],
+) -> None:
     import origin_builder as ob
 
     ob.activate_layer(op, gp, layer_num)
     gl = gp[layer_num - 1]
-    prop = str(change.get("property") or "")
-    cmd = f"range __so_ed_rp = [{gp.name}]{int(layer_num)}!{int(plot_num)};"
-    if prop == "line_color":
-        cmd += f" set __so_ed_rp -c {int(ot.hex_to_origin_rgb_int(str(change['value'])))};"
-    elif prop == "line_width_pt":
-        cmd += f" set __so_ed_rp -w {int(round(float(change['value']) * 500.0))};"
+    ch_map: Dict[str, Any] = {}
+    for ch in changes:
+        prop = str(ch.get("property") or "")
+        if prop not in _EDIT_ALLOWED_PROPERTIES:
+            raise ValueError(f"ERR_UNSUPPORTED_PROPERTY: Unsupported edit property {prop!r}.")
+        ch_map[prop] = ch.get("value")
+    if not ch_map:
+        return
+    parts: List[str] = [f"range __so_ed_rp = [{gp.name}]{int(layer_num)}!{int(plot_num)};"]
+    if kind == "line_symbol":
+        if "line_color" in ch_map or "symbol_color" in ch_map:
+            final_line = str(ch_map.get("line_color") or cur_props.get("line_color") or "")
+            final_sym = str(ch_map.get("symbol_color") or cur_props.get("symbol_color") or "")
+            if not final_line or not final_sym:
+                raise ValueError("ERR_PLOT_READBACK_UNKNOWN: Missing live color state before applying line_symbol color change.")
+            # On line_symbol plots, `set -c` writes both Symbol.EdgeColor and Line.Color, whereas `set -cl` writes
+            # only Line.Color. Writing `-c <sym>` first then `-cl <line>` decouples Auto (-9) and guarantees zero cross-talk.
+            parts.append(f"set __so_ed_rp -c {_edit_hex_to_lt_color(final_sym)};")
+            parts.append(f"set __so_ed_rp -cl {_edit_hex_to_lt_color(final_line)};")
+        if "line_width_pt" in ch_map:
+            parts.append(f"set __so_ed_rp -w {int(round(float(ch_map['line_width_pt']) * 500.0))};")
+        if "line_style" in ch_map:
+            parts.append(f"set __so_ed_rp -d {int(_EDIT_LINE_STYLE_TO_CODE[str(ch_map['line_style'])])};")
+        if "symbol_size_pt" in ch_map:
+            parts.append(f"set __so_ed_rp -z {float(ch_map['symbol_size_pt']):g};")
+    elif kind == "scatter":
+        if "symbol_color" in ch_map:
+            parts.append(f"set __so_ed_rp -c {_edit_hex_to_lt_color(str(ch_map['symbol_color']))};")
+        if "symbol_size_pt" in ch_map:
+            parts.append(f"set __so_ed_rp -z {float(ch_map['symbol_size_pt']):g};")
+    elif kind == "line":
+        if "line_color" in ch_map:
+            parts.append(f"set __so_ed_rp -c {_edit_hex_to_lt_color(str(ch_map['line_color']))};")
+        if "line_width_pt" in ch_map:
+            parts.append(f"set __so_ed_rp -w {int(round(float(ch_map['line_width_pt']) * 500.0))};")
+        if "line_style" in ch_map:
+            parts.append(f"set __so_ed_rp -d {int(_EDIT_LINE_STYLE_TO_CODE[str(ch_map['line_style'])])};")
     else:
-        raise ValueError(f"ERR_UNSUPPORTED_PROPERTY: Unsupported edit property {prop!r}.")
-    cmd += " del -v __so_ed_rp;"
-    gl.lt_exec(cmd)
+        raise ValueError(f"ERR_PLOT_KIND_UNSUPPORTED: Unsupported curve kind {kind!r}.")
+    parts.append("del -v __so_ed_rp;")
+    gl.lt_exec(" ".join(parts))
 
 
 def _edit_verify_readback(plan: Dict[str, Any], style_rec: Dict[str, Any], live: Dict[str, Any]) -> Tuple[bool, List[Dict[str, Any]]]:
+    kind = str(live.get("kind") or (plan.get("target") or {}).get("kind") or "line")
+    resolved = _edit_resolve_plot_props(kind, style_rec, live)
     checks: List[Dict[str, Any]] = []
     ok = True
     for ch in plan.get("changes") or []:
         prop = str(ch.get("property") or "")
-        if prop == "line_color":
-            got = style_rec.get("line_color") if isinstance(style_rec.get("line_color"), str) else live.get("color_rgb")
+        if prop in ("line_color", "symbol_color"):
+            got = resolved.get(prop)
             good = isinstance(got, str) and ot.normalize_hex(got) == ch.get("value")
-            checks.append({"property": "line_color", "expected": ch.get("value"), "observed": got, "ok": bool(good)})
-        else:
-            got = style_rec.get("line_width_pt")
+            checks.append({"property": prop, "expected": ch.get("value"), "observed": got, "ok": bool(good)})
+        elif prop == "line_width_pt":
+            got = resolved.get("line_width_pt")
             good = (
                 isinstance(got, (int, float))
                 and not isinstance(got, bool)
                 and abs(float(got) - float(ch.get("value"))) <= 0.02
             )
             checks.append({"property": "line_width_pt", "expected": ch.get("value"), "observed": got, "ok": bool(good)})
+        elif prop == "line_style":
+            got = resolved.get("line_style")
+            good = isinstance(got, str) and got == ch.get("value")
+            checks.append({"property": "line_style", "expected": ch.get("value"), "observed": got, "ok": bool(good)})
+        elif prop == "symbol_size_pt":
+            got = resolved.get("symbol_size_pt")
+            good = (
+                isinstance(got, (int, float))
+                and not isinstance(got, bool)
+                and abs(float(got) - float(ch.get("value"))) <= 0.05
+            )
+            checks.append({"property": "symbol_size_pt", "expected": ch.get("value"), "observed": got, "ok": bool(good)})
+        else:
+            good = False
+            checks.append({"property": prop, "expected": ch.get("value"), "observed": None, "ok": False})
         ok = ok and bool(good)
     return ok, checks
 
@@ -1700,14 +2182,26 @@ def _edit_target_applied(plan: Dict[str, Any], cand_inv: Dict[str, Any]) -> bool
         return False
     for ch in plan.get("changes") or []:
         prop = str(ch.get("property") or "")
-        if prop == "line_color":
-            got = found.get("line_color")
+        if prop in ("line_color", "symbol_color"):
+            got = found.get(prop)
             if not isinstance(got, str) or ot.normalize_hex(got) != ch.get("value"):
                 return False
-        else:
+        elif prop == "line_width_pt":
             got = found.get("line_width_pt")
-            if not isinstance(got, (int, float)) or abs(float(got) - float(ch.get("value"))) > 0.02:
+            if not isinstance(got, (int, float)) or isinstance(got, bool) or abs(float(got) - float(ch.get("value"))) > 0.02:
                 return False
+        elif prop == "line_style":
+            got = found.get("line_style")
+            if got is None and isinstance(found.get("line_style_code"), int):
+                got = _EDIT_CODE_TO_LINE_STYLE.get(int(found["line_style_code"]))
+            if got != ch.get("value"):
+                return False
+        elif prop == "symbol_size_pt":
+            got = found.get("symbol_size_pt")
+            if not isinstance(got, (int, float)) or isinstance(got, bool) or abs(float(got) - float(ch.get("value"))) > 0.05:
+                return False
+        else:
+            return False
     return True
 
 
@@ -1910,17 +2404,37 @@ def _edit_target_page_allowed_regions(
     x0, y0, x1, y1 = left, top, left + width, top + height
     if x0 < 0.0 or y0 < 0.0 or x1 > 100.0 or y1 > 100.0:
         return None, f"target layer rect_page_pct is outside the page: {[x0, y0, x1, y1]}"
+    page_w_in = float(page.get("width_in") or 0.0)
+    if not math.isfinite(page_w_in) or page_w_in <= 0.0:
+        page_w_in = 8.0
     page_h_in = float(page.get("height_in") or 0.0)
     if not math.isfinite(page_h_in) or page_h_in <= 0.0:
         page_h_in = 6.0
     max_w_pt = float(target_plot.get("line_width_pt") or 0.5)
+    max_sym_pt = 0.0
+    if str(target_plot.get("kind") or "") in ("scatter", "line_symbol"):
+        try:
+            max_sym_pt = max(max_sym_pt, float(target_plot.get("symbol_size_pt") or 0.0))
+        except (TypeError, ValueError):
+            pass
     for ch in changes:
         if ch.get("property") == "line_width_pt":
             try:
                 max_w_pt = max(max_w_pt, float(ch.get("value")))
             except (TypeError, ValueError):
                 pass
-    pad_pct = (max_w_pt * 0.5 + 2.5) / 72.0 / page_h_in * 100.0 + 0.4
+        elif ch.get("property") == "symbol_size_pt":
+            try:
+                max_sym_pt = max(max_sym_pt, float(ch.get("value")))
+            except (TypeError, ValueError):
+                pass
+    half_extent_pt = max(max_w_pt * 0.5 + 2.5, max_sym_pt * 0.65 + 2.0)
+    pad_y_pct = half_extent_pt / 72.0 / page_h_in * 100.0 + 0.4
+    pad_x_pct = (
+        half_extent_pt / 72.0 / page_w_in * 100.0 + 0.3
+        if max_sym_pt > 0.0
+        else 0.3
+    )
     ylim = target_layer.get("ylim")
     y_bounds = target_plot.get("y_data_bounds")
     band: List[float]
@@ -1945,7 +2459,7 @@ def _edit_target_page_allowed_regions(
             return y1 - frac * (y1 - y0)
 
         ya, yb = sorted((_y_pct(v_lo), _y_pct(v_hi)))
-        band = [x0 - 0.3, ya - pad_pct, x1 + 0.3, yb + pad_pct]
+        band = [x0 - pad_x_pct, ya - pad_y_pct, x1 + pad_x_pct, yb + pad_y_pct]
     else:
         return None, "target layer ylim or plot y_data_bounds missing/degenerate; cannot localize curve band"
     regions: List[List[float]] = [[max(0.0, band[0]), max(0.0, band[1]), min(100.0, band[2]), min(100.0, band[3])]]
@@ -2089,46 +2603,98 @@ def _edit_execute_staged_change(
             except Exception:
                 style_now = []
             cur_style = style_now[pnum - 1] if pnum - 1 < len(style_now) and isinstance(style_now[pnum - 1], dict) else {}
-            cur_color = cur_style.get("line_color") if isinstance(cur_style.get("line_color"), str) else live.get("color_rgb")
-            cur_w = cur_style.get("line_width_pt")
+            live_kind = str(live.get("kind") or "unknown")
+            planned_kind = str(target.get("kind") or "line")
+            cur_props = _edit_resolve_plot_props(live_kind, cur_style, live)
             pre_err: Optional[Tuple[str, str]] = None
             colormap_low = str(live.get("colormap") or "").strip().lower()
-            if (
+            has_line = live_kind in ("line", "line_symbol")
+            has_symbol = live_kind in ("scatter", "line_symbol")
+            if live_kind not in _EDIT_EDITABLE_KINDS or live_kind != planned_kind:
+                pre_err = (
+                    "ERR_TARGET_NOT_EDITABLE",
+                    f"Live curve kind is '{live_kind}', expected '{planned_kind}'.",
+                )
+            elif (
                 live.get("group_state") not in (0,)
                 or live.get("colorinc") not in (0,)
                 or colormap_low not in ("", "classic")
-                or live.get("theme_line_color_int") is None
             ):
                 pre_err = (
                     "ERR_TARGET_NOT_EDITABLE",
-                    "Live project state is not an ungrouped solid line "
+                    "Live project state is not an ungrouped solid-color plot "
                     f"(group={live.get('group_state')}, colorinc={live.get('colorinc')}, "
-                    f"colormap={live.get('colormap')!r}, solid_color={live.get('theme_line_color_int')!r}).",
+                    f"colormap={live.get('colormap')!r}).",
                 )
-            elif live.get("kind") != "line":
-                pre_err = ("ERR_TARGET_NOT_EDITABLE", f"Live curve kind is '{live.get('kind')}', expected 'line'.")
+            elif has_line and (live.get("theme_line_color_int") is None or live.get("theme_line_connect") == 0):
+                pre_err = (
+                    "ERR_TARGET_NOT_EDITABLE",
+                    f"Live line state is not editable (solid_color={live.get('theme_line_color_int')!r}, "
+                    f"line_connect={live.get('theme_line_connect')!r}).",
+                )
+            elif has_symbol and (
+                live.get("solid_symbol_color_hex") is None
+                or (live.get("theme_symbol_fill_color_int") is not None and live.get("theme_symbol_fill_color_int") != -9)
+                or (live.get("theme_symbol_type") is not None and live.get("theme_symbol_type") != 0)
+                or (live.get("theme_symbol_size_unit") is not None and live.get("theme_symbol_size_unit") != 0)
+            ):
+                pre_err = (
+                    "ERR_TARGET_NOT_EDITABLE",
+                    "Live symbol state is not a single-color fixed-pt standard symbol "
+                    f"(solid_symbol={live.get('solid_symbol_color_hex')!r}, fill={live.get('theme_symbol_fill_color_int')!r}, "
+                    f"type={live.get('theme_symbol_type')!r}, size_unit={live.get('theme_symbol_size_unit')!r}).",
+                )
             else:
                 for ch in plan.get("changes") or []:
-                    if ch.get("property") == "line_color":
-                        if not isinstance(cur_color, str) or ot.normalize_hex(cur_color) != ch.get("expected"):
+                    prop = str(ch.get("property") or "")
+                    if prop in ("line_color", "symbol_color"):
+                        cur_c = cur_props.get(prop)
+                        if not isinstance(cur_c, str) or ot.normalize_hex(cur_c) != ch.get("expected"):
                             pre_err = (
                                 "ERR_EXPECTED_VALUE_MISMATCH",
-                                f"Live line_color {cur_color!r} differs from expected {ch.get('expected')!r} before editing.",
+                                f"Live {prop} {cur_c!r} differs from expected {ch.get('expected')!r} before editing.",
                             )
                             break
-                    else:
-                        if not isinstance(cur_w, (int, float)) or abs(float(cur_w) - float(ch.get("expected"))) > 0.005:
+                    elif prop == "line_width_pt":
+                        cur_w = cur_props.get("line_width_pt")
+                        if not isinstance(cur_w, (int, float)) or isinstance(cur_w, bool) or abs(float(cur_w) - float(ch.get("expected"))) > 0.005:
                             pre_err = (
                                 "ERR_EXPECTED_VALUE_MISMATCH",
                                 f"Live line_width_pt {cur_w!r} differs from expected {ch.get('expected')!r} before editing.",
                             )
                             break
+                    elif prop == "line_style":
+                        cur_ls = cur_props.get("line_style")
+                        if cur_ls != ch.get("expected"):
+                            pre_err = (
+                                "ERR_EXPECTED_VALUE_MISMATCH",
+                                f"Live line_style {cur_ls!r} differs from expected {ch.get('expected')!r} before editing.",
+                            )
+                            break
+                    elif prop == "symbol_size_pt":
+                        cur_sz = cur_props.get("symbol_size_pt")
+                        if not isinstance(cur_sz, (int, float)) or isinstance(cur_sz, bool) or abs(float(cur_sz) - float(ch.get("expected"))) > 0.05:
+                            pre_err = (
+                                "ERR_EXPECTED_VALUE_MISMATCH",
+                                f"Live symbol_size_pt {cur_sz!r} differs from expected {ch.get('expected')!r} before editing.",
+                            )
+                            break
+                    else:
+                        pre_err = ("ERR_UNSUPPORTED_PROPERTY", f"Unsupported edit property {prop!r}.")
+                        break
             if pre_err is not None:
                 out["error_code"], out["detail"] = pre_err
                 return out
             out["stage"] = "apply"
-            for ch in plan.get("changes") or []:
-                _edit_apply_live_change(op, gp, lnum, pnum, ch)
+            _edit_apply_live_changes(
+                op,
+                gp,
+                lnum,
+                pnum,
+                plan.get("changes") or [],
+                kind=live_kind,
+                cur_props=cur_props,
+            )
             op.wait("r")
             try:
                 rb = pio._read_layer_plots_style(op, gp, gl, lnum)
@@ -2599,6 +3165,10 @@ def edit_apply_plan(
                                 break
                         except OSError:
                             continue
+        # Preflight native dependency import before mutating staging/receipts so missing
+        # origin_builder/numpy/pandas fails cleanly without leaving an in_progress receipt.
+        import origin_builder as _ob_preflight  # noqa: F401
+
         pio.edit_ws_purge_staging(ws_root, stage_key)
         in_prog_receipt: Dict[str, Any] = {
             "schema_version": EDIT_REQUEST_SCHEMA,

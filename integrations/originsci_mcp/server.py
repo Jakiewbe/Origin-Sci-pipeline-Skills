@@ -557,7 +557,8 @@ def preview_graph(workspace_id: str, revision: str, page_ref: str) -> CallToolRe
     description=(
         "Validate an edit request against a revision-scoped object ref and return a bound plan: target info, old and "
         "new values, predicted linked objects (e.g. legend swatch) and rejection reasons. Writes no project file. "
-        "Supported changes: line_color (#RRGGBB, expected = current colour) and line_width_pt (pt, 0.25..20)."
+        "Supported changes: line_color (#RRGGBB), line_width_pt (0.25..20 pt), line_style (solid|dash|dot|dash_dot), "
+        "symbol_color (#RRGGBB), and symbol_size_pt (1..48 pt) on plain 2D line/scatter/line_symbol curves."
     ),
 )
 def plan_edit(workspace_id: str, base_revision: str, target_ref: str, changes: List[Dict[str, Any]]) -> CallToolResult:

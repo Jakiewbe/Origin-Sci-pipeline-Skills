@@ -85,7 +85,7 @@ class TestPlanValidation(_Base):
         self.assertRejected(res, "ERR_MISSING_FIELD")
 
     def test_07_unsupported_property(self):
-        res = self._plan([{"property": "line_style", "expected": 0, "value": 1}])
+        res = self._plan([{"property": "symbol_shape", "expected": 1, "value": 2}])
         self.assertRejected(res, "ERR_UNSUPPORTED_PROPERTY")
 
     def test_08_invalid_color_format(self):
@@ -1130,6 +1130,217 @@ class TestWorkspaceLocking(_Base):
             with self.assertRaises(ValueError) as ctx:
                 pio.edit_ws_member_path(self.ws, bad)
             self.assertIn("ERR_PATH_TRAVERSAL", str(ctx.exception))
+
+
+class TestD1LineStyleAndScatter(_Base):
+    def _plan(self, changes, *, base="r0", target=None):
+        ref = target if target is not None else fx.plot_ref(self.ws, base, 1, 1, 1)
+        return ono.edit_plan_change(self.ws, base, ref, changes)
+
+    def assertRejected(self, res, code):
+        self.assertEqual(res["status"], "rejected", res)
+        self.assertEqual(res["error_code"], code, res)
+
+    def test_72_line_style_plan_validation_and_normalization(self):
+        ok = self._plan([{"property": "line_style", "expected": "Solid", "value": "Dash_Dot"}])
+        self.assertEqual(ok["status"], "success", ok)
+        self.assertEqual(ok["old_values"], {"line_style": "solid"})
+        self.assertEqual(ok["new_values"], {"line_style": "dash_dot"})
+        bad_type = self._plan([{"property": "line_style", "expected": 0, "value": 1}])
+        self.assertRejected(bad_type, "ERR_INVALID_LINE_STYLE")
+        bad_val = self._plan([{"property": "line_style", "expected": "solid", "value": "zigzag"}])
+        self.assertRejected(bad_val, "ERR_INVALID_LINE_STYLE")
+        noop = self._plan([{"property": "line_style", "expected": "solid", "value": "SOLID"}])
+        self.assertRejected(noop, "ERR_NO_OP")
+        mismatch = self._plan([{"property": "line_style", "expected": "dash", "value": "dot"}])
+        self.assertRejected(mismatch, "ERR_EXPECTED_VALUE_MISMATCH")
+
+    def test_73_cross_kind_property_applicability_rejected(self):
+        # Plain line rejects symbol properties
+        for ch in (
+            {"property": "symbol_color", "expected": "#FF0000", "value": "#174A83"},
+            {"property": "symbol_size_pt", "expected": 9.0, "value": 12.0},
+        ):
+            res = self._plan([ch])
+            self.assertRejected(res, "ERR_PROPERTY_NOT_APPLICABLE")
+        # Plain scatter rejects line properties
+        ws_sc, _ = fx.make_workspace(
+            self.tmp / "sc", color="#2E7D32", curve_kind="scatter", symbol_size_pt=9.0, workspace_id="scws"
+        )
+        ref_sc = fx.plot_ref(ws_sc, "r0", 1, 1, 1)
+        for ch in (
+            {"property": "line_color", "expected": "#2E7D32", "value": "#174A83"},
+            {"property": "line_width_pt", "expected": 0.5, "value": 2.0},
+            {"property": "line_style", "expected": "solid", "value": "dash"},
+        ):
+            res = ono.edit_plan_change(ws_sc, "r0", ref_sc, [ch])
+            self.assertRejected(res, "ERR_PROPERTY_NOT_APPLICABLE")
+
+    def test_74_scatter_color_size_plan_and_pure_black_expected(self):
+        ws_sc, _ = fx.make_workspace(
+            self.tmp / "sc_blk", color="#000000", curve_kind="scatter", symbol_size_pt=9.0, workspace_id="scblk"
+        )
+        ref_sc = fx.plot_ref(ws_sc, "r0", 1, 1, 1)
+        ok = ono.edit_plan_change(
+            ws_sc,
+            "r0",
+            ref_sc,
+            [
+                {"property": "symbol_color", "expected": "#000000", "value": "#174A83"},
+                {"property": "symbol_size_pt", "expected": 9.0, "value": 12.5},
+            ],
+        )
+        self.assertEqual(ok["status"], "success", ok)
+        self.assertEqual(ok["old_values"], {"symbol_color": "#000000", "symbol_size_pt": 9.0})
+        self.assertEqual(ok["new_values"], {"symbol_color": "#174A83", "symbol_size_pt": 12.5})
+        self.assertEqual(ok["target"]["editable_properties"], ["symbol_color", "symbol_size_pt"])
+        # Target pure black still rejected; invalid symbol sizes rejected
+        bad_blk = ono.edit_plan_change(
+            ws_sc, "r0", ref_sc, [{"property": "symbol_color", "expected": "#000000", "value": "#000000"}]
+        )
+        self.assertRejected(bad_blk, "ERR_UNSUPPORTED_COLOR")
+        for bad_sz in (0.5, 50.0, 9.123):
+            rej = ono.edit_plan_change(
+                ws_sc, "r0", ref_sc, [{"property": "symbol_size_pt", "expected": 9.0, "value": bad_sz}]
+            )
+            self.assertRejected(rej, "ERR_OUT_OF_RANGE")
+
+    def test_75_line_symbol_combined_plan_and_diff_whitelist(self):
+        ws_ls, _ = fx.make_workspace(
+            self.tmp / "ls",
+            color="#FF0000",
+            curve_kind="line_symbol",
+            line_style="solid",
+            symbol_color="#2E7D32",
+            symbol_size_pt=8.0,
+            workspace_id="lsws",
+        )
+        ref_ls = fx.plot_ref(ws_ls, "r0", 1, 1, 1)
+        ok = ono.edit_plan_change(
+            ws_ls,
+            "r0",
+            ref_ls,
+            [
+                {"property": "line_color", "expected": "#FF0000", "value": "#174A83"},
+                {"property": "line_style", "expected": "solid", "value": "dash"},
+                {"property": "symbol_color", "expected": "#2E7D32", "value": "#D95F02"},
+                {"property": "symbol_size_pt", "expected": 8.0, "value": 10.25},
+            ],
+        )
+        self.assertEqual(ok["status"], "success", ok)
+        self.assertEqual(
+            ok["target"]["editable_properties"],
+            ["line_color", "line_width_pt", "line_style", "symbol_color", "symbol_size_pt"],
+        )
+        # Diff whitelist for symbol_color on line_symbol must NOT allow line_color/primary_color drift
+        sym_only = ono.edit_plan_change(
+            ws_ls, "r0", ref_ls, [{"property": "symbol_color", "expected": "#2E7D32", "value": "#D95F02"}]
+        )
+        self.assertEqual(sym_only["status"], "success", sym_only)
+        meta = sym_only["target"]
+        self.assertTrue(
+            ono._edit_diff_allowed(
+                {"path": "pages.1.layers.1.plots.1.symbol_color", "base": "#2E7D32", "candidate": "#D95F02"},
+                sym_only,
+                meta,
+            )
+        )
+        self.assertFalse(
+            ono._edit_diff_allowed(
+                {"path": "pages.1.layers.1.plots.1.primary_color", "base": "#FF0000", "candidate": "#D95F02"},
+                sym_only,
+                meta,
+            )
+        )
+        self.assertFalse(
+            ono._edit_diff_allowed(
+                {"path": "pages.1.layers.1.plots.1.symbol_interior", "base": 0, "candidate": 2},
+                sym_only,
+                meta,
+            )
+        )
+
+    def test_76_plot_gates_for_scatter_and_line_symbol_safety(self):
+        base_scatter = {
+            "kind": "scatter",
+            "is_error_bar": False,
+            "group_state": 0,
+            "colorinc": 0,
+            "colormap": "Classic",
+            "symbol_color": "#2E7D32",
+            "solid_symbol_color_hex": "#2E7D32",
+            "symbol_size_pt": 9.0,
+            "theme_symbol_fill_color_int": -9,
+            "theme_symbol_type": 0,
+            "theme_symbol_size_unit": 0,
+            "binding_status": "ok",
+            "data_kind": "worksheet",
+            "broken": False,
+            "book": "Book1",
+            "y_col": "B",
+            "fixed_row_window": None,
+            "source_column": {},
+        }
+        self.assertEqual(ono._edit_plot_gates(base_scatter, layer_is_2d=True, layer_is_overlay=False), [])
+
+        cases = [
+            ({"theme_symbol_fill_color_int": 16777471}, "ERR_PLOT_SYMBOL_CUSTOM_FILL"),
+            ({"theme_symbol_type": 2}, "ERR_PLOT_SYMBOL_UNSUPPORTED"),
+            ({"theme_symbol_size_unit": 1}, "ERR_PLOT_SYMBOL_SIZE_DYNAMIC"),
+            ({"solid_symbol_color_hex": None}, "ERR_PLOT_COLOR_NOT_SOLID"),
+            ({"kind": "pattern"}, "ERR_PLOT_KIND_UNSUPPORTED"),
+        ]
+        for patch, code in cases:
+            p = dict(base_scatter, **patch)
+            codes = [r["code"] for r in ono._edit_plot_gates(p, layer_is_2d=True, layer_is_overlay=False)]
+            self.assertIn(code, codes, (patch, codes))
+
+        # Disabled line connection rejected on line_symbol
+        base_ls = dict(
+            base_scatter,
+            kind="line_symbol",
+            line_color="#FF0000",
+            line_width_pt=0.5,
+            line_style_code=0,
+            theme_line_color_int=16777471,
+            solid_color_hex="#FF0000",
+            theme_line_connect=0,
+        )
+        codes_ls = [r["code"] for r in ono._edit_plot_gates(base_ls, layer_is_2d=True, layer_is_overlay=False)]
+        self.assertIn("ERR_PLOT_LINE_DISABLED", codes_ls)
+
+    def test_77_scatter_allowed_region_pads_x_and_y_for_marker_radius(self):
+        page = {"width_in": 8.0, "height_in": 6.0}
+        layer = {"rect_page_pct": [15.0, 15.0, 70.0, 70.0], "ylim": [0.0, 10.0], "legend": {"show": False}}
+        line_plot = {"kind": "line", "line_width_pt": 0.5, "y_data_bounds": [4.0, 6.0]}
+        scat_plot = {"kind": "scatter", "symbol_size_pt": 18.0, "y_data_bounds": [4.0, 6.0]}
+        r_line, err1 = ono._edit_target_page_allowed_regions(page, layer, line_plot, [])
+        r_scat, err2 = ono._edit_target_page_allowed_regions(page, layer, scat_plot, [])
+        self.assertIsNone(err1)
+        self.assertIsNone(err2)
+        assert r_line is not None and r_scat is not None
+        # Scatter marker padding widens both X and Y strictly beyond plain thin line padding
+        self.assertLess(r_scat[0][0], r_line[0][0])
+        self.assertGreater(r_scat[0][2], r_line[0][2])
+        self.assertLess(r_scat[0][1], r_line[0][1])
+        self.assertGreater(r_scat[0][3], r_line[0][3])
+
+    def test_78_missing_origin_builder_fails_clean_without_dirty_in_progress_receipt(self):
+        plan = fx.plan_color(self.ws)
+        self.assertEqual(plan["status"], "success", plan)
+        real_import = __import__
+
+        def _deny_ob(name, *args, **kwargs):
+            if name == "origin_builder":
+                raise ModuleNotFoundError("No module named 'origin_builder'")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=_deny_ob):
+            with self.assertRaises(ModuleNotFoundError):
+                ono.edit_apply_plan(self.ws, plan["plan_id"], "req-missing-ob")
+        # No dirty in_progress receipt and no staging dir left behind
+        self.assertIsNone(pio.edit_ws_load_request(self.ws, "req-missing-ob"))
+        self.assertEqual(list((self.ws / "staging").iterdir()), [])
 
 
 if __name__ == "__main__":

@@ -54,11 +54,32 @@ def write_preview(path: Path, *, w: int = IMG_W, h: int = IMG_H, draw_band: bool
     im.save(path, format="JPEG", quality=92)
 
 
-def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1, scope_token: str = "") -> Dict[str, Any]:
+def fake_inventory(
+    rev: str = "r0",
+    *,
+    color: str = "#FF0000",
+    pages: int = 1,
+    scope_token: str = "",
+    curve_kind: str = "line",
+    line_style: str = "solid",
+    symbol_color: Optional[str] = None,
+    symbol_size_pt: float = 9.0,
+) -> Dict[str, Any]:
     pages_out: List[Dict[str, Any]] = []
     refs: Dict[str, Dict[str, Any]] = {}
     ref_prefix = f"{scope_token}-{rev}" if scope_token else rev
-    theme_int = 0 if color.upper() == "#000000" else 0x010000FF
+    has_line = curve_kind in ("line", "line_symbol")
+    has_symbol = curve_kind in ("scatter", "line_symbol")
+    eff_sym_color = (symbol_color if symbol_color is not None else color) if has_symbol else None
+    eff_line_color = color if has_line else None
+    theme_int = (0 if color.upper() == "#000000" else 0x010000FF) if has_line else None
+    sym_edge_int = (0 if (eff_sym_color or "").upper() == "#000000" else 0x010000FF) if has_symbol else None
+    ls_code = ono._EDIT_LINE_STYLE_TO_CODE.get(line_style, 0) if has_line else None
+    theme_nodes = (
+        ["Line", "Symbol"]
+        if curve_kind == "line_symbol"
+        else (["Symbol"] if curve_kind == "scatter" else ["Line"])
+    )
     for pidx in range(1, pages + 1):
         short = "FakePage" if pidx == 1 else f"FakePage{pidx}"
         long_name = "循环曲线 A" if pidx == 1 else f"循环曲线 {pidx}"
@@ -69,8 +90,8 @@ def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1, s
             "ref": plot_ref,
             "name": "Fake_B",
             "dataset_name": "Fake_B",
-            "kind": "line",
-            "theme_nodes": ["Line"],
+            "kind": curve_kind,
+            "theme_nodes": list(theme_nodes),
             "plot_type_code": 0,
             "range_string": "[FakeBook]Sheet1!(A,B)",
             "range_with_rows": "[FakeBook]Sheet1!(A,B)[1*:10*]",
@@ -88,27 +109,38 @@ def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1, s
             "valid_point_count": 10,
             "x_data_bounds": [0.0, 270.0],
             "y_data_bounds": [2.0, 3.0],
-            "line_color": color,
-            "line_width_pt": 0.5,
-            "line_width_raw_units": 250.0,
+            "line_color": eff_line_color,
+            "line_width_pt": 0.5 if has_line else None,
+            "line_width_raw_units": 250.0 if has_line else None,
+            "line_style": line_style if has_line else None,
             "x_long_name": "X",
             "y_long_name": "样品 B",
-            "primary_color": color,
+            "primary_color": eff_sym_color if curve_kind == "scatter" else eff_line_color,
             "fill_color": "#000000",
             "border_color": None,
             "shading_mode": None,
-            "line_style_code": 0,
-            "symbol_code": 0,
-            "symbol_size_pt": None,
+            "line_style_code": ls_code,
+            "symbol_color": eff_sym_color,
+            "symbol_code": 1 if has_symbol else 0,
+            "symbol_size_pt": symbol_size_pt if has_symbol else None,
+            "symbol_interior": 0 if has_symbol else None,
+            "symbol_shape": 1 if has_symbol else None,
             "group_state": 0,
             "colorinc": 0,
             "colormap": "Classic",
             "theme_line_color_int": theme_int,
-            "solid_color_hex": color,
+            "theme_line_connect": 1 if has_line else None,
+            "solid_color_hex": eff_line_color,
+            "theme_symbol_edge_color_int": sym_edge_int,
+            "theme_symbol_fill_color_int": -9 if has_symbol else None,
+            "theme_symbol_type": 0 if has_symbol else None,
+            "theme_symbol_size_unit": 0 if has_symbol else None,
+            "solid_symbol_color_hex": eff_sym_color,
             "legend_swatch": False,
             "source_column": {"book": "FakeBook", "sheet": "Sheet1", "y_col": "B", "formula": "",
                               "has_cell_formula": False, "locked_by_op": False, "connector_locked": False},
             "editable": True,
+            "editable_properties": list(ono._EDIT_KIND_PROPERTIES.get(curve_kind, ())),
             "reject_reasons": [],
         }
         layer = {
@@ -156,9 +188,14 @@ def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1, s
             "dataset_name": "Fake_B",
             "binding_fingerprint": f"fp-{pidx}",
             "range_string": "[FakeBook]Sheet1!(A,B)",
-            "line_color": color,
-            "line_width_pt": 0.5,
+            "curve_kind": curve_kind,
+            "line_color": eff_line_color,
+            "line_width_pt": 0.5 if has_line else None,
+            "line_style": line_style if has_line else None,
+            "symbol_color": eff_sym_color,
+            "symbol_size_pt": symbol_size_pt if has_symbol else None,
             "editable": True,
+            "editable_properties": list(ono._EDIT_KIND_PROPERTIES.get(curve_kind, ())),
             "reject_reasons": [],
         }
     inv: Dict[str, Any] = {
@@ -187,8 +224,18 @@ def _preview_entries_for(staged_dir: Path, pages: int) -> Dict[str, Dict[str, An
     return out
 
 
-def make_workspace(root: Path, *, pages: int = 1, color: str = "#FF0000",
-                   source_bytes: bytes = b"FAKE-OPJU-BASE", workspace_id: str = "fakews") -> Tuple[Path, Path]:
+def make_workspace(
+    root: Path,
+    *,
+    pages: int = 1,
+    color: str = "#FF0000",
+    source_bytes: bytes = b"FAKE-OPJU-BASE",
+    workspace_id: str = "fakews",
+    curve_kind: str = "line",
+    line_style: str = "solid",
+    symbol_color: Optional[str] = None,
+    symbol_size_pt: float = 9.0,
+) -> Tuple[Path, Path]:
     """Create `<root>/source.opju` + `<root>/ws` with a committed r0 revision. Returns (ws_dir, source_path)."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
@@ -200,7 +247,16 @@ def make_workspace(root: Path, *, pages: int = 1, color: str = "#FF0000",
     staged = ws_dir / "staging" / "r0"
     staged.mkdir(parents=True)
     (staged / "project.opju").write_bytes(source_bytes)
-    inv = fake_inventory("r0", color=color, pages=pages, scope_token=scope)
+    inv = fake_inventory(
+        "r0",
+        color=color,
+        pages=pages,
+        scope_token=scope,
+        curve_kind=curve_kind,
+        line_style=line_style,
+        symbol_color=symbol_color,
+        symbol_size_pt=symbol_size_pt,
+    )
     previews = _preview_entries_for(staged, pages)
     manifest = ono._edit_build_manifest(
         "r0", kind="source_snapshot", parent=None, ws=ws, inventory=inv, previews=previews
@@ -274,6 +330,16 @@ def make_stub_execute(
                             elif ch["property"] == "line_width_pt":
                                 pl["line_width_pt"] = ch["value"]
                                 pl["line_width_raw_units"] = round(float(ch["value"]) * 500.0, 3)
+                            elif ch["property"] == "line_style":
+                                pl["line_style"] = ch["value"]
+                                pl["line_style_code"] = ono._EDIT_LINE_STYLE_TO_CODE[str(ch["value"])]
+                            elif ch["property"] == "symbol_color":
+                                pl["symbol_color"] = ch["value"]
+                                pl["solid_symbol_color_hex"] = ch["value"]
+                                if pl.get("kind") == "scatter":
+                                    pl["primary_color"] = ch["value"]
+                            elif ch["property"] == "symbol_size_pt":
+                                pl["symbol_size_pt"] = ch["value"]
                             for rk, rv in (cand_inv.get("refs") or {}).items():
                                 if isinstance(rv, dict) and rv.get("kind") == "plot" and rk.endswith(
                                     f"-g{pg.get('page_index')}-l{ly.get('layer_num')}-p{pl.get('plot_num')}"

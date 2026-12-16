@@ -291,6 +291,226 @@ class TestNativeEditChain(unittest.TestCase):
         self.assertTrue(res["reopen_verified"])
         self.assertTrue(res["preview_comparison"]["BlkGraph"]["region_audit"]["ok"])
 
+    def test_07_d1_multiturn_line_style_scatter_and_line_symbol_native(self):
+        """D1 exit gate: 5 consecutive edits (line_style, open scatter, black scatter, decoupled line_symbol),
+        2 undos, then branch re-edit, verifying reopen diff, pixel audit, parent chain, and untouched SHA-256."""
+        import origin_builder as ob
+        import origin_theme as ot
+
+        d1_opju = self.tmp_root / "d1_multiturn.opju"
+        with ob.origin_session() as op:
+            op.new()
+            wb = op.new_book("w", "D1Data")
+            wks = wb[0]
+            xs = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]
+            wks.from_list(0, xs, lname="时间", units="s", axis="X")
+            wks.from_list(1, [8.2, 8.6, 8.4, 8.9, 8.7, 9.1], lname="纯折线", units="mV", axis="Y")
+            wks.from_list(2, [5.4, 5.8, 5.6, 6.1, 5.9, 6.2], lname="空心散点", units="mV", axis="Y")
+            wks.from_list(3, [3.1, 3.5, 3.3, 3.8, 3.6, 3.9], lname="黑散点", units="mV", axis="Y")
+            wks.from_list(4, [0.9, 1.3, 1.1, 1.6, 1.4, 1.8], lname="点线图", units="mV", axis="Y")
+
+            gp = op.new_graph("D1Mix")
+            gp.lname = "D1 混合图"
+            gl = gp[0]
+            p1 = gl.add_plot(wks, coly=1, colx=0, type="l")
+            p1.color = "#FF0000"
+            p2 = gl.add_plot(wks, coly=2, colx=0, type="s")
+            p2.color = "#2E7D32"
+            gl.lt_exec("range __p2 = [D1Mix]1!2; set __p2 -k 2; set __p2 -kf 2; set __p2 -z 9; del -v __p2;")
+            gl.add_plot(wks, coly=3, colx=0, type="s")  # default pure black scatter
+            p4 = gl.add_plot(wks, coly=4, colx=0, type="y")
+            p4.color = "#AA3377"
+            gl.set_xlim(-0.5, 10.5)
+            gl.set_ylim(0.0, 10.5)
+            ob.set_graph_page_inches(gp, 8.0, 6.0)
+            op.wait("r")
+            ob.save_working_project(op, d1_opju)
+
+        sha_src = _sha(d1_opju)
+        ws = self.tmp_root / "ws_d1_multi"
+        ins = ono.inspect_edit_project(d1_opju, ws)
+        self.assertEqual(ins["status"], "success", ins)
+        by_p = {o["plot_num"]: o for o in ins["objects"]}
+        self.assertEqual([by_p[i]["curve_kind"] for i in (1, 2, 3, 4)], ["line", "scatter", "scatter", "line_symbol"])
+        for i in (1, 2, 3, 4):
+            self.assertTrue(by_p[i]["editable"], by_p[i])
+        self.assertEqual(by_p[1]["line_style"], "solid")
+        self.assertEqual(by_p[2]["symbol_color"], "#2E7D32")
+        self.assertEqual(by_p[3]["symbol_color"], "#000000")
+        self.assertEqual(by_p[4]["line_color"], "#AA3377")
+        self.assertEqual(by_p[4]["symbol_color"], "#AA3377")
+
+        def _ref(rev: str, pnum: int) -> str:
+            return by_p[pnum]["ref"].replace("-r0-", f"-{rev}-")
+
+        # Turn 1 (r0 -> r1): line_style solid -> dash on plot 1
+        pl1 = ono.edit_plan_change(ws, "r0", _ref("r0", 1), [{"property": "line_style", "expected": "solid", "value": "dash"}])
+        self.assertEqual(pl1["status"], "success", pl1)
+        r1 = ono.edit_apply_plan(ws, pl1["plan_id"], "d1-t1")
+        self.assertEqual(r1["status"], "success", r1)
+        self.assertEqual(sorted(d["path"] for d in r1["diff"]), ["pages.1.layers.1.plots.1.line_style", "pages.1.layers.1.plots.1.line_style_code"])
+        self.assertTrue(r1["preview_comparison"]["D1Mix"]["region_audit"]["ok"], r1["preview_comparison"])
+
+        # Turn 2 (r1 -> r2): open scatter (plot 2) symbol_color + fractional symbol_size_pt (must preserve open interior=2)
+        pl2 = ono.edit_plan_change(
+            ws, "r1", _ref("r1", 2),
+            [
+                {"property": "symbol_color", "expected": "#2E7D32", "value": "#174A83"},
+                {"property": "symbol_size_pt", "expected": 9.0, "value": 13.5},
+            ],
+        )
+        self.assertEqual(pl2["status"], "success", pl2)
+        r2 = ono.edit_apply_plan(ws, pl2["plan_id"], "d1-t2")
+        self.assertEqual(r2["status"], "success", r2)
+        self.assertEqual(
+            sorted(d["path"] for d in r2["diff"]),
+            [
+                "pages.1.layers.1.plots.2.primary_color",
+                "pages.1.layers.1.plots.2.symbol_color",
+                "pages.1.layers.1.plots.2.symbol_size_pt",
+            ],
+        )
+        self.assertTrue(r2["preview_comparison"]["D1Mix"]["region_audit"]["ok"], r2["preview_comparison"])
+
+        # Turn 3 (r2 -> r3): default pure-black scatter (plot 3) #000000 -> #00796B
+        pl3 = ono.edit_plan_change(
+            ws, "r2", _ref("r2", 3), [{"property": "symbol_color", "expected": "#000000", "value": "#00796B"}]
+        )
+        self.assertEqual(pl3["status"], "success", pl3)
+        r3 = ono.edit_apply_plan(ws, pl3["plan_id"], "d1-t3")
+        self.assertEqual(r3["status"], "success", r3)
+        self.assertTrue(r3["preview_comparison"]["D1Mix"]["region_audit"]["ok"], r3["preview_comparison"])
+
+        # Turn 4 (r3 -> r4): line_symbol (plot 4) ONLY symbol_color -> #D95F02 (line_color MUST stay #AA3377!)
+        pl4 = ono.edit_plan_change(
+            ws, "r3", _ref("r3", 4), [{"property": "symbol_color", "expected": "#AA3377", "value": "#D95F02"}]
+        )
+        self.assertEqual(pl4["status"], "success", pl4)
+        r4 = ono.edit_apply_plan(ws, pl4["plan_id"], "d1-t4")
+        self.assertEqual(r4["status"], "success", r4)
+        self.assertEqual(sorted(d["path"] for d in r4["diff"]), ["pages.1.layers.1.plots.4.symbol_color"])
+        self.assertTrue(r4["preview_comparison"]["D1Mix"]["region_audit"]["ok"], r4["preview_comparison"])
+
+        # Turn 5 (r4 -> r5): line_symbol (plot 4) ONLY line_color -> #174A83 + line_style -> dash_dot (symbol_color stays #D95F02!)
+        pl5 = ono.edit_plan_change(
+            ws, "r4", _ref("r4", 4),
+            [
+                {"property": "line_color", "expected": "#AA3377", "value": "#174A83"},
+                {"property": "line_style", "expected": "solid", "value": "dash_dot"},
+            ],
+        )
+        self.assertEqual(pl5["status"], "success", pl5)
+        r5 = ono.edit_apply_plan(ws, pl5["plan_id"], "d1-t5")
+        self.assertEqual(r5["status"], "success", r5)
+        self.assertEqual(
+            sorted(d["path"] for d in r5["diff"]),
+            [
+                "pages.1.layers.1.plots.4.line_color",
+                "pages.1.layers.1.plots.4.line_style",
+                "pages.1.layers.1.plots.4.line_style_code",
+                "pages.1.layers.1.plots.4.primary_color",
+            ],
+        )
+        self.assertTrue(r5["preview_comparison"]["D1Mix"]["region_audit"]["ok"], r5["preview_comparison"])
+
+        # Record r0..r5 project hashes before undo + branch re-edit
+        rev_hashes = {rv: _sha(ws / "revisions" / rv / "project.opju") for rv in ("r0", "r1", "r2", "r3", "r4", "r5")}
+
+        # Undo 2 times: r5 -> r4 -> r3, then branch edit r3 -> r6 (line_width_pt + line_style on plot 1)
+        u1 = ono.edit_undo_change(ws, "r5", "d1-u1")
+        self.assertEqual(u1["revision"], "r4")
+        u2 = ono.edit_undo_change(ws, "r4", "d1-u2")
+        self.assertEqual(u2["revision"], "r3")
+        pl6 = ono.edit_plan_change(
+            ws, "r3", _ref("r3", 1),
+            [
+                {"property": "line_width_pt", "expected": 0.5, "value": 2.0},
+                {"property": "line_style", "expected": "dash", "value": "dot"},
+            ],
+        )
+        self.assertEqual(pl6["status"], "success", pl6)
+        r6 = ono.edit_apply_plan(ws, pl6["plan_id"], "d1-t6")
+        self.assertEqual(r6["status"], "success", r6)
+        self.assertEqual(r6["revision"], "r6")
+        self.assertEqual(r6["parent_revision"], "r3")
+        self.assertTrue(r6["preview_comparison"]["D1Mix"]["region_audit"]["ok"], r6["preview_comparison"])
+
+        # Source and every historical revision file are byte-unchanged
+        self.assertEqual(_sha(d1_opju), sha_src)
+        for rv, old_h in rev_hashes.items():
+            self.assertEqual(_sha(ws / "revisions" / rv / "project.opju"), old_h)
+
+        # Independent raw originpro verification on r5 (decoupled line_symbol + open scatter interior preserved)
+        with ob.origin_session() as op:
+            ob.open_working_project(op, ws / "revisions" / "r5" / "project.opju", readonly=True)
+            gp = op.find_graph("D1Mix")
+            gl = gp[0]
+            plist = gl.plot_list()
+            # plot 2: open circle interior=2 preserved, size=13.5
+            self.assertEqual(int(plist[1].symbol_interior), 2)
+            self.assertAlmostEqual(float(plist[1].symbol_size), 13.5, places=1)
+            # plot 4: Line.Color = #174A83, Line.Style = 3 (dash_dot), Symbol.EdgeColor = #D95F02
+            th4 = plist[3].obj.Theme
+            ln4 = ono._edit_theme_child(th4, "Line")
+            sn4 = ono._edit_theme_child(th4, "Symbol")
+            self.assertEqual(int(ln4.GetIntValue("Color")), int(ot.hex_to_origin_rgb_int("#174A83")))
+            self.assertEqual(int(ln4.GetIntValue("Style")), 3)
+            self.assertEqual(int(sn4.GetIntValue("EdgeColor")), int(ot.hex_to_origin_rgb_int("#D95F02")))
+
+    def test_08_d1_scatter_boundaries_rejected_native(self):
+        """S2 D1 boundaries: grouped scatter, colormap scatter, independent FillColor scatter, and formula scatter."""
+        import origin_builder as ob
+        import origin_theme as ot
+
+        b_opju = self.tmp_root / "d1_boundaries.opju"
+        with ob.origin_session() as op:
+            op.new()
+            wb = op.new_book("w", "D1BData")
+            wks = wb[0]
+            xs = [1.0, 2.0, 3.0, 4.0, 5.0]
+            wks.from_list(0, xs, lname="X", axis="X")
+            wks.from_list(1, [1.0, 2.0, 3.0, 2.5, 4.0], lname="Grp1", axis="Y")
+            wks.from_list(2, [1.5, 2.5, 3.5, 3.0, 4.5], lname="Grp2", axis="Y")
+            wks.from_list(3, [2.0, 3.0, 4.0, 3.5, 5.0], lname="CmapScat", axis="Y")
+            wks.from_list(4, [2.5, 3.5, 4.5, 4.0, 5.5], lname="CustomFillScat", axis="Y")
+            wks.from_list(5, [0.0] * 5, lname="FormulaScat", axis="Y")
+            wks.set_formula(5, "col(B)*2")
+            op.wait("r")
+
+            gp = op.new_graph("D1Bound")
+            gl = gp[0]
+            gl.add_plot(wks, coly=1, colx=0, type="s")
+            gl.add_plot(wks, coly=2, colx=0, type="s")
+            gl.group(True, 0, 1)
+
+            p3 = gl.add_plot(wks, coly=3, colx=0, type="s")
+            p3.colormap = "Fire"
+
+            p4 = gl.add_plot(wks, coly=4, colx=0, type="s")
+            th4 = p4.obj.Theme
+            sn4 = ono._edit_theme_child(th4, "Symbol")
+            sn4.SetIntValue(int(ot.hex_to_origin_rgb_int("#174A83")), "EdgeColor")
+            sn4.SetIntValue(int(ot.hex_to_origin_rgb_int("#FF0000")), "FillColor")
+            p4.obj.Theme = th4
+
+            p5 = gl.add_plot(wks, coly=5, colx=0, type="s")
+            p5.color = "#174A83"
+            op.wait("r")
+            ob.save_working_project(op, b_opju)
+
+        ws = self.tmp_root / "ws_d1_bound"
+        ins = ono.inspect_edit_project(b_opju, ws)
+        self.assertEqual(ins["status"], "success", ins)
+        by_p = {o["plot_num"]: o for o in ins["objects"]}
+        self.assertEqual(len(by_p), 5)
+        for pnum in (1, 2, 3, 4, 5):
+            self.assertFalse(by_p[pnum]["editable"], by_p[pnum])
+        self.assertIn("ERR_PLOT_GROUPED", [r["code"] for r in by_p[1]["reject_reasons"]])
+        self.assertIn("ERR_PLOT_COLOR_MAPPED", [r["code"] for r in by_p[3]["reject_reasons"]])
+        self.assertIn("ERR_PLOT_SYMBOL_CUSTOM_FILL", [r["code"] for r in by_p[4]["reject_reasons"]])
+        self.assertIn("ERR_PLOT_SOURCE_FORMULA_OR_LOCKED", [r["code"] for r in by_p[5]["reject_reasons"]])
+        self.assertEqual(sorted(p.name for p in (ws / "revisions").iterdir()), ["r0"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
