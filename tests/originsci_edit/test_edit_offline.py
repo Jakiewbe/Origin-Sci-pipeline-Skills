@@ -682,6 +682,42 @@ class TestApplyFaultInjection(_Base):
         self.assertEqual(rec_e["attempt_count"], 2)
         self.assertEqual(rec_e.get("preserved_staging_rel"), f"staging/{sk_e_r3}")
         self.assertEqual((self.ws / rec_e["preserved_staging_rel"] / "project.opju").read_bytes(), b"E-TRY1-R3")
+        # 6. Pre-attempt-suffix `r3___<hash>` receipt whose dir was already renamed to `_interrupted_..._try1` recovers cleanly
+        ws_id = pio.edit_ws_load(self.ws, verify_files=False)["workspace_id"]
+        eff_a = ono._edit_sha(
+            {"base_revision": "r0", "target_ref": plan_a["target_ref"], "changes": plan_a["changes"]}
+        )
+        sk_f_old = pio.edit_ws_stage_key("r3", "req-upgraded-f")
+        int_f_dir = self.ws / "staging" / f"_interrupted_{sk_f_old}_try1"
+        int_f_dir.mkdir(parents=True, exist_ok=True)
+        (int_f_dir / "project.opju").write_bytes(b"F-PRE-UPGRADE-RENAMED")
+        pio.edit_ws_save_request(
+            self.ws,
+            "req-upgraded-f",
+            {
+                "schema_version": ono.EDIT_REQUEST_SCHEMA,
+                "kind": "apply",
+                "workspace_id": ws_id,
+                "request_id": "req-upgraded-f",
+                "request_digest": eff_a,
+                "plan_id": plan_a["plan_id"],
+                "status": "in_progress",
+                "attempt_count": 1,
+                "execution_mode": "origin_native",
+                "base_revision": "r0",
+                "target_revision": "r3",
+                "stage_key": sk_f_old,
+                "started_at": ono._edit_now_iso(),
+            },
+        )
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"F-TRY2-R3")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash F r3 try2")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-upgraded-f")
+        rec_f = _receipt(self.ws, "req-upgraded-f")
+        self.assertEqual(rec_f["attempt_count"], 2)
+        self.assertEqual(rec_f.get("preserved_staging_rel"), f"staging/_interrupted_{sk_f_old}_try1")
+        self.assertEqual((self.ws / rec_f["preserved_staging_rel"] / "project.opju").read_bytes(), b"F-PRE-UPGRADE-RENAMED")
 
     def test_41_crash_after_dir_promotion_before_ledger(self):
         plan = fx.plan_color(self.ws)

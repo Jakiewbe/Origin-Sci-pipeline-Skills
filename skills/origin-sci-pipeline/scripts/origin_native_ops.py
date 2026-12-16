@@ -5546,11 +5546,16 @@ def edit_apply_plan(
                     and "___" in cand_skey
                     and cand_skey.split("___", 1)[1].split("_t", 1)[0] == rid_hash
                 ):
-                    try:
-                        if pio.edit_ws_member_path(ws_root, f"staging/{cand_skey}").is_dir():
-                            preserved_interrupted_rel = f"staging/{cand_skey}"
-                    except OSError:
-                        pass
+                    rel_cands = [f"staging/{cand_skey}"]
+                    if "_t" not in cand_skey:
+                        rel_cands.append(f"staging/_interrupted_{cand_skey}_try{attempt_count - 1}")
+                    for rel_cand in rel_cands:
+                        try:
+                            if pio.edit_ws_member_path(ws_root, rel_cand).is_dir():
+                                preserved_interrupted_rel = rel_cand
+                                break
+                        except OSError:
+                            continue
         pio.edit_ws_purge_staging(ws_root, stage_key)
         in_prog_receipt: Dict[str, Any] = {
             "schema_version": EDIT_REQUEST_SCHEMA,
