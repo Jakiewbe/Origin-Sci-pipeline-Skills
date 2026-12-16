@@ -215,11 +215,16 @@ class TestMcpProtocolAndGuardrails(_McpBase):
         real_sub.mkdir(parents=True, exist_ok=True)
         (real_sub / "sample.opju").write_bytes(b"FAKE-OPJU")
         junc_sub = self.input_root / "junc_sub"
+        real_ws_dir = self.tmp / "real_ws_target"
+        real_ws_dir.mkdir(parents=True, exist_ok=True)
+        (real_ws_dir / "workspace.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+        junc_ws_dir = self.ws_root / "junc_ws_dir"
         import subprocess as _sp
 
         mk = _sp.run(["cmd", "/c", "mklink", "/J", str(junc_sub), str(real_sub)], capture_output=True, text=True)
-        if mk.returncode != 0:
-            self.skipTest(f"mklink /J unavailable: {mk.stderr}")
+        mk2 = _sp.run(["cmd", "/c", "mklink", "/J", str(junc_ws_dir), str(real_ws_dir)], capture_output=True, text=True)
+        if mk.returncode != 0 or mk2.returncode != 0:
+            self.skipTest(f"mklink /J unavailable: {mk.stderr} {mk2.stderr}")
         try:
             junc_ws = self.ws_root / "juncws"
             junc_ws.mkdir(parents=True, exist_ok=True)
@@ -236,10 +241,15 @@ class TestMcpProtocolAndGuardrails(_McpBase):
                 r2 = c.call_tool("inspect_project", {"workspace_id": "juncws"})
                 self.assertTrue(r2.get("isError"), r2)
                 self.assertEqual(text_payload(r2).get("error_code"), "ERR_PATH_OUTSIDE_ROOT", text_payload(r2))
+                # workspace directory itself is an NTFS junction -> must be rejected
+                r3 = c.call_tool("preview_graph", {"workspace_id": "junc_ws_dir", "revision": "r0", "page_ref": "r0-g1"})
+                self.assertTrue(r3.get("isError"), r3)
+                self.assertEqual(text_payload(r3).get("error_code"), "ERR_PATH_OUTSIDE_ROOT", text_payload(r3))
             finally:
                 c.close()
         finally:
             _sp.run(["cmd", "/c", "rmdir", str(junc_sub)], capture_output=True)
+            _sp.run(["cmd", "/c", "rmdir", str(junc_ws_dir)], capture_output=True)
 
 
 @unittest.skipUnless(_cli_python() is not None, "CLI python with originpro is not available")

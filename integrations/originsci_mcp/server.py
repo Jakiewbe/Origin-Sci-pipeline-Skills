@@ -132,8 +132,8 @@ def _workspace_root() -> Path:
 
 
 def _validate_id(raw: Any, label: str) -> str:
-    if not isinstance(raw, str) or not _ID_RE.fullmatch(raw.strip()):
-        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be 1..64 chars of [A-Za-z0-9._-]")
+    if not isinstance(raw, str) or not _ID_RE.fullmatch(raw.strip()) or raw.strip().endswith("."):
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be 1..64 chars of [A-Za-z0-9._-] without trailing '.'")
     return raw.strip()
 
 

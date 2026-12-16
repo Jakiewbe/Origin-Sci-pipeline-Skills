@@ -468,9 +468,14 @@ class TestApplyFaultInjection(_Base):
                 mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash B")):
             with self.assertRaises(RuntimeError):
                 ono.edit_apply_plan(self.ws, plan_b["plan_id"], "req-iso-b")
-        # Both staging dirs exist independently
-        self.assertEqual((self.ws / "staging" / "r1__req-iso-a" / "project.opju").read_bytes(), b"STAGED-A")
-        self.assertEqual((self.ws / "staging" / "r1__req-iso-b" / "project.opju").read_bytes(), b"STAGED-B")
+        # Both staging dirs exist independently under hashed Windows-safe stage keys (including case-distinct IDs)
+        sk_a = pio.edit_ws_stage_key("r1", "req-iso-a")
+        sk_b = pio.edit_ws_stage_key("r1", "req-iso-b")
+        self.assertNotEqual(pio.edit_ws_stage_key("r1", "req-A"), pio.edit_ws_stage_key("r1", "req-a"))
+        with self.assertRaises(ValueError):
+            pio.edit_ws_validate_request_id("req-a.")
+        self.assertEqual((self.ws / "staging" / sk_a / "project.opju").read_bytes(), b"STAGED-A")
+        self.assertEqual((self.ws / "staging" / sk_b / "project.opju").read_bytes(), b"STAGED-B")
         # Retrying A preserves A's own staged bytes (never B's) and leaves B untouched
         with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"STAGED-A2")), \
                 mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash A2")):
@@ -479,7 +484,7 @@ class TestApplyFaultInjection(_Base):
         rec_a = _receipt(self.ws, "req-iso-a")
         self.assertTrue(rec_a.get("preserved_staging_rel"))
         self.assertEqual((self.ws / rec_a["preserved_staging_rel"] / "project.opju").read_bytes(), b"STAGED-A")
-        self.assertEqual((self.ws / "staging" / "r1__req-iso-b" / "project.opju").read_bytes(), b"STAGED-B")
+        self.assertEqual((self.ws / "staging" / sk_b / "project.opju").read_bytes(), b"STAGED-B")
 
     def test_41_crash_after_dir_promotion_before_ledger(self):
         plan = fx.plan_color(self.ws)

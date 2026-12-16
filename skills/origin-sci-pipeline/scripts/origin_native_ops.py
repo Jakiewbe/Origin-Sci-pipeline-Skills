@@ -5533,11 +5533,11 @@ def edit_apply_plan(
             }
 
         new_rev = pio.edit_ws_next_revision_id(ws)
-        stage_key = f"{new_rev}__{rid}"
+        stage_key = pio.edit_ws_stage_key(new_rev, rid)
         prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
         preserved_interrupted_rel: Optional[str] = None
         if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress" and prior_staged_dir.is_dir():
-            keep_int = f"_interrupted_{new_rev}_{rid}_try{attempt_count - 1}"
+            keep_int = f"_interrupted_{stage_key}_try{attempt_count - 1}"
             keep_int_dir = pio.edit_ws_member_path(ws_root, f"staging/{keep_int}")
             if keep_int_dir.exists():
                 shutil.rmtree(keep_int_dir, ignore_errors=True)
@@ -5580,7 +5580,7 @@ def edit_apply_plan(
             if failed_stage in ("save", "reopen", "reopen_capture", "previews", "audit"):
                 staged_dir_cur = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
                 if staged_dir_cur.is_dir():
-                    keep_name = f"_failed_{new_rev}_{rid}_try{attempt_count}"
+                    keep_name = f"_failed_{stage_key}_try{attempt_count}"
                     keep_dir = pio.edit_ws_member_path(ws_root, f"staging/{keep_name}")
                     if keep_dir.exists():
                         shutil.rmtree(keep_dir, ignore_errors=True)
@@ -5700,7 +5700,7 @@ def edit_apply_plan(
             preserved_rel2: Optional[str] = None
             staged_dir_cur2 = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
             if staged_dir_cur2.is_dir():
-                keep_name2 = f"_failed_{new_rev}_{rid}_try{attempt_count}"
+                keep_name2 = f"_failed_{stage_key}_try{attempt_count}"
                 keep_dir2 = pio.edit_ws_member_path(ws_root, f"staging/{keep_name2}")
                 if keep_dir2.exists():
                     shutil.rmtree(keep_dir2, ignore_errors=True)

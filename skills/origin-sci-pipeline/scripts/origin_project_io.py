@@ -8012,7 +8012,16 @@ _EDIT_WS_PROJECT_NAME = "project.opju"
 _EDIT_WS_REV_RE = re.compile(r"^r[0-9]{1,6}$")
 _EDIT_WS_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EDIT_WS_PLAN_RE = re.compile(r"^pl-[0-9a-f]{16}$")
-_EDIT_WS_STAGE_RE = re.compile(r"^r[0-9]{1,6}(?:__[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
+_EDIT_WS_STAGE_RE = re.compile(r"^r[0-9]{1,6}(?:__h[0-9a-f]{16})?$")
+
+
+def edit_ws_stage_key(rev_id: str, request_id: Optional[str] = None) -> str:
+    """Collision-free, Windows-safe staging key (lowercase hex hash avoids trailing-dot & case folding)."""
+    rev = edit_ws_validate_revision_id(rev_id)
+    if not request_id:
+        return rev
+    rid = edit_ws_validate_request_id(request_id)
+    return f"{rev}__h{hashlib.sha256(rid.encode('utf-8')).hexdigest()[:16]}"
 
 
 def edit_ws_now_iso() -> str:
@@ -8026,17 +8035,17 @@ def edit_ws_validate_revision_id(raw_rev: Any) -> str:
 
 
 def edit_ws_validate_request_id(raw_req: Any) -> str:
-    if not isinstance(raw_req, str) or not _EDIT_WS_REQ_RE.fullmatch(raw_req.strip()):
+    if not isinstance(raw_req, str) or not _EDIT_WS_REQ_RE.fullmatch(raw_req.strip()) or raw_req.strip().endswith("."):
         raise ValueError(
-            f"ERR_INVALID_REQUEST_ID: request_id must be 1..64 chars of [A-Za-z0-9._-], got {raw_req!r}."
+            f"ERR_INVALID_REQUEST_ID: request_id must be 1..64 chars of [A-Za-z0-9._-] without trailing '.', got {raw_req!r}."
         )
     return raw_req.strip()
 
 
 def edit_ws_validate_workspace_id(raw_ws: Any) -> str:
-    if not isinstance(raw_ws, str) or not _EDIT_WS_REQ_RE.fullmatch(raw_ws.strip()):
+    if not isinstance(raw_ws, str) or not _EDIT_WS_REQ_RE.fullmatch(raw_ws.strip()) or raw_ws.strip().endswith("."):
         raise ValueError(
-            f"ERR_INVALID_WORKSPACE: workspace_id must be 1..64 chars of [A-Za-z0-9._-], got {raw_ws!r}."
+            f"ERR_INVALID_WORKSPACE: workspace_id must be 1..64 chars of [A-Za-z0-9._-] without trailing '.', got {raw_ws!r}."
         )
     return raw_ws.strip()
 
@@ -8474,7 +8483,8 @@ def edit_ws_commit_revision(
     root = Path(ws_root).resolve()
     paths = edit_ws_paths(root)
     staged_proj = assert_no_symlink_lineage(staged_project, label="staged_project")
-    expected_skey = f"{rev_id}__{request_id}" if request_id and staged_proj.parent.name == f"{rev_id}__{request_id}" else rev_id
+    req_skey = edit_ws_stage_key(rev_id, request_id) if request_id else rev_id
+    expected_skey = req_skey if (request_id and staged_proj.parent.name == req_skey) else rev_id
     skey = edit_ws_validate_stage_key(expected_skey)
     staged_dir = edit_ws_member_path(root, f"staging/{skey}")
     if staged_proj.parent != staged_dir.resolve() or not staged_proj.is_file():
