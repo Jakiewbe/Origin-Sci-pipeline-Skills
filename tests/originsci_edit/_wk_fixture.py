@@ -20,7 +20,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from PIL import Image  # noqa: E402
 
-import origin_native_ops as ono  # noqa: E402
+import origin_edit_engine as ono  # noqa: E402
 import origin_project_io as pio  # noqa: E402
 
 IMG_W, IMG_H = 200, 150

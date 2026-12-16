@@ -5,8 +5,8 @@ Owns non-destructive `.opju`/`.opj` working-copy creation, `.otpu` template work
 DataRange/Matrix binding snapshots, transactional worksheet column updates, gated atomic writeback,
 Project Explorer BFS/LayoutPage composition staging, and post-save read-only reopen verification.
 
-Layering invariant (L0/L2 leaf): imports only stdlib, `numpy`, `pandas`, `tabular_core`, and `origin_compat`
-(never `origin_renderer` or `chart_grammar`).
+Layering invariant (L1 leaf): imports only stdlib, `layout_solver`, `origin_compat`, `origin_theme`, and
+`tabular_core` at top level (zero top-level `numpy`/`pandas`; never `origin_renderer` or `chart_grammar`).
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import math
 import os
 import re
 import shutil
+import statistics
 import sys
 import tempfile
 import threading
@@ -24,9 +25,6 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
-
-import numpy as np
-import pandas as pd
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -41,6 +39,102 @@ import tabular_core as tc
 def activate_layer(op: Any, gp: Any, layer_num_1based: int = 1) -> None:
     """Explicitly activate `gp` and set `page.active` so LabTalk commands hit the intended layer."""
     op.lt_exec(f'win -a "{gp.name}"; page.active = {int(layer_num_1based)};')
+
+
+def sanitize_file_stem(name: str, default: str = "SciOrigin_Figure") -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(name or "").strip())
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
+    return cleaned or default
+
+
+def extract_error_code(exc: BaseException, default_code: str) -> str:
+    msg = str(exc or "").strip()
+    m = re.match(r"^(ERR_[A-Z0-9_]+)\b", msg)
+    if m:
+        return m.group(1)
+    m_any = re.search(r"\b(ERR_[A-Z0-9_]+)\b", msg)
+    return m_any.group(1) if m_any else default_code
+
+
+def norm_axis_target(
+    layer_num: int,
+    axis: str,
+    *,
+    invert: Optional[bool] = None,
+    scale: Optional[str] = None,
+    limits: Optional[Sequence[float]] = None,
+    auto_padded: bool = False,
+) -> Dict[str, Any]:
+    lim_out: Optional[List[float]] = None
+    if limits is not None and len(limits) == 2 and not auto_padded:
+        lo, hi = float(limits[0]), float(limits[1])
+        if math.isfinite(lo) and math.isfinite(hi):
+            lim_out = [min(lo, hi), max(lo, hi)]
+    rec: Dict[str, Any] = {
+        "layer_num": int(layer_num),
+        "axis": str(axis).strip().lower(),
+        "invert": (bool(invert) if invert is not None else None),
+        "scale": (str(scale) if scale is not None else None),
+        "limits": lim_out,
+    }
+    if auto_padded:
+        rec["auto_padded"] = True
+    return rec
+
+
+def build_axis_targets_from_graph_snap(g_snap: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Derive non-None `axis_targets` (`scale`, `invert`) from non-overlay layers of a graph snapshot."""
+    if not isinstance(g_snap, dict):
+        return []
+    targets: List[Dict[str, Any]] = []
+    for ly in (g_snap.get("layers") or []):
+        if not isinstance(ly, dict) or ly.get("is_typography_overlay"):
+            continue
+        lnum = int(ly.get("layer_num", 1))
+        axes_m = ly.get("axes") if isinstance(ly.get("axes"), dict) else {}
+        for ax_nm in ("x", "y"):
+            ax_d = axes_m.get(ax_nm) if isinstance(axes_m.get(ax_nm), dict) else {}
+            sc = ax_d.get("scale")
+            inv = ax_d.get("invert")
+            if sc is not None or inv is not None:
+                targets.append(
+                    norm_axis_target(
+                        lnum,
+                        ax_nm,
+                        invert=(bool(inv) if inv is not None else None),
+                        scale=(str(sc) if sc is not None else None),
+                        limits=None,
+                    )
+                )
+    return targets
+
+
+def build_opju_snapshot(
+    *,
+    capture: str,
+    project_path: Optional[str],
+    reopen_verified: Optional[bool],
+    primary_graph: Optional[str],
+    graph_entries: Sequence[Dict[str, Any]],
+    exports: Sequence[Dict[str, Any]],
+    primary_layout: Optional[Dict[str, Any]] = None,
+    layouts: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Assemble the uniform v8.7/v9.0 `opju_snapshot` payload consumed by `validator.audit_rendered_deliverables`."""
+    snap: Dict[str, Any] = {
+        "schema_version": 1,
+        "capture": str(capture),
+        "project_path": str(project_path) if project_path else None,
+        "reopen_verified": reopen_verified,
+        "primary_graph": str(primary_graph) if primary_graph else None,
+        "graphs": [dict(g) for g in graph_entries],
+        "exports": [dict(e) for e in exports],
+    }
+    if primary_layout is not None:
+        snap["primary_layout"] = dict(primary_layout)
+    if layouts is not None:
+        snap["layouts"] = [dict(ly) for ly in layouts]
+    return snap
 
 
 # ---------------------------------------------------------------------------
@@ -121,7 +215,8 @@ def extract_strict_column_values(table_obj: Any, source_ref: Any) -> List[Any]:
             )
         return list(data_map[key])
 
-    if isinstance(table_obj, pd.DataFrame):
+    pd_mod = sys.modules.get("pandas")
+    if pd_mod is not None and isinstance(table_obj, pd_mod.DataFrame):
         if isinstance(source_ref, int):
             if source_ref < 0 or source_ref >= len(table_obj.columns):
                 raise KeyError(f"ERR_COLUMN_NOT_FOUND: Column index {source_ref} out of range.")
@@ -153,7 +248,8 @@ def _is_missing_cell(val: Any) -> bool:
         return True
     if isinstance(val, float) and math.isnan(val):
         return True
-    if isinstance(val, (np.floating,)) and np.isnan(val):
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None and isinstance(val, (np_mod.floating,)) and math.isnan(float(val)):
         return True
     if isinstance(val, str) and val.strip() == "":
         return True
@@ -183,9 +279,11 @@ def _prepare_origin_column_values(
                     f"ERR_MISSING_VALUE: Missing/empty/NaN cell at row {idx} under missing='error' policy."
                 )
             continue
+        np_mod = sys.modules.get("numpy")
+        num_types = (int, float, np_mod.integer, np_mod.floating) if np_mod is not None else (int, float)
         if isinstance(v, bool):
             has_string = True
-        elif isinstance(v, (int, float, np.integer, np.floating)):
+        elif isinstance(v, num_types):
             fv = float(v)
             if not math.isfinite(fv):
                 raise ValueError(
@@ -800,6 +898,8 @@ def _find_matrix_book_and_sheet(
 
     mat_valid = 0
     try:
+        import numpy as np
+
         arr2d = np.asarray(matched_ms.to_np2d(), dtype=float)
         mat_valid = int(np.count_nonzero(np.isfinite(arr2d)))
     except Exception:
@@ -3637,8 +3737,8 @@ def _extract_live_graph_style_profile(
     else:
         palette_final = palette_seen
 
-    curve_lw = round(float(np.median(lw_candidates)), 2) if lw_candidates else None
-    marker_sz = round(float(np.median(sym_sizes)), 2) if sym_sizes else None
+    curve_lw = round(float(statistics.median(lw_candidates)), 2) if lw_candidates else None
+    marker_sz = round(float(statistics.median(sym_sizes)), 2) if sym_sizes else None
 
     bar_profile: Optional[Dict[str, Any]] = None
     if bar_plots:

@@ -19,7 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _wk_fixture as fx  # noqa: E402
 
-import origin_native_ops as ono  # noqa: E402
+import origin_edit_engine as ono  # noqa: E402
 import origin_project_io as pio  # noqa: E402
 
 
@@ -922,7 +922,9 @@ class TestApplyFaultInjection(_Base):
             },
             "operations": [],
         }
-        with mock.patch.object(ono.ob, "snapshot_origin_project", return_value=fake_snap):
+        import origin_builder as ob_mod
+
+        with mock.patch.object(ob_mod, "snapshot_origin_project", return_value=fake_snap):
             with self.assertRaises(RuntimeError) as ctx:
                 ono._edit_capture_project_state(_FakeOp(), self.tmp, "r0")
         self.assertIn("ERR_CAPTURE_INCOMPLETE", str(ctx.exception))

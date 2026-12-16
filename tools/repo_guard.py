@@ -56,6 +56,7 @@ MODULE_LAYERS: Dict[str, int] = {
     "origin_extension": 2,
     "origin_domain_builders": 2,
     "origin_builder": 2,
+    "origin_edit_engine": 2,
     "origin_native_ops": 2,
     "origin_renderer": 2,
     # L3 orchestration
@@ -86,6 +87,7 @@ NON_DISCIPLINE_MODULES: Set[str] = {
     "origin_extension",
     "origin_domain_builders",
     "origin_builder",
+    "origin_edit_engine",
     "origin_native_ops",
     "origin_renderer",
     "domain_workflows",
@@ -96,6 +98,8 @@ NON_DISCIPLINE_MODULES: Set[str] = {
 FORBIDDEN_EDGES: Set[Tuple[str, str]] = {
     ("origin_builder", "origin_renderer"),
     ("origin_domain_builders", "origin_builder"),
+    ("origin_edit_engine", "origin_native_ops"),
+    ("origin_edit_engine", "origin_renderer"),
     ("origin_native_ops", "origin_renderer"),
     ("native_workflows", "run_pipeline"),
     ("domain_workflows", "run_pipeline"),
@@ -673,9 +677,9 @@ def check_architecture_and_com_lint(errors: List[str]) -> Dict[str, int]:
                     "via module attribute lookup (preserves mock.patch.object seam)."
                 )
 
-            # COM-09: mock seam guard for pio.<fn> bypass in origin_renderer / origin_native_ops
+            # COM-09: mock seam guard for pio.<fn> bypass in origin_renderer / origin_native_ops / origin_edit_engine
             if (
-                mod in {"origin_renderer", "origin_native_ops"}
+                mod in {"origin_renderer", "origin_native_ops", "origin_edit_engine"}
                 and isinstance(node, ast.Attribute)
                 and isinstance(node.value, ast.Name)
                 and node.value.id == "pio"
@@ -813,19 +817,20 @@ def check_ssot_and_versions(errors: List[str]) -> Dict[str, int]:
         if unknown:
             errors.append(f"SSOT-PACKS: pack `{pid}` has unknown recommended_modes: {sorted(unknown)}")
 
-    # CLI subcommand SSOT parity between `run_pipeline.py` subparsers and `invoke_sciorigin.ps1` `$KnownSubCmds`
-    rp_tree = ast.parse((SCRIPTS_DIR / "run_pipeline.py").read_text(encoding="utf-8"))
+    # CLI subcommand SSOT parity between `run_pipeline.py` (+ `origin_edit_engine.py`) subparsers and `invoke_sciorigin.ps1` `$KnownSubCmds`
     rp_subcmds: Set[str] = set()
-    for n_rp in ast.walk(rp_tree):
-        if (
-            isinstance(n_rp, ast.Call)
-            and isinstance(n_rp.func, ast.Attribute)
-            and n_rp.func.attr == "add_parser"
-            and n_rp.args
-            and isinstance(n_rp.args[0], ast.Constant)
-            and isinstance(n_rp.args[0].value, str)
-        ):
-            rp_subcmds.add(n_rp.args[0].value)
+    for cli_mod_fn in ("run_pipeline.py", "origin_edit_engine.py"):
+        cli_tree = ast.parse((SCRIPTS_DIR / cli_mod_fn).read_text(encoding="utf-8"))
+        for n_rp in ast.walk(cli_tree):
+            if (
+                isinstance(n_rp, ast.Call)
+                and isinstance(n_rp.func, ast.Attribute)
+                and n_rp.func.attr == "add_parser"
+                and n_rp.args
+                and isinstance(n_rp.args[0], ast.Constant)
+                and isinstance(n_rp.args[0].value, str)
+            ):
+                rp_subcmds.add(n_rp.args[0].value)
     ps1_txt = (SCRIPTS_DIR / "invoke_sciorigin.ps1").read_text(encoding="utf-8")
     m_known = re.search(r"\$KnownSubCmds\s*=\s*@\(([^)]+)\)", ps1_txt)
     ps1_subcmds = set(re.findall(r'"([^"]+)"', m_known.group(1))) if m_known else set()

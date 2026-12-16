@@ -109,6 +109,47 @@ class TestEditCli(unittest.TestCase):
         self.assertIn("ERR_SOURCE_NOT_FOUND", json.dumps(pay))
         self.assertFalse((self.tmp / "ws2" / "revisions").exists())
 
+    def test_06_offline_edit_cli_zero_numpy_pandas_isolation(self):
+        """Offline edit CLI commands (`preview-graph`, `plan-edit`, `undo-edit`) must not import numpy/pandas/matplotlib."""
+        pref = fx.page_ref(self.ws, "r0", 1)
+        tref = fx.plot_ref(self.ws, "r0", 1, 1, 1)
+        cases = [
+            (["preview-graph", "--workspace", str(self.ws), "--revision", "r0", "--page", pref], 0),
+            (
+                [
+                    "plan-edit", "--workspace", str(self.ws), "--base-revision", "r0",
+                    "--target", tref, "--changes",
+                    json.dumps([{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]),
+                ],
+                0,
+            ),
+            (["undo-edit", "--workspace", str(self.ws), "--expect-current", "r0", "--request-id", "iso-undo-1"], 2),
+        ]
+        for cli_args, expected_rc in cases:
+            probe_src = (
+                "import json, runpy, sys\n"
+                f"sys.argv = [{str(RUN_PIPELINE)!r}, *{cli_args!r}]\n"
+                "try:\n"
+                f"    runpy.run_path({str(RUN_PIPELINE)!r}, run_name='__main__')\n"
+                "    rc = 0\n"
+                "except SystemExit as exc:\n"
+                "    rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)\n"
+                "heavy = sorted(m for m in ('numpy', 'pandas', 'scipy', 'matplotlib', 'PIL', 'origin_builder') if m in sys.modules)\n"
+                "sys.stderr.write('EDIT_ISO=' + json.dumps({'rc': rc, 'heavy': heavy}) + '\\n')\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", probe_src],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+            )
+            marker = next((ln for ln in reversed(proc.stderr.splitlines()) if ln.startswith("EDIT_ISO=")), "")
+            self.assertTrue(marker, f"No probe marker for {cli_args}: {proc.stderr}")
+            info = json.loads(marker[len("EDIT_ISO="):])
+            self.assertEqual(info["rc"], expected_rc, f"{cli_args}: {info} stdout={proc.stdout}")
+            self.assertEqual(info["heavy"], [], f"{cli_args} leaked heavy modules: {info['heavy']}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

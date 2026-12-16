@@ -19,7 +19,7 @@ SCRIPTS_DIR = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-import origin_native_ops as ono  # noqa: E402
+import origin_edit_engine as ono  # noqa: E402
 import origin_project_io as pio  # noqa: E402
 
 try:

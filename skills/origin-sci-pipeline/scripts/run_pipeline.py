@@ -71,6 +71,10 @@ if __name__ == "__main__":
         )
         print(json.dumps(_lt_out, ensure_ascii=False, indent=2))
         sys.exit(0)
+    if (not _has_help) and _args_no_dbg and _args_no_dbg[0] in ("inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit"):
+        import origin_edit_engine as _oee_fast
+
+        sys.exit(_oee_fast.run_edit_cli(_raw_argv))
     if (not _has_help) and len(_args_no_dbg) > 1 and _args_no_dbg[0] in ("doctor", "check-origin", "list-packs"):
         _doc_cmd = _args_no_dbg[0]
         _extra = _args_no_dbg[1:]
@@ -133,6 +137,7 @@ try:
     import excel_exporter
     import native_workflows
     import origin_builder
+    import origin_edit_engine
     import origin_native_ops
     import origin_compat
     import origin_extension as _origin_ext_mod
@@ -2924,42 +2929,7 @@ def main() -> None:
     p_rb.add_argument("--batch-id", dest="batch_id", default=None, help="Specific backup batch_id when multiple backups exist")
     p_rb.add_argument("--force", dest="force", action="store_true", default=False, help="Force rollback even if target files were manually edited after deploy")
 
-    p_einspect = sub.add_parser(
-        "inspect-project",
-        help="Copy-first inspect an Origin project into an edit workspace (creates revision r0 with object refs and previews)",
-    )
-    p_einspect.add_argument("project", help="Path to the user .opju/.opj project (read-only; the source file is never modified)")
-    p_einspect.add_argument("--workspace", required=True, help="Workspace directory that stores revision snapshots, plans and receipts")
-    p_einspect.add_argument(
-        "--workspace-id",
-        dest="workspace_id",
-        default=None,
-        help="Optional workspace identifier (default: workspace directory name)",
-    )
-
-    p_epreview = sub.add_parser("preview-graph", help="Return the stored thumbnail path of one graph page in a workspace revision")
-    p_epreview.add_argument("--workspace", required=True)
-    p_epreview.add_argument("--revision", required=True, help="Workspace revision id (e.g. r0)")
-    p_epreview.add_argument("--page", required=True, help="Page ref (e.g. r0-g2), plot ref, or graph page short name")
-
-    p_eplan = sub.add_parser("plan-edit", help="Validate an edit request against a revision-scoped object ref and write a bound edit plan")
-    p_eplan.add_argument("--workspace", required=True)
-    p_eplan.add_argument("--base-revision", dest="base_revision", required=True, help="Base revision id the target ref was issued for")
-    p_eplan.add_argument("--target", dest="target_ref", required=True, help="Plot ref from inspect-project (e.g. r0-g2-l1-p2)")
-    p_eplan.add_argument("--changes", required=True, help="JSON array of {property, expected, value} changes, or @path/to/changes.json")
-
-    p_eapply = sub.add_parser(
-        "apply-edit",
-        help="Apply a bound edit plan on a staged copy with reopen verification, structural diff, audit and atomic revision commit",
-    )
-    p_eapply.add_argument("--workspace", required=True)
-    p_eapply.add_argument("--plan-id", dest="plan_id", required=True)
-    p_eapply.add_argument("--request-id", dest="request_id", required=True)
-
-    p_eundo = sub.add_parser("undo-edit", help="Switch the workspace current revision back to the verified parent revision")
-    p_eundo.add_argument("--workspace", required=True)
-    p_eundo.add_argument("--expect-current", dest="expected_revision", required=True, help="Current revision id the undo expects")
-    p_eundo.add_argument("--request-id", dest="request_id", required=True)
+    origin_edit_engine.add_edit_subparsers(sub)
 
     args = parser.parse_args()
     try:
@@ -2991,30 +2961,8 @@ def main() -> None:
                 batch_id=args.batch_id,
                 force=bool(args.force),
             )
-        elif args.cmd == "inspect-project":
-            out = origin_native_ops.inspect_edit_project(
-                args.project,
-                args.workspace,
-                workspace_id=args.workspace_id,
-            )
-        elif args.cmd == "preview-graph":
-            out = origin_native_ops.edit_preview_graph(args.workspace, args.revision, args.page)
-        elif args.cmd == "plan-edit":
-            raw_ch = str(args.changes).strip()
-            if raw_ch.startswith("@"):
-                raw_changes = json.loads(Path(raw_ch[1:]).resolve().read_text(encoding="utf-8"))
-            else:
-                raw_changes = json.loads(raw_ch)
-            out = origin_native_ops.edit_plan_change(
-                args.workspace,
-                args.base_revision,
-                args.target_ref,
-                raw_changes,
-            )
-        elif args.cmd == "apply-edit":
-            out = origin_native_ops.edit_apply_plan(args.workspace, args.plan_id, args.request_id)
-        elif args.cmd == "undo-edit":
-            out = origin_native_ops.edit_undo_change(args.workspace, args.expected_revision, args.request_id)
+        elif args.cmd in origin_edit_engine.EDIT_CLI_SUBCOMMANDS:
+            out = origin_edit_engine.dispatch_edit_cli_args(args)
         elif args.cmd in ("doctor", "check-origin"):
             out = origin_compat.detect_installed_origins()
         elif args.cmd == "list-modes":
