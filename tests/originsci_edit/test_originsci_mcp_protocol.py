@@ -133,6 +133,16 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             })
             self.assertTrue(res.get("isError"))
             self.assertEqual(text_payload(res)["error_code"], "ERR_UNKNOWN_FIELD")
+            # workspace_id-only inspect must re-check source.path against authorized input roots
+            escaped_ws = self.ws_root / "escapedws"
+            escaped_ws.mkdir(parents=True, exist_ok=True)
+            (escaped_ws / "workspace.json").write_text(
+                json.dumps({"schema_version": 1, "workspace_id": "escapedws", "source": {"path": str(outside)}}),
+                encoding="utf-8",
+            )
+            res_esc = c.call_tool("inspect_project", {"workspace_id": "escapedws"})
+            self.assertTrue(res_esc.get("isError"))
+            self.assertEqual(text_payload(res_esc)["error_code"], "ERR_PATH_OUTSIDE_ROOT")
             # unknown tool
             res = c.call_tool("run_shell", {"cmd": "whoami"})
             self.assertTrue(res.get("isError"))
@@ -212,11 +222,18 @@ class TestMcpNativeFlow(_McpBase):
             self.assertNotIn("path", ins.get("source", {}))
             self.assertEqual(len(ins["pages"]), 2)
             self.assertTrue(all(o["editable"] for o in ins["objects"]))
+            # strict UTF-8 Chinese metadata round-trip (no mojibake / replacement chars)
+            self.assertEqual(ins["pages"][0]["long_name"], "循环曲线 A")
+            self.assertEqual(ins["pages"][1]["long_name"], "循环曲线 B")
+            self.assertEqual(ins["objects"][1]["display_name"], "样品 B")
+            self.assertNotIn("\ufffd", json.dumps(ins, ensure_ascii=False))
+            g2_ref = ins["pages"][1]["ref"]
+            g1_p2_ref = next(o["ref"] for o in ins["objects"] if o["page_short_name"] == "CycleA" and o["plot_num"] == 2)
             # re-read existing workspace via workspace_id only
             r_re = c.call_tool("inspect_project", {"workspace_id": "mcpdemo"}, timeout=60)
             self.assertEqual(text_payload(r_re)["revision"], "r0")
             # 2. preview_graph returns image block + relative path
-            r_pv = c.call_tool("preview_graph", {"workspace_id": "mcpdemo", "revision": "r0", "page_ref": "r0-g2"})
+            r_pv = c.call_tool("preview_graph", {"workspace_id": "mcpdemo", "revision": "r0", "page_ref": g2_ref})
             self.assertFalse(r_pv.get("isError"), r_pv)
             blocks = r_pv.get("content") or []
             img_blocks = [b for b in blocks if b.get("type") == "image"]
@@ -229,7 +246,7 @@ class TestMcpNativeFlow(_McpBase):
             self.assertTrue(pv_pay["preview_rel"].startswith("revisions/r0/previews/"))
             # 3. plan_edit
             r_pl = c.call_tool("plan_edit", {
-                "workspace_id": "mcpdemo", "base_revision": "r0", "target_ref": "r0-g1-l1-p2",
+                "workspace_id": "mcpdemo", "base_revision": "r0", "target_ref": g1_p2_ref,
                 "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
             })
             self.assertFalse(r_pl.get("isError"), r_pl)
@@ -282,8 +299,10 @@ class TestMcpNativeFlow(_McpBase):
             c0.initialize()
             r = c0.call_tool("inspect_project", {"project_path": self.s1_rel, "workspace_id": "concdemo"}, timeout=180)
             self.assertFalse(r.get("isError"), r)
+            ins_c = text_payload(r)
+            g2_p2_c = next(o["ref"] for o in ins_c["objects"] if o["page_short_name"] == "CycleB" and o["plot_num"] == 2)
             r_pl = c0.call_tool("plan_edit", {
-                "workspace_id": "concdemo", "base_revision": "r0", "target_ref": "r0-g2-l1-p2",
+                "workspace_id": "concdemo", "base_revision": "r0", "target_ref": g2_p2_c,
                 "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#C00000"}],
             })
             plan_id = text_payload(r_pl)["plan_id"]
@@ -319,6 +338,52 @@ class TestMcpNativeFlow(_McpBase):
         for _, p in results.values():
             if isinstance(p, dict) and p.get("status") == "error":
                 self.assertIn(p.get("error_code"), ("ERR_MCP_BUSY", "ERR_PLAN_STALE", "ERR_WORKSPACE_BUSY", "ERR_PLAN_NOT_FOUND"))
+
+    def test_12_concurrent_apply_different_request_ids_single_winner(self):
+        """Two MCP clients concurrently submitting DIFFERENT request_ids for the same base revision: only 1 winner."""
+        c0 = self._start()
+        try:
+            c0.initialize()
+            r = c0.call_tool("inspect_project", {"project_path": self.s1_rel, "workspace_id": "concdiff"}, timeout=180)
+            self.assertFalse(r.get("isError"), r)
+            ins_c = text_payload(r)
+            g2_p2_c = next(o["ref"] for o in ins_c["objects"] if o["page_short_name"] == "CycleB" and o["plot_num"] == 2)
+            p_a = text_payload(c0.call_tool("plan_edit", {
+                "workspace_id": "concdiff", "base_revision": "r0", "target_ref": g2_p2_c,
+                "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
+            }))["plan_id"]
+            p_b = text_payload(c0.call_tool("plan_edit", {
+                "workspace_id": "concdiff", "base_revision": "r0", "target_ref": g2_p2_c,
+                "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#008000"}],
+            }))["plan_id"]
+        finally:
+            c0.close()
+        results = {}
+
+        def worker(tag: str, pid: str, rid: str):
+            cl = self._start()
+            try:
+                cl.initialize()
+                res = cl.call_tool("apply_edit", {"workspace_id": "concdiff", "plan_id": pid, "request_id": rid}, timeout=240)
+                results[tag] = (res.get("isError"), text_payload(res))
+            except Exception as exc:
+                results[tag] = ("exc", str(exc))
+            finally:
+                cl.close()
+
+        t0 = threading.Thread(target=worker, args=("a", p_a, "conc-diff-a"))
+        t1 = threading.Thread(target=worker, args=("b", p_b, "conc-diff-b"))
+        t0.start()
+        t1.start()
+        t0.join(timeout=260)
+        t1.join(timeout=260)
+        revs = sorted(p.name for p in (self.ws_root / "concdiff" / "revisions").iterdir() if p.is_dir())
+        self.assertEqual(revs, ["r0", "r1"], results)
+        winners = [p for err, p in results.values() if err is False and isinstance(p, dict) and p.get("status") == "success"]
+        losers = [p for err, p in results.values() if isinstance(p, dict) and p.get("status") == "error"]
+        self.assertEqual(len(winners), 1, results)
+        self.assertEqual(len(losers), 1, results)
+        self.assertIn(losers[0].get("error_code"), ("ERR_MCP_BUSY", "ERR_PLAN_STALE", "ERR_WORKSPACE_BUSY"), results)
 
 
 if __name__ == "__main__":

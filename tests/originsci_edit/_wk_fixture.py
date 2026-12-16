@@ -54,13 +54,15 @@ def write_preview(path: Path, *, w: int = IMG_W, h: int = IMG_H, draw_band: bool
     im.save(path, format="JPEG", quality=92)
 
 
-def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1) -> Dict[str, Any]:
+def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1, scope_token: str = "") -> Dict[str, Any]:
     pages_out: List[Dict[str, Any]] = []
     refs: Dict[str, Dict[str, Any]] = {}
+    ref_prefix = f"{scope_token}-{rev}" if scope_token else rev
+    theme_int = 0 if color.upper() == "#000000" else 0x010000FF
     for pidx in range(1, pages + 1):
         short = "FakePage" if pidx == 1 else f"FakePage{pidx}"
-        long_name = "Fake Page" if pidx == 1 else f"Fake Page {pidx}"
-        pref = f"{rev}-g{pidx}"
+        long_name = "循环曲线 A" if pidx == 1 else f"循环曲线 {pidx}"
+        pref = f"{ref_prefix}-g{pidx}"
         plot_ref = f"{pref}-l1-p1"
         plot = {
             "plot_num": 1,
@@ -90,7 +92,7 @@ def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1) -
             "line_width_pt": 0.5,
             "line_width_raw_units": 250.0,
             "x_long_name": "X",
-            "y_long_name": "Signal B",
+            "y_long_name": "样品 B",
             "primary_color": color,
             "fill_color": "#000000",
             "border_color": None,
@@ -101,7 +103,7 @@ def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1) -
             "group_state": 0,
             "colorinc": 0,
             "colormap": "Classic",
-            "theme_line_color_int": 0x010000FF,
+            "theme_line_color_int": theme_int,
             "solid_color_hex": color,
             "legend_swatch": False,
             "source_column": {"book": "FakeBook", "sheet": "Sheet1", "y_col": "B", "formula": "",
@@ -141,9 +143,10 @@ def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1) -
                 "layers": [layer],
             }
         )
-        refs[pref] = {"kind": "page", "revision": rev, "page_index": pidx, "short_name": short, "long_name": long_name}
+        refs[pref] = {"kind": "page", "scope_token": scope_token, "revision": rev, "page_index": pidx, "short_name": short, "long_name": long_name}
         refs[plot_ref] = {
             "kind": "plot",
+            "scope_token": scope_token,
             "revision": rev,
             "page_index": pidx,
             "page_short_name": short,
@@ -160,6 +163,7 @@ def fake_inventory(rev: str = "r0", *, color: str = "#FF0000", pages: int = 1) -
         }
     inv: Dict[str, Any] = {
         "schema_version": 1,
+        "scope_token": scope_token,
         "revision": rev,
         "index_bases": {"page_index": 1, "layer_num": 1, "plot_num": 1},
         "pages": pages_out,
@@ -184,18 +188,19 @@ def _preview_entries_for(staged_dir: Path, pages: int) -> Dict[str, Dict[str, An
 
 
 def make_workspace(root: Path, *, pages: int = 1, color: str = "#FF0000",
-                   source_bytes: bytes = b"FAKE-OPJU-BASE") -> Tuple[Path, Path]:
+                   source_bytes: bytes = b"FAKE-OPJU-BASE", workspace_id: str = "fakews") -> Tuple[Path, Path]:
     """Create `<root>/source.opju` + `<root>/ws` with a committed r0 revision. Returns (ws_dir, source_path)."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     src = root / "source.opju"
     src.write_bytes(source_bytes)
     ws_dir = root / "ws"
-    ws = pio.edit_ws_create(ws_dir, src, workspace_id="fakews")
+    ws = pio.edit_ws_create(ws_dir, src, workspace_id=workspace_id)
+    scope = ono._edit_workspace_scope_token(ws)
     staged = ws_dir / "staging" / "r0"
     staged.mkdir(parents=True)
     (staged / "project.opju").write_bytes(source_bytes)
-    inv = fake_inventory("r0", color=color, pages=pages)
+    inv = fake_inventory("r0", color=color, pages=pages, scope_token=scope)
     previews = _preview_entries_for(staged, pages)
     manifest = ono._edit_build_manifest(
         "r0", kind="source_snapshot", parent=None, ws=ws, inventory=inv, previews=previews
@@ -213,6 +218,19 @@ def make_workspace(root: Path, *, pages: int = 1, color: str = "#FF0000",
     return ws_dir, src
 
 
+def scope_token(ws_dir: Path) -> str:
+    ws = pio.edit_ws_load(ws_dir, verify_files=False)
+    return ono._edit_workspace_scope_token(ws)
+
+
+def page_ref(ws_dir: Path, rev: str = "r0", page: int = 1) -> str:
+    return f"{scope_token(ws_dir)}-{rev}-g{page}"
+
+
+def plot_ref(ws_dir: Path, rev: str = "r0", page: int = 1, layer: int = 1, plot: int = 1) -> str:
+    return f"{scope_token(ws_dir)}-{rev}-g{page}-l{layer}-p{plot}"
+
+
 def make_stub_execute(
     pages: int = 1,
     *,
@@ -223,6 +241,7 @@ def make_stub_execute(
     non_target_changed: bool = False,
     outside_change: bool = False,
     target_page_index_for_pixels: Optional[int] = None,
+    fail_stage: str = "apply",
 ) -> Any:
     """Return a stub for `origin_native_ops._edit_execute_staged_change`.
 
@@ -232,7 +251,7 @@ def make_stub_execute(
     def stub(*, ws_root, ws, base_manifest, plan, new_rev, staged_proj):  # noqa: ANN001
         staged_proj = Path(staged_proj)
         if fail is not None:
-            return {"ok": False, "error_code": fail[0], "detail": fail[1], "stage": "apply"}
+            return {"ok": False, "error_code": fail[0], "detail": fail[1], "stage": fail_stage}
         staged_dir = staged_proj.parent
         base_inv = base_manifest.get("inventory") or {}
         cand_inv = json.loads(json.dumps(base_inv))
@@ -264,10 +283,13 @@ def make_stub_execute(
         if not applied:
             return {"ok": False, "error_code": "ERR_TARGET_NOT_FOUND", "detail": "stub target missing", "stage": "precheck"}
         old_rev = str(base_manifest.get("revision") or "r0")
+        scope = str(cand_inv.get("scope_token") or "")
+        old_prefix = f"{scope}-{old_rev}-g" if scope else f"{old_rev}-g"
+        new_prefix = f"{scope}-{new_rev}-g" if scope else f"{new_rev}-g"
 
         def _reroute(value):
-            if isinstance(value, str) and value.startswith(old_rev + "-g"):
-                return new_rev + value[len(old_rev):]
+            if isinstance(value, str) and value.startswith(old_prefix):
+                return new_prefix + value[len(old_prefix):]
             return value
 
         new_refs = {}
@@ -332,14 +354,16 @@ def make_stub_execute(
     return stub
 
 
-def plan_color(ws_dir: Path, *, base_rev: str = "r0", target_ref: str = "r0-g1-l1-p1",
+def plan_color(ws_dir: Path, *, base_rev: str = "r0", target_ref: Optional[str] = None,
                expected: str = "#FF0000", value: str = "#174A83") -> Dict[str, Any]:
+    ref = target_ref if target_ref is not None else plot_ref(ws_dir, base_rev, 1, 1, 1)
     return ono.edit_plan_change(
-        ws_dir, base_rev, target_ref, [{"property": "line_color", "expected": expected, "value": value}]
+        ws_dir, base_rev, ref, [{"property": "line_color", "expected": expected, "value": value}]
     )
 
 
-def plan_width(ws_dir: Path, *, base_rev: str, target_ref: str, expected: float = 0.5, value: float = 2.0) -> Dict[str, Any]:
+def plan_width(ws_dir: Path, *, base_rev: str, target_ref: Optional[str] = None, expected: float = 0.5, value: float = 2.0) -> Dict[str, Any]:
+    ref = target_ref if target_ref is not None else plot_ref(ws_dir, base_rev, 1, 1, 1)
     return ono.edit_plan_change(
-        ws_dir, base_rev, target_ref, [{"property": "line_width_pt", "expected": expected, "value": value}]
+        ws_dir, base_rev, ref, [{"property": "line_width_pt", "expected": expected, "value": value}]
     )

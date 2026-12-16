@@ -20,6 +20,20 @@ if str(SCRIPT_DIR) not in sys.path:
 # `numpy` / `pandas` / `originpro` (and `0/6` domain subpacks), while rejecting extra arguments cleanly.
 if __name__ == "__main__":
     _raw_argv = sys.argv[1:]
+    _want_utf8 = (
+        os.environ.get("ORIGINSCI_MCP_CALL") == "1"
+        or os.environ.get("PYTHONUTF8") == "1"
+        or os.environ.get("PYTHONIOENCODING", "").lower().startswith("utf")
+        or any(a in ("inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit") for a in _raw_argv[:2])
+    )
+    if _want_utf8:
+        for _stream_nm in ("stdout", "stderr"):
+            _st_obj = getattr(sys, _stream_nm, None)
+            if _st_obj is not None and hasattr(_st_obj, "reconfigure"):
+                try:
+                    _st_obj.reconfigure(encoding="utf-8", errors="strict")
+                except Exception:
+                    pass
     _has_help = any(f in _raw_argv for f in ("-h", "--help"))
     _args_no_dbg = [a for a in _raw_argv if a != "--debug-traceback"]
     if (not _has_help) and _args_no_dbg in (["doctor"], ["check-origin"]):
@@ -114,6 +128,77 @@ try:
                 _fast_res = _fast_tpl
             print(json.dumps(_fast_res, ensure_ascii=False, indent=2))
             sys.exit(0)
+    if (
+        __name__ == "__main__"
+        and (not _has_help)
+        and _args_no_dbg
+        and _args_no_dbg[0] in ("preview-graph", "plan-edit", "undo-edit")
+    ):
+        import origin_native_ops as _ono_fast
+
+        _ed_cmd = _args_no_dbg[0]
+        _ed_parser = argparse.ArgumentParser(prog=f"run_pipeline.py {_ed_cmd}", add_help=False)
+        _ed_parser.add_argument("--debug-traceback", action="store_true", default=False)
+        _ed_parser.add_argument("cmd", choices=[_ed_cmd])
+        if _ed_cmd == "preview-graph":
+            _ed_parser.add_argument("--workspace", required=True)
+            _ed_parser.add_argument("--revision", required=True)
+            _ed_parser.add_argument("--page", required=True)
+        elif _ed_cmd == "plan-edit":
+            _ed_parser.add_argument("--workspace", required=True)
+            _ed_parser.add_argument("--base-revision", required=True)
+            _ed_parser.add_argument("--target", dest="target_ref", required=True)
+            _ed_parser.add_argument("--changes", required=True)
+        else:
+            _ed_parser.add_argument("--workspace", required=True)
+            _ed_parser.add_argument("--expect-current", dest="expected_revision", required=True)
+            _ed_parser.add_argument("--request-id", required=True)
+        try:
+            _ed_args, _ed_unk = _ed_parser.parse_known_args(_raw_argv)
+        except SystemExit:
+            _ed_args, _ed_unk = None, ["_"]
+        if _ed_args is not None and not _ed_unk:
+            try:
+                if _ed_cmd == "preview-graph":
+                    _ed_out: Any = _ono_fast.edit_preview_graph(_ed_args.workspace, _ed_args.revision, _ed_args.page)
+                elif _ed_cmd == "plan-edit":
+                    _raw_ch_f = str(_ed_args.changes).strip()
+                    _parsed_ch_f = (
+                        json.loads(Path(_raw_ch_f[1:]).resolve().read_text(encoding="utf-8"))
+                        if _raw_ch_f.startswith("@")
+                        else json.loads(_raw_ch_f)
+                    )
+                    _ed_out = _ono_fast.edit_plan_change(
+                        _ed_args.workspace,
+                        _ed_args.base_revision,
+                        _ed_args.target_ref,
+                        _parsed_ch_f,
+                    )
+                else:
+                    _ed_out = _ono_fast.edit_undo_change(
+                        _ed_args.workspace,
+                        _ed_args.expected_revision,
+                        _ed_args.request_id,
+                    )
+            except Exception as _ed_exc:
+                if _ed_args.debug_traceback:
+                    raise
+                _ed_msg = str(_ed_exc)
+                _ed_m = re.match(r"^(ERR_[A-Z0-9_]+)\s*:", _ed_msg)
+                _ed_code = _ed_m.group(1) if _ed_m else f"ERR_{type(_ed_exc).__name__.upper()}"
+                _ed_out = {
+                    "status": "error",
+                    "execution_mode": "error",
+                    "command": _ed_cmd,
+                    "error_code": _ed_code,
+                    "exception_type": type(_ed_exc).__name__,
+                    "message": _ed_msg,
+                    "native_origin_executed": False,
+                }
+                print(json.dumps(_ed_out, ensure_ascii=False, indent=2))
+                sys.exit(2)
+            print(json.dumps(_ed_out, ensure_ascii=False, indent=2))
+            sys.exit(0 if isinstance(_ed_out, dict) and _ed_out.get("status") == "success" else 2)
     import chart_grammar
     import domain_workflows
     import excel_exporter

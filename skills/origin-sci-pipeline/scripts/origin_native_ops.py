@@ -3112,6 +3112,40 @@ def _edit_now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
+def _edit_workspace_scope_token(ws: Dict[str, Any]) -> str:
+    """Short deterministic scope token binding object refs to one workspace + source project digest."""
+    wid = str(ws.get("workspace_id") or "")
+    src_sha = str((ws.get("source") or {}).get("sha256") or "")
+    return "w" + hashlib.sha256(f"{wid}|{src_sha}".encode("utf-8")).hexdigest()[:8]
+
+
+def _edit_compute_binding_fingerprint(
+    *,
+    page_short: str,
+    layer_num: int,
+    plot_num: int,
+    range_string: str,
+    book: str,
+    sheet: str,
+    x_col: str,
+    y_col: str,
+    dataset_name: str,
+) -> str:
+    return _edit_sha(
+        {
+            "page": page_short,
+            "layer_num": int(layer_num),
+            "plot_num": int(plot_num),
+            "range_string": str(range_string or ""),
+            "book": str(book or ""),
+            "sheet": str(sheet or ""),
+            "x_col": str(x_col or ""),
+            "y_col": str(y_col or ""),
+            "dataset_name": str(dataset_name or ""),
+        }
+    )[:16]
+
+
 def _edit_value_token(v: Any) -> Any:
     """Stable exact token for raw worksheet cells (float hex avoids rounding collisions)."""
     if v is None:
@@ -3163,7 +3197,7 @@ def _edit_theme_child(node: Any, name: str) -> Any:
 
 
 def _edit_theme_line_color_int(dp: Any) -> Optional[int]:
-    """Direct solid RGB carried by the plot's `Line.Color` theme node (None when color-list driven)."""
+    """Direct solid RGB/indexed color carried by `Line.Color` theme node (None when color-list driven)."""
     try:
         line_node = _edit_theme_child(dp.obj.Theme, "Line")
         if line_node is None:
@@ -3174,8 +3208,11 @@ def _edit_theme_line_color_int(dp: Any) -> Optional[int]:
         val = line_node.GetIntValue("Color")
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             return None
-        iv = int(round(float(val)))
-        if not math.isfinite(float(iv)) or iv <= 0:
+        fv = float(val)
+        if not math.isfinite(fv):
+            return None
+        iv = int(round(fv))
+        if iv < 0:
             return None
         return iv
     except Exception:
@@ -3240,7 +3277,7 @@ def _edit_plot_live_state(dp: Any) -> Dict[str, Any]:
     st["solid_color_hex"] = None
     if st["theme_line_color_int"] is not None:
         try:
-            st["solid_color_hex"] = ot.origin_bgr_int_to_hex(st["theme_line_color_int"])
+            st["solid_color_hex"] = oc.decode_origin_color_hex(st["theme_line_color_int"])
         except Exception:
             st["solid_color_hex"] = None
     return st
@@ -3285,8 +3322,10 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
                 sn = str(col.get("short_name") or f"C{ci + 1}")
                 try:
                     raw_vals = list(wks.to_list(ci))
-                except Exception:
-                    raw_vals = []
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"ERR_CAPTURE_INCOMPLETE: Failed to read worksheet column '{bname}!{sname}!{sn}': {exc}"
+                    ) from exc
                 row_n = int(col.get("row_count") or 0)
                 vals = raw_vals[:row_n] if row_n > 0 else []
                 col_digests[sn] = {
@@ -3318,74 +3357,75 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
             names.append((str(n), str((graphs_snap.get(n) or {}).get("folder") or "/")))
 
     graphs_out: List[Dict[str, Any]] = []
-    try:
-        for gi, (gn, g_fld) in enumerate(names):
-            gp = _edit_find_graph(op, gn, g_fld if bfs_graphs else "")
-            g_snap = graphs_snap.get(gn)
-            if not isinstance(g_snap, dict):
-                if gp is None:
-                    continue
-                g_snap = pio.snapshot_graph_bindings(op, gp)
-            lname_val = str(g_snap.get("long_name") or "")
-            if not lname_val and gp is not None:
-                try:
-                    lname_val = str(getattr(gp, "lname", "") or "")
-                except Exception:
-                    lname_val = ""
-            layers_out: List[Dict[str, Any]] = []
-            for l_idx, lay_snap in enumerate(g_snap.get("layers") or []):
-                lay_num = int(lay_snap.get("layer_num", l_idx + 1))
-                plots_style: List[Dict[str, Any]] = []
-                plots_live: List[Dict[str, Any]] = []
-                if gp is not None:
-                    try:
-                        plots_style = pio._read_layer_plots_style(op, gp, gp[l_idx], lay_num)
-                    except Exception:
-                        plots_style = []
-                    try:
-                        dp_list = gp[l_idx].plot_list()
-                    except Exception:
-                        dp_list = []
-                    for p_i, dp in enumerate(dp_list):
-                        st = _edit_plot_live_state(dp)
-                        st["plot_num"] = p_i + 1
-                        plots_live.append(st)
-                layers_out.append(
-                    {
-                        "layer_num": lay_num,
-                        "is_2d_cartesian": bool(lay_snap.get("is_2d_cartesian")),
-                        "is_typography_overlay": bool(lay_snap.get("is_typography_overlay")),
-                        "plot_count": int(lay_snap.get("plot_count") or len(lay_snap.get("plots") or [])),
-                        "rect_page_pct": lay_snap.get("rect_page_pct"),
-                        "rect_in": lay_snap.get("rect_in"),
-                        "axis_titles": lay_snap.get("axis_titles") or {},
-                        "legend": lay_snap.get("legend"),
-                        "visual_objects": lay_snap.get("visual_objects") or [],
-                        "axes": lay_snap.get("axes") or {},
-                        "xlim": lay_snap.get("xlim") or [],
-                        "ylim": lay_snap.get("ylim") or [],
-                        "x_scale": lay_snap.get("x_scale") or "linear",
-                        "y_scale": lay_snap.get("y_scale") or "linear",
-                        "x_invert": bool(lay_snap.get("x_invert")),
-                        "y_invert": bool(lay_snap.get("y_invert")),
-                        "plots_binding": lay_snap.get("plots") or [],
-                        "plots_style": plots_style,
-                        "plots_live": plots_live,
-                    }
-                )
-            graphs_out.append(
+    for gi, (gn, g_fld) in enumerate(names):
+        gp = _edit_find_graph(op, gn, g_fld if bfs_graphs else "")
+        if gp is None:
+            raise RuntimeError(
+                f"ERR_CAPTURE_INCOMPLETE: Graph page '{gn}' (folder '{g_fld}') could not be located during capture."
+            )
+        g_snap = graphs_snap.get(gn)
+        if not isinstance(g_snap, dict):
+            g_snap = pio.snapshot_graph_bindings(op, gp)
+        lname_val = str(g_snap.get("long_name") or "")
+        if not lname_val:
+            try:
+                lname_val = str(getattr(gp, "lname", "") or "")
+            except Exception:
+                lname_val = ""
+        layers_out: List[Dict[str, Any]] = []
+        for l_idx, lay_snap in enumerate(g_snap.get("layers") or []):
+            lay_num = int(lay_snap.get("layer_num", l_idx + 1))
+            try:
+                plots_style = pio._read_layer_plots_style(op, gp, gp[l_idx], lay_num)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"ERR_CAPTURE_INCOMPLETE: Failed to read plot styles on '{gn}' layer {lay_num}: {exc}"
+                ) from exc
+            try:
+                dp_list = gp[l_idx].plot_list()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"ERR_CAPTURE_INCOMPLETE: Failed to enumerate plots on '{gn}' layer {lay_num}: {exc}"
+                ) from exc
+            plots_live: List[Dict[str, Any]] = []
+            for p_i, dp in enumerate(dp_list):
+                st = _edit_plot_live_state(dp)
+                st["plot_num"] = p_i + 1
+                plots_live.append(st)
+            layers_out.append(
                 {
-                    "page_index": gi + 1,
-                    "short_name": gn,
-                    "long_name": lname_val,
-                    "pe_folder": str(g_snap.get("folder") or g_fld or "/"),
-                    "width_in": g_snap.get("page_width_in"),
-                    "height_in": g_snap.get("page_height_in"),
-                    "layers": layers_out,
+                    "layer_num": lay_num,
+                    "is_2d_cartesian": bool(lay_snap.get("is_2d_cartesian")),
+                    "is_typography_overlay": bool(lay_snap.get("is_typography_overlay")),
+                    "plot_count": int(lay_snap.get("plot_count") or len(lay_snap.get("plots") or [])),
+                    "rect_page_pct": lay_snap.get("rect_page_pct"),
+                    "rect_in": lay_snap.get("rect_in"),
+                    "axis_titles": lay_snap.get("axis_titles") or {},
+                    "legend": lay_snap.get("legend"),
+                    "visual_objects": lay_snap.get("visual_objects") or [],
+                    "axes": lay_snap.get("axes") or {},
+                    "xlim": lay_snap.get("xlim") or [],
+                    "ylim": lay_snap.get("ylim") or [],
+                    "x_scale": lay_snap.get("x_scale") or "linear",
+                    "y_scale": lay_snap.get("y_scale") or "linear",
+                    "x_invert": bool(lay_snap.get("x_invert")),
+                    "y_invert": bool(lay_snap.get("y_invert")),
+                    "plots_binding": lay_snap.get("plots") or [],
+                    "plots_style": plots_style,
+                    "plots_live": plots_live,
                 }
             )
-    except Exception:
-        pass
+        graphs_out.append(
+            {
+                "page_index": gi + 1,
+                "short_name": gn,
+                "long_name": lname_val,
+                "pe_folder": str(g_snap.get("folder") or g_fld or "/"),
+                "width_in": g_snap.get("page_width_in"),
+                "height_in": g_snap.get("page_height_in"),
+                "layers": layers_out,
+            }
+        )
     return {
         "revision": revision,
         "workbooks": workbooks_snap,
@@ -3510,24 +3550,26 @@ def _edit_plot_gates(
     return reasons
 
 
-def _edit_build_inventory(revision: str, capture: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize a raw capture into the revision inventory (pages/layers/plots + refs + digests)."""
+def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token: str = "") -> Dict[str, Any]:
+    """Normalize a raw capture into the revision inventory (pages/layers/plots + scoped refs + digests)."""
     wbs = capture.get("workbooks") or {}
     col_index: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     for bname, wb_rec in wbs.items():
         for sname, sh_rec in ((wb_rec or {}).get("sheets") or {}).items():
             for col in (sh_rec or {}).get("columns") or []:
                 col_index[(str(bname), str(sname), str(col.get("short_name") or ""))] = col
+    ref_prefix = f"{scope_token}-{revision}" if scope_token else revision
     refs: Dict[str, Dict[str, Any]] = {}
     pages_out: List[Dict[str, Any]] = []
     for page in capture.get("graphs") or []:
         pidx = int(page.get("page_index") or 0)
-        p_ref = f"{revision}-g{pidx}"
+        p_ref = f"{ref_prefix}-g{pidx}"
         page_short = str(page.get("short_name") or "")
         page_long = str(page.get("long_name") or "")
         layers_out: List[Dict[str, Any]] = []
         refs[p_ref] = {
             "kind": "page",
+            "scope_token": scope_token,
             "revision": revision,
             "page_index": pidx,
             "short_name": page_short,
@@ -3571,19 +3613,17 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any]) -> Dict[str, A
                     line_color = live_color
                 dataset_name = str(b.get("dataset_name") or b.get("name") or "")
                 range_string = str(b.get("range_string") or "")
-                binding_fp = _edit_sha(
-                    {
-                        "page": page_short,
-                        "layer_num": lnum,
-                        "plot_num": pnum,
-                        "range_string": range_string,
-                        "book": book,
-                        "sheet": sheet,
-                        "x_col": x_col,
-                        "y_col": y_col,
-                        "dataset_name": dataset_name,
-                    }
-                )[:16]
+                binding_fp = _edit_compute_binding_fingerprint(
+                    page_short=page_short,
+                    layer_num=lnum,
+                    plot_num=pnum,
+                    range_string=range_string,
+                    book=book,
+                    sheet=sheet,
+                    x_col=x_col,
+                    y_col=y_col,
+                    dataset_name=dataset_name,
+                )
                 plot_out: Dict[str, Any] = {
                     "plot_num": pnum,
                     "ref": pref,
@@ -3649,6 +3689,7 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any]) -> Dict[str, A
                 plots_out.append(plot_out)
                 refs[pref] = {
                     "kind": "plot",
+                    "scope_token": scope_token,
                     "revision": revision,
                     "page_index": pidx,
                     "page_short_name": page_short,
@@ -3699,6 +3740,7 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any]) -> Dict[str, A
         )
     inv: Dict[str, Any] = {
         "schema_version": EDIT_INVENTORY_SCHEMA,
+        "scope_token": scope_token,
         "revision": revision,
         "index_bases": {
             "page_index": 1,
@@ -3816,14 +3858,14 @@ def _edit_diff_allowed(diff_item: Dict[str, Any], plan: Dict[str, Any], target_m
     return cand == want
 
 
-def _edit_normalize_hex(raw: Any, field: str) -> Tuple[Optional[str], Optional[str]]:
+def _edit_normalize_hex(raw: Any, field: str, *, allow_pure_black: bool = False) -> Tuple[Optional[str], Optional[str]]:
     if not isinstance(raw, str) or not _EDIT_HEX_RE.fullmatch(raw.strip()):
         return None, f"ERR_INVALID_COLOR: '{field}' must be a '#RRGGBB' hex string, got {raw!r}."
     norm = ot.normalize_hex(raw.strip())
-    if norm == "#000000":
+    if norm == "#000000" and not allow_pure_black:
         return None, (
-            "ERR_UNSUPPORTED_COLOR: Origin remaps pure black (#000000) to #010101, so it cannot round-trip; "
-            "pick #000001..#FFFFFF."
+            "ERR_UNSUPPORTED_COLOR: Target pure black (#000000) is remapped to #010101 by hex_to_origin_rgb_int, "
+            "so it cannot round-trip; pick #000001..#FFFFFF."
         )
     return norm, None
 
@@ -3884,10 +3926,10 @@ def _edit_validate_changes(
             return [], {"code": "ERR_DUPLICATE_CHANGE", "detail": f"Property {prop!r} appears more than once."}
         seen_props.add(str(prop))
         if prop == "line_color":
-            exp_n, err_e = _edit_normalize_hex(ch.get("expected"), "expected")
+            exp_n, err_e = _edit_normalize_hex(ch.get("expected"), "expected", allow_pure_black=True)
             if err_e:
                 return [], {"code": err_e.split(":", 1)[0], "detail": err_e}
-            val_n, err_v = _edit_normalize_hex(ch.get("value"), "value")
+            val_n, err_v = _edit_normalize_hex(ch.get("value"), "value", allow_pure_black=False)
             if err_v:
                 return [], {"code": err_v.split(":", 1)[0], "detail": err_v}
             assert exp_n is not None and val_n is not None
@@ -4245,8 +4287,8 @@ def inspect_edit_project(
     timeout_sec: float = 5.0,
 ) -> Dict[str, Any]:
     """Copy-first inspection of a user Origin project into a workspace revision `r0` (read-only on the source)."""
-    src = Path(project_path).resolve()
-    ws_root = Path(workspace_dir).resolve()
+    src = pio.assert_no_symlink_lineage(project_path, label="source_project")
+    ws_root = pio.assert_no_symlink_lineage(workspace_dir, label="edit_workspace")
     if not src.is_file():
         raise FileNotFoundError(f"ERR_SOURCE_NOT_FOUND: Origin project not found: {src}")
     if src.suffix.lower() not in (".opju", ".opj"):
@@ -4254,7 +4296,11 @@ def inspect_edit_project(
     if not (ws_root / "workspace.json").is_file():
         pio.edit_ws_create(ws_root, src, workspace_id=workspace_id)
     with pio.edit_ws_lock(ws_root, timeout_sec=timeout_sec):
-        ws = pio.edit_ws_load(ws_root, verify_files=True)
+        ws = pio.edit_ws_load(ws_root, verify_files=False)
+        ws, _recovered_r0 = pio.edit_ws_recover_pending_r0(ws_root, ws)
+        cur_pre = ws.get("current_revision")
+        if cur_pre:
+            ws = pio.edit_ws_load(ws_root, verify_files=True, verify_revisions=[cur_pre])
         src_rec = ws.get("source") or {}
         recorded_path = str(src_rec.get("path") or "")
         if recorded_path and os.path.normcase(str(Path(recorded_path).resolve())) != os.path.normcase(str(src)):
@@ -4279,7 +4325,7 @@ def inspect_edit_project(
 
         pio.edit_ws_purge_staging(ws_root, "r0")
         staged_dir = pio.edit_ws_paths(ws_root)["staging"] / "r0"
-        staged_dir.mkdir(parents=True, exist_ok=True)
+        staged_dir.mkdir(parents=True, exist_ok=False)
         staged_proj = staged_dir / "project.opju"
         shutil.copy2(src, staged_proj)
         copied_sha = tc.sha256_file(staged_proj)
@@ -4298,7 +4344,7 @@ def inspect_edit_project(
         except Exception:
             pio.edit_ws_purge_staging(ws_root, "r0")
             raise
-        inventory = _edit_build_inventory("r0", capture)
+        inventory = _edit_build_inventory("r0", capture, scope_token=_edit_workspace_scope_token(ws))
         manifest = _edit_build_manifest(
             "r0", kind="source_snapshot", parent=None, ws=ws, inventory=inventory, previews=previews
         )
@@ -4317,13 +4363,20 @@ def inspect_edit_project(
 
 def edit_preview_graph(workspace_dir: str | Path, revision: str, page_ref: str) -> Dict[str, Any]:
     """Return the stored thumbnail for one graph page of an existing revision (no COM, no mutation)."""
-    ws_root = Path(workspace_dir).resolve()
-    ws = pio.edit_ws_load(ws_root, verify_files=True)
+    ws_root = pio.assert_no_symlink_lineage(workspace_dir, label="edit_workspace")
     rev = pio.edit_ws_validate_revision_id(revision)
+    ws = pio.edit_ws_load(ws_root, verify_files=True, verify_revisions=[rev])
     manifest = pio.edit_ws_read_revision_manifest(ws_root, ws, rev)
     inv = manifest.get("inventory") or {}
     refs = inv.get("refs") or {}
     ref = str(page_ref or "").strip()
+    expected_scope = _edit_workspace_scope_token(ws)
+    m_scope = re.match(r"^(w[0-9a-f]{8})-", ref)
+    if m_scope and m_scope.group(1) != expected_scope:
+        raise ValueError(
+            f"ERR_TARGET_SCOPE_MISMATCH: Page ref '{ref}' belongs to a different workspace/source scope "
+            f"(expected prefix '{expected_scope}-')."
+        )
     page_idx: Optional[int] = None
     if ref in refs and isinstance(refs[ref], dict):
         page_idx = int(refs[ref].get("page_index") or 0) or None
@@ -4369,10 +4422,10 @@ def edit_plan_change(
     timeout_sec: float = 5.0,
 ) -> Dict[str, Any]:
     """Validate an edit request against a revision-scoped object ref and persist a bound edit plan (no COM, no writes)."""
-    ws_root = Path(workspace_dir).resolve()
+    ws_root = pio.assert_no_symlink_lineage(workspace_dir, label="edit_workspace")
+    base_rev = pio.edit_ws_validate_revision_id(base_revision)
     with pio.edit_ws_lock(ws_root, timeout_sec=timeout_sec):
-        ws = pio.edit_ws_load(ws_root, verify_files=True)
-        base_rev = pio.edit_ws_validate_revision_id(base_revision)
+        ws = pio.edit_ws_load(ws_root, verify_files=True, verify_revisions=[base_rev])
         base_out: Dict[str, Any] = {
             "execution_mode": "offline_plan",
             "workspace_id": ws.get("workspace_id"),
@@ -4404,12 +4457,32 @@ def edit_plan_change(
         inv = manifest.get("inventory") or {}
         refs = inv.get("refs") or {}
         ref_s = str(target_ref or "").strip()
+        expected_scope = _edit_workspace_scope_token(ws)
+        inv_scope = str(inv.get("scope_token") or "")
+        if inv_scope and inv_scope != expected_scope:
+            return {
+                **base_out,
+                "status": "rejected",
+                "error_code": "ERR_TARGET_SCOPE_MISMATCH",
+                "detail": f"Revision {base_rev} inventory scope '{inv_scope}' does not match workspace scope '{expected_scope}'.",
+            }
+        m_scope = re.match(r"^(w[0-9a-f]{8})-", ref_s)
+        if inv_scope and (not m_scope or m_scope.group(1) != expected_scope):
+            return {
+                **base_out,
+                "status": "rejected",
+                "error_code": "ERR_TARGET_SCOPE_MISMATCH",
+                "detail": (
+                    f"Object ref '{ref_s}' is not bound to this workspace/source scope "
+                    f"(expected prefix '{expected_scope}-{base_rev}-...')."
+                ),
+            }
         if ref_s not in refs or not isinstance(refs.get(ref_s), dict):
             return {
                 **base_out,
                 "status": "rejected",
                 "error_code": "ERR_TARGET_NOT_FOUND",
-                "detail": f"Object ref '{ref_s}' is unknown in revision {base_rev} (refs are revision-scoped; index base is 1).",
+                "detail": f"Object ref '{ref_s}' is unknown in revision {base_rev} (refs are workspace- and revision-scoped; index base is 1).",
             }
         if refs[ref_s].get("kind") != "plot":
             return {
@@ -4516,6 +4589,7 @@ def _edit_apply_live_change(op: Any, gp: Any, layer_num: int, plot_num: int, cha
         cmd += f" set __so_ed_rp -w {int(round(float(change['value']) * 500.0))};"
     else:
         raise ValueError(f"ERR_UNSUPPORTED_PROPERTY: Unsupported edit property {prop!r}.")
+    cmd += " del -v __so_ed_rp;"
     gl.lt_exec(cmd)
 
 
@@ -4800,16 +4874,16 @@ def _edit_target_page_allowed_regions(
         ya, yb = sorted((_y_pct(v_lo), _y_pct(v_hi)))
         band = [x0 - 0.3, ya - pad_pct, x1 + 0.3, yb + pad_pct]
     else:
-        band = [x0, y0, x1, y1]
+        return None, "target layer ylim or plot y_data_bounds missing/degenerate; cannot localize curve band"
     regions: List[List[float]] = [[max(0.0, band[0]), max(0.0, band[1]), min(100.0, band[2]), min(100.0, band[3])]]
     legend = target_layer.get("legend") if isinstance(target_layer.get("legend"), dict) else {}
     bbox = legend.get("bbox_page_pct")
     if bool(legend.get("show")) and bool(target_plot.get("legend_swatch")) and isinstance(bbox, (list, tuple)) and len(bbox) == 4:
         try:
             lx0, ly0, lx1, ly1 = [float(v) for v in bbox]
-            # Legend bbox readback can drift slightly against the exported raster (font metrics);
-            # expand the swatch zone by 8% of the page so only the legend corner is permitted.
-            regions.append([max(0.0, lx0 - 8.0), max(0.0, ly0 - 8.0), min(100.0, lx1 + 8.0), min(100.0, ly1 + 8.0)])
+            # Legend bbox readback can drift slightly (~0.6% empirically) against the exported raster;
+            # pad by 3.0% of the page so only the legend swatch zone is permitted without opening a wide band.
+            regions.append([max(0.0, lx0 - 3.0), max(0.0, ly0 - 3.0), min(100.0, lx1 + 3.0), min(100.0, ly1 + 3.0)])
         except (TypeError, ValueError):
             pass
     return regions, None
@@ -4909,6 +4983,29 @@ def _edit_execute_staged_change(
                 return out
             out["stage"] = "precheck"
             gl = gp[lnum - 1]
+            live_gsnap = pio.snapshot_graph_bindings(op, gp)
+            live_layers = live_gsnap.get("layers") or []
+            live_lay = live_layers[lnum - 1] if lnum - 1 < len(live_layers) and isinstance(live_layers[lnum - 1], dict) else {}
+            live_plots_b = live_lay.get("plots") or []
+            live_b = live_plots_b[pnum - 1] if pnum - 1 < len(live_plots_b) and isinstance(live_plots_b[pnum - 1], dict) else {}
+            live_fp = _edit_compute_binding_fingerprint(
+                page_short=str(gp.name or gname),
+                layer_num=lnum,
+                plot_num=pnum,
+                range_string=str(live_b.get("range_string") or ""),
+                book=str(live_b.get("book") or ""),
+                sheet=str(live_b.get("sheet") or ""),
+                x_col=str(live_b.get("x_col") or ""),
+                y_col=str(live_b.get("y_col") or ""),
+                dataset_name=str(live_b.get("dataset_name") or live_b.get("name") or ""),
+            )
+            if target.get("binding_fingerprint") and live_fp != str(target.get("binding_fingerprint")):
+                out["error_code"] = "ERR_PLAN_STALE"
+                out["detail"] = (
+                    f"Live binding fingerprint on staged copy ({live_fp}) disagrees with planned fingerprint "
+                    f"({target.get('binding_fingerprint')}); refusing to edit."
+                )
+                return out
             live = _edit_plot_live_state(gl.plot_list()[pnum - 1])
             try:
                 style_now = pio._read_layer_plots_style(op, gp, gl, lnum)
@@ -4979,7 +5076,7 @@ def _edit_execute_staged_change(
             pio.reopen_project_readonly(op, saved, open_fn=ob.open_working_project)
             out["stage"] = "reopen_capture"
             capture2 = _edit_capture_project_state(op, staged_dir, new_rev)
-            cand_inv = _edit_build_inventory(new_rev, capture2)
+            cand_inv = _edit_build_inventory(new_rev, capture2, scope_token=_edit_workspace_scope_token(ws))
             diffs = _edit_diff_inventories(base_inv, cand_inv)
             unexpected = [d for d in diffs if not _edit_diff_allowed(d, plan, target)]
             out["diff"] = diffs
@@ -5133,7 +5230,7 @@ def _edit_recover_apply_request(
         )
         return payload
 
-    # (b) revision directory renamed into place before the ledger update
+    # (b) revision directory renamed into place before the ledger update — MUST verify against pre-promotion seal
     rev_root = pio.edit_ws_paths(ws_root)["revisions"]
     if not rev_root.is_dir():
         return None
@@ -5144,25 +5241,45 @@ def _edit_recover_apply_request(
         if d.is_dir() and d.name not in registered and pio._EDIT_WS_REV_RE.fullmatch(d.name)
     )
     for rev_id in orphan_ids:
-        man_p = rev_root / rev_id / "manifest.json"
-        proj_p = rev_root / rev_id / pio._EDIT_WS_PROJECT_NAME
-        if not man_p.is_file() or not proj_p.is_file():
+        seal = pio.edit_ws_load_pending_commit(ws_root, rev_id)
+        if seal is None:
+            return {
+                **base_out,
+                "status": "error",
+                "error_code": "ERR_WORKSPACE_CORRUPT",
+                "detail": (
+                    f"Unregistered revision directory {rev_id} exists without a pre-promotion commit seal; "
+                    "refusing to trust unverified disk files."
+                ),
+            }
+        if str(seal.get("request_id") or "") != rid:
             continue
-        try:
-            manifest = json.loads(man_p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        edit = manifest.get("edit") or {}
-        if str(edit.get("request_id") or "") != rid:
-            continue
-        if str(edit.get("request_digest") or "") != effective_digest:
+        if str(seal.get("request_digest") or "") != effective_digest:
             return {
                 **base_out,
                 "status": "error",
                 "error_code": "ERR_REQUEST_ID_CONFLICT",
-                "detail": f"request_id {rid!r} matches unregistered revision {rev_id} with a different request digest.",
+                "detail": f"request_id {rid!r} matches pending commit {rev_id} with a different request digest.",
             }
-        parent = str(manifest.get("parent") or "")
+        try:
+            verified = pio.edit_ws_verify_pending_commit_dir(ws_root, rev_id, seal)
+        except Exception as exc:
+            return {
+                **base_out,
+                "status": "error",
+                "error_code": _extract_error_code(exc, "ERR_WORKSPACE_CORRUPT"),
+                "detail": str(exc),
+            }
+        manifest = verified["manifest"]
+        edit = manifest.get("edit") or {}
+        if str(edit.get("request_id") or "") != rid or str(edit.get("request_digest") or "") != effective_digest:
+            return {
+                **base_out,
+                "status": "error",
+                "error_code": "ERR_WORKSPACE_CORRUPT",
+                "detail": f"Orphan manifest in {rev_id} disagrees with pre-promotion seal for request {rid!r}.",
+            }
+        parent = str(seal.get("parent") or manifest.get("parent") or "")
         if str(ws.get("current_revision") or "") != parent:
             return {
                 **base_out,
@@ -5176,13 +5293,13 @@ def _edit_recover_apply_request(
         ws["revisions"][rev_id] = {
             "parent": parent,
             "request_id": rid,
-            "plan_id": edit.get("plan_id"),
-            "kind": "edit",
+            "plan_id": seal.get("plan_id") or edit.get("plan_id"),
+            "kind": str(seal.get("kind") or "edit"),
             "project_rel": f"revisions/{rev_id}/{pio._EDIT_WS_PROJECT_NAME}",
-            "project_sha256": tc.sha256_file(proj_p),
+            "project_sha256": verified["project_sha256"],
             "manifest_rel": f"revisions/{rev_id}/manifest.json",
-            "manifest_sha256": tc.sha256_file(man_p),
-            "created_at": manifest.get("created_at") or _edit_now_iso(),
+            "manifest_sha256": verified["manifest_sha256"],
+            "created_at": str(seal.get("created_at") or manifest.get("created_at") or _edit_now_iso()),
         }
         ws["current_revision"] = rev_id
         try:
@@ -5191,6 +5308,7 @@ def _edit_recover_apply_request(
             pass
         ws["updated_at"] = _edit_now_iso()
         pio.edit_ws_atomic_write_json(pio.edit_ws_paths(ws_root)["workspace_json"], ws)
+        pio.edit_ws_clear_pending_commit(ws_root, rev_id)
         pio.edit_ws_verify_revision_files(ws_root, rev_id, ws["revisions"][rev_id])
         receipt = _edit_build_apply_receipt(ws_root, ws, rev_id, manifest, rid, effective_digest)
         pio.edit_ws_save_request(ws_root, rid, receipt)
@@ -5215,11 +5333,12 @@ def edit_apply_plan(
     timeout_sec: float = 5.0,
 ) -> Dict[str, Any]:
     """Apply a bound edit plan on a staged copy, reopen-verify, diff, audit and commit a new revision."""
-    ws_root = Path(workspace_dir).resolve()
+    ws_root = pio.assert_no_symlink_lineage(workspace_dir, label="edit_workspace")
     with pio.edit_ws_lock(ws_root, timeout_sec=timeout_sec):
-        ws = pio.edit_ws_load(ws_root, verify_files=True)
         rid = pio.edit_ws_validate_request_id(request_id)
         plan = pio.edit_ws_load_plan(ws_root, plan_id)
+        base_rev = str(plan.get("base_revision") or "")
+        ws = pio.edit_ws_load(ws_root, verify_files=True, verify_revisions=[base_rev] if base_rev else None)
         if plan.get("schema_version") != EDIT_PLAN_SCHEMA or plan.get("status") != "ready":
             raise ValueError(f"ERR_INVALID_PLAN: Plan {plan_id!r} is not a ready schema v{EDIT_PLAN_SCHEMA} plan.")
         if plan.get("workspace_id") != ws.get("workspace_id"):
@@ -5227,8 +5346,20 @@ def edit_apply_plan(
                 f"ERR_INVALID_PLAN: Plan {plan_id!r} belongs to workspace {plan.get('workspace_id')!r}, "
                 f"not {ws.get('workspace_id')!r}."
             )
-        base_rev = str(plan.get("base_revision") or "")
         norm_changes = plan.get("changes") or []
+        expected_plan_digest = _edit_sha(
+            {
+                "workspace_id": ws.get("workspace_id"),
+                "base_revision": base_rev,
+                "target_ref": plan.get("target_ref"),
+                "binding_fingerprint": (plan.get("target") or {}).get("binding_fingerprint"),
+                "changes": norm_changes,
+            }
+        )
+        if plan.get("request_digest") != expected_plan_digest or plan_id != "pl-" + expected_plan_digest[:16]:
+            raise ValueError(
+                f"ERR_INVALID_PLAN: Plan {plan_id!r} digest verification failed (plan file may have been tampered with)."
+            )
         effective_digest = _edit_sha(
             {
                 "base_revision": base_rev,
@@ -5244,6 +5375,7 @@ def edit_apply_plan(
             "plan_id": plan_id,
         }
         existing = pio.edit_ws_load_request(ws_root, rid)
+        attempt_count = 1
         if existing is not None:
             if existing.get("request_digest") != effective_digest:
                 return {
@@ -5268,14 +5400,12 @@ def edit_apply_plan(
                 try:
                     pio.edit_ws_verify_revision_files(ws_root, rev_ex, rec_ex)
                     precs = existing.get("previews") or {}
-                    for pv in (precs.get("after") or {}).values():
-                        if isinstance(pv, dict) and pv.get("preview_rel"):
-                            pio.edit_ws_member_path(ws_root, str(pv["preview_rel"]))
+                    pio.edit_ws_verify_preview_files(ws_root, rev_ex, precs.get("after") or {})
                 except Exception as exc:
                     return {
                         **base_out,
                         "status": "error",
-                        "error_code": "ERR_RECEIPT_ARTIFACTS_MISSING",
+                        "error_code": _extract_error_code(exc, "ERR_RECEIPT_ARTIFACTS_MISSING"),
                         "detail": f"Committed artifacts for receipt {rid!r} no longer verify: {exc}",
                     }
                 payload = dict(existing)
@@ -5283,6 +5413,22 @@ def edit_apply_plan(
                 payload["idempotent_replay"] = True
                 payload["current_revision"] = ws.get("current_revision")
                 return payload
+            if existing.get("status") == "failed":
+                prev_attempts = int(existing.get("attempt_count") or 1)
+                if prev_attempts >= 2:
+                    return {
+                        **base_out,
+                        "status": "error",
+                        "error_code": "ERR_RETRY_LIMIT_EXCEEDED",
+                        "detail": (
+                            f"request_id {rid!r} already exhausted its single automatic recovery retry "
+                            f"(attempts={prev_attempts}); inspect failure details and issue a new request_id."
+                        ),
+                        "last_error_code": existing.get("error_code"),
+                        "preserved_staging_rel": existing.get("preserved_staging_rel"),
+                        "current_revision": ws.get("current_revision"),
+                    }
+                attempt_count = prev_attempts + 1
 
         recovered_payload = _edit_recover_apply_request(ws_root, ws, rid, effective_digest, base_out)
         if recovered_payload is not None:
@@ -5360,7 +5506,22 @@ def edit_apply_plan(
             staged_proj=staged_proj,
         )
         if not res.get("ok"):
-            pio.edit_ws_purge_staging(ws_root, new_rev)
+            failed_stage = str(res.get("exception_stage") or res.get("stage") or "")
+            preserved_rel: Optional[str] = None
+            if failed_stage in ("save", "reopen", "reopen_capture", "previews", "audit"):
+                staged_dir_cur = pio.edit_ws_paths(ws_root)["staging"] / new_rev
+                if staged_dir_cur.is_dir():
+                    keep_name = f"_failed_{new_rev}_{rid}_try{attempt_count}"
+                    keep_dir = pio.edit_ws_paths(ws_root)["staging"] / keep_name
+                    if keep_dir.exists():
+                        shutil.rmtree(keep_dir, ignore_errors=True)
+                    try:
+                        os.rename(str(staged_dir_cur), str(keep_dir))
+                        preserved_rel = f"staging/{keep_name}"
+                    except OSError:
+                        pio.edit_ws_purge_staging(ws_root, new_rev)
+            else:
+                pio.edit_ws_purge_staging(ws_root, new_rev)
             fail_receipt = {
                 "schema_version": EDIT_REQUEST_SCHEMA,
                 "kind": "apply",
@@ -5369,13 +5530,15 @@ def edit_apply_plan(
                 "request_digest": effective_digest,
                 "plan_id": plan_id,
                 "status": "failed",
+                "attempt_count": attempt_count,
                 "execution_mode": "origin_native",
                 "base_revision": base_rev,
                 "revision": None,
                 "parent_revision": base_rev,
                 "error_code": res.get("error_code"),
                 "detail": res.get("detail"),
-                "failed_stage": res.get("exception_stage") or res.get("stage"),
+                "failed_stage": failed_stage,
+                "preserved_staging_rel": preserved_rel,
                 "readback_checks": res.get("in_session_readback") or res.get("readback_checks"),
                 "diff": res.get("diff"),
                 "attempted_at": _edit_now_iso(),
@@ -5388,6 +5551,8 @@ def edit_apply_plan(
                 "error_code": res.get("error_code"),
                 "detail": res.get("detail"),
                 "failed_stage": fail_receipt["failed_stage"],
+                "attempt_count": attempt_count,
+                "preserved_staging_rel": preserved_rel,
                 "promoted": False,
                 "current_revision": ws.get("current_revision"),
                 "readback_checks": fail_receipt.get("readback_checks"),
@@ -5463,7 +5628,18 @@ def edit_apply_plan(
         audit = res.get("audit") or {}
         audit_ok = bool(audit.get("passed"))
         if unexplained or not audit_ok:
-            pio.edit_ws_purge_staging(ws_root, new_rev)
+            preserved_rel2: Optional[str] = None
+            staged_dir_cur2 = pio.edit_ws_paths(ws_root)["staging"] / new_rev
+            if staged_dir_cur2.is_dir():
+                keep_name2 = f"_failed_{new_rev}_{rid}_try{attempt_count}"
+                keep_dir2 = pio.edit_ws_paths(ws_root)["staging"] / keep_name2
+                if keep_dir2.exists():
+                    shutil.rmtree(keep_dir2, ignore_errors=True)
+                try:
+                    os.rename(str(staged_dir_cur2), str(keep_dir2))
+                    preserved_rel2 = f"staging/{keep_name2}"
+                except OSError:
+                    pio.edit_ws_purge_staging(ws_root, new_rev)
             code = "ERR_UNEXPECTED_PREVIEW_CHANGE" if unexplained else "ERR_EDIT_AUDIT_FAILED"
             detail = (
                 "Preview verification failed: " + "; ".join(unexplained[:4])
@@ -5478,12 +5654,14 @@ def edit_apply_plan(
                 "request_digest": effective_digest,
                 "plan_id": plan_id,
                 "status": "failed",
+                "attempt_count": attempt_count,
                 "execution_mode": "origin_native",
                 "base_revision": base_rev,
                 "revision": None,
                 "parent_revision": base_rev,
                 "error_code": code,
                 "detail": detail,
+                "preserved_staging_rel": preserved_rel2,
                 "audit": audit,
                 "preview_comparison": comparisons,
                 "diff": res.get("diff"),
@@ -5496,6 +5674,8 @@ def edit_apply_plan(
                 "status": "error",
                 "error_code": code,
                 "detail": detail,
+                "attempt_count": attempt_count,
+                "preserved_staging_rel": preserved_rel2,
                 "promoted": False,
                 "audit": audit,
                 "preview_comparison": comparisons,
@@ -5602,11 +5782,11 @@ def edit_undo_change(
     A write-ahead `pending` receipt is persisted before the pointer switch, so a crash between the
     switch and the final receipt is finalized on retry instead of stepping back a second time.
     """
-    ws_root = Path(workspace_dir).resolve()
+    ws_root = pio.assert_no_symlink_lineage(workspace_dir, label="edit_workspace")
+    exp_s = pio.edit_ws_validate_revision_id(expected_revision)
+    rid = pio.edit_ws_validate_request_id(request_id)
     with pio.edit_ws_lock(ws_root, timeout_sec=timeout_sec):
-        ws = pio.edit_ws_load(ws_root, verify_files=True)
-        exp_s = pio.edit_ws_validate_revision_id(expected_revision)
-        rid = pio.edit_ws_validate_request_id(request_id)
+        ws = pio.edit_ws_load(ws_root, verify_files=True, verify_revisions=[exp_s])
         eff_digest = _edit_sha({"kind": "undo", "workspace_id": ws.get("workspace_id"), "expected_revision": exp_s})
         base_out: Dict[str, Any] = {
             "execution_mode": "offline_undo",
@@ -5635,6 +5815,7 @@ def edit_undo_change(
                         "detail": f"Undo receipt {rid!r} references missing revision {tgt!r}.",
                     }
                 pio.edit_ws_verify_revision_files(ws_root, tgt, rec_t)
+                pio.edit_ws_verify_preview_files(ws_root, tgt, existing.get("previews") or {})
                 payload = dict(existing)
                 payload["status"] = "success"
                 payload["idempotent_replay"] = True

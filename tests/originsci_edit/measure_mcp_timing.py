@@ -54,14 +54,20 @@ def main() -> int:
             t = time.perf_counter()
             r = client.call_tool("inspect_project", {"project_path": args.project_rel, "workspace_id": wid}, timeout=300)
             rec["inspect_s"] = round(time.perf_counter() - t, 3)
-            rec["inspect_status"] = text_payload(r).get("status")
+            ins_p = text_payload(r)
+            rec["inspect_status"] = ins_p.get("status")
+            g2_ref = (ins_p.get("pages") or [{}])[-1].get("ref", "r0-g2")
+            t_ref = next(
+                (o["ref"] for o in (ins_p.get("objects") or []) if o.get("page_short_name") == "CycleA" and o.get("plot_num") == 2),
+                "r0-g1-l1-p2",
+            )
             t = time.perf_counter()
-            rv = client.call_tool("preview_graph", {"workspace_id": wid, "revision": "r0", "page_ref": "r0-g2"})
+            rv = client.call_tool("preview_graph", {"workspace_id": wid, "revision": "r0", "page_ref": g2_ref})
             rec["preview_s"] = round(time.perf_counter() - t, 3)
             rec["preview_status"] = text_payload(rv).get("status")
             t = time.perf_counter()
             rp = client.call_tool("plan_edit", {
-                "workspace_id": wid, "base_revision": "r0", "target_ref": "r0-g1-l1-p2",
+                "workspace_id": wid, "base_revision": "r0", "target_ref": t_ref,
                 "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
             })
             rec["plan_s"] = round(time.perf_counter() - t, 3)

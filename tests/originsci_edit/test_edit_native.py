@@ -94,25 +94,29 @@ class TestNativeEditChain(unittest.TestCase):
 
     def test_02_preview_graph_returns_existing_thumbnail(self):
         ws = self.tmp_root / "ws_s1_preview"
-        ono.inspect_edit_project(self.s1, ws)
-        pv = ono.edit_preview_graph(ws, "r0", "r0-g2")
+        ins = ono.inspect_edit_project(self.s1, ws)
+        g1_ref = ins["pages"][0]["ref"]
+        g2_ref = ins["pages"][1]["ref"]
+        p12_ref = ins["objects"][1]["ref"]
+        pv = ono.edit_preview_graph(ws, "r0", g2_ref)
         self.assertEqual(pv["status"], "success")
         self.assertEqual(pv["page_short_name"], "CycleB")
         self.assertTrue(Path(pv["preview_path"]).is_file())
-        pv2 = ono.edit_preview_graph(ws, "r0", "r0-g1-l1-p2")
-        self.assertEqual(pv2["page_ref"], "r0-g1")
+        pv2 = ono.edit_preview_graph(ws, "r0", p12_ref)
+        self.assertEqual(pv2["page_ref"], g1_ref)
         with self.assertRaises(ValueError):
-            ono.edit_preview_graph(ws, "r0", "r0-g9")
+            ono.edit_preview_graph(ws, "r0", g1_ref[:-1] + "9")
 
     def test_03_full_chain_color_width_undo_and_sha_protection(self):
         sha_before = _sha(self.s1)
         ws = self.tmp_root / "ws_s1_chain"
         ins = ono.inspect_edit_project(self.s1, ws)
         self.assertEqual(ins["status"], "success")
+        r0_target = next(o["ref"] for o in ins["objects"] if o["page_short_name"] == "CycleA" and o["plot_num"] == 2)
 
         # color edit on page 1 curve 2 (样品 B, #FF0000 -> #174A83)
         plan1 = ono.edit_plan_change(
-            ws, "r0", "r0-g1-l1-p2", [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
+            ws, "r0", r0_target, [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
         )
         self.assertEqual(plan1["status"], "success", plan1)
         self.assertEqual(plan1["linked_objects"][0]["type"], "legend_line_swatch")
@@ -135,8 +139,9 @@ class TestNativeEditChain(unittest.TestCase):
         self.assertEqual(r1b["revision"], "r1")
 
         # width edit on r1 (0.5 pt -> 2.0 pt)
+        r1_target = r0_target.replace("-r0-", "-r1-")
         plan2 = ono.edit_plan_change(
-            ws, "r1", "r1-g1-l1-p2", [{"property": "line_width_pt", "expected": 0.5, "value": 2.0}]
+            ws, "r1", r1_target, [{"property": "line_width_pt", "expected": 0.5, "value": 2.0}]
         )
         self.assertEqual(plan2["status"], "success", plan2)
         r2 = ono.edit_apply_plan(ws, plan2["plan_id"], "native-width-1")
@@ -195,24 +200,24 @@ class TestNativeEditChain(unittest.TestCase):
         self.assertEqual(len(ins["pages"]), 1)
         self.assertEqual(ins["pages"][0]["short_name"], "S2Panel")
         self.assertEqual(ins["pages"][0]["layer_count"], 2)
-        by_ref = {o["ref"]: o for o in ins["objects"]}
-        self.assertEqual(len(by_ref), 5)
-        for obj in by_ref.values():
+        by_loc = {(o["layer_num"], o["plot_num"]): o for o in ins["objects"]}
+        self.assertEqual(len(by_loc), 5)
+        for obj in by_loc.values():
             self.assertFalse(obj["editable"], obj)
-        grouped = [r["code"] for r in by_ref["r0-g1-l1-p1"]["reject_reasons"]]
+        grouped = [r["code"] for r in by_loc[(1, 1)]["reject_reasons"]]
         self.assertIn("ERR_PLOT_GROUPED", grouped)
         self.assertIn("ERR_PLOT_COLOR_MAPPED", grouped)
         self.assertIn("ERR_PLOT_COLOR_NOT_SOLID", grouped)
-        l2_codes = [r["code"] for r in by_ref["r0-g1-l2-p1"]["reject_reasons"]]
+        l2_codes = [r["code"] for r in by_loc[(2, 1)]["reject_reasons"]]
         self.assertIn("ERR_PLOT_SOURCE_FORMULA_OR_LOCKED", l2_codes)
         # plan attempts are rejected; nothing written
-        for ref, code in (
-            ("r0-g1-l1-p1", "ERR_TARGET_NOT_EDITABLE"),
-            ("r0-g1-l2-p1", "ERR_TARGET_NOT_EDITABLE"),
-            ("r0-g1-l2-p2", "ERR_TARGET_NOT_EDITABLE"),
+        for loc, code in (
+            ((1, 1), "ERR_TARGET_NOT_EDITABLE"),
+            ((2, 1), "ERR_TARGET_NOT_EDITABLE"),
+            ((2, 2), "ERR_TARGET_NOT_EDITABLE"),
         ):
             rej = ono.edit_plan_change(
-                ws, "r0", ref, [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
+                ws, "r0", by_loc[loc]["ref"], [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
             )
             self.assertEqual(rej["status"], "rejected")
             self.assertEqual(rej["error_code"], code)
@@ -232,9 +237,11 @@ class TestNativeEditChain(unittest.TestCase):
         ws = self.tmp_root / "ws_s3"
         ins = ono.inspect_edit_project(self.s3, ws)
         self.assertEqual(ins["status"], "success")
-        self.assertEqual([o["ref"] for o in ins["objects"]], ["r0-g1-l1-p1", "r0-g1-l1-p2", "r0-g2-l1-p1", "r0-g2-l1-p2"])
+        self.assertEqual(len(ins["objects"]), 4)
+        self.assertTrue(all(o["ref"].startswith("w") and "-r0-g" in o["ref"] for o in ins["objects"]))
+        g2_p2_ref = next(o["ref"] for o in ins["objects"] if o["page_short_name"] == "CycleB" and o["plot_num"] == 2)
         plan = ono.edit_plan_change(
-            ws, "r0", "r0-g2-l1-p2", [{"property": "line_color", "expected": "#FF0000", "value": "#C00000"}]
+            ws, "r0", g2_p2_ref, [{"property": "line_color", "expected": "#FF0000", "value": "#C00000"}]
         )
         self.assertEqual(plan["status"], "success", plan)
         res = ono.edit_apply_plan(ws, plan["plan_id"], "s3-color-1")
@@ -248,6 +255,41 @@ class TestNativeEditChain(unittest.TestCase):
         self.assertEqual(undone["status"], "success")
         self.assertEqual(undone["revision"], "r0")
         self.assertTrue((ws / "revisions" / "r1" / "project.opju").is_file())
+
+    def test_06_pure_black_indexed_curve_recolor_native(self):
+        import origin_builder as ob
+
+        blk_opju = self.tmp_root / "black_line.opju"
+        with ob.origin_session() as op:
+            op.new()
+            wb = op.new_book("w", "BlkData")
+            wks = wb[0]
+            wks.from_list(0, [0.0, 2.0, 4.0, 6.0, 8.0, 10.0])
+            wks.from_list(1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+            wks.set_label(0, "Time", "L")
+            wks.set_label(1, "BlackSample", "L")
+            gp = op.new_graph("BlkGraph")
+            gl = gp[0]
+            gl.add_plot(wks, coly=1, colx=0, type="l")
+            gl.set_xlim(0.0, 10.0)
+            gl.set_ylim(0.0, 10.0)
+            gl.lt_exec("range __b = [BlkGraph]1!1; set __b -c 1; del -v __b;")
+            op.save(str(blk_opju))
+        ws = self.tmp_root / "ws_blk"
+        ins = ono.inspect_edit_project(blk_opju, ws)
+        self.assertEqual(ins["status"], "success", ins)
+        obj = ins["objects"][0]
+        self.assertTrue(obj["editable"], obj)
+        self.assertEqual(obj["line_color"], "#000000")
+        plan = ono.edit_plan_change(
+            ws, "r0", obj["ref"], [{"property": "line_color", "expected": "#000000", "value": "#174A83"}]
+        )
+        self.assertEqual(plan["status"], "success", plan)
+        res = ono.edit_apply_plan(ws, plan["plan_id"], "blk-recolor-1")
+        self.assertEqual(res["status"], "success", res)
+        self.assertEqual(res["revision"], "r1")
+        self.assertTrue(res["reopen_verified"])
+        self.assertTrue(res["preview_comparison"]["BlkGraph"]["region_audit"]["ok"])
 
 
 if __name__ == "__main__":

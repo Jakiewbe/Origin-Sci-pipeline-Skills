@@ -8052,6 +8052,7 @@ def edit_ws_paths(ws_dir: str | Path) -> Dict[str, Path]:
         "staging": base / "staging",
         "plans": base / "plans",
         "requests": base / "requests",
+        "pending_commits": base / "pending_commits",
     }
 
 
@@ -8121,34 +8122,187 @@ def edit_ws_create(
     workspace_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create an empty (un-inspected) workspace ledger pointing at `source_project` (read-only use)."""
-    src = Path(source_project).resolve()
+    src = assert_no_symlink_lineage(source_project, label="source_project")
     if not src.is_file():
         raise FileNotFoundError(f"ERR_SOURCE_NOT_FOUND: Origin project not found: {src}")
     if src.suffix.lower() not in (".opju", ".opj"):
         raise ValueError(f"ERR_SOURCE_NOT_FOUND: Expected .opju or .opj project, got '{src.suffix}' for '{src}'.")
     root = assert_no_symlink_lineage(ws_dir, label="edit_workspace")
-    paths = edit_ws_paths(root)
-    ws_id = edit_ws_validate_workspace_id(workspace_id if workspace_id is not None else root.name)
-    if paths["workspace_json"].exists():
-        return edit_ws_load(root, verify_files=False)
-    for key in ("revisions", "staging", "plans", "requests"):
-        paths[key].mkdir(parents=True, exist_ok=True)
-    ws = {
-        "schema_version": EDIT_WS_SCHEMA_VERSION,
-        "workspace_id": ws_id,
-        "source": {
-            "path": str(src),
-            "sha256": tc.sha256_file(src),
-            "size": int(src.stat().st_size),
-        },
-        "created_at": edit_ws_now_iso(),
-        "updated_at": edit_ws_now_iso(),
-        "current_revision": None,
-        "next_revision": 0,
-        "revisions": {},
+    root.mkdir(parents=True, exist_ok=True)
+    with delivery_dir_lock(root, timeout_sec=5.0):
+        paths = edit_ws_paths(root)
+        ws_id = edit_ws_validate_workspace_id(workspace_id if workspace_id is not None else root.name)
+        if paths["workspace_json"].exists():
+            return edit_ws_load(root, verify_files=False)
+        for key in ("revisions", "staging", "plans", "requests", "pending_commits"):
+            paths[key].mkdir(parents=True, exist_ok=True)
+        ws = {
+            "schema_version": EDIT_WS_SCHEMA_VERSION,
+            "workspace_id": ws_id,
+            "source": {
+                "path": str(src),
+                "sha256": tc.sha256_file(src),
+                "size": int(src.stat().st_size),
+            },
+            "created_at": edit_ws_now_iso(),
+            "updated_at": edit_ws_now_iso(),
+            "current_revision": None,
+            "next_revision": 0,
+            "revisions": {},
+        }
+        edit_ws_atomic_write_json(paths["workspace_json"], ws)
+        return ws
+
+
+def edit_ws_verify_preview_files(
+    ws_root: str | Path,
+    rev_id: str,
+    previews: Dict[str, Any],
+) -> None:
+    """Verify every recorded preview image for `rev_id` exists, stays inside the workspace, and matches its SHA-256."""
+    edit_ws_validate_revision_id(rev_id)
+    root = Path(ws_root).resolve()
+    for gname, pv in (previews or {}).items():
+        if not isinstance(pv, dict):
+            continue
+        rel = pv.get("preview_rel")
+        if not rel:
+            continue
+        ws_rel = str(rel) if str(rel).replace("\\", "/").startswith("revisions/") else f"revisions/{rev_id}/{rel}"
+        p = edit_ws_member_path(root, ws_rel)
+        if not p.is_file():
+            raise FileNotFoundError(
+                f"ERR_RECEIPT_ARTIFACTS_MISSING: Preview file for '{gname}' in {rev_id} is missing: {ws_rel}"
+            )
+        rec_sha = str(pv.get("preview_sha256") or "")
+        if rec_sha:
+            actual = tc.sha256_file(p)
+            if actual != rec_sha:
+                raise ValueError(
+                    f"ERR_REVISION_TAMPERED: Preview file for '{gname}' in {rev_id} no longer matches hash ledger "
+                    f"({actual} != {rec_sha})."
+                )
+
+
+def _edit_ws_collect_preview_hashes(staged_dir: Path, manifest: Dict[str, Any]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for pv in (manifest.get("previews") or {}).values():
+        if not isinstance(pv, dict):
+            continue
+        rel = pv.get("preview_rel")
+        if not rel:
+            continue
+        p = edit_ws_member_path(staged_dir, str(rel))
+        if p.is_file():
+            out[str(rel).replace("\\", "/")] = str(pv.get("preview_sha256") or tc.sha256_file(p))
+    return out
+
+
+def edit_ws_write_pending_commit(ws_root: str | Path, rev_id: str, seal: Dict[str, Any]) -> Path:
+    edit_ws_validate_revision_id(rev_id)
+    p = edit_ws_paths(ws_root)["pending_commits"] / f"{rev_id}.json"
+    edit_ws_atomic_write_json(p, seal)
+    return p
+
+
+def edit_ws_load_pending_commit(ws_root: str | Path, rev_id: str) -> Optional[Dict[str, Any]]:
+    edit_ws_validate_revision_id(rev_id)
+    p = edit_ws_paths(ws_root)["pending_commits"] / f"{rev_id}.json"
+    if not p.is_file():
+        return None
+    return edit_ws_read_json(p, label=f"pending commit seal {rev_id}")
+
+
+def edit_ws_clear_pending_commit(ws_root: str | Path, rev_id: str) -> None:
+    edit_ws_validate_revision_id(rev_id)
+    p = edit_ws_paths(ws_root)["pending_commits"] / f"{rev_id}.json"
+    try:
+        if p.is_file():
+            p.unlink()
+    except OSError:
+        pass
+
+
+def edit_ws_verify_pending_commit_dir(ws_root: str | Path, rev_id: str, seal: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify a promoted orphan `revisions/<rev_id>/` strictly against its pre-promotion seal hashes."""
+    edit_ws_validate_revision_id(rev_id)
+    root = Path(ws_root).resolve()
+    proj_p = edit_ws_member_path(root, f"revisions/{rev_id}/{_EDIT_WS_PROJECT_NAME}")
+    man_p = edit_ws_member_path(root, f"revisions/{rev_id}/manifest.json")
+    if not proj_p.is_file() or not man_p.is_file():
+        raise FileNotFoundError(
+            f"ERR_WORKSPACE_CORRUPT: Pending commit {rev_id} is missing project.opju or manifest.json."
+        )
+    exp_proj_sha = str(seal.get("project_sha256") or "")
+    exp_man_sha = str(seal.get("manifest_sha256") or "")
+    if not exp_proj_sha or not exp_man_sha:
+        raise ValueError(f"ERR_WORKSPACE_CORRUPT: Pending commit seal for {rev_id} lacks pre-promotion hashes.")
+    act_proj_sha = tc.sha256_file(proj_p)
+    if act_proj_sha != exp_proj_sha:
+        raise ValueError(
+            f"ERR_REVISION_TAMPERED: Orphan revision {rev_id} project.opju hash mismatch against pre-promotion seal "
+            f"({act_proj_sha} != {exp_proj_sha})."
+        )
+    act_man_sha = tc.sha256_file(man_p)
+    if act_man_sha != exp_man_sha:
+        raise ValueError(
+            f"ERR_REVISION_TAMPERED: Orphan revision {rev_id} manifest.json hash mismatch against pre-promotion seal "
+            f"({act_man_sha} != {exp_man_sha})."
+        )
+    for rel, exp_sha in (seal.get("preview_hashes") or {}).items():
+        pv_p = edit_ws_member_path(root, f"revisions/{rev_id}/{rel}")
+        if not pv_p.is_file():
+            raise FileNotFoundError(
+                f"ERR_WORKSPACE_CORRUPT: Orphan revision {rev_id} preview '{rel}' is missing."
+            )
+        act_pv_sha = tc.sha256_file(pv_p)
+        if exp_sha and act_pv_sha != str(exp_sha):
+            raise ValueError(
+                f"ERR_REVISION_TAMPERED: Orphan revision {rev_id} preview '{rel}' hash mismatch against pre-promotion seal."
+            )
+    manifest = edit_ws_read_json(man_p, label=f"orphan manifest of {rev_id}")
+    return {
+        "project_sha256": act_proj_sha,
+        "manifest_sha256": act_man_sha,
+        "manifest": manifest,
     }
-    edit_ws_atomic_write_json(paths["workspace_json"], ws)
-    return ws
+
+
+def edit_ws_recover_pending_r0(ws_root: str | Path, ws: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+    """Recover an initial `r0` snapshot whose directory was promoted before `workspace.json` was updated."""
+    if ws.get("revisions"):
+        return ws, False
+    root = Path(ws_root).resolve()
+    rev_dir = edit_ws_paths(root)["revisions"] / "r0"
+    seal = edit_ws_load_pending_commit(root, "r0")
+    if seal is None:
+        if rev_dir.exists():
+            raise ValueError(
+                "ERR_WORKSPACE_CORRUPT: Unregistered revisions/r0 exists without a pre-promotion seal; "
+                "manual inspection or a fresh workspace is required."
+            )
+        return ws, False
+    if not rev_dir.is_dir():
+        edit_ws_clear_pending_commit(root, "r0")
+        return ws, False
+    verified = edit_ws_verify_pending_commit_dir(root, "r0", seal)
+    ws.setdefault("revisions", {})["r0"] = {
+        "parent": None,
+        "request_id": None,
+        "plan_id": None,
+        "kind": str(seal.get("kind") or "source_snapshot"),
+        "project_rel": f"revisions/r0/{_EDIT_WS_PROJECT_NAME}",
+        "project_sha256": verified["project_sha256"],
+        "manifest_rel": "revisions/r0/manifest.json",
+        "manifest_sha256": verified["manifest_sha256"],
+        "created_at": str(seal.get("created_at") or edit_ws_now_iso()),
+    }
+    ws["current_revision"] = "r0"
+    ws["next_revision"] = max(int(ws.get("next_revision") or 0), 1)
+    ws["updated_at"] = edit_ws_now_iso()
+    edit_ws_atomic_write_json(edit_ws_paths(root)["workspace_json"], ws)
+    edit_ws_clear_pending_commit(root, "r0")
+    return ws, True
 
 
 def edit_ws_verify_revision_files(ws_root: str | Path, rev_id: str, rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -8178,7 +8332,12 @@ def edit_ws_verify_revision_files(ws_root: str | Path, rev_id: str, rec: Dict[st
     return {"project_path": proj_p, "manifest_path": man_p, "project_sha256": actual_sha}
 
 
-def edit_ws_load(ws_dir: str | Path, *, verify_files: bool = True) -> Dict[str, Any]:
+def edit_ws_load(
+    ws_dir: str | Path,
+    *,
+    verify_files: bool = True,
+    verify_revisions: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
     paths = edit_ws_paths(ws_dir)
     ws = edit_ws_read_json(paths["workspace_json"], label="workspace.json")
     if ws.get("schema_version") != EDIT_WS_SCHEMA_VERSION:
@@ -8190,7 +8349,12 @@ def edit_ws_load(ws_dir: str | Path, *, verify_files: bool = True) -> Dict[str, 
     if cur is not None and cur not in revs:
         raise ValueError(f"ERR_WORKSPACE_CORRUPT: current_revision {cur!r} is not registered in 'revisions'.")
     if verify_files:
-        for rev_id, rec in sorted(revs.items()):
+        if verify_revisions is not None:
+            to_check = [r for r in dict.fromkeys([*(str(x) for x in verify_revisions if x), *([cur] if cur else [])]) if r in revs]
+        else:
+            to_check = sorted(revs.keys())
+        for rev_id in to_check:
+            rec = revs[rev_id]
             if not isinstance(rec, dict):
                 raise ValueError(f"ERR_WORKSPACE_CORRUPT: revision record {rev_id!r} must be an object.")
             edit_ws_verify_revision_files(paths["root"], rev_id, rec)
@@ -8288,6 +8452,26 @@ def edit_ws_commit_revision(
     proj_sha = tc.sha256_file(staged_proj)
     manifest_path = staged_dir / "manifest.json"
     man_sha = edit_ws_atomic_write_json(manifest_path, manifest)
+    preview_hashes = _edit_ws_collect_preview_hashes(staged_dir, manifest)
+    created_at = edit_ws_now_iso()
+    edit_info = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    edit_ws_write_pending_commit(
+        root,
+        rev_id,
+        {
+            "schema_version": EDIT_WS_SCHEMA_VERSION,
+            "rev_id": rev_id,
+            "parent": parent,
+            "kind": str(kind),
+            "request_id": request_id,
+            "request_digest": edit_info.get("request_digest"),
+            "plan_id": plan_id,
+            "project_sha256": proj_sha,
+            "manifest_sha256": man_sha,
+            "preview_hashes": preview_hashes,
+            "created_at": created_at,
+        },
+    )
     os.rename(str(staged_dir), str(rev_dir))
     ws.setdefault("revisions", {})[rev_id] = {
         "parent": parent,
@@ -8298,7 +8482,7 @@ def edit_ws_commit_revision(
         "project_sha256": proj_sha,
         "manifest_rel": f"revisions/{rev_id}/manifest.json",
         "manifest_sha256": man_sha,
-        "created_at": edit_ws_now_iso(),
+        "created_at": created_at,
     }
     if set_current:
         ws["current_revision"] = rev_id
@@ -8309,6 +8493,7 @@ def edit_ws_commit_revision(
         pass
     ws["updated_at"] = edit_ws_now_iso()
     edit_ws_atomic_write_json(paths["workspace_json"], ws)
+    edit_ws_clear_pending_commit(root, rev_id)
     return ws
 
 

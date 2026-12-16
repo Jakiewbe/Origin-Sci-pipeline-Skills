@@ -100,14 +100,55 @@ def _validate_rev(raw: Any, label: str) -> str:
 
 
 def _workspace_dir(wid: str, ws_root: Path) -> Path:
+    if ws_root.is_symlink():
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "workspace root must not be a symlink")
     p = ws_root / wid
     if p.is_symlink():
         raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"workspace {wid!r} is a symlink")
     try:
-        p.resolve().relative_to(ws_root)
+        p.resolve().relative_to(ws_root.resolve())
     except ValueError as exc:
         raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"workspace {wid!r} escapes the workspace root") from exc
     return p
+
+
+def _assert_under_input_roots(raw_path: str) -> Path:
+    """Re-verify an absolute source path recorded in workspace.json still resides under an authorized input root."""
+    s = str(raw_path or "").strip()
+    if not s or "\x00" in s:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "workspace source path is missing or malformed")
+    cand = Path(s)
+    if cand.is_symlink():
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "workspace source path is a symlink")
+    try:
+        real = cand.resolve(strict=True)
+    except OSError as exc:
+        raise McpToolError("ERR_SOURCE_NOT_FOUND", f"workspace source project is unavailable: {exc}") from exc
+    if not real.is_file() or real.suffix.lower() not in (".opju", ".opj"):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "workspace source path is not an authorized .opju/.opj file")
+    for root in _input_roots():
+        root_real = root.resolve()
+        try:
+            rel_parts = real.relative_to(root_real).parts
+        except ValueError:
+            continue
+        cur = root_real
+        symlink_hit = False
+        for seg in rel_parts:
+            cur = cur / seg
+            try:
+                if cur.is_symlink():
+                    symlink_hit = True
+                    break
+            except OSError:
+                symlink_hit = True
+                break
+        if not symlink_hit:
+            return real
+    raise McpToolError(
+        "ERR_PATH_OUTSIDE_ROOT",
+        "workspace source project is outside the currently authorized ORIGINSCI_MCP_INPUT_ROOT directories",
+    )
 
 
 def _resolve_input_project(rel: str) -> Path:
@@ -218,17 +259,21 @@ def _run_cli(args: List[str], *, timeout_s: float = 900.0) -> Dict[str, Any]:
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env["ORIGINSCI_MCP_CALL"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     try:
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
-            errors="replace",
+            errors="strict",
             timeout=timeout_s,
             env=env,
             cwd=str(REPO_ROOT),
         )
+    except UnicodeDecodeError as exc:
+        return {"status": "error", "error_code": "ERR_MCP_CLI_ENCODING", "detail": f"CLI output was not valid UTF-8: {exc}"}
     except subprocess.TimeoutExpired:
         return {"status": "error", "error_code": "ERR_MCP_TIMEOUT", "detail": f"CLI timed out after {timeout_s}s"}
     except OSError as exc:
@@ -349,7 +394,9 @@ server = StrictMCPServer(
     version=SERVER_VERSION,
     instructions=(
         "OriginSci project editing (OriginPro). Typical flow: inspect_project -> preview_graph -> plan_edit -> "
-        "apply_edit -> undo_edit. Object refs are revision-scoped (e.g. r0-g2-l1-p2) and must come from inspect_project. "
+        "apply_edit -> undo_edit. Object refs are workspace- and revision-scoped (e.g. w1a2b3c4d-r0-g2-l1-p2) and "
+        "must come from inspect_project. When multiple curves match a user description (e.g. 'red line'), list the "
+        "matching candidates and ask the user to confirm instead of choosing one automatically. "
         "All edits happen on workspace copies; the original project files are never modified."
     ),
 )
@@ -394,8 +441,9 @@ def inspect_project(project_path: str = "", workspace_id: str = "") -> CallToolR
             src_str = str((ws_meta.get("source") or {}).get("path") or "")
             if not src_str:
                 raise McpToolError("ERR_WORKSPACE_CORRUPT", "workspace.json has no recorded source path")
+            verified_src = _assert_under_input_roots(src_str)
             with _native_lock(ws_root):
-                payload = _run_cli(["inspect-project", src_str, "--workspace", str(ws_dir), "--workspace-id", wid])
+                payload = _run_cli(["inspect-project", str(verified_src), "--workspace", str(ws_dir), "--workspace-id", wid])
         params["workspace_id"] = wid
         return _tool_result(payload, tool="inspect_project", params=params, t0=t0)
     except McpToolError as exc:

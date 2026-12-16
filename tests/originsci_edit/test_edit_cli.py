@@ -49,23 +49,27 @@ class TestEditCli(unittest.TestCase):
             self.assertIn(cmd, out)
 
     def test_02_preview_graph_ok_and_errors(self):
-        rc, pay, _, err = _run(["preview-graph", "--workspace", str(self.ws), "--revision", "r0", "--page", "r0-g1"])
+        pref = fx.page_ref(self.ws, "r0", 1)
+        rc, pay, _, err = _run(["preview-graph", "--workspace", str(self.ws), "--revision", "r0", "--page", pref])
         self.assertEqual(rc, 0, err)
         self.assertEqual(pay["status"], "success")
+        self.assertEqual(pay["page_long_name"], "循环曲线 A")
+        self.assertNotIn("\ufffd", pay["page_long_name"])
         self.assertTrue(Path(pay["preview_path"]).is_file())
         rc, pay, _, _ = _run(["preview-graph", "--workspace", str(self.ws), "--revision", "r0", "--page", "FakePage"])
         self.assertEqual(rc, 0)
-        self.assertEqual(pay["page_ref"], "r0-g1")
-        rc, pay, _, _ = _run(["preview-graph", "--workspace", str(self.ws), "--revision", "r0", "--page", "r0-g9"])
+        self.assertEqual(pay["page_ref"], pref)
+        rc, pay, _, _ = _run(["preview-graph", "--workspace", str(self.ws), "--revision", "r0", "--page", fx.page_ref(self.ws, "r0", 9)])
         self.assertEqual(rc, 2)
         rc, pay, _, _ = _run(["preview-graph", "--workspace", str(self.ws), "--revision", "r0", "--page", "../x"])
         self.assertEqual(rc, 2)
 
     def test_03_plan_edit_success_and_rejection_exit_codes(self):
+        tref = fx.plot_ref(self.ws, "r0", 1, 1, 1)
         changes = json.dumps([{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}])
         rc, pay, out, err = _run([
             "plan-edit", "--workspace", str(self.ws), "--base-revision", "r0",
-            "--target", "r0-g1-l1-p1", "--changes", changes,
+            "--target", tref, "--changes", changes,
         ])
         self.assertEqual(rc, 0, err or out)
         self.assertEqual(pay["status"], "success")
@@ -73,7 +77,7 @@ class TestEditCli(unittest.TestCase):
         # rejected request -> exit 2 with JSON body
         rc, pay, _, _ = _run([
             "plan-edit", "--workspace", str(self.ws), "--base-revision", "r0",
-            "--target", "r0-g1-l1-p1", "--changes",
+            "--target", tref, "--changes",
             json.dumps([{"property": "line_color", "expected": "#123456", "value": "#174A83"}]),
         ])
         self.assertEqual(rc, 2)
@@ -82,7 +86,7 @@ class TestEditCli(unittest.TestCase):
         # malformed JSON -> non-zero, structured error
         rc, pay, _, _ = _run([
             "plan-edit", "--workspace", str(self.ws), "--base-revision", "r0",
-            "--target", "r0-g1-l1-p1", "--changes", "{not json",
+            "--target", tref, "--changes", "{not json",
         ])
         self.assertEqual(rc, 2)
         self.assertIsNotNone(pay)

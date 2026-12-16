@@ -49,8 +49,9 @@ class _Base(unittest.TestCase):
 
 
 class TestPlanValidation(_Base):
-    def _plan(self, changes, target="r0-g1-l1-p1", base="r0"):
-        return ono.edit_plan_change(self.ws, base, target, changes)
+    def _plan(self, changes, target=None, base="r0"):
+        ref = target if target is not None else fx.plot_ref(self.ws, base, 1, 1, 1)
+        return ono.edit_plan_change(self.ws, base, ref, changes)
 
     def assertRejected(self, res, code):
         self.assertEqual(res.get("status"), "rejected", res)
@@ -65,11 +66,11 @@ class TestPlanValidation(_Base):
         self.assertEqual(res["target"]["binding_fingerprint"], "fp-1")
 
     def test_02_unknown_target_ref_rejected(self):
-        res = self._plan([{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}], target="r0-g1-l1-p9")
+        res = self._plan([{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}], target=fx.plot_ref(self.ws, "r0", 1, 1, 9))
         self.assertRejected(res, "ERR_TARGET_NOT_FOUND")
 
     def test_03_page_ref_not_editable(self):
-        res = self._plan([{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}], target="r0-g1")
+        res = self._plan([{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}], target=fx.page_ref(self.ws, "r0", 1))
         self.assertRejected(res, "ERR_TARGET_NOT_EDITABLE")
 
     def test_04_unknown_base_revision_rejected(self):
@@ -128,6 +129,43 @@ class TestPlanValidation(_Base):
         res = self._plan([{"property": "line_width_pt", "expected": 0.5, "value": 2.0}])
         self.assertEqual(res["status"], "success")
         self.assertEqual(res["new_values"], {"line_width_pt": 2.0})
+
+    def test_17_pure_black_expected_allowed_for_recoloring(self):
+        ws_blk, _ = fx.make_workspace(self.tmp / "blk", color="#000000", workspace_id="blkws")
+        ref_blk = fx.plot_ref(ws_blk, "r0", 1, 1, 1)
+        ok = ono.edit_plan_change(
+            ws_blk, "r0", ref_blk, [{"property": "line_color", "expected": "#000000", "value": "#174A83"}]
+        )
+        self.assertEqual(ok["status"], "success", ok)
+        self.assertEqual(ok["old_values"], {"line_color": "#000000"})
+        self.assertEqual(ok["new_values"], {"line_color": "#174A83"})
+        # target value=#000000 remains rejected
+        bad = ono.edit_plan_change(
+            self.ws, "r0", fx.plot_ref(self.ws, "r0", 1, 1, 1),
+            [{"property": "line_color", "expected": "#FF0000", "value": "#000000"}],
+        )
+        self.assertRejected(bad, "ERR_UNSUPPORTED_COLOR")
+
+    def test_18_cross_workspace_ref_rejected(self):
+        ws_other, _ = fx.make_workspace(self.tmp / "other", color="#FF0000", workspace_id="otherws")
+        other_ref = fx.plot_ref(ws_other, "r0", 1, 1, 1)
+        res = ono.edit_plan_change(
+            self.ws, "r0", other_ref, [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
+        )
+        self.assertRejected(res, "ERR_TARGET_SCOPE_MISMATCH")
+        # unscoped legacy ref is also rejected on scoped workspace
+        res2 = ono.edit_plan_change(
+            self.ws, "r0", "r0-g1-l1-p1", [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
+        )
+        self.assertRejected(res2, "ERR_TARGET_SCOPE_MISMATCH")
+
+    def test_19_missing_y_bounds_fails_closed_no_full_layer_fallback(self):
+        page = {"height_in": 6.0}
+        layer = {"rect_page_pct": [10.0, 10.0, 60.0, 60.0], "ylim": [0.0, 10.0], "legend": {"show": False}}
+        plot = {"line_width_pt": 0.5, "y_data_bounds": None}
+        regions, err = ono._edit_target_page_allowed_regions(page, layer, plot, [])
+        self.assertIsNone(regions)
+        self.assertIsNotNone(err)
 
 
 class TestPreviewPrimitives(unittest.TestCase):
@@ -222,7 +260,7 @@ class TestApplyLifecycle(_Base):
     def test_21_same_request_id_different_content_conflict(self):
         p1 = fx.plan_color(self.ws)
         self.assertEqual(self._apply(p1["plan_id"], "req-x")["status"], "success")
-        p2 = ono.edit_plan_change(self.ws, "r1", "r1-g1-l1-p1",
+        p2 = ono.edit_plan_change(self.ws, "r1", fx.plot_ref(self.ws, "r1", 1, 1, 1),
                                   [{"property": "line_color", "expected": "#174A83", "value": "#00AA00"}])
         res = self._apply(p2["plan_id"], "req-x")
         self.assertEqual(res["status"], "error")
@@ -303,11 +341,37 @@ class TestApplyLifecycle(_Base):
     def test_30_width_plan_applies_and_keeps_preview_gate(self):
         p1 = fx.plan_color(self.ws)
         self.assertEqual(self._apply(p1["plan_id"], "req-1")["status"], "success")
-        p2 = fx.plan_width(self.ws, base_rev="r1", target_ref="r1-g1-l1-p1", expected=0.5, value=2.0)
+        p2 = fx.plan_width(self.ws, base_rev="r1", target_ref=fx.plot_ref(self.ws, "r1", 1, 1, 1), expected=0.5, value=2.0)
         res = self._apply(p2["plan_id"], "req-2")
         self.assertEqual(res["status"], "success", res)
         self.assertEqual(res["revision"], "r2")
         self.assertEqual(_rev_dirs(self.ws), ["r0", "r1", "r2"])
+
+    def test_31_tampered_plan_digest_rejected(self):
+        plan = fx.plan_color(self.ws)
+        pp = self.ws / "plans" / f"{plan['plan_id']}.json"
+        obj = json.loads(pp.read_text(encoding="utf-8"))
+        obj["changes"][0]["value"] = "#00AA00"
+        pp.write_text(json.dumps(obj), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            self._apply(plan["plan_id"], "req-tamper-plan")
+        self.assertIn("ERR_INVALID_PLAN", str(ctx.exception))
+
+    def test_32_retry_limit_and_ambiguous_staging_preserved(self):
+        plan = fx.plan_color(self.ws)
+        r1 = self._apply(plan["plan_id"], "req-lim", fail=("ERR_REOPEN_FAIL", "ambiguous post-save"), fail_stage="reopen")
+        self.assertEqual(r1["status"], "error")
+        self.assertEqual(r1["attempt_count"], 1)
+        self.assertTrue(r1.get("preserved_staging_rel"))
+        self.assertTrue((self.ws / r1["preserved_staging_rel"]).is_dir())
+        # single automatic retry allowed (attempt 2)
+        r2 = self._apply(plan["plan_id"], "req-lim", fail=("ERR_REOPEN_FAIL", "still failing"), fail_stage="reopen")
+        self.assertEqual(r2["status"], "error")
+        self.assertEqual(r2["attempt_count"], 2)
+        # 3rd attempt blocked by retry cap
+        r3 = self._apply(plan["plan_id"], "req-lim")
+        self.assertEqual(r3["status"], "error")
+        self.assertEqual(r3["error_code"], "ERR_RETRY_LIMIT_EXCEEDED")
 
 
 class TestApplyFaultInjection(_Base):
@@ -398,12 +462,93 @@ class TestApplyFaultInjection(_Base):
         self.assertEqual(again["revision"], first["revision"])
         self.assertEqual(_rev_dirs(self.ws), ["r0", "r1"])
 
+    def test_44_unsealed_or_tampered_orphan_rejected(self):
+        plan = fx.plan_color(self.ws)
+        orig_aw = pio.edit_ws_atomic_write_json
+        state = {"fired": False}
+
+        def flaky_aw(path, payload):
+            if (not state["fired"]) and str(path).replace("\\", "/").endswith("workspace.json") and (self.ws / "revisions" / "r1").is_dir():
+                state["fired"] = True
+                raise RuntimeError("simulated crash after promotion")
+            return orig_aw(path, payload)
+
+        stub = fx.make_stub_execute(self.pages)
+        with mock.patch.object(ono, "_edit_execute_staged_change", stub), \
+                mock.patch.object(pio, "edit_ws_atomic_write_json", side_effect=flaky_aw):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan["plan_id"], "req-tamper-orphan")
+        # Tamper with orphan project bytes -> pre-promotion seal MUST reject it
+        proj = self.ws / "revisions" / "r1" / "project.opju"
+        proj.write_bytes(proj.read_bytes() + b"-tampered")
+        res = self._apply(plan["plan_id"], "req-tamper-orphan")
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["error_code"], "ERR_REVISION_TAMPERED")
+        # Removing pre-promotion seal altogether -> also rejected (never blindly re-hashed)
+        pio.edit_ws_clear_pending_commit(self.ws, "r1")
+        res2 = self._apply(plan["plan_id"], "req-tamper-orphan")
+        self.assertEqual(res2["status"], "error")
+        self.assertEqual(res2["error_code"], "ERR_WORKSPACE_CORRUPT")
+
+    def test_45_r0_crash_after_rename_recovers_via_seal(self):
+        ws2_root = self.tmp / "r0crash"
+        ws2_root.mkdir(parents=True)
+        src2 = ws2_root / "source.opju"
+        src2.write_bytes(b"FAKE-OPJU-R0-CRASH")
+        ws2_dir = ws2_root / "ws"
+        ws2 = pio.edit_ws_create(ws2_dir, src2, workspace_id="r0crashws")
+        staged = ws2_dir / "staging" / "r0"
+        staged.mkdir(parents=True)
+        (staged / "project.opju").write_bytes(b"FAKE-OPJU-R0-CRASH")
+        inv = fx.fake_inventory("r0", scope_token=ono._edit_workspace_scope_token(ws2))
+        previews = fx._preview_entries_for(staged, 1)
+        manifest = ono._edit_build_manifest("r0", kind="source_snapshot", parent=None, ws=ws2, inventory=inv, previews=previews)
+        orig_aw = pio.edit_ws_atomic_write_json
+        fired = {"v": False}
+
+        def crash_r0_ledger(path, payload):
+            if (not fired["v"]) and str(path).replace("\\", "/").endswith("workspace.json") and (ws2_dir / "revisions" / "r0").is_dir():
+                fired["v"] = True
+                raise RuntimeError("crash after r0 rename")
+            return orig_aw(path, payload)
+
+        with mock.patch.object(pio, "edit_ws_atomic_write_json", side_effect=crash_r0_ledger):
+            with self.assertRaises(RuntimeError):
+                pio.edit_ws_commit_revision(
+                    ws2_dir, ws2, rev_id="r0", staged_project=staged / "project.opju",
+                    manifest=manifest, kind="source_snapshot", parent=None, set_current=True,
+                )
+        self.assertTrue(fired["v"])
+        # Recovery succeeds via pre-promotion seal
+        ws_loaded = pio.edit_ws_load(ws2_dir, verify_files=False)
+        ws_rec, did_rec = pio.edit_ws_recover_pending_r0(ws2_dir, ws_loaded)
+        self.assertTrue(did_rec)
+        self.assertEqual(ws_rec["current_revision"], "r0")
+        self.assertIsNone(pio.edit_ws_load_pending_commit(ws2_dir, "r0"))
+
+    def test_46_committed_replay_verifies_preview_exists_and_hash(self):
+        plan = fx.plan_color(self.ws)
+        first = self._apply(plan["plan_id"], "req-pv-check")
+        self.assertEqual(first["status"], "success")
+        pv_rel = first["previews"]["after"]["FakePage"]["preview_rel"]
+        pv_path = self.ws / pv_rel
+        # Corrupt preview bytes -> replay must detect tampering
+        pv_path.write_bytes(b"CORRUPT-JPG")
+        res_tamper = self._apply(plan["plan_id"], "req-pv-check")
+        self.assertEqual(res_tamper["status"], "error")
+        self.assertEqual(res_tamper["error_code"], "ERR_REVISION_TAMPERED")
+        # Delete preview -> replay must detect missing artifact
+        pv_path.unlink()
+        res_miss = self._apply(plan["plan_id"], "req-pv-check")
+        self.assertEqual(res_miss["status"], "error")
+        self.assertEqual(res_miss["error_code"], "ERR_RECEIPT_ARTIFACTS_MISSING")
+
 
 class TestUndoLifecycle(_Base):
     def _make_two_edits(self):
         p1 = fx.plan_color(self.ws)
         self.assertEqual(self._apply(p1["plan_id"], "req-e1")["status"], "success")
-        p2 = ono.edit_plan_change(self.ws, "r1", "r1-g1-l1-p1",
+        p2 = ono.edit_plan_change(self.ws, "r1", fx.plot_ref(self.ws, "r1", 1, 1, 1),
                                   [{"property": "line_color", "expected": "#174A83", "value": "#00AA00"}])
         self.assertEqual(self._apply(p2["plan_id"], "req-e2")["status"], "success")
         self.assertEqual(_rev_dirs(self.ws), ["r0", "r1", "r2"])
@@ -442,7 +587,7 @@ class TestUndoLifecycle(_Base):
     def test_52_edit_after_undo_does_not_overwrite_branch(self):
         self._make_two_edits()
         ono.edit_undo_change(self.ws, "r2", "undo-1")
-        p3 = ono.edit_plan_change(self.ws, "r1", "r1-g1-l1-p1",
+        p3 = ono.edit_plan_change(self.ws, "r1", fx.plot_ref(self.ws, "r1", 1, 1, 1),
                                   [{"property": "line_color", "expected": "#174A83", "value": "#112233"}])
         res = self._apply(p3["plan_id"], "req-e3")
         self.assertEqual(res["status"], "success", res)
@@ -540,7 +685,7 @@ class TestWorkspaceLocking(_Base):
             self.assertEqual(line, "LOCKED")
             with self.assertRaises(Exception) as ctx:
                 ono.edit_plan_change(
-                    self.ws, "r0", "r0-g1-l1-p1",
+                    self.ws, "r0", fx.plot_ref(self.ws, "r0", 1, 1, 1),
                     [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
                     timeout_sec=0.5,
                 )

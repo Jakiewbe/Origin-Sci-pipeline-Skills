@@ -391,10 +391,10 @@ GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含多宿主原子安装
 ```powershell
 # 1. 检查（复制到工作区 r0，输出图页/曲线/绑定/可编辑原因/预览）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py inspect-project "D:\Data\Figure.opju" --workspace "D:\Work\ws1"
-# 2. 预览某个图页（工作区相对路径）
-python -B skills\origin-sci-pipeline\scripts\run_pipeline.py preview-graph --workspace "D:\Work\ws1" --revision r0 --page r0-g1
-# 3. 生成绑定版本的修改计划（不写工程；拒绝不支持的目标与无效字段）
-python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target r0-g1-l1-p2 --changes '[{\"property\":\"line_color\",\"expected\":\"#FF0000\",\"value\":\"#174A83\"}]'
+# 2. 预览某个图页（工作区相对路径；ref 带工作区+源摘要前缀，来自 inspect-project）
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py preview-graph --workspace "D:\Work\ws1" --revision r0 --page w<8hex>-r0-g1
+# 3. 生成绑定版本的修改计划（不写工程；拒绝跨工作区引用、不支持的目标与无效字段）
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g1-l1-p2 --changes '[{\"property\":\"line_color\",\"expected\":\"#FF0000\",\"value\":\"#174A83\"}]'
 # 4. 执行（暂存副本 → Origin 原生修改 → 另存 → 释放 → 只读重开 → 结构 diff → 审计 → 预览区域校验 → 提交新版本 r1）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py apply-edit --workspace "D:\Work\ws1" --plan-id pl-<16 hex> --request-id req-001
 # 5. 撤销（只切回已校验父版本，保留全部版本）
