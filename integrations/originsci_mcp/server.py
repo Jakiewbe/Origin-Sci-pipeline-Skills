@@ -131,10 +131,12 @@ def _workspace_root() -> Path:
     return root
 
 
-def _validate_id(raw: Any, label: str) -> str:
-    if not isinstance(raw, str) or not _ID_RE.fullmatch(raw.strip()) or raw.strip().endswith("."):
-        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be 1..64 chars of [A-Za-z0-9._-] without trailing '.'")
-    return raw.strip()
+def _validate_id(raw: Any, label: str, *, allow_trailing_dot: bool = False) -> str:
+    s = raw.strip() if isinstance(raw, str) else ""
+    if not isinstance(raw, str) or not _ID_RE.fullmatch(s) or (not allow_trailing_dot and s.endswith(".")):
+        suffix = "" if allow_trailing_dot else " without trailing '.'"
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be 1..64 chars of [A-Za-z0-9._-]{suffix}")
+    return s
 
 
 def _validate_rev(raw: Any, label: str) -> str:
@@ -621,7 +623,7 @@ def apply_edit(workspace_id: str, plan_id: str, request_id: str) -> CallToolResu
         ws_root = _workspace_root()
         wid = _validate_id(workspace_id, "workspace_id")
         pid = str(plan_id or "").strip()
-        rid = _validate_id(request_id, "request_id")
+        rid = _validate_id(request_id, "request_id", allow_trailing_dot=True)
         if not _PLAN_RE.fullmatch(pid):
             raise McpToolError("ERR_INVALID_PLAN", "plan_id must look like 'pl-<16 hex>'")
         ws_dir = _workspace_dir(wid, ws_root)
@@ -656,7 +658,7 @@ def undo_edit(workspace_id: str, expect_current_revision: str, request_id: str) 
         ws_root = _workspace_root()
         wid = _validate_id(workspace_id, "workspace_id")
         rev = _validate_rev(expect_current_revision, "expect_current_revision")
-        rid = _validate_id(request_id, "request_id")
+        rid = _validate_id(request_id, "request_id", allow_trailing_dot=True)
         ws_dir = _workspace_dir(wid, ws_root)
         if not (ws_dir / "workspace.json").is_file():
             raise McpToolError("ERR_WORKSPACE_MISSING", f"workspace {wid!r} does not exist")

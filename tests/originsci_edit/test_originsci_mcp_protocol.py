@@ -121,10 +121,15 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             res = c.call_tool("preview_graph", {"workspace_id": "nosuch_ws", "revision": "r0", "page_ref": "r0-g1"})
             self.assertTrue(res.get("isError"))
             self.assertEqual(text_payload(res)["error_code"], "ERR_WORKSPACE_MISSING")
-            # invalid workspace id characters
-            res = c.call_tool("inspect_project", {"workspace_id": "../escape"})
-            self.assertTrue(res.get("isError"))
-            self.assertIn(text_payload(res)["error_code"], ("ERR_INVALID_ARGUMENT", "ERR_PATH_OUTSIDE_ROOT"))
+            # invalid workspace id characters (including trailing dot on Windows)
+            for bad_ws in ("../escape", "ws-trailing."):
+                res = c.call_tool("inspect_project", {"workspace_id": bad_ws})
+                self.assertTrue(res.get("isError"), bad_ws)
+                self.assertIn(text_payload(res)["error_code"], ("ERR_INVALID_ARGUMENT", "ERR_PATH_OUTSIDE_ROOT"), bad_ws)
+            # trailing-dot request_id is allowed for legacy receipt replay (fails on missing workspace, not ERR_INVALID_ARGUMENT)
+            res_dot_rid = c.call_tool("undo_edit", {"workspace_id": "nosuch_ws", "expect_current_revision": "r1", "request_id": "undo-1."})
+            self.assertTrue(res_dot_rid.get("isError"))
+            self.assertEqual(text_payload(res_dot_rid)["error_code"], "ERR_WORKSPACE_MISSING", text_payload(res_dot_rid))
             # unknown extra argument must be rejected before any CLI call
             res = c.call_tool("plan_edit", {
                 "workspace_id": "nosuch_ws", "base_revision": "r0", "target_ref": "r0-g1-l1-p1",

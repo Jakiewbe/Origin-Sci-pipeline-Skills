@@ -28,8 +28,7 @@ def _rev_dirs(ws_dir: Path):
 
 
 def _receipt(ws_dir: Path, rid: str):
-    p = ws_dir / "requests" / f"{rid}.json"
-    return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+    return pio.edit_ws_load_request(ws_dir, rid)
 
 
 class _Base(unittest.TestCase):
@@ -468,12 +467,16 @@ class TestApplyFaultInjection(_Base):
                 mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash B")):
             with self.assertRaises(RuntimeError):
                 ono.edit_apply_plan(self.ws, plan_b["plan_id"], "req-iso-b")
-        # Both staging dirs exist independently under hashed Windows-safe stage keys (including case-distinct IDs)
+        # Both staging dirs exist independently under hashed Windows-safe stage keys (triple-underscore, disjoint from legacy)
         sk_a = pio.edit_ws_stage_key("r1", "req-iso-a")
         sk_b = pio.edit_ws_stage_key("r1", "req-iso-b")
+        self.assertRegex(sk_a, r"^r1___[0-9a-f]{16}$")
         self.assertNotEqual(pio.edit_ws_stage_key("r1", "req-A"), pio.edit_ws_stage_key("r1", "req-a"))
+        self.assertNotEqual(pio.edit_ws_request_filename("req-A"), pio.edit_ws_request_filename("req-a"))
+        # Workspace IDs still reject trailing '.' (Windows dir name), while request_ids allow it (hashed filenames)
         with self.assertRaises(ValueError):
-            pio.edit_ws_validate_request_id("req-a.")
+            pio.edit_ws_validate_workspace_id("ws-bad.")
+        self.assertEqual(pio.edit_ws_validate_request_id("undo-1."), "undo-1.")
         self.assertEqual((self.ws / "staging" / sk_a / "project.opju").read_bytes(), b"STAGED-A")
         self.assertEqual((self.ws / "staging" / sk_b / "project.opju").read_bytes(), b"STAGED-B")
         # Retrying A preserves A's own staged bytes (never B's) and leaves B untouched
@@ -485,6 +488,106 @@ class TestApplyFaultInjection(_Base):
         self.assertTrue(rec_a.get("preserved_staging_rel"))
         self.assertEqual((self.ws / rec_a["preserved_staging_rel"] / "project.opju").read_bytes(), b"STAGED-A")
         self.assertEqual((self.ws / "staging" / sk_b / "project.opju").read_bytes(), b"STAGED-B")
+
+    def test_40d_case_distinct_request_ids_end_to_end_on_windows_ntfs(self):
+        """Case-distinct IDs (`req-A` vs `req-a`) must have independent receipts and staging dirs on case-insensitive FS."""
+        plan_upper = fx.plan_color(self.ws, value="#174A83")
+        plan_lower = fx.plan_color(self.ws, value="#008800")
+
+        def make_marker_stub(marker: bytes):
+            base_stub = fx.make_stub_execute(self.pages)
+
+            def _wrapped(**kwargs):
+                res = base_stub(**kwargs)
+                Path(kwargs["staged_proj"]).write_bytes(marker)
+                return res
+
+            return _wrapped
+
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"UPPER")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash upper")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_upper["plan_id"], "req-A")
+        # Different plan with case-distinct `req-a` must NOT hit ERR_REQUEST_ID_CONFLICT or touch `req-A`
+        res_lower = self._apply(plan_lower["plan_id"], "req-a")
+        self.assertEqual(res_lower["status"], "success", res_lower)
+        self.assertEqual(res_lower["revision"], "r1")
+        rec_upper = _receipt(self.ws, "req-A")
+        rec_lower = _receipt(self.ws, "req-a")
+        self.assertEqual(rec_upper["request_id"], "req-A")
+        self.assertEqual(rec_upper["status"], "in_progress")
+        self.assertEqual(rec_lower["request_id"], "req-a")
+        self.assertEqual(rec_lower["status"], "committed")
+        self.assertEqual(
+            (self.ws / "staging" / pio.edit_ws_stage_key("r1", "req-A") / "project.opju").read_bytes(),
+            b"UPPER",
+        )
+        # Separate on-disk receipt files exist under requests/
+        self.assertTrue((self.ws / "requests" / pio.edit_ws_request_filename("req-A")).is_file())
+        self.assertTrue((self.ws / "requests" / pio.edit_ws_request_filename("req-a")).is_file())
+
+    def test_40e_legacy_receipts_and_stage_keys_upgrade_cleanly(self):
+        """Pre-upgrade legacy `<rid>.json` receipts, `r<n>__<rid>` stage keys, and trailing-dot IDs stay compatible."""
+        plan = fx.plan_color(self.ws, value="#174A83")
+        eff_digest = ono._edit_sha(
+            {
+                "base_revision": "r0",
+                "target_ref": plan["target_ref"],
+                "changes": plan["changes"],
+            }
+        )
+        # 1. Legacy interrupted `in_progress` receipt at `requests/req-a.json` with legacy `r1__h<16hex>` stage_key
+        legacy_skey = f"r1__h{pio.edit_ws_stage_key('r1', 'req-a').split('___')[1]}"
+        legacy_stage_dir = self.ws / "staging" / legacy_skey
+        legacy_stage_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_stage_dir / "project.opju").write_bytes(b"LEGACY-INTERRUPTED")
+        # Also test a literal request_id matching `h<16hex>` — must NEVER collide with `req-a`'s new `r1___<16hex>`
+        literal_h_rid = legacy_skey.split("__", 1)[1]
+        self.assertNotEqual(pio.edit_ws_stage_key("r1", "req-a"), legacy_skey)
+        self.assertNotEqual(pio.edit_ws_stage_key("r1", literal_h_rid), pio.edit_ws_stage_key("r1", "req-a"))
+        legacy_rec = {
+            "schema_version": ono.EDIT_REQUEST_SCHEMA,
+            "kind": "apply",
+            "workspace_id": pio.edit_ws_load(self.ws, verify_files=False)["workspace_id"],
+            "request_id": "req-a",
+            "request_digest": eff_digest,
+            "plan_id": plan["plan_id"],
+            "status": "in_progress",
+            "attempt_count": 1,
+            "execution_mode": "origin_native",
+            "base_revision": "r0",
+            "target_revision": "r1",
+            "stage_key": legacy_skey,
+            "started_at": ono._edit_now_iso(),
+        }
+        (self.ws / "requests").mkdir(parents=True, exist_ok=True)
+        (self.ws / "requests" / "req-a.json").write_text(json.dumps(legacy_rec), encoding="utf-8")
+        # Case-distinct `req-A` must NOT read legacy `req-a.json` on Windows NTFS
+        self.assertIsNone(pio.edit_ws_load_request(self.ws, "req-A"))
+        self.assertEqual(pio.edit_ws_load_request(self.ws, "req-a")["stage_key"], legacy_skey)
+        # Retrying `req-a` must preserve the legacy staging directory under `preserved_staging_rel`
+        with mock.patch.object(ono, "_edit_execute_staged_change", fx.make_stub_execute(self.pages)), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash retry")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan["plan_id"], "req-a")
+        rec_after = _receipt(self.ws, "req-a")
+        self.assertEqual(rec_after["attempt_count"], 2)
+        self.assertTrue(rec_after.get("preserved_staging_rel"))
+        self.assertEqual((self.ws / rec_after["preserved_staging_rel"] / "project.opju").read_bytes(), b"LEGACY-INTERRUPTED")
+        self.assertFalse(legacy_stage_dir.exists())
+        # 2. Legacy trailing-dot receipt (`undo-1.`) committed at `requests/undo-1..json` replays cleanly
+        res_apply = self._apply(plan["plan_id"], "req-dot.")
+        self.assertEqual(res_apply["status"], "success", res_apply)
+        res_undo = ono.edit_undo_change(self.ws, "r1", "undo-1.")
+        self.assertEqual(res_undo["status"], "success", res_undo)
+        # Move the hashed undo receipt to the legacy `<rid>.json` path to simulate a pre-upgrade workspace
+        hashed_undo = self.ws / "requests" / pio.edit_ws_request_filename("undo-1.")
+        legacy_undo = self.ws / "requests" / "undo-1..json"
+        hashed_undo.rename(legacy_undo)
+        res_undo_replay = ono.edit_undo_change(self.ws, "r1", "undo-1.")
+        self.assertEqual(res_undo_replay["status"], "success", res_undo_replay)
+        self.assertTrue(res_undo_replay["idempotent_replay"])
+        self.assertEqual(res_undo_replay["revision"], "r0")
 
     def test_41_crash_after_dir_promotion_before_ledger(self):
         plan = fx.plan_color(self.ws)

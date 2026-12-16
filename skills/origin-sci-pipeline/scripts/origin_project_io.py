@@ -8002,9 +8002,9 @@ def audit_opju_project_or_dir(
 #   revisions/<rev>/project.opju        frozen project bytes (hash-locked in workspace.json)
 #   revisions/<rev>/manifest.json       inspection inventory, refs, digests, preview hashes
 #   revisions/<rev>/previews/*.jpg|png  per-graph thumbnails for before/after review
-#   staging/<rev>/                      in-progress candidates (never treated as committed)
+#   staging/<stage_key>/                in-progress candidates (never treated as committed)
 #   plans/<plan_id>.json                inspected edit plans bound to one base revision
-#   requests/<request_id>.json          idempotency receipts for apply/undo
+#   requests/_rq_<hash>.json            idempotency receipts for apply/undo (legacy `<request_id>.json` read-compatible)
 # The original user project is only ever read once (copied into `r0`); nothing here mutates it.
 
 EDIT_WS_SCHEMA_VERSION = 1
@@ -8012,16 +8012,22 @@ _EDIT_WS_PROJECT_NAME = "project.opju"
 _EDIT_WS_REV_RE = re.compile(r"^r[0-9]{1,6}$")
 _EDIT_WS_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EDIT_WS_PLAN_RE = re.compile(r"^pl-[0-9a-f]{16}$")
-_EDIT_WS_STAGE_RE = re.compile(r"^r[0-9]{1,6}(?:__h[0-9a-f]{16})?$")
+_EDIT_WS_STAGE_RE = re.compile(r"^r[0-9]{1,6}(?:___[0-9a-f]{16}|__[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
 
 
 def edit_ws_stage_key(rev_id: str, request_id: Optional[str] = None) -> str:
-    """Collision-free, Windows-safe staging key (lowercase hex hash avoids trailing-dot & case folding)."""
+    """Collision-free, Windows-safe staging key (triple-underscore hex hash is disjoint from legacy `r<n>__<rid>`)."""
     rev = edit_ws_validate_revision_id(rev_id)
     if not request_id:
         return rev
     rid = edit_ws_validate_request_id(request_id)
-    return f"{rev}__h{hashlib.sha256(rid.encode('utf-8')).hexdigest()[:16]}"
+    return f"{rev}___{hashlib.sha256(rid.encode('utf-8')).hexdigest()[:16]}"
+
+
+def edit_ws_request_filename(request_id: str) -> str:
+    """Collision-free, case-preserving, Windows-safe receipt filename (leading `_` is disjoint from legacy `<rid>.json`)."""
+    rid = edit_ws_validate_request_id(request_id)
+    return f"_rq_{hashlib.sha256(rid.encode('utf-8')).hexdigest()[:16]}.json"
 
 
 def edit_ws_now_iso() -> str:
@@ -8035,9 +8041,9 @@ def edit_ws_validate_revision_id(raw_rev: Any) -> str:
 
 
 def edit_ws_validate_request_id(raw_req: Any) -> str:
-    if not isinstance(raw_req, str) or not _EDIT_WS_REQ_RE.fullmatch(raw_req.strip()) or raw_req.strip().endswith("."):
+    if not isinstance(raw_req, str) or not _EDIT_WS_REQ_RE.fullmatch(raw_req.strip()):
         raise ValueError(
-            f"ERR_INVALID_REQUEST_ID: request_id must be 1..64 chars of [A-Za-z0-9._-] without trailing '.', got {raw_req!r}."
+            f"ERR_INVALID_REQUEST_ID: request_id must be 1..64 chars of [A-Za-z0-9._-], got {raw_req!r}."
         )
     return raw_req.strip()
 
@@ -8571,15 +8577,22 @@ def edit_ws_load_plan(ws_root: str | Path, plan_id: str) -> Dict[str, Any]:
 
 
 def edit_ws_save_request(ws_root: str | Path, request_id: str, receipt: Dict[str, Any]) -> Path:
-    rid = edit_ws_validate_request_id(request_id)
-    out = edit_ws_member_path(ws_root, f"requests/{rid}.json")
+    fname = edit_ws_request_filename(request_id)
+    out = edit_ws_member_path(ws_root, f"requests/{fname}")
     edit_ws_atomic_write_json(out, receipt)
     return out
 
 
 def edit_ws_load_request(ws_root: str | Path, request_id: str) -> Optional[Dict[str, Any]]:
     rid = edit_ws_validate_request_id(request_id)
-    p = edit_ws_member_path(ws_root, f"requests/{rid}.json")
-    if not p.is_file():
-        return None
-    return edit_ws_read_json(p, label=f"request receipt {rid}")
+    p = edit_ws_member_path(ws_root, f"requests/{edit_ws_request_filename(rid)}")
+    if p.is_file():
+        return edit_ws_read_json(p, label=f"request receipt {rid}")
+    p_legacy = edit_ws_member_path(ws_root, f"requests/{rid}.json")
+    if p_legacy.is_file():
+        if p_legacy.resolve().name != f"{rid}.json":
+            return None
+        rec = edit_ws_read_json(p_legacy, label=f"request receipt {rid}")
+        if rec.get("request_id") == rid:
+            return rec
+    return None

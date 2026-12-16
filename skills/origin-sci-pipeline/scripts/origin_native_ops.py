@@ -5534,9 +5534,25 @@ def edit_apply_plan(
 
         new_rev = pio.edit_ws_next_revision_id(ws)
         stage_key = pio.edit_ws_stage_key(new_rev, rid)
-        prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
+        prior_stage_key = stage_key
+        if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress":
+            rec_skey = existing.get("stage_key")
+            if (
+                isinstance(rec_skey, str)
+                and rec_skey.strip()
+                and not rec_skey.strip().endswith(".")
+                and pio._EDIT_WS_STAGE_RE.fullmatch(rec_skey.strip())
+            ):
+                prior_stage_key = rec_skey.strip()
+        prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{prior_stage_key}")
         preserved_interrupted_rel: Optional[str] = None
-        if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress" and prior_staged_dir.is_dir():
+        if (
+            attempt_count > 1
+            and existing is not None
+            and existing.get("status") == "in_progress"
+            and prior_staged_dir.is_dir()
+            and prior_staged_dir.resolve().name == prior_stage_key
+        ):
             keep_int = f"_interrupted_{stage_key}_try{attempt_count - 1}"
             keep_int_dir = pio.edit_ws_member_path(ws_root, f"staging/{keep_int}")
             if keep_int_dir.exists():
@@ -5545,6 +5561,8 @@ def edit_apply_plan(
                 os.rename(str(prior_staged_dir), str(keep_int_dir))
                 preserved_interrupted_rel = f"staging/{keep_int}"
             except OSError:
+                pio.edit_ws_purge_staging(ws_root, prior_stage_key)
+            if prior_stage_key != stage_key:
                 pio.edit_ws_purge_staging(ws_root, stage_key)
         else:
             pio.edit_ws_purge_staging(ws_root, stage_key)
