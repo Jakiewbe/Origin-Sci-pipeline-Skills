@@ -169,6 +169,42 @@ class TestEditCli(unittest.TestCase):
         self.assertEqual(pay_pl["target"]["kind"], "legend")
         self.assertEqual(pay_pl["new_values"], {"position_preset": "bottom_left", "font_size_pt": 14.5})
 
+    def test_08_axis_plan_edit_cli_preview_and_zero_numpy_isolation(self):
+        ws_ax, _ = fx.make_workspace(self.tmp / "ax_ws", axes_editable=True, workspace_id="axcli")
+        xref = fx.axis_ref(ws_ax, "r0", 1, 1, "x")
+        rc_pv, pay_pv, _, err_pv = _run(["preview-graph", "--workspace", str(ws_ax), "--revision", "r0", "--page", xref])
+        self.assertEqual(rc_pv, 0, err_pv)
+        self.assertEqual(pay_pv["page_short_name"], "FakePage")
+        changes = json.dumps([
+            {"property": "limits", "expected": [0.0, 10.0], "value": [1.0, 9.0]},
+            {"property": "title_text", "expected": "%(?X)", "value": "Potential (V)"},
+            {"property": "title_font_size_pt", "expected": 22.0, "value": 16.5},
+        ])
+        probe_src = (
+            "import json, runpy, sys\n"
+            f"argv = [{str(RUN_PIPELINE)!r}, 'plan-edit', '--workspace', {str(ws_ax)!r}, '--base-revision', 'r0', '--target', {xref!r}, '--changes', {changes!r}]\n"
+            "sys.argv = argv\n"
+            "try:\n"
+            f"    runpy.run_path({str(RUN_PIPELINE)!r}, run_name='__main__')\n"
+            "    rc = 0\n"
+            "except SystemExit as exc:\n"
+            "    rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)\n"
+            "heavy = sorted(m for m in ('numpy', 'pandas', 'scipy', 'matplotlib', 'PIL', 'origin_builder') if m in sys.modules)\n"
+            "sys.stderr.write('AXIS_ISO=' + json.dumps({'rc': rc, 'heavy': heavy}) + '\\n')\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", probe_src], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        marker = next((ln for ln in reversed(proc.stderr.splitlines()) if ln.startswith("AXIS_ISO=")), "")
+        self.assertTrue(marker, proc.stderr)
+        info = json.loads(marker[len("AXIS_ISO="):])
+        self.assertEqual(info["rc"], 0, proc.stdout or proc.stderr)
+        self.assertEqual(info["heavy"], [], info)
+        pay_pl = json.loads(proc.stdout)
+        self.assertEqual(pay_pl["status"], "success")
+        self.assertEqual(pay_pl["target"]["kind"], "axis")
+        self.assertEqual(pay_pl["new_values"]["limits"], [1.0, 9.0])
+        self.assertEqual(pay_pl["new_values"]["title_text"], "Potential (V)")
+        self.assertEqual(pay_pl["new_values"]["title_font_size_pt"], 16.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

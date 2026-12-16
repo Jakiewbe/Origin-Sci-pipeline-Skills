@@ -256,15 +256,77 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             _sp.run(["cmd", "/c", "rmdir", str(junc_sub)], capture_output=True)
             _sp.run(["cmd", "/c", "rmdir", str(junc_ws_dir)], capture_output=True)
 
+    def test_06_legend_and_axis_plan_edit_over_mcp_stdio(self):
+        """MCP stdio protocol smoke for legend and axis preview_graph + plan_edit without COM."""
+        import _wk_fixture as fx  # noqa: E402
+
+        stage_root = self.tmp / "legax_stage"
+        ws_src, _ = fx.make_workspace(
+            stage_root,
+            legend_editable=True,
+            axes_editable=True,
+            xlim=(0.0, 10.0),
+            ylim=(0.0, 10.0),
+            workspace_id="mcplegax",
+        )
+        ws_dst = self.ws_root / "mcplegax"
+        shutil.move(str(ws_src), str(ws_dst))
+        lref = fx.legend_ref(ws_dst, "r0", 1, 1)
+        xref = fx.axis_ref(ws_dst, "r0", 1, 1, "x")
+        c = self._start()
+        try:
+            c.initialize()
+            pv_ax = c.call_tool("preview_graph", {"workspace_id": "mcplegax", "revision": "r0", "page_ref": xref})
+            self.assertFalse(pv_ax.get("isError"), pv_ax)
+            self.assertEqual(text_payload(pv_ax)["page_short_name"], "FakePage")
+
+            pl_leg = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "mcplegax",
+                    "base_revision": "r0",
+                    "target_ref": lref,
+                    "changes": [
+                        {"property": "position_preset", "expected": "top_right", "value": "bottom_left"},
+                        {"property": "font_size_pt", "expected": 18.0, "value": 15.0},
+                    ],
+                },
+            )
+            self.assertFalse(pl_leg.get("isError"), pl_leg)
+            pay_leg = text_payload(pl_leg)
+            self.assertEqual(pay_leg["target"]["kind"], "legend")
+            self.assertEqual(pay_leg["new_values"], {"position_preset": "bottom_left", "font_size_pt": 15.0})
+
+            pl_ax = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "mcplegax",
+                    "base_revision": "r0",
+                    "target_ref": xref,
+                    "changes": [
+                        {"property": "limits", "expected": [0.0, 10.0], "value": [1.0, 8.0]},
+                        {"property": "title_text", "expected": "%(?X)", "value": "Potential (V)"},
+                        {"property": "title_font_size_pt", "expected": 22.0, "value": 16.5},
+                    ],
+                },
+            )
+            self.assertFalse(pl_ax.get("isError"), pl_ax)
+            pay_ax = text_payload(pl_ax)
+            self.assertEqual(pay_ax["target"]["kind"], "axis")
+            self.assertEqual(pay_ax["new_values"]["limits"], [1.0, 8.0])
+            self.assertEqual(pay_ax["new_values"]["title_text"], "Potential (V)")
+        finally:
+            c.close()
+
 
 @unittest.skipUnless(_cli_python() is not None, "CLI python with originpro is not available")
 class TestMcpNativeFlow(_McpBase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        import origin_builder as ob  # noqa: F401  (scripts dir already on sys.path via cli python)
-
-        sys.path.insert(0, str(REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"))
+        scripts_dir = str(REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
         import origin_builder as ob
 
         spec = importlib.util.spec_from_file_location("build_edit_samples", REPO_ROOT / "examples" / "build_edit_samples.py")
@@ -453,6 +515,84 @@ class TestMcpNativeFlow(_McpBase):
         self.assertEqual(len(winners), 1, results)
         self.assertEqual(len(losers), 1, results)
         self.assertIn(losers[0].get("error_code"), ("ERR_MCP_BUSY", "ERR_PLAN_STALE", "ERR_WORKSPACE_BUSY"), results)
+
+    def test_13_legend_and_axis_e2e_over_mcp_stdio(self):
+        """Full OriginPro 2024 native MCP stdio round-trip for D2 legend and D3 axis edits + undo."""
+        c = self._start()
+        try:
+            c.initialize()
+            r = c.call_tool("inspect_project", {"project_path": self.s1_rel, "workspace_id": "mcpd2d3"}, timeout=180)
+            self.assertFalse(r.get("isError"), r)
+            ins = text_payload(r)
+            self.assertGreaterEqual(len(ins.get("legends") or []), 2)
+            self.assertGreaterEqual(len(ins.get("axes") or []), 4)
+            leg1 = next(lg for lg in ins["legends"] if lg["page_short_name"] == "CycleA")
+            ax_x1 = next(ax for ax in ins["axes"] if ax["page_short_name"] == "CycleA" and ax["axis"] == "x")
+            self.assertTrue(leg1["editable"], leg1)
+            self.assertTrue(ax_x1["editable"], ax_x1)
+
+            # 1. Legend edit r0 -> r1
+            pl_leg = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "mcpd2d3",
+                    "base_revision": "r0",
+                    "target_ref": leg1["ref"],
+                    "changes": [
+                        {"property": "position_preset", "expected": leg1["position_preset"], "value": "bottom_right"},
+                        {"property": "font_size_pt", "expected": leg1["font_size_pt"], "value": 15.0},
+                    ],
+                },
+            )
+            self.assertFalse(pl_leg.get("isError"), pl_leg)
+            ap_leg = c.call_tool(
+                "apply_edit",
+                {"workspace_id": "mcpd2d3", "plan_id": text_payload(pl_leg)["plan_id"], "request_id": "mcp-leg-1"},
+                timeout=300,
+            )
+            self.assertFalse(ap_leg.get("isError"), ap_leg)
+            ap_leg_pay = text_payload(ap_leg)
+            self.assertEqual(ap_leg_pay["revision"], "r1")
+            self.assertTrue(ap_leg_pay["preview_comparison"]["CycleA"]["region_audit"]["ok"])
+            self.assertEqual(ap_leg_pay["preview_comparison"]["CycleA"]["region_audit"]["outside_allowed_pixels"], 0)
+            self.assertTrue(ap_leg_pay["preview_comparison"]["CycleB"]["byte_identical"])
+
+            # 2. Axis edit r1 -> r2 (limits + XB Chinese title + font size)
+            ax_x1_r1 = ax_x1["ref"].replace("-r0-", "-r1-")
+            pl_ax = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "mcpd2d3",
+                    "base_revision": "r1",
+                    "target_ref": ax_x1_r1,
+                    "changes": [
+                        {"property": "limits", "expected": ax_x1["limits"], "value": [0.5, 5.5]},
+                        {"property": "title_text", "expected": ax_x1["title_raw_text"], "value": "循环周数 Cycle"},
+                        {"property": "title_font_size_pt", "expected": ax_x1["title_font_size_pt"], "value": 16.0},
+                    ],
+                },
+            )
+            self.assertFalse(pl_ax.get("isError"), pl_ax)
+            ap_ax = c.call_tool(
+                "apply_edit",
+                {"workspace_id": "mcpd2d3", "plan_id": text_payload(pl_ax)["plan_id"], "request_id": "mcp-ax-1"},
+                timeout=300,
+            )
+            self.assertFalse(ap_ax.get("isError"), ap_ax)
+            ap_ax_pay = text_payload(ap_ax)
+            self.assertEqual(ap_ax_pay["revision"], "r2")
+            self.assertTrue(ap_ax_pay["reopen_verified"])
+            self.assertTrue(ap_ax_pay["audit"]["passed"])
+            self.assertTrue(ap_ax_pay["preview_comparison"]["CycleA"]["region_audit"]["ok"])
+            self.assertEqual(ap_ax_pay["preview_comparison"]["CycleA"]["region_audit"]["outside_allowed_pixels"], 0)
+            self.assertTrue(ap_ax_pay["preview_comparison"]["CycleB"]["byte_identical"])
+
+            # 3. Undo r2 -> r1
+            un = c.call_tool("undo_edit", {"workspace_id": "mcpd2d3", "expect_current_revision": "r2", "request_id": "mcp-d3-undo"})
+            self.assertFalse(un.get("isError"), un)
+            self.assertEqual(text_payload(un)["revision"], "r1")
+        finally:
+            c.close()
 
 
 if __name__ == "__main__":

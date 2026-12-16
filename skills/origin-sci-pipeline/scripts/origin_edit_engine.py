@@ -66,8 +66,10 @@ def _edit_tracked_origin_session(state: Dict[str, bool]):
 #       - `scatter`: `symbol_color`, `symbol_size_pt`
 #       - `line_symbol`: `line_color`, `line_width_pt`, `line_style`, `symbol_color`, `symbol_size_pt`
 #       - `legend`: `position_preset` (`top_right|top_left|bottom_right|bottom_left`), `anchor_page_pct` (`[x, y]`), `font_size_pt`
-#   * Only plain 2D, ungrouped, solid-color plots (unlocked worksheet columns) and single live 2D layer legends
-#     (non-rotated, left/top aligned, no inline font overrides) are editable.
+#       - `axis` (`-axis-x` / `-axis-y`): `limits` (`[lo, hi]`), `title_text`, `title_font_size_pt`
+#   * Only plain 2D, ungrouped, solid-color plots (unlocked worksheet columns), single live 2D layer legends
+#     (non-rotated, left/top aligned, no inline font overrides), and unlinked 2D axes (linear/log10) /
+#     axis titles (`XB` at 0 deg / `YL` at 90 deg, no inline font overrides) are editable.
 #   * Every mutation runs on a staged copy, is saved, the project handle is released, the candidate is
 #     reopened read-only from disk, re-inspected, structurally diffed against the base revision and audited.
 
@@ -86,7 +88,25 @@ _EDIT_LEGEND_PROPERTIES = (
     "anchor_page_pct",
     "font_size_pt",
 )
-_EDIT_ALL_ALLOWED_PROPERTIES = _EDIT_ALLOWED_PROPERTIES + _EDIT_LEGEND_PROPERTIES
+_EDIT_AXIS_PROPERTIES = (
+    "limits",
+    "title_text",
+    "title_font_size_pt",
+)
+_EDIT_AXIS_LIMIT_PROPERTIES = ("limits",)
+_EDIT_AXIS_TITLE_PROPERTIES = ("title_text", "title_font_size_pt")
+_EDIT_ALL_ALLOWED_PROPERTIES = _EDIT_ALLOWED_PROPERTIES + _EDIT_LEGEND_PROPERTIES + _EDIT_AXIS_PROPERTIES
+_EDIT_AXIS_NAMES = ("x", "y")
+_EDIT_AXIS_TITLE_OBJ: Dict[str, str] = {"x": "XB", "y": "YL"}
+_EDIT_AXIS_SUPPORTED_SCALES = ("linear", "log10")
+_EDIT_AXIS_FONT_MIN_PT = 4.0
+_EDIT_AXIS_FONT_MAX_PT = 72.0
+_EDIT_AXIS_FONT_TOL_PT = 0.02
+_EDIT_AXIS_TITLE_MAX_LEN = 256
+_EDIT_AXIS_LIMIT_REL_TOL = 1e-6
+_EDIT_AXIS_LIMIT_ABS_TOL = 1e-9
+_EDIT_AXIS_LIMIT_READBACK_REL_TOL = 1e-5
+_EDIT_AXIS_LIMIT_READBACK_ABS_TOL = 1e-7
 _EDIT_LEGEND_PRESETS = ("top_right", "top_left", "bottom_right", "bottom_left")
 _EDIT_LEGEND_ALL_EXPECTED_PRESETS = _EDIT_LEGEND_PRESETS + ("custom",)
 _EDIT_LEGEND_FONT_MIN_PT = 4.0
@@ -94,6 +114,32 @@ _EDIT_LEGEND_FONT_MAX_PT = 72.0
 _EDIT_LEGEND_FONT_TOL_PT = 0.02
 _EDIT_LEGEND_POS_TOL_PCT = 0.15
 _EDIT_LEGEND_INLINE_FONT_RE = re.compile(r"\\(?:f:[^()]+|p\d+(?:\.\d+)?|z\d+(?:\.\d+)?)\(", re.IGNORECASE)
+_EDIT_LEGACY_LEGEND_META_KEYS = frozenset(
+    {
+        "present",
+        "legend_count",
+        "legend_names",
+        "extra_swatch_names",
+        "font_size_pt",
+        "effective_physical_pt",
+        "layer_fixed",
+        "layer_scale_k",
+        "attach",
+        "dim_units",
+        "h_align",
+        "v_align",
+        "rotate_deg",
+        "anchor_page_pct",
+        "lt_bbox_pct",
+        "size_page_pct",
+        "position_preset",
+        "binding_fingerprint",
+        "editable",
+        "editable_properties",
+        "reject_reasons",
+        "capture_error",
+    }
+)
 _EDIT_EDITABLE_KINDS = ("line", "scatter", "line_symbol")
 _EDIT_KIND_PROPERTIES: Dict[str, Tuple[str, ...]] = {
     "line": ("line_color", "line_width_pt", "line_style"),
@@ -122,6 +168,7 @@ _EDIT_DIFF_LAYER_KEYS = (
     "is_typography_overlay",
     "plot_count",
     "axis_titles",
+    "axis_objects",
     "legend",
     "visual_objects",
     "axes",
@@ -238,6 +285,25 @@ def _edit_compute_legend_fingerprint(
     )[:16]
 
 
+def _edit_compute_axis_fingerprint(
+    *,
+    page_short: str,
+    layer_num: int,
+    axis_name: str,
+    scale: str,
+    title_name: str,
+) -> str:
+    return _edit_sha(
+        {
+            "page": page_short,
+            "layer_num": int(layer_num),
+            "axis": str(axis_name or ""),
+            "scale": str(scale or ""),
+            "title_name": str(title_name or ""),
+        }
+    )[:16]
+
+
 def _edit_infer_legend_position_preset(
     rect_page_pct: Any,
     lt_bbox_pct: Any,
@@ -257,15 +323,29 @@ def _edit_infer_legend_position_preset(
     if not all(math.isfinite(v) for v in (fl, ft, fw, fh, lx0, ly0, lx1, ly1)) or fw <= 0.0 or fh <= 0.0:
         return "custom"
     tol = 1.5
-    if lx0 >= fl - tol and lx1 <= fl + fw + tol and ly0 >= ft - tol and ly1 <= ft + fh + tol:
-        cx = 0.5 * (lx0 + lx1)
-        cy = 0.5 * (ly0 + ly1)
-        mx = fl + 0.5 * fw
-        my = ft + 0.5 * fh
-        if cy >= my:
-            return "bottom_right" if cx >= mx else "bottom_left"
-        return "top_right" if cx >= mx else "top_left"
-    return "custom"
+    if not (lx0 >= fl - tol and lx1 <= fl + fw + tol and ly0 >= ft - tol and ly1 <= ft + fh + tol):
+        return "custom"
+    # Require actual corner proximity (not just quadrant membership) so an interior
+    # legend sitting near the middle of a quadrant infers "custom" instead of false ERR_NO_OP.
+    near_x = max(6.5, 0.14 * fw)
+    near_y = max(6.5, 0.14 * fh)
+    at_left = (lx0 - fl) <= near_x
+    at_right = (fl + fw - lx1) <= near_x
+    at_top = (ly0 - ft) <= near_y
+    at_bottom = (ft + fh - ly1) <= near_y
+    if not ((at_left or at_right) and (at_top or at_bottom)):
+        return "custom"
+    cx = 0.5 * (lx0 + lx1)
+    cy = 0.5 * (ly0 + ly1)
+    mx = fl + 0.5 * fw
+    my = ft + 0.5 * fh
+    horiz = "right" if (at_right and not at_left) or (at_left and at_right and cx >= mx) else "left"
+    vert = "bottom" if (at_bottom and not at_top) or (at_top and at_bottom and cy >= my) else "top"
+    if (vert == "top" and not at_top) or (vert == "bottom" and not at_bottom):
+        return "custom"
+    if (horiz == "left" and not at_left) or (horiz == "right" and not at_right):
+        return "custom"
+    return f"{vert}_{horiz}"
 
 
 def _edit_compute_legend_corner_anchor(
@@ -616,6 +696,70 @@ def _edit_resolve_plot_props(kind: str, style_rec: Dict[str, Any], live: Dict[st
     }
 
 
+def _edit_layer_scale_k(op: Any, lay_snap: Dict[str, Any], pw_in: float, ph_in: float) -> Tuple[Optional[int], Optional[float]]:
+    lf_fixed = oc.lt_float_safe(op, "layer.fixed")
+    layer_fixed = int(round(lf_fixed)) if (lf_fixed is not None and math.isfinite(lf_fixed)) else None
+    lf_fac = oc.lt_float_safe(op, "layer.factor")
+    factor_f = float(lf_fac) if (lf_fac is not None and math.isfinite(lf_fac) and lf_fac > 0.0) else 1.0
+    rect_in = lay_snap.get("rect_in")
+    scale_k: Optional[float] = None
+    if layer_fixed == 1:
+        scale_k = round(factor_f, 4)
+    elif (
+        layer_fixed == 0
+        and isinstance(rect_in, (list, tuple))
+        and len(rect_in) == 4
+        and pw_in > 0.0
+        and ph_in > 0.0
+    ):
+        scale_k = round(
+            ot.compute_origin_layer_scale(float(rect_in[2]), float(rect_in[3]), float(pw_in), float(ph_in)) * factor_f,
+            4,
+        )
+    return layer_fixed, scale_k
+
+
+def _edit_grobj_fsize_pt(op: Any, go: Any, obj_name: str) -> Optional[float]:
+    try:
+        th = go.Theme
+    except Exception:
+        th = None
+    fnt_node = _edit_theme_child(th, "Font") if th is not None else None
+    th_fsize = _edit_theme_node_double(fnt_node, "Size")
+    lt_fsize = oc.lt_float_safe(op, f"{obj_name}.fsize")
+    lt_ok = lt_fsize is not None and math.isfinite(lt_fsize) and lt_fsize > 0.0
+    th_ok = th_fsize is not None and math.isfinite(th_fsize) and th_fsize > 0.0
+    if lt_ok and th_ok:
+        return round(float(lt_fsize), 2) if abs(float(lt_fsize) - float(th_fsize)) <= 0.05 else None
+    if lt_ok:
+        return round(float(lt_fsize), 2)
+    if th_ok:
+        return round(float(th_fsize), 2)
+    return None
+
+
+def _edit_grobj_rotate_deg(op: Any, go: Any, obj_name: str) -> Optional[int]:
+    try:
+        th = go.Theme
+    except Exception:
+        th = None
+    th_angle = _edit_theme_node_int(th, "Angle") if th is not None else None
+    lt_rot = oc.lt_float_safe(op, f"{obj_name}.rotate")
+    if lt_rot is not None and math.isfinite(lt_rot):
+        return int(round(lt_rot))
+    return th_angle
+
+
+def _edit_grobj_show_flag(op: Any, go: Any, obj_name: str) -> bool:
+    sh_lt = oc.lt_float_safe(op, f"{obj_name}.show")
+    if sh_lt is not None and math.isfinite(sh_lt):
+        return bool(int(round(sh_lt)) != 0)
+    try:
+        return bool(int(getattr(go, "Show", 0)) != 0)
+    except Exception:
+        return False
+
+
 def _edit_legend_live_state(
     op: Any,
     gp: Any,
@@ -697,15 +841,7 @@ def _edit_legend_live_state(
     st["raw_text"] = raw_text
     st["plain_text"] = ot.strip_origin_rich_text(raw_text).strip()
     st["has_live_swatch"] = bool("\\l(" in raw_text)
-
-    sh_lt = oc.lt_float_safe(op, "Legend.show")
-    if sh_lt is not None and math.isfinite(sh_lt):
-        st["show"] = bool(int(round(sh_lt)) != 0)
-    else:
-        try:
-            st["show"] = bool(int(getattr(primary_go, "Show", 0)) != 0)
-        except Exception:
-            st["show"] = False
+    st["show"] = _edit_grobj_show_flag(op, primary_go, "Legend")
 
     bg_v = oc.lt_float_safe(op, "Legend.background")
     bx_v = oc.lt_float_safe(op, "Legend.box")
@@ -717,55 +853,22 @@ def _edit_legend_live_state(
         th = primary_go.Theme
     except Exception:
         th = None
-    fnt_node = _edit_theme_child(th, "Font") if th is not None else None
     aln_node = _edit_theme_child(th, "Alignment") if th is not None else None
     dim_node = _edit_theme_child(th, "Dimension") if th is not None else None
 
-    th_fsize = _edit_theme_node_double(fnt_node, "Size")
-    lt_fsize = oc.lt_float_safe(op, "Legend.fsize")
-    lt_fs_ok = lt_fsize is not None and math.isfinite(lt_fsize) and lt_fsize > 0.0
-    th_fs_ok = th_fsize is not None and math.isfinite(th_fsize) and th_fsize > 0.0
-    if lt_fs_ok and th_fs_ok:
-        if abs(float(lt_fsize) - float(th_fsize)) <= 0.05:
-            st["font_size_pt"] = round(float(lt_fsize), 2)
-    elif lt_fs_ok:
-        st["font_size_pt"] = round(float(lt_fsize), 2)
-    elif th_fs_ok:
-        st["font_size_pt"] = round(float(th_fsize), 2)
-
+    st["font_size_pt"] = _edit_grobj_fsize_pt(op, primary_go, "Legend")
     st["h_align"] = _edit_theme_node_int(aln_node, "Horizontal")
     st["v_align"] = _edit_theme_node_int(aln_node, "Vertical")
     st["dim_units"] = _edit_theme_node_int(dim_node, "Units")
-    th_angle = _edit_theme_node_int(th, "Angle") if th is not None else None
-    lt_rot = oc.lt_float_safe(op, "Legend.rotate")
-    if lt_rot is not None and math.isfinite(lt_rot):
-        st["rotate_deg"] = int(round(lt_rot))
-    else:
-        st["rotate_deg"] = th_angle
+    st["rotate_deg"] = _edit_grobj_rotate_deg(op, primary_go, "Legend")
 
     att_lt = oc.lt_float_safe(op, "Legend.attach")
     if att_lt is not None and math.isfinite(att_lt):
         st["attach"] = int(round(att_lt))
 
-    lf_fixed = oc.lt_float_safe(op, "layer.fixed")
-    layer_fixed = int(round(lf_fixed)) if (lf_fixed is not None and math.isfinite(lf_fixed)) else None
+    layer_fixed, layer_scale_k = _edit_layer_scale_k(op, lay_snap, pw_in, ph_in)
     st["layer_fixed"] = layer_fixed
-    lf_fac = oc.lt_float_safe(op, "layer.factor")
-    factor_f = float(lf_fac) if (lf_fac is not None and math.isfinite(lf_fac) and lf_fac > 0.0) else 1.0
-    rect_in = lay_snap.get("rect_in")
-    if layer_fixed == 1:
-        st["layer_scale_k"] = round(factor_f, 4)
-    elif (
-        layer_fixed == 0
-        and isinstance(rect_in, (list, tuple))
-        and len(rect_in) == 4
-        and pw_in > 0.0
-        and ph_in > 0.0
-    ):
-        st["layer_scale_k"] = round(
-            ot.compute_origin_layer_scale(float(rect_in[2]), float(rect_in[3]), float(pw_in), float(ph_in)) * factor_f,
-            4,
-        )
+    st["layer_scale_k"] = layer_scale_k
     if st["font_size_pt"] is not None and st["layer_scale_k"] is not None:
         st["effective_physical_pt"] = round(float(st["font_size_pt"]) * float(st["layer_scale_k"]), 2)
 
@@ -795,6 +898,139 @@ def _edit_legend_live_state(
     elif st["lt_bbox_pct"] is not None:
         st["anchor_page_pct"] = [round(float(st["lt_bbox_pct"][0]), 2), round(float(st["lt_bbox_pct"][1]), 2)]
     return st
+
+
+def _edit_axis_live_state(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    lay_num: int,
+    lay_snap: Dict[str, Any],
+    *,
+    pw_in: float,
+    ph_in: float,
+) -> Dict[str, Any]:
+    """Capture live axis link status and XB/YL title state using safe Theme keys + LabTalk reads."""
+    import origin_builder as ob
+
+    ob.activate_layer(op, gp, lay_num)
+    ll_lt = oc.lt_float_safe(op, "layer.link")
+    xl_lt = oc.lt_float_safe(op, "layer.x.link")
+    yl_lt = oc.lt_float_safe(op, "layer.y.link")
+    layer_fixed, layer_scale_k = _edit_layer_scale_k(op, lay_snap, pw_in, ph_in)
+    by_name: Dict[str, Any] = {}
+    try:
+        g_objs = list(gl.obj.GraphObjects)
+    except Exception:
+        g_objs = []
+    for go in g_objs:
+        nm = str(getattr(go, "Name", "") or "").strip()
+        if nm in ("XB", "YL") and nm not in by_name:
+            by_name[nm] = go
+    titles: Dict[str, Dict[str, Any]] = {}
+    for axis_name, gnm in _EDIT_AXIS_TITLE_OBJ.items():
+        go = by_name.get(gnm)
+        if go is None:
+            titles[axis_name] = {
+                "name": gnm,
+                "present": False,
+                "show": False,
+                "raw_text": "",
+                "plain_text": "",
+                "font_size_pt": None,
+                "effective_physical_pt": None,
+                "rotate_deg": None,
+                "attach": None,
+                "lt_bbox_pct": None,
+            }
+            continue
+        try:
+            raw_text = str(getattr(go, "Text", "") or "")
+        except Exception:
+            raw_text = ""
+        plain_text = ot.strip_origin_rich_text(raw_text).strip()
+        fsize = _edit_grobj_fsize_pt(op, go, gnm)
+        rot = _edit_grobj_rotate_deg(op, go, gnm)
+        att_lt = oc.lt_float_safe(op, f"{gnm}.attach")
+        attach = int(round(att_lt)) if (att_lt is not None and math.isfinite(att_lt)) else None
+        lt_bb: Optional[List[float]] = None
+        if attach == 1:
+            pw_lt = oc.lt_float_safe(op, "page.width")
+            ph_lt = oc.lt_float_safe(op, "page.height")
+            lf = oc.lt_float_safe(op, f"{gnm}.left")
+            tp = oc.lt_float_safe(op, f"{gnm}.top")
+            wd = oc.lt_float_safe(op, f"{gnm}.width")
+            ht = oc.lt_float_safe(op, f"{gnm}.height")
+            if (
+                all(v is not None and math.isfinite(v) for v in (pw_lt, ph_lt, lf, tp, wd, ht))
+                and float(pw_lt) > 0.0
+                and float(ph_lt) > 0.0
+                and float(wd) > 0.0
+                and float(ht) > 0.0
+            ):
+                bb = [
+                    round(float(lf) / float(pw_lt) * 100.0, 3),
+                    round(float(tp) / float(ph_lt) * 100.0, 3),
+                    round((float(lf) + float(wd)) / float(pw_lt) * 100.0, 3),
+                    round((float(tp) + float(ht)) / float(ph_lt) * 100.0, 3),
+                ]
+                if all(-5.0 <= v <= 105.0 for v in bb):
+                    lt_bb = bb
+        eff_pt = (
+            round(float(fsize) * float(layer_scale_k), 2)
+            if (fsize is not None and layer_scale_k is not None)
+            else None
+        )
+        titles[axis_name] = {
+            "name": gnm,
+            "present": True,
+            "show": _edit_grobj_show_flag(op, go, gnm),
+            "raw_text": raw_text,
+            "plain_text": plain_text,
+            "font_size_pt": fsize,
+            "effective_physical_pt": eff_pt,
+            "rotate_deg": rot,
+            "attach": attach,
+            "lt_bbox_pct": lt_bb,
+        }
+    return {
+        "layer_link": (int(round(ll_lt)) if (ll_lt is not None and math.isfinite(ll_lt)) else None),
+        "x_link": (int(round(xl_lt)) if (xl_lt is not None and math.isfinite(xl_lt)) else None),
+        "y_link": (int(round(yl_lt)) if (yl_lt is not None and math.isfinite(yl_lt)) else None),
+        "layer_fixed": layer_fixed,
+        "layer_scale_k": layer_scale_k,
+        "titles": titles,
+    }
+
+
+def _edit_annotate_page_axis_links(layers_out: List[Dict[str, Any]]) -> None:
+    """Compute bidirectional axis-link membership across all layers of one graph page."""
+    linked_x: set[int] = set()
+    linked_y: set[int] = set()
+    any_err = False
+    for ly in layers_out:
+        lnum = int(ly.get("layer_num") or 0)
+        al = ly.get("axis_live") if isinstance(ly.get("axis_live"), dict) else {}
+        if al.get("capture_error"):
+            any_err = True
+            continue
+        src_l = al.get("layer_link")
+        if isinstance(src_l, int) and src_l >= 1:
+            if al.get("x_link") not in (None, 0):
+                linked_x.add(lnum)
+                linked_x.add(src_l)
+            if al.get("y_link") not in (None, 0):
+                linked_y.add(lnum)
+                linked_y.add(src_l)
+    multi = len(layers_out) > 1
+    for ly in layers_out:
+        lnum = int(ly.get("layer_num") or 0)
+        al = ly.get("axis_live")
+        if isinstance(al, dict):
+            al["x_linked"] = lnum in linked_x
+            al["y_linked"] = lnum in linked_y
+            al["x_linked_unknown"] = bool(any_err and multi)
+            al["y_linked_unknown"] = bool(any_err and multi)
 
 
 def _edit_find_graph(op: Any, short_name: str, pe_folder: str = "") -> Any:
@@ -925,9 +1161,19 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
                     op, gp, gp[l_idx], l_idx, lay_num, lay_snap, pw_in=pw_in, ph_in=ph_in
                 )
             except Exception as exc:
-                raise RuntimeError(
-                    f"ERR_CAPTURE_INCOMPLETE: Failed to read legend state on '{gn}' layer {lay_num}: {exc}"
-                ) from exc
+                legend_live = {
+                    "present": False,
+                    "legend_count": 0,
+                    "legend_names": [],
+                    "extra_swatch_names": [],
+                    "capture_error": str(exc),
+                }
+            try:
+                axis_live = _edit_axis_live_state(
+                    op, gp, gp[l_idx], lay_num, lay_snap, pw_in=pw_in, ph_in=ph_in
+                )
+            except Exception as exc:
+                axis_live = {"capture_error": str(exc), "titles": {}}
             layers_out.append(
                 {
                     "layer_num": lay_num,
@@ -939,6 +1185,7 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
                     "axis_titles": lay_snap.get("axis_titles") or {},
                     "legend": lay_snap.get("legend"),
                     "legend_live": legend_live,
+                    "axis_live": axis_live,
                     "visual_objects": lay_snap.get("visual_objects") or [],
                     "axes": lay_snap.get("axes") or {},
                     "xlim": lay_snap.get("xlim") or [],
@@ -952,6 +1199,7 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
                     "plots_live": plots_live,
                 }
             )
+        _edit_annotate_page_axis_links(layers_out)
         graphs_out.append(
             {
                 "page_index": gi + 1,
@@ -1184,6 +1432,14 @@ def _edit_legend_gates(
     rect_page_pct: Any,
 ) -> List[Dict[str, str]]:
     reasons: List[Dict[str, str]] = []
+    if leg_out.get("capture_error"):
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_READBACK_UNKNOWN",
+                "detail": f"Failed to read live legend state: {leg_out['capture_error']}; modification disabled for safety.",
+            }
+        )
+        return reasons
     if not layer_is_2d or layer_is_overlay:
         reasons.append(
             {
@@ -1280,6 +1536,190 @@ def _edit_legend_gates(
             }
         )
     return reasons
+
+
+def _edit_limits_close(
+    a: Any,
+    b: Any,
+    *,
+    rel_tol: float = _EDIT_AXIS_LIMIT_REL_TOL,
+    abs_tol: float = _EDIT_AXIS_LIMIT_ABS_TOL,
+) -> bool:
+    if not isinstance(a, (list, tuple)) or not isinstance(b, (list, tuple)) or len(a) != 2 or len(b) != 2:
+        return False
+    for v1, v2 in zip(a, b):
+        if isinstance(v1, bool) or isinstance(v2, bool) or not isinstance(v1, (int, float)) or not isinstance(v2, (int, float)):
+            return False
+        f1, f2 = float(v1), float(v2)
+        if not (math.isfinite(f1) and math.isfinite(f2)):
+            return False
+        if not math.isclose(f1, f2, rel_tol=rel_tol, abs_tol=abs_tol):
+            return False
+    return True
+
+
+def _edit_axis_opposite_synced(axes_map: Any, axis_name: str, primary_limits: Any) -> Optional[bool]:
+    if not isinstance(axes_map, dict):
+        return None
+    opp = axes_map.get(f"{axis_name}2")
+    if not isinstance(opp, dict) or opp.get("from") is None or opp.get("to") is None:
+        return None
+    if not isinstance(primary_limits, (list, tuple)) or len(primary_limits) != 2:
+        return None
+    return _edit_limits_close(primary_limits, [opp.get("from"), opp.get("to")])
+
+
+def _edit_axis_gates(
+    axis_obj: Dict[str, Any],
+    *,
+    layer_is_2d: bool,
+    layer_is_overlay: bool,
+    rect_page_pct: Any,
+) -> Tuple[List[str], List[Dict[str, str]]]:
+    reasons: List[Dict[str, str]] = []
+    if not layer_is_2d or layer_is_overlay:
+        reasons.append(
+            {
+                "code": "ERR_LAYER_NOT_2D_CARTESIAN",
+                "detail": "Layer is not a 2D Cartesian data layer (3D/ternary/polar/overlay axes are not editable).",
+            }
+        )
+        return [], reasons
+    if axis_obj.get("capture_error"):
+        reasons.append(
+            {
+                "code": "ERR_AXIS_READBACK_UNKNOWN",
+                "detail": f"Failed to read live axis state: {axis_obj['capture_error']}; modification disabled for safety.",
+            }
+        )
+        return [], reasons
+    if not isinstance(rect_page_pct, (list, tuple)) or len(rect_page_pct) != 4:
+        reasons.append(
+            {
+                "code": "ERR_AXIS_READBACK_UNKNOWN",
+                "detail": "Unreadable layer rect_page_pct geometry; axis modification disabled for safety.",
+            }
+        )
+        return [], reasons
+    try:
+        fl, ft, fw, fh = [float(v) for v in rect_page_pct]
+        rect_ok = all(math.isfinite(v) for v in (fl, ft, fw, fh)) and fw > 0.0 and fh > 0.0
+    except (TypeError, ValueError):
+        rect_ok = False
+    if not rect_ok:
+        reasons.append(
+            {
+                "code": "ERR_AXIS_READBACK_UNKNOWN",
+                "detail": f"Invalid layer rect_page_pct {rect_page_pct!r}; axis modification disabled for safety.",
+            }
+        )
+        return [], reasons
+
+    editable_props: List[str] = []
+    axis_name = str(axis_obj.get("axis") or "")
+
+    # 1. Limits gates
+    lim_ok = True
+    if bool(axis_obj.get("linked")) or bool(axis_obj.get("linked_unknown")):
+        lim_ok = False
+        reasons.append(
+            {
+                "code": "ERR_AXIS_LINKED",
+                "detail": f"{axis_name.upper()} axis is linked across layers on this graph page; editing limits would silently desync or cascade.",
+            }
+        )
+    scale = str(axis_obj.get("scale") or "").strip().lower()
+    if scale not in _EDIT_AXIS_SUPPORTED_SCALES:
+        lim_ok = False
+        reasons.append(
+            {
+                "code": "ERR_AXIS_SCALE_UNSUPPORTED",
+                "detail": f"Axis scale {axis_obj.get('scale')!r} is not supported (supported: {', '.join(_EDIT_AXIS_SUPPORTED_SCALES)}).",
+            }
+        )
+    limits = axis_obj.get("limits")
+    limits_valid = False
+    if isinstance(limits, (list, tuple)) and len(limits) == 2:
+        try:
+            lo, hi = float(limits[0]), float(limits[1])
+            limits_valid = (
+                not isinstance(limits[0], bool)
+                and not isinstance(limits[1], bool)
+                and math.isfinite(lo)
+                and math.isfinite(hi)
+                and abs(hi - lo) > 1e-12 * max(1.0, abs(lo), abs(hi))
+                and (scale != "log10" or (lo > 0.0 and hi > 0.0))
+            )
+        except (TypeError, ValueError):
+            limits_valid = False
+    if not limits_valid:
+        lim_ok = False
+        reasons.append(
+            {
+                "code": "ERR_AXIS_READBACK_UNKNOWN",
+                "detail": f"Unreadable or degenerate {axis_name} axis limits {limits!r}.",
+            }
+        )
+    if axis_obj.get("opposite_synced") is False:
+        lim_ok = False
+        reasons.append(
+            {
+                "code": "ERR_AXIS_OPPOSITE_INDEPENDENT",
+                "detail": f"Opposite axis {axis_name}2 has an independent scale/range differing from {axis_name}; refusing partial axis limit edit.",
+            }
+        )
+    if lim_ok:
+        editable_props.append("limits")
+
+    # 2. Axis title (XB / YL) gates
+    title_ok = True
+    if not bool(axis_obj.get("title_present")):
+        title_ok = False
+        reasons.append(
+            {
+                "code": "ERR_AXIS_TITLE_NOT_FOUND",
+                "detail": f"Native axis title object '{axis_obj.get('title_name')}' was not found on this layer.",
+            }
+        )
+    else:
+        if not bool(axis_obj.get("title_show")):
+            title_ok = False
+            reasons.append(
+                {
+                    "code": "ERR_AXIS_TITLE_HIDDEN",
+                    "detail": f"Axis title '{axis_obj.get('title_name')}' is hidden (show=0); hidden titles are not editable.",
+                }
+            )
+        rot = axis_obj.get("title_rotate_deg")
+        allowed_angles = (0,) if axis_name == "x" else (90, -90, 270)
+        if rot is None or axis_obj.get("title_font_size_pt") is None or axis_obj.get("layer_scale_k") is None:
+            title_ok = False
+            reasons.append(
+                {
+                    "code": "ERR_AXIS_TITLE_READBACK_UNKNOWN",
+                    "detail": f"Unreadable font size, rotation, or layer scale for axis title '{axis_obj.get('title_name')}'.",
+                }
+            )
+        elif rot not in allowed_angles:
+            title_ok = False
+            reasons.append(
+                {
+                    "code": "ERR_AXIS_TITLE_UNSUPPORTED_ANGLE",
+                    "detail": f"Axis title '{axis_obj.get('title_name')}' has unsupported rotation angle {rot} deg.",
+                }
+            )
+        t_raw = str(axis_obj.get("title_raw_text") or "")
+        if t_raw and _EDIT_LEGEND_INLINE_FONT_RE.search(t_raw):
+            title_ok = False
+            reasons.append(
+                {
+                    "code": "ERR_AXIS_TITLE_INLINE_FONT_OVERRIDE",
+                    "detail": f"Axis title '{axis_obj.get('title_name')}' contains inline rich-text font/size escape (\\f:, \\p, or \\z).",
+                }
+            )
+    if title_ok:
+        editable_props.extend(_EDIT_AXIS_TITLE_PROPERTIES)
+    return editable_props, reasons
 
 
 def _edit_plot_editable_properties(kind: str, editable: bool, line_style: Optional[str]) -> List[str]:
@@ -1520,6 +1960,119 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                 "editable_properties": leg_props,
                 "reject_reasons": [r["code"] for r in leg_reasons],
             }
+            axis_live = layer.get("axis_live") if isinstance(layer.get("axis_live"), dict) else {}
+            axis_titles_snap = layer.get("axis_titles") if isinstance(layer.get("axis_titles"), dict) else {}
+            axes_map = layer.get("axes") if isinstance(layer.get("axes"), dict) else {}
+            axis_objects_out: Dict[str, Dict[str, Any]] = {}
+            layer_is_2d = bool(layer.get("is_2d_cartesian"))
+            layer_is_overlay = bool(layer.get("is_typography_overlay"))
+            for ax_name in _EDIT_AXIS_NAMES:
+                gnm = _EDIT_AXIS_TITLE_OBJ[ax_name]
+                ax_ref = f"{p_ref}-l{lnum}-axis-{ax_name}"
+                ax_scale = str(layer.get(f"{ax_name}_scale") or "linear").strip().lower()
+                raw_lims = layer.get(f"{ax_name}lim") or []
+                if (
+                    isinstance(raw_lims, (list, tuple))
+                    and len(raw_lims) == 2
+                    and isinstance(raw_lims[0], (int, float))
+                    and isinstance(raw_lims[1], (int, float))
+                    and not isinstance(raw_lims[0], bool)
+                    and not isinstance(raw_lims[1], bool)
+                ):
+                    ax_limits: Optional[List[float]] = [float(raw_lims[0]), float(raw_lims[1])]
+                else:
+                    ax_entry = axes_map.get(ax_name) if isinstance(axes_map.get(ax_name), dict) else {}
+                    if ax_entry.get("from") is not None and ax_entry.get("to") is not None:
+                        ax_limits = [float(ax_entry["from"]), float(ax_entry["to"])]
+                    else:
+                        ax_limits = None
+                ax_invert = bool(layer.get(f"{ax_name}_invert"))
+                if ax_limits is not None and ax_limits[0] > ax_limits[1]:
+                    ax_invert = True
+                opp_synced = _edit_axis_opposite_synced(axes_map, ax_name, ax_limits)
+                t_live = ((axis_live.get("titles") or {}).get(ax_name)) if isinstance(axis_live.get("titles"), dict) else {}
+                if not isinstance(t_live, dict):
+                    t_live = {}
+                t_snap = axis_titles_snap.get(gnm) if isinstance(axis_titles_snap.get(gnm), dict) else {}
+                t_present = bool(t_live.get("present")) if "present" in t_live else bool(t_snap)
+                t_show = bool(t_live.get("show")) if "show" in t_live else bool(t_snap.get("show"))
+                t_raw = str(t_live.get("raw_text") if "raw_text" in t_live else (t_snap.get("raw_text") or ""))
+                t_plain = str(t_live.get("plain_text") if "plain_text" in t_live else (t_snap.get("plain_text") or ""))
+                t_fsize = t_live.get("font_size_pt") if "font_size_pt" in t_live else t_snap.get("fsize")
+                scale_k_val = axis_live.get("layer_scale_k")
+                t_eff_pt = t_live.get("effective_physical_pt")
+                if t_eff_pt is None and t_fsize is not None and scale_k_val is not None:
+                    t_eff_pt = round(float(t_fsize) * float(scale_k_val), 2)
+                t_rot = t_live.get("rotate_deg") if "rotate_deg" in t_live else t_snap.get("angle")
+                ax_linked = bool(axis_live.get(f"{ax_name}_linked"))
+                ax_linked_unk = bool(axis_live.get(f"{ax_name}_linked_unknown"))
+                ax_fp = _edit_compute_axis_fingerprint(
+                    page_short=page_short,
+                    layer_num=lnum,
+                    axis_name=ax_name,
+                    scale=ax_scale,
+                    title_name=gnm,
+                )
+                ax_obj: Dict[str, Any] = {
+                    "ref": ax_ref,
+                    "axis": ax_name,
+                    "title_name": gnm,
+                    "limits": ax_limits,
+                    "scale": ax_scale,
+                    "invert": ax_invert,
+                    "opposite_synced": opp_synced,
+                    "linked": ax_linked,
+                    "linked_unknown": ax_linked_unk,
+                    "layer_fixed": axis_live.get("layer_fixed"),
+                    "layer_scale_k": scale_k_val,
+                    "title_present": t_present,
+                    "title_show": t_show,
+                    "title_raw_text": t_raw,
+                    "title_plain_text": t_plain,
+                    "title_font_size_pt": t_fsize,
+                    "title_effective_physical_pt": t_eff_pt,
+                    "title_rotate_deg": t_rot,
+                    "binding_fingerprint": ax_fp,
+                }
+                if axis_live.get("capture_error"):
+                    ax_obj["capture_error"] = str(axis_live["capture_error"])
+                ax_props, ax_reasons = _edit_axis_gates(
+                    ax_obj,
+                    layer_is_2d=layer_is_2d,
+                    layer_is_overlay=layer_is_overlay,
+                    rect_page_pct=rect_pct,
+                )
+                ax_editable = len(ax_props) > 0
+                ax_obj["editable"] = ax_editable
+                ax_obj["editable_properties"] = ax_props
+                ax_obj["reject_reasons"] = ax_reasons
+                axis_objects_out[ax_name] = ax_obj
+                refs[ax_ref] = {
+                    "kind": "axis",
+                    "scope_token": scope_token,
+                    "revision": revision,
+                    "page_index": pidx,
+                    "page_short_name": page_short,
+                    "page_long_name": page_long,
+                    "layer_num": lnum,
+                    "axis": ax_name,
+                    "title_name": gnm,
+                    "binding_fingerprint": ax_fp,
+                    "limits": ax_limits,
+                    "scale": ax_scale,
+                    "invert": ax_invert,
+                    "opposite_synced": opp_synced,
+                    "linked": ax_linked,
+                    "layer_scale_k": scale_k_val,
+                    "title_show": t_show,
+                    "title_raw_text": t_raw,
+                    "title_plain_text": t_plain,
+                    "title_font_size_pt": t_fsize,
+                    "title_effective_physical_pt": t_eff_pt,
+                    "editable": ax_editable,
+                    "editable_properties": ax_props,
+                    "reject_reasons": [r["code"] for r in ax_reasons],
+                }
             layers_out.append(
                 {
                     "layer_num": lnum,
@@ -1529,6 +2082,7 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "rect_page_pct": rect_pct,
                     "rect_in": layer.get("rect_in"),
                     "axis_titles": layer.get("axis_titles") or {},
+                    "axis_objects": axis_objects_out,
                     "legend": leg_merged,
                     "visual_objects": layer.get("visual_objects") or [],
                     "axes": layer.get("axes") or {},
@@ -1587,6 +2141,16 @@ def _edit_comparable(inv: Dict[str, Any]) -> Dict[str, Any]:
                 leg_cmp = dict(lay_cmp["legend"])
                 leg_cmp.pop("ref", None)
                 lay_cmp["legend"] = leg_cmp
+            if isinstance(lay_cmp.get("axis_objects"), dict):
+                ao_cmp: Dict[str, Any] = {}
+                for ax_k, ax_v in lay_cmp["axis_objects"].items():
+                    if isinstance(ax_v, dict) and "ref" in ax_v:
+                        copy_v = dict(ax_v)
+                        copy_v.pop("ref", None)
+                        ao_cmp[ax_k] = copy_v
+                    else:
+                        ao_cmp[ax_k] = ax_v
+                lay_cmp["axis_objects"] = ao_cmp
             lay_cmp["plots"] = plots
             layers[str(ly.get("layer_num"))] = lay_cmp
         page_cmp = {k: p.get(k) for k in _EDIT_DIFF_PAGE_KEYS}
@@ -1597,6 +2161,37 @@ def _edit_comparable(inv: Dict[str, Any]) -> Dict[str, Any]:
         "data": inv.get("data_digests") or {},
         "operations": inv.get("operations") or [],
     }
+
+
+def _edit_align_legacy_schema_fields(base_cmp: Dict[str, Any], cand_cmp: Dict[str, Any]) -> None:
+    """Align ONLY missing pre-D2/pre-D3 schema-upgrade diagnostic keys in cand_cmp so legacy r0 diffs stay clean."""
+    b_pages = base_cmp.get("pages") or {}
+    c_pages = cand_cmp.get("pages") or {}
+    for p_k, b_page in b_pages.items():
+        c_page = c_pages.get(p_k)
+        if not isinstance(b_page, dict) or not isinstance(c_page, dict):
+            continue
+        b_layers = b_page.get("layers") or {}
+        c_layers = c_page.get("layers") or {}
+        for l_k, b_lay in b_layers.items():
+            c_lay = c_layers.get(l_k)
+            if not isinstance(b_lay, dict) or not isinstance(c_lay, dict):
+                continue
+            if b_lay.get("axis_objects") is None and isinstance(c_lay.get("axis_objects"), dict):
+                c_lay["axis_objects"] = None
+            b_leg = b_lay.get("legend")
+            c_leg = c_lay.get("legend")
+            if b_leg is None and isinstance(c_leg, dict) and not c_leg.get("present") and not c_leg.get("show"):
+                c_lay["legend"] = None
+            elif (
+                isinstance(b_leg, dict)
+                and isinstance(c_leg, dict)
+                and "binding_fingerprint" not in b_leg
+                and "binding_fingerprint" in c_leg
+            ):
+                missing_meta = _EDIT_LEGACY_LEGEND_META_KEYS - set(b_leg.keys())
+                for mk in missing_meta:
+                    c_leg.pop(mk, None)
 
 
 def _edit_deep_diff(a: Any, b: Any, path: str, out: List[Dict[str, Any]], float_tol: float = 1e-9) -> None:
@@ -1632,7 +2227,10 @@ def _edit_deep_diff(a: Any, b: Any, path: str, out: List[Dict[str, Any]], float_
 
 def _edit_diff_inventories(base_inv: Dict[str, Any], cand_inv: Dict[str, Any]) -> List[Dict[str, Any]]:
     diffs: List[Dict[str, Any]] = []
-    _edit_deep_diff(_edit_comparable(base_inv), _edit_comparable(cand_inv), "", diffs)
+    base_cmp = _edit_comparable(base_inv)
+    cand_cmp = _edit_comparable(cand_inv)
+    _edit_align_legacy_schema_fields(base_cmp, cand_cmp)
+    _edit_deep_diff(base_cmp, cand_cmp, "", diffs)
     return diffs
 
 
@@ -1786,6 +2384,225 @@ def _edit_legend_diff_allowed(
     return False
 
 
+def _edit_parse_layer_subpath(path: str) -> Optional[Tuple[int, int, str]]:
+    m = re.fullmatch(r"pages\.(\d+)\.layers\.(\d+)\.(.+)", str(path))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), m.group(3)
+
+
+def _edit_axis_visual_objects_change_allowed(
+    base_lay: Dict[str, Any],
+    cand_lay: Dict[str, Any],
+    gnm: str,
+    ch_map: Dict[str, Any],
+    target_meta: Dict[str, Any],
+) -> bool:
+    has_limits = "limits" in ch_map
+    has_text = "title_text" in ch_map
+    has_font = "title_font_size_pt" in ch_map
+    if not (has_limits or has_text or has_font):
+        return False
+    ax = str(target_meta.get("axis") or "")
+    b_vos = base_lay.get("visual_objects") or []
+    c_vos = cand_lay.get("visual_objects") or []
+
+    def _is_target_vo(item: Any) -> bool:
+        return (
+            isinstance(item, dict)
+            and str(item.get("kind") or "").lower() == "axis_title"
+            and str(item.get("name") or "") == gnm
+        )
+
+    def _axis_title_limits_shift_ok(bv: Any, cv: Any) -> bool:
+        if (
+            not has_limits
+            or not isinstance(bv, dict)
+            or not isinstance(cv, dict)
+            or str(bv.get("kind") or "").lower() != "axis_title"
+            or str(cv.get("kind") or "").lower() != "axis_title"
+            or bv.get("name") not in ("XB", "YL", "XT", "YR")
+            or bv.get("name") != cv.get("name")
+        ):
+            return False
+        strip_keys = {"anchor_page_pct", "bbox_page_pct", "is_interior"}
+        if {k: v for k, v in bv.items() if k not in strip_keys} != {k: v for k, v in cv.items() if k not in strip_keys}:
+            return False
+        # Verify unedited orthogonal axis coordinates in Origin UNITS_SCALE readback did not drift.
+        orth_anch_idx = 1 if ax == "x" else 0
+        orth_bb_indices = (1, 3) if ax == "x" else (0, 2)
+        ba, ca = bv.get("anchor_page_pct"), cv.get("anchor_page_pct")
+        if isinstance(ba, (list, tuple)) and isinstance(ca, (list, tuple)) and len(ba) == 2 and len(ca) == 2:
+            if not math.isclose(float(ba[orth_anch_idx]), float(ca[orth_anch_idx]), rel_tol=0.0, abs_tol=1e-6):
+                return False
+        elif ba != ca:
+            return False
+        bb, cb = bv.get("bbox_page_pct"), cv.get("bbox_page_pct")
+        if isinstance(bb, (list, tuple)) and isinstance(cb, (list, tuple)) and len(bb) == 4 and len(cb) == 4:
+            for bi in orth_bb_indices:
+                if not math.isclose(float(bb[bi]), float(cb[bi]), rel_tol=0.0, abs_tol=1e-6):
+                    return False
+        elif bb != cb:
+            return False
+        return True
+
+    b_rest = [v for v in b_vos if not _is_target_vo(v)]
+    c_rest = [v for v in c_vos if not _is_target_vo(v)]
+    if b_rest != c_rest:
+        if not has_limits or len(b_rest) != len(c_rest):
+            return False
+        for bv, cv in zip(b_rest, c_rest):
+            if bv != cv and not _axis_title_limits_shift_ok(bv, cv):
+                return False
+
+    b_matches = [v for v in b_vos if _is_target_vo(v)]
+    c_matches = [v for v in c_vos if _is_target_vo(v)]
+    if not c_matches:
+        return len(b_matches) == 0
+    if len(c_matches) != 1:
+        return False
+    c_vo = c_matches[0]
+    b_vo = b_matches[0] if len(b_matches) == 1 else None
+    if has_limits and not (has_text or has_font):
+        if b_vo is None:
+            return False
+        return b_vo == c_vo or _axis_title_limits_shift_ok(b_vo, c_vo)
+    if has_text:
+        want_plain = ot.strip_origin_rich_text(str(ch_map["title_text"])).strip()
+        if str(c_vo.get("plain_text") or "") != want_plain:
+            return False
+    elif b_vo is not None and str(c_vo.get("plain_text") or "") != str(b_vo.get("plain_text") or ""):
+        return False
+    if has_font:
+        fs = c_vo.get("fsize_pt")
+        if isinstance(fs, bool) or not isinstance(fs, (int, float)):
+            return False
+        scale_k = target_meta.get("layer_scale_k")
+        if isinstance(scale_k, (int, float)) and not isinstance(scale_k, bool):
+            want_phys = max(5.0, float(ch_map["title_font_size_pt"]) * float(scale_k))
+            if not math.isclose(float(fs), want_phys, rel_tol=0.0, abs_tol=0.15):
+                return False
+    elif b_vo is not None:
+        bfs = b_vo.get("fsize_pt")
+        cfs = c_vo.get("fsize_pt")
+        if isinstance(bfs, (int, float)) and isinstance(cfs, (int, float)):
+            if not math.isclose(float(bfs), float(cfs), rel_tol=0.0, abs_tol=0.05):
+                return False
+    else:
+        orig_fs = target_meta.get("title_font_size_pt")
+        scale_k = target_meta.get("layer_scale_k")
+        cfs = c_vo.get("fsize_pt")
+        if (
+            isinstance(orig_fs, (int, float))
+            and not isinstance(orig_fs, bool)
+            and isinstance(scale_k, (int, float))
+            and not isinstance(scale_k, bool)
+            and isinstance(cfs, (int, float))
+            and not isinstance(cfs, bool)
+        ):
+            want_phys = max(5.0, float(orig_fs) * float(scale_k))
+            if not math.isclose(float(cfs), want_phys, rel_tol=0.0, abs_tol=0.15):
+                return False
+    return True
+
+
+def _edit_axis_diff_allowed(
+    path: str,
+    cand: Any,
+    plan: Dict[str, Any],
+    target_meta: Dict[str, Any],
+    *,
+    base_inv: Optional[Dict[str, Any]] = None,
+    cand_inv: Optional[Dict[str, Any]] = None,
+) -> bool:
+    parsed = _edit_parse_layer_subpath(path)
+    if parsed is None:
+        return False
+    p_idx, l_num, sub = parsed
+    t_pidx = int(target_meta.get("page_index") or 0)
+    t_lnum = int(target_meta.get("layer_num") or 0)
+    if (p_idx, l_num) != (t_pidx, t_lnum):
+        return False
+    ax = str(target_meta.get("axis") or "")
+    gnm = str(target_meta.get("title_name") or _EDIT_AXIS_TITLE_OBJ.get(ax, ""))
+    if ax not in _EDIT_AXIS_NAMES or not gnm:
+        return False
+    ch_map = {str(ch.get("property") or ""): ch.get("value") for ch in (plan.get("changes") or [])}
+    has_limits = "limits" in ch_map
+    has_text = "title_text" in ch_map
+    has_font = "title_font_size_pt" in ch_map
+    scale_k = target_meta.get("layer_scale_k")
+
+    if has_limits:
+        want_lim = ch_map["limits"]
+        want_inv = float(want_lim[0]) > float(want_lim[1])
+        opp_synced = target_meta.get("opposite_synced") is True
+        if sub in (f"{ax}lim[0]", f"{ax}lim[1]", f"axis_objects.{ax}.limits[0]", f"axis_objects.{ax}.limits[1]"):
+            idx = 0 if sub.endswith("[0]") else 1
+            if isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            return math.isclose(
+                float(cand),
+                float(want_lim[idx]),
+                rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
+                abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+            )
+        if sub in (f"{ax}_invert", f"axis_objects.{ax}.invert", f"axes.{ax}.invert"):
+            return cand is want_inv
+        if sub in (f"axes.{ax}.from", f"axes.{ax}.to"):
+            idx = 0 if sub.endswith(".from") else 1
+            if isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            return math.isclose(
+                float(cand),
+                float(want_lim[idx]),
+                rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
+                abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+            )
+        if opp_synced and sub == f"axes.{ax}2.invert":
+            return cand is want_inv
+        if opp_synced and sub in (f"axes.{ax}2.from", f"axes.{ax}2.to"):
+            idx = 0 if sub.endswith(".from") else 1
+            if isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            return math.isclose(
+                float(cand),
+                float(want_lim[idx]),
+                rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
+                abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+            )
+
+    if has_text:
+        want_raw = str(ch_map["title_text"])
+        want_plain = ot.strip_origin_rich_text(want_raw).strip()
+        if sub in (f"axis_titles.{gnm}.raw_text", f"axis_objects.{ax}.title_raw_text"):
+            return cand == want_raw
+        if sub in (f"axis_titles.{gnm}.plain_text", f"axis_objects.{ax}.title_plain_text"):
+            return cand == want_plain
+
+    if has_font:
+        want_fs = float(ch_map["title_font_size_pt"])
+        if sub in (f"axis_titles.{gnm}.fsize", f"axis_objects.{ax}.title_font_size_pt"):
+            if isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            return math.isclose(float(cand), want_fs, rel_tol=0.0, abs_tol=_EDIT_AXIS_FONT_TOL_PT)
+        if sub == f"axis_objects.{ax}.title_effective_physical_pt":
+            if isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            if isinstance(scale_k, (int, float)) and not isinstance(scale_k, bool):
+                return math.isclose(float(cand), want_fs * float(scale_k), rel_tol=0.0, abs_tol=0.15)
+            return True
+
+    if (has_limits or has_text or has_font) and (sub == "visual_objects" or sub.startswith("visual_objects[")):
+        if base_inv is None or cand_inv is None:
+            return False
+        b_lay = _edit_find_layer_entry(base_inv, p_idx, l_num) or {}
+        c_lay = _edit_find_layer_entry(cand_inv, p_idx, l_num) or {}
+        return _edit_axis_visual_objects_change_allowed(b_lay, c_lay, gnm, ch_map, target_meta)
+
+    return False
+
+
 def _edit_diff_allowed(
     diff_item: Dict[str, Any],
     plan: Dict[str, Any],
@@ -1795,8 +2612,18 @@ def _edit_diff_allowed(
     cand_inv: Optional[Dict[str, Any]] = None,
 ) -> bool:
     path = str(diff_item.get("path") or "")
-    if str(target_meta.get("kind") or "") == "legend":
+    t_kind = str(target_meta.get("kind") or "")
+    if t_kind == "legend":
         return _edit_legend_diff_allowed(
+            path,
+            diff_item.get("candidate"),
+            plan,
+            target_meta,
+            base_inv=base_inv,
+            cand_inv=cand_inv,
+        )
+    if t_kind == "axis":
+        return _edit_axis_diff_allowed(
             path,
             diff_item.get("candidate"),
             plan,
@@ -1931,6 +2758,70 @@ def _edit_normalize_position_preset(raw: Any, field: str, *, allow_custom: bool 
     return norm, None
 
 
+def _edit_axis_limits(raw: Any, field: str, *, scale: str) -> Tuple[Optional[List[float]], Optional[str]]:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None, f"ERR_INVALID_LIMITS: '{field}' must be a 2-element [lo, hi] array, got {raw!r}."
+    vals: List[float] = []
+    for i, v in enumerate(raw):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None, f"ERR_INVALID_LIMITS: '{field}[{i}]' must be numeric, got {v!r}."
+        fv = float(v)
+        if not math.isfinite(fv) or abs(fv) > 1e100:
+            return None, f"ERR_OUT_OF_RANGE: '{field}[{i}]'={fv} must be finite within [-1e100, 1e100]."
+        vals.append(fv)
+    lo, hi = vals
+    if abs(hi - lo) <= 1e-12 * max(1.0, abs(lo), abs(hi)):
+        return None, f"ERR_OUT_OF_RANGE: '{field}'=[{lo}, {hi}] is degenerate (lo == hi)."
+    if str(scale or "").strip().lower() == "log10" and (lo <= 0.0 or hi <= 0.0):
+        return None, f"ERR_OUT_OF_RANGE: '{field}'=[{lo}, {hi}] must be strictly positive (> 0) for log10 axes."
+    return [lo, hi], None
+
+
+def _edit_axis_title_text(raw: Any, field: str, *, allow_dynamic_placeholder: bool) -> Tuple[Optional[str], Optional[str]]:
+    if not isinstance(raw, str):
+        return None, f"ERR_INVALID_TITLE_TEXT: '{field}' must be a string, got {raw!r}."
+    if "\x00" in raw:
+        return None, f"ERR_INVALID_TITLE_TEXT: '{field}' contains a NUL byte."
+    if allow_dynamic_placeholder:
+        if not raw.strip():
+            return None, f"ERR_INVALID_TITLE_TEXT: '{field}' cannot be empty."
+        return raw, None
+    s = raw.strip()
+    if not s:
+        return None, f"ERR_INVALID_TITLE_TEXT: '{field}' cannot be empty."
+    if len(raw) > _EDIT_AXIS_TITLE_MAX_LEN:
+        return None, f"ERR_OUT_OF_RANGE: '{field}' length ({len(raw)}) exceeds {_EDIT_AXIS_TITLE_MAX_LEN} chars."
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        return None, f"ERR_INVALID_TITLE_TEXT: '{field}' contains unsupported control characters or newlines."
+    if s.startswith("%("):
+        return None, f"ERR_INVALID_TITLE_TEXT: '{field}' cannot start with a LabTalk placeholder '%('."
+    if _EDIT_LEGEND_INLINE_FONT_RE.search(raw):
+        return None, (
+            f"ERR_INVALID_TITLE_TEXT: '{field}' cannot contain inline rich-text font/size escapes (\\f:, \\p, or \\z); "
+            "use title_font_size_pt instead."
+        )
+    return raw, None
+
+
+def _edit_axis_disallowed_reason(target_ref: Dict[str, Any], prop: str) -> Tuple[str, str]:
+    by_code = {str(r.get("code") or ""): str(r.get("detail") or "") for r in (target_ref.get("reject_reasons") or []) if isinstance(r, dict)}
+    if prop == "limits":
+        for code in ("ERR_AXIS_LINKED", "ERR_AXIS_SCALE_UNSUPPORTED", "ERR_AXIS_OPPOSITE_INDEPENDENT", "ERR_AXIS_READBACK_UNKNOWN"):
+            if code in by_code:
+                return code, by_code[code]
+    elif prop in _EDIT_AXIS_TITLE_PROPERTIES:
+        for code in (
+            "ERR_AXIS_TITLE_NOT_FOUND",
+            "ERR_AXIS_TITLE_HIDDEN",
+            "ERR_AXIS_TITLE_UNSUPPORTED_ANGLE",
+            "ERR_AXIS_TITLE_INLINE_FONT_OVERRIDE",
+            "ERR_AXIS_TITLE_READBACK_UNKNOWN",
+        ):
+            if code in by_code:
+                return code, by_code[code]
+    return "ERR_PROPERTY_NOT_APPLICABLE", f"Property {prop!r} is not editable on {target_ref.get('ref')}."
+
+
 def _edit_validate_changes(
     raw_changes: Any,
     target_ref: Dict[str, Any],
@@ -1942,11 +2833,12 @@ def _edit_validate_changes(
             "detail": "'changes' must be a non-empty array of change objects.",
         }
     target_kind = str(target_ref.get("kind") or "line")
-    applicable_props = (
-        _EDIT_LEGEND_PROPERTIES
-        if target_kind == "legend"
-        else _EDIT_KIND_PROPERTIES.get(target_kind, ())
-    )
+    if target_kind == "legend":
+        applicable_props: Tuple[str, ...] = _EDIT_LEGEND_PROPERTIES
+    elif target_kind == "axis":
+        applicable_props = _EDIT_AXIS_PROPERTIES
+    else:
+        applicable_props = _EDIT_KIND_PROPERTIES.get(target_kind, ())
     allowed_keys = {"property", "expected", "value"}
     norm: List[Dict[str, Any]] = []
     seen_props: set[str] = set()
@@ -1979,6 +2871,9 @@ def _edit_validate_changes(
                     f"applicable properties: {', '.join(applicable_props)}."
                 ),
             }
+        if target_kind == "axis" and prop not in (target_ref.get("editable_properties") or ()):
+            rcode, rdetail = _edit_axis_disallowed_reason(target_ref, str(prop))
+            return [], {"code": rcode, "detail": rdetail}
         if prop in seen_props:
             return [], {"code": "ERR_DUPLICATE_CHANGE", "detail": f"Property {prop!r} appears more than once."}
         seen_props.add(str(prop))
@@ -2146,6 +3041,71 @@ def _edit_validate_changes(
                     ),
                 }
             norm.append({"property": "anchor_page_pct", "expected": exp_an, "value": val_an})
+        elif prop == "limits":
+            scale_s = str(target_ref.get("scale") or "linear")
+            exp_lm, err_le = _edit_axis_limits(ch.get("expected"), "expected", scale=scale_s)
+            if err_le:
+                return [], {"code": err_le.split(":", 1)[0], "detail": err_le}
+            val_lm, err_lv = _edit_axis_limits(ch.get("value"), "value", scale=scale_s)
+            if err_lv:
+                return [], {"code": err_lv.split(":", 1)[0], "detail": err_lv}
+            assert exp_lm is not None and val_lm is not None
+            if _edit_limits_close(exp_lm, val_lm):
+                return [], {"code": "ERR_NO_OP", "detail": "limits expected value equals requested value (no-op)."}
+            obs_lm = target_ref.get("limits")
+            if not _edit_limits_close(obs_lm, exp_lm):
+                return [], {
+                    "code": "ERR_EXPECTED_VALUE_MISMATCH",
+                    "detail": (
+                        f"limits expected={exp_lm} does not match the inspected value "
+                        f"{obs_lm if obs_lm is not None else 'unknown'} of {target_ref.get('ref')}."
+                    ),
+                }
+            norm.append({"property": "limits", "expected": exp_lm, "value": val_lm})
+        elif prop == "title_text":
+            exp_tt, err_te = _edit_axis_title_text(ch.get("expected"), "expected", allow_dynamic_placeholder=True)
+            if err_te:
+                return [], {"code": err_te.split(":", 1)[0], "detail": err_te}
+            val_tt, err_tv = _edit_axis_title_text(ch.get("value"), "value", allow_dynamic_placeholder=False)
+            if err_tv:
+                return [], {"code": err_tv.split(":", 1)[0], "detail": err_tv}
+            assert exp_tt is not None and val_tt is not None
+            if exp_tt == val_tt:
+                return [], {"code": "ERR_NO_OP", "detail": "title_text expected value equals requested value (no-op)."}
+            obs_tt = str(target_ref.get("title_raw_text") or "")
+            if obs_tt != exp_tt:
+                return [], {
+                    "code": "ERR_EXPECTED_VALUE_MISMATCH",
+                    "detail": (
+                        f"title_text expected={exp_tt!r} does not match the inspected value "
+                        f"{obs_tt!r} of {target_ref.get('ref')}."
+                    ),
+                }
+            norm.append({"property": "title_text", "expected": exp_tt, "value": val_tt})
+        elif prop == "title_font_size_pt":
+            exp_tf, err_fe = _edit_legend_font_size_pt(ch.get("expected"), "expected")
+            if err_fe:
+                return [], {"code": err_fe.split(":", 1)[0], "detail": err_fe}
+            val_tf, err_fv = _edit_legend_font_size_pt(ch.get("value"), "value")
+            if err_fv:
+                return [], {"code": err_fv.split(":", 1)[0], "detail": err_fv}
+            assert exp_tf is not None and val_tf is not None
+            if math.isclose(exp_tf, val_tf, rel_tol=0.0, abs_tol=1e-9):
+                return [], {"code": "ERR_NO_OP", "detail": "title_font_size_pt expected value equals requested value (no-op)."}
+            obs_tf = target_ref.get("title_font_size_pt")
+            if (
+                not isinstance(obs_tf, (int, float))
+                or isinstance(obs_tf, bool)
+                or abs(float(obs_tf) - exp_tf) > _EDIT_AXIS_FONT_TOL_PT
+            ):
+                return [], {
+                    "code": "ERR_EXPECTED_VALUE_MISMATCH",
+                    "detail": (
+                        f"title_font_size_pt expected={exp_tf} does not match the inspected value "
+                        f"{obs_tf if obs_tf is not None else 'unknown'} of {target_ref.get('ref')}."
+                    ),
+                }
+            norm.append({"property": "title_font_size_pt", "expected": exp_tf, "value": val_tf})
 
     if target_kind == "legend":
         if "position_preset" in seen_props and "anchor_page_pct" in seen_props:
@@ -2182,6 +3142,25 @@ def _edit_validate_changes(
                             f"({ew:.2f}% x {eh:.2f}%) overflows safe page bounds [0.5%, 99.5%]."
                         ),
                     }
+        elif "font_size_pt" in norm_map and "position_preset" not in norm_map:
+            if isinstance(est_size, (list, tuple)) and len(est_size) == 2:
+                ew, eh = float(est_size[0]), float(est_size[1])
+                cur_lt = target_ref.get("lt_bbox_pct")
+                cur_anch = (
+                    cur_lt[:2]
+                    if isinstance(cur_lt, (list, tuple)) and len(cur_lt) >= 2
+                    else target_ref.get("anchor_page_pct")
+                )
+                if isinstance(cur_anch, (list, tuple)) and len(cur_anch) == 2:
+                    ax_c, ay_c = float(cur_anch[0]), float(cur_anch[1])
+                    if ax_c < 0.5 or ay_c < 0.5 or ax_c + ew > 99.5 or ay_c + eh > 99.5:
+                        return [], {
+                            "code": "ERR_OUT_OF_RANGE",
+                            "detail": (
+                                f"Enlarging legend font_size_pt to {norm_map['font_size_pt']} pt gives estimated size "
+                                f"({ew:.2f}% x {eh:.2f}%) at anchor {[ax_c, ay_c]}, overflowing safe page bounds [0.5%, 99.5%]."
+                            ),
+                        }
     return norm, None
 
 
@@ -2245,6 +3224,45 @@ def _edit_plan_target_from_ref(inventory: Dict[str, Any], target_ref: str) -> Op
             "editable": editable,
             "editable_properties": list(_EDIT_LEGEND_PROPERTIES) if editable else [],
             "reject_reasons": leg.get("reject_reasons") or [],
+        }
+    if rkind == "axis":
+        ly = _edit_find_layer_entry(inventory, int(rec.get("page_index") or 0), int(rec.get("layer_num") or 0))
+        if ly is None:
+            return None
+        ax_name = str(rec.get("axis") or "")
+        ax_obj = ((ly.get("axis_objects") or {}).get(ax_name)) if isinstance(ly.get("axis_objects"), dict) else None
+        if not isinstance(ax_obj, dict):
+            return None
+        editable = bool(ax_obj.get("editable"))
+        return {
+            "ref": target_ref,
+            "revision": rec.get("revision"),
+            "page_index": rec.get("page_index"),
+            "page_short_name": rec.get("page_short_name"),
+            "page_long_name": rec.get("page_long_name"),
+            "layer_num": rec.get("layer_num"),
+            "kind": "axis",
+            "axis": ax_name,
+            "title_name": ax_obj.get("title_name"),
+            "binding_fingerprint": rec.get("binding_fingerprint"),
+            "limits": ax_obj.get("limits"),
+            "scale": ax_obj.get("scale"),
+            "invert": bool(ax_obj.get("invert")),
+            "opposite_synced": ax_obj.get("opposite_synced"),
+            "linked": bool(ax_obj.get("linked")),
+            "layer_fixed": ax_obj.get("layer_fixed"),
+            "layer_scale_k": ax_obj.get("layer_scale_k"),
+            "title_present": bool(ax_obj.get("title_present")),
+            "title_show": bool(ax_obj.get("title_show")),
+            "title_raw_text": ax_obj.get("title_raw_text"),
+            "title_plain_text": ax_obj.get("title_plain_text"),
+            "title_font_size_pt": ax_obj.get("title_font_size_pt"),
+            "title_effective_physical_pt": ax_obj.get("title_effective_physical_pt"),
+            "title_rotate_deg": ax_obj.get("title_rotate_deg"),
+            "rect_page_pct": ly.get("rect_page_pct"),
+            "editable": editable,
+            "editable_properties": list(ax_obj.get("editable_properties") or []),
+            "reject_reasons": ax_obj.get("reject_reasons") or [],
         }
     if rkind != "plot":
         return None
@@ -2446,6 +3464,7 @@ def _edit_build_inspect_payload(
     pages_view: List[Dict[str, Any]] = []
     objects: List[Dict[str, Any]] = []
     legends_view: List[Dict[str, Any]] = []
+    axes_view: List[Dict[str, Any]] = []
     for p in inv.get("pages") or []:
         pv = _edit_preview_payload(ws_root, rev, p, previews.get(p.get("short_name")) or {})
         layers_view: List[Dict[str, Any]] = []
@@ -2477,6 +3496,45 @@ def _edit_build_inspect_payload(
                 "reject_reasons": list(legend.get("reject_reasons") or []),
             }
             legends_view.append(leg_entry)
+            axis_objs = ly.get("axis_objects") if isinstance(ly.get("axis_objects"), dict) else {}
+            layer_axis_view: Dict[str, Dict[str, Any]] = {}
+            for ax_name in _EDIT_AXIS_NAMES:
+                ax_src = axis_objs.get(ax_name) if isinstance(axis_objs.get(ax_name), dict) else None
+                if ax_src is None:
+                    continue
+                ax_ref = ax_src.get("ref")
+                if not ax_ref:
+                    scope_tok = str(inv.get("scope_token") or "")
+                    prefix = f"{scope_tok}-{rev}" if scope_tok else rev
+                    ax_ref = f"{prefix}-g{p.get('page_index')}-l{ly.get('layer_num')}-axis-{ax_name}"
+                ax_summary = {
+                    "ref": ax_ref,
+                    "axis": ax_name,
+                    "title_name": ax_src.get("title_name"),
+                    "limits": ax_src.get("limits"),
+                    "scale": ax_src.get("scale"),
+                    "invert": bool(ax_src.get("invert")),
+                    "opposite_synced": ax_src.get("opposite_synced"),
+                    "linked": bool(ax_src.get("linked")),
+                    "title_show": bool(ax_src.get("title_show")),
+                    "title_plain_text": ax_src.get("title_plain_text"),
+                    "title_raw_text": ax_src.get("title_raw_text"),
+                    "title_font_size_pt": ax_src.get("title_font_size_pt"),
+                    "title_effective_physical_pt": ax_src.get("title_effective_physical_pt"),
+                    "editable": bool(ax_src.get("editable")),
+                    "editable_properties": list(ax_src.get("editable_properties") or []),
+                    "reject_reasons": list(ax_src.get("reject_reasons") or []),
+                }
+                layer_axis_view[ax_name] = ax_summary
+                axes_view.append(
+                    {
+                        **ax_summary,
+                        "kind": "axis",
+                        "page_short_name": p.get("short_name"),
+                        "page_long_name": p.get("long_name"),
+                        "layer_num": ly.get("layer_num"),
+                    }
+                )
             plots_view: List[Dict[str, Any]] = []
             for pl in ly.get("plots") or []:
                 cp = _edit_compact_plot(pl)
@@ -2508,6 +3566,7 @@ def _edit_build_inspect_payload(
                     "plot_count": ly.get("plot_count"),
                     "xlim": ly.get("xlim"),
                     "ylim": ly.get("ylim"),
+                    "axis_objects": layer_axis_view,
                     "legend": {
                         "ref": leg_ref,
                         "show": legend.get("show"),
@@ -2587,6 +3646,7 @@ def _edit_build_inspect_payload(
         "pages": pages_view,
         "objects": objects,
         "legends": legends_view,
+        "axes": axes_view,
         "workbooks": workbooks_view,
         "selection_policy": (
             "Display names and colors only help filtering. Object refs are revision-scoped; multiple objects may match "
@@ -2702,7 +3762,7 @@ def edit_preview_graph(workspace_dir: str | Path, revision: str, page_ref: str) 
             f"ERR_TARGET_SCOPE_MISMATCH: Page ref '{ref}' belongs to a different workspace/source scope "
             f"(expected prefix '{expected_scope}-')."
         )
-    if (not m_scope) and re.fullmatch(r"r\d+-g\d+(-l\d+-(?:p\d+|legend))?", ref):
+    if (not m_scope) and re.fullmatch(r"r\d+-g\d+(-l\d+-(?:p\d+|legend|axis-[xy]))?", ref):
         raise ValueError(
             f"ERR_TARGET_SCOPE_MISMATCH: Page ref '{ref}' lacks a workspace scope prefix "
             f"(expected '{expected_scope}-...')."
@@ -2822,14 +3882,16 @@ def edit_plan_change(
                 "error_code": "ERR_TARGET_NOT_FOUND",
                 "detail": f"Object ref '{ref_s}' is unknown in revision {base_rev} (refs are workspace- and revision-scoped; index base is 1).",
             }
-        if refs[ref_s].get("kind") not in ("plot", "legend"):
+        if refs[ref_s].get("kind") not in ("plot", "legend", "axis"):
             return {
                 **base_out,
                 "status": "rejected",
                 "error_code": "ERR_TARGET_NOT_EDITABLE",
                 "detail": (
-                    f"'{ref_s}' is a page ref, not an editable curve or legend; "
-                    f"use a plot ref like '{expected_scope}-{base_rev}-g1-l1-p1' or a legend ref like '{expected_scope}-{base_rev}-g1-l1-legend'."
+                    f"'{ref_s}' is a page ref, not an editable curve, legend, or axis; "
+                    f"use a plot ref like '{expected_scope}-{base_rev}-g1-l1-p1', "
+                    f"a legend ref like '{expected_scope}-{base_rev}-g1-l1-legend', "
+                    f"or an axis ref like '{expected_scope}-{base_rev}-g1-l1-axis-x'."
                 ),
             }
         target = _edit_plan_target_from_ref(inv, ref_s)
@@ -2873,6 +3935,33 @@ def edit_plan_change(
                         "note": (
                             f"Legend attachment was {target.get('attach')!r}; moving will normalize it to page-% "
                             "(Attach=1, Units=Page) while preserving Legend.Text and \\l(i) swatches verbatim."
+                        ),
+                    }
+                )
+        elif target.get("kind") == "axis":
+            ax_name = str(target.get("axis") or "")
+            if "limits" in changed_props_set and target.get("opposite_synced") is True:
+                lim_val = next(c["value"] for c in norm_changes if c["property"] == "limits")
+                linked.append(
+                    {
+                        "type": "opposite_axis_sync",
+                        "layer_num": target["layer_num"],
+                        "axis": f"{ax_name}2",
+                        "note": (
+                            f"Opposite axis {ax_name}2 is synchronized with {ax_name} and will move to match "
+                            f"limits={lim_val}."
+                        ),
+                    }
+                )
+            if "title_text" in changed_props_set and str(target.get("title_raw_text") or "").strip().startswith("%("):
+                linked.append(
+                    {
+                        "type": "axis_title_auto_link_decoupling",
+                        "layer_num": target["layer_num"],
+                        "title_name": target.get("title_name"),
+                        "note": (
+                            f"Axis title '{target.get('title_name')}' was linked to dynamic worksheet header "
+                            f"{target.get('title_raw_text')!r}; setting static title_text replaces the formula link."
                         ),
                     }
                 )
@@ -3135,6 +4224,7 @@ def _edit_verify_legend_readback(
     *,
     orig_raw_text: str,
     rect_page_pct: Any,
+    computed_anchor: Optional[Sequence[float]] = None,
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     checks: List[Dict[str, Any]] = []
     txt_ok = str(live_after.get("raw_text") or "") == orig_raw_text
@@ -3161,7 +4251,24 @@ def _edit_verify_legend_readback(
             checks.append({"property": "font_size_pt", "expected": val, "observed": got, "ok": bool(good)})
         elif prop == "position_preset":
             good = pos_preset_after == val
-            checks.append({"property": "position_preset", "expected": val, "observed": pos_preset_after, "ok": bool(good)})
+            chk: Dict[str, Any] = {
+                "property": "position_preset",
+                "expected": val,
+                "observed": pos_preset_after,
+            }
+            if isinstance(computed_anchor, (list, tuple)) and len(computed_anchor) == 2:
+                got_a = live_after.get("anchor_page_pct")
+                anch_ok = (
+                    isinstance(got_a, (list, tuple))
+                    and len(got_a) == 2
+                    and abs(float(got_a[0]) - float(computed_anchor[0])) <= _EDIT_LEGEND_POS_TOL_PCT
+                    and abs(float(got_a[1]) - float(computed_anchor[1])) <= _EDIT_LEGEND_POS_TOL_PCT
+                )
+                good = good and bool(anch_ok)
+                chk["computed_anchor"] = list(computed_anchor)
+                chk["observed_anchor"] = got_a
+            chk["ok"] = bool(good)
+            checks.append(chk)
         elif prop == "anchor_page_pct":
             got_a = live_after.get("anchor_page_pct")
             good = (
@@ -3178,9 +4285,100 @@ def _edit_verify_legend_readback(
     return ok, checks
 
 
+def _edit_apply_axis_live_changes(
+    op: Any,
+    gp: Any,
+    layer_num: int,
+    axis_name: str,
+    changes: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    import origin_builder as ob
+
+    ob.activate_layer(op, gp, layer_num)
+    gl = gp[layer_num - 1]
+    gnm = _EDIT_AXIS_TITLE_OBJ[axis_name]
+    ch_map = {str(ch.get("property") or ""): ch.get("value") for ch in changes}
+    meta: Dict[str, Any] = {"axis": axis_name, "title_name": gnm}
+
+    if "limits" in ch_map:
+        lo, hi = ch_map["limits"]
+        gl.axis(axis_name).limits = (float(lo), float(hi))
+        op.wait("r")
+
+    if "title_text" in ch_map or "title_font_size_pt" in ch_map:
+        go = None
+        for item in gl.obj.GraphObjects:
+            if str(getattr(item, "Name", "") or "").strip() == gnm:
+                go = item
+                break
+        if go is None:
+            raise ValueError(f"ERR_AXIS_TITLE_NOT_FOUND: Axis title '{gnm}' missing on '{gp.name}' layer {layer_num}.")
+        if "title_text" in ch_map:
+            go.Text = str(ch_map["title_text"])
+        if "title_font_size_pt" in ch_map:
+            fval = float(ch_map["title_font_size_pt"])
+            gl.lt_exec(f"{gnm}.fsize={fval:.4g};")
+        op.wait("r")
+    return meta
+
+
+def _edit_verify_axis_readback(
+    plan: Dict[str, Any],
+    live_lay_snap: Dict[str, Any],
+    live_axis_after: Dict[str, Any],
+    axis_name: str,
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    checks: List[Dict[str, Any]] = []
+    ok = True
+    t_live = ((live_axis_after.get("titles") or {}).get(axis_name)) if isinstance(live_axis_after.get("titles"), dict) else {}
+    if not isinstance(t_live, dict):
+        t_live = {}
+    lim_obs = live_lay_snap.get(f"{axis_name}lim")
+    inv_obs = bool(live_lay_snap.get(f"{axis_name}_invert"))
+    if isinstance(lim_obs, (list, tuple)) and len(lim_obs) == 2:
+        try:
+            if float(lim_obs[0]) > float(lim_obs[1]):
+                inv_obs = True
+        except (TypeError, ValueError):
+            pass
+    for ch in plan.get("changes") or []:
+        prop = str(ch.get("property") or "")
+        val = ch.get("value")
+        if prop == "limits":
+            want_inv = float(val[0]) > float(val[1])
+            good = (
+                _edit_limits_close(
+                    lim_obs,
+                    val,
+                    rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
+                    abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+                )
+                and inv_obs == want_inv
+            )
+            checks.append({"property": "limits", "expected": val, "observed": lim_obs, "invert": inv_obs, "ok": bool(good)})
+        elif prop == "title_text":
+            got_txt = t_live.get("raw_text")
+            good = got_txt == val
+            checks.append({"property": "title_text", "expected": val, "observed": got_txt, "ok": bool(good)})
+        elif prop == "title_font_size_pt":
+            got_fs = t_live.get("font_size_pt")
+            good = (
+                isinstance(got_fs, (int, float))
+                and not isinstance(got_fs, bool)
+                and abs(float(got_fs) - float(val)) <= _EDIT_AXIS_FONT_TOL_PT
+            )
+            checks.append({"property": "title_font_size_pt", "expected": val, "observed": got_fs, "ok": bool(good)})
+        else:
+            good = False
+            checks.append({"property": prop, "expected": val, "observed": None, "ok": False})
+        ok = ok and bool(good)
+    return ok, checks
+
+
 def _edit_target_applied(plan: Dict[str, Any], cand_inv: Dict[str, Any]) -> bool:
     target = plan.get("target") or {}
-    if str(target.get("kind") or "") == "legend":
+    t_kind = str(target.get("kind") or "")
+    if t_kind == "legend":
         ly = _edit_find_layer_entry(
             cand_inv, int(target.get("page_index") or 0), int(target.get("layer_num") or 0)
         )
@@ -3207,6 +4405,37 @@ def _edit_target_applied(plan: Dict[str, Any], cand_inv: Dict[str, Any]) -> bool
                     or abs(float(got_a[0]) - float(val[0])) > _EDIT_LEGEND_POS_TOL_PCT
                     or abs(float(got_a[1]) - float(val[1])) > _EDIT_LEGEND_POS_TOL_PCT
                 ):
+                    return False
+            else:
+                return False
+        return True
+    if t_kind == "axis":
+        ly = _edit_find_layer_entry(
+            cand_inv, int(target.get("page_index") or 0), int(target.get("layer_num") or 0)
+        )
+        ax_name = str(target.get("axis") or "")
+        ax_obj = ((ly.get("axis_objects") or {}).get(ax_name)) if (ly and isinstance(ly.get("axis_objects"), dict)) else None
+        if not isinstance(ax_obj, dict):
+            return False
+        for ch in plan.get("changes") or []:
+            prop = str(ch.get("property") or "")
+            val = ch.get("value")
+            if prop == "limits":
+                if not _edit_limits_close(
+                    ax_obj.get("limits"),
+                    val,
+                    rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
+                    abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+                ):
+                    return False
+                if bool(ax_obj.get("invert")) != (float(val[0]) > float(val[1])):
+                    return False
+            elif prop == "title_text":
+                if ax_obj.get("title_raw_text") != val:
+                    return False
+            elif prop == "title_font_size_pt":
+                got_fs = ax_obj.get("title_font_size_pt")
+                if not isinstance(got_fs, (int, float)) or isinstance(got_fs, bool) or abs(float(got_fs) - float(val)) > _EDIT_AXIS_FONT_TOL_PT:
                     return False
             else:
                 return False
@@ -3248,11 +4477,123 @@ def _edit_target_applied(plan: Dict[str, Any], cand_inv: Dict[str, Any]) -> bool
     return True
 
 
+def _edit_reconcile_axis_audit_gsnap(
+    gsnap: Dict[str, Any],
+    *,
+    base_inv: Optional[Dict[str, Any]],
+    plan: Optional[Dict[str, Any]],
+    page_index: int,
+) -> Dict[str, Any]:
+    """Reconcile phantom UNITS_SCALE axis-title shifts along the edited limits axis only.
+
+    Changing layer limits moves Origin UNITS_SCALE title anchors in the edited axis
+    coordinate while real rendered pixels keep the frame-anchored title inside the page.
+    Preserve real rendered width/height (bbox span) and orthogonal coordinates so genuine
+    text overflows are still flagged by ERR_VISUAL_TEXT_OVERFLOW.
+    """
+    if not isinstance(gsnap, dict) or not isinstance(plan, dict) or not isinstance(base_inv, dict):
+        return gsnap
+    target_meta = plan.get("target") or {}
+    if str(target_meta.get("kind") or "") != "axis":
+        return gsnap
+    if int(target_meta.get("page_index") or 0) != int(page_index):
+        return gsnap
+    ax = str(target_meta.get("axis") or "")
+    if ax not in ("x", "y"):
+        return gsnap
+    if not any(isinstance(ch, dict) and ch.get("property") == "limits" for ch in (plan.get("changes") or [])):
+        return gsnap
+    target_lnum = int(target_meta.get("layer_num") or 0)
+    if target_lnum <= 0:
+        return gsnap
+
+    def _num_seq(seq: Any, length: int) -> bool:
+        return (
+            isinstance(seq, (list, tuple))
+            and len(seq) == length
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in seq)
+        )
+
+    base_layer = _edit_find_layer_entry(base_inv, int(page_index), target_lnum) or {}
+    base_vos = base_layer.get("visual_objects") or []
+    base_by_name = {
+        str(v.get("name") or ""): v
+        for v in base_vos
+        if isinstance(v, dict)
+        and str(v.get("kind") or "").lower() == "axis_title"
+        and str(v.get("name") or "") in ("XB", "YL", "XT", "YR")
+    }
+    dim_idx = 0 if ax == "x" else 1
+    bb_lo_idx, bb_hi_idx = (0, 2) if ax == "x" else (1, 3)
+
+    new_layers: List[Any] = []
+    changed = False
+    for lay in gsnap.get("layers") or []:
+        if not isinstance(lay, dict) or int(lay.get("layer_num") or 0) != target_lnum:
+            new_layers.append(lay)
+            continue
+        rect = lay.get("rect_page_pct") if _num_seq(lay.get("rect_page_pct"), 4) else base_layer.get("rect_page_pct")
+        axis_center = (float(rect[dim_idx]) + 0.5 * float(rect[dim_idx + 2])) if _num_seq(rect, 4) else None
+        new_vos: List[Any] = []
+        layer_changed = False
+        for vo in lay.get("visual_objects") or []:
+            if (
+                not isinstance(vo, dict)
+                or str(vo.get("kind") or "").lower() != "axis_title"
+                or str(vo.get("name") or "") not in ("XB", "YL", "XT", "YR")
+            ):
+                new_vos.append(vo)
+                continue
+            vo_name = str(vo.get("name") or "")
+            b_vo = base_by_name.get(vo_name)
+            if isinstance(b_vo, dict) and _num_seq(b_vo.get("anchor_page_pct"), 2):
+                target_val = float(b_vo["anchor_page_pct"][dim_idx])
+            elif axis_center is not None and (
+                (ax == "x" and vo_name in ("XB", "XT")) or (ax == "y" and vo_name in ("YL", "YR"))
+            ):
+                target_val = axis_center
+            else:
+                new_vos.append(vo)
+                continue
+            c_anch = list(vo["anchor_page_pct"]) if _num_seq(vo.get("anchor_page_pct"), 2) else None
+            c_bb = list(vo["bbox_page_pct"]) if _num_seq(vo.get("bbox_page_pct"), 4) else None
+            if c_anch is None and c_bb is None:
+                new_vos.append(vo)
+                continue
+            if c_anch is not None:
+                cur_val = float(c_anch[dim_idx])
+                c_anch[dim_idx] = round(target_val, 4)
+            else:
+                cur_val = 0.5 * (float(c_bb[bb_lo_idx]) + float(c_bb[bb_hi_idx]))
+            delta = target_val - cur_val
+            if c_bb is not None:
+                c_bb[bb_lo_idx] = round(float(c_bb[bb_lo_idx]) + delta, 4)
+                c_bb[bb_hi_idx] = round(float(c_bb[bb_hi_idx]) + delta, 4)
+            new_vo = dict(vo)
+            if c_anch is not None:
+                new_vo["anchor_page_pct"] = c_anch
+            if c_bb is not None:
+                new_vo["bbox_page_pct"] = c_bb
+            new_vos.append(new_vo)
+            layer_changed = True
+            changed = True
+        if layer_changed:
+            new_layers.append({**lay, "visual_objects": new_vos})
+        else:
+            new_layers.append(lay)
+    if not changed:
+        return gsnap
+    return {**gsnap, "layers": new_layers}
+
+
 def _edit_audit_reopened(
     cand_inv: Dict[str, Any],
     capture: Dict[str, Any],
     saved_path: str | Path,
     previews: Dict[str, Any],
+    *,
+    base_inv: Optional[Dict[str, Any]] = None,
+    plan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     try:
         import validator as _val_mod
@@ -3280,12 +4621,18 @@ def _edit_audit_reopened(
         gsnap = graph_snaps.get(pg.get("short_name"))
         if not isinstance(gsnap, dict):
             continue
+        gsnap_audit = _edit_reconcile_axis_audit_gsnap(
+            gsnap,
+            base_inv=base_inv,
+            plan=plan,
+            page_index=int(pg.get("page_index") or (gi + 1)),
+        )
         entries.append(
             {
-                **gsnap,
+                **gsnap_audit,
                 "role": ("primary" if gi == 0 else "selected"),
                 "panel_layers": {},
-                "axis_targets": _build_axis_targets_from_graph_snap(gsnap),
+                "axis_targets": _build_axis_targets_from_graph_snap(gsnap_audit),
             }
         )
     files: List[str] = [str(saved_path)]
@@ -3502,20 +4849,52 @@ def _edit_target_page_allowed_regions(
             return y1 - frac * (y1 - y0)
 
         ya, yb = sorted((_y_pct(v_lo), _y_pct(v_hi)))
-        band = [x0 - pad_x_pct, ya - pad_y_pct, x1 + pad_x_pct, yb + pad_y_pct]
+        band_x0, band_x1 = x0 - pad_x_pct, x1 + pad_x_pct
+        xlim = target_layer.get("xlim")
+        x_bounds = target_plot.get("x_data_bounds")
+        if (
+            str(target_layer.get("x_scale") or "linear").strip().lower() == "linear"
+            and isinstance(xlim, (list, tuple))
+            and len(xlim) == 2
+            and isinstance(x_bounds, (list, tuple))
+            and len(x_bounds) == 2
+            and all(
+                not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+                for v in (xlim[0], xlim[1], x_bounds[0], x_bounds[1])
+            )
+            and float(xlim[1]) != float(xlim[0])
+        ):
+            xlo, xhi = float(xlim[0]), float(xlim[1])
+            ux_lo, ux_hi = sorted((float(x_bounds[0]), float(x_bounds[1])))
+
+            def _x_pct(val: float) -> float:
+                frac = (val - xlo) / (xhi - xlo)
+                if bool(target_layer.get("x_invert")) and xlo < xhi:
+                    frac = 1.0 - frac
+                return x0 + frac * (x1 - x0)
+
+            xa, xb = sorted((_x_pct(ux_lo), _x_pct(ux_hi)))
+            cx0, cx1 = max(x0, xa), min(x1, xb)
+            if cx1 >= cx0:
+                band_x0 = cx0 - pad_x_pct
+                band_x1 = cx1 + pad_x_pct
+        band = [band_x0, ya - pad_y_pct, band_x1, yb + pad_y_pct]
     else:
         return None, "target layer ylim or plot y_data_bounds missing/degenerate; cannot localize curve band"
     regions: List[List[float]] = [[max(0.0, band[0]), max(0.0, band[1]), min(100.0, band[2]), min(100.0, band[3])]]
     legend = target_layer.get("legend") if isinstance(target_layer.get("legend"), dict) else {}
-    bbox = legend.get("bbox_page_pct")
-    if bool(legend.get("show")) and bool(target_plot.get("legend_swatch")) and isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-        try:
-            lx0, ly0, lx1, ly1 = [float(v) for v in bbox]
-            # Legend bbox readback can drift slightly (~0.6% empirically) against the exported raster;
-            # pad by 3.0% of the page so only the legend swatch zone is permitted without opening a wide band.
-            regions.append([max(0.0, lx0 - 3.0), max(0.0, ly0 - 3.0), min(100.0, lx1 + 3.0), min(100.0, ly1 + 3.0)])
-        except (TypeError, ValueError):
-            pass
+    if bool(legend.get("show")) and bool(target_plot.get("legend_swatch")):
+        lbox, lerr = _edit_legend_pixel_box(legend)
+        if lbox is not None and lerr is None:
+            regions.append(lbox)
+        else:
+            bbox = legend.get("bbox_page_pct")
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                try:
+                    lx0, ly0, lx1, ly1 = [float(v) for v in bbox]
+                    regions.append([max(0.0, lx0 - 3.0), max(0.0, ly0 - 3.0), min(100.0, lx1 + 3.0), min(100.0, ly1 + 3.0)])
+                except (TypeError, ValueError):
+                    pass
     return regions, None
 
 
@@ -3552,6 +4931,66 @@ def _edit_legend_allowed_regions(
     if c_err or c_box is None:
         return None, f"candidate {c_err or 'legend bbox missing'}"
     return [b_box, c_box], None
+
+
+def _edit_axis_allowed_regions(
+    page: Dict[str, Any],
+    target_layer: Dict[str, Any],
+    axis_name: str,
+    changes: Sequence[Dict[str, Any]],
+) -> Tuple[Optional[List[List[float]]], Optional[str]]:
+    """Allowed changed-pixel regions (page %) for axis limits and XB/YL title edits."""
+    rect = target_layer.get("rect_page_pct")
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return None, "target layer has no verified rect_page_pct; cannot localize axis pixels"
+    try:
+        fl, ft, fw, fh = [float(v) for v in rect]
+    except (TypeError, ValueError):
+        return None, "target layer rect_page_pct is not numeric"
+    if not all(math.isfinite(v) for v in (fl, ft, fw, fh)) or fw <= 0.0 or fh <= 0.0:
+        return None, "target layer rect_page_pct is degenerate"
+    x0, y0, x1, y1 = fl, ft, fl + fw, ft + fh
+    if x0 < 0.0 or y0 < 0.0 or x1 > 100.0 or y1 > 100.0:
+        return None, f"target layer rect_page_pct is outside the page: {[x0, y0, x1, y1]}"
+    target_lnum = int(target_layer.get("layer_num") or 0)
+    other_rects: List[Tuple[float, float, float, float]] = []
+    for ly in page.get("layers") or []:
+        if int(ly.get("layer_num") or 0) == target_lnum:
+            continue
+        orc = ly.get("rect_page_pct")
+        if isinstance(orc, (list, tuple)) and len(orc) == 4:
+            try:
+                ol, ot_, ow, oh = [float(v) for v in orc]
+                if all(math.isfinite(v) for v in (ol, ot_, ow, oh)) and ow > 0.0 and oh > 0.0:
+                    other_rects.append((ol, ot_, ol + ow, ot_ + oh))
+            except (TypeError, ValueError):
+                pass
+    props = {str(ch.get("property") or "") for ch in changes}
+    regions: List[List[float]] = []
+    if "limits" in props:
+        regions.append([max(0.0, x0 - 1.2), max(0.0, y0 - 1.2), min(100.0, x1 + 1.2), min(100.0, y1 + 1.2)])
+        if axis_name == "x":
+            regions.append([max(0.0, x0 - 4.5), y1, min(100.0, x1 + 4.5), min(100.0, y1 + 7.5)])
+            regions.append([max(0.0, x0 - 3.0), max(0.0, y0 - 2.5), min(100.0, x1 + 3.0), y0])
+        elif axis_name == "y":
+            regions.append([max(0.0, x0 - 10.0), max(0.0, y0 - 2.5), x0, min(100.0, y1 + 2.5)])
+            regions.append([x1, max(0.0, y0 - 2.0), min(100.0, x1 + 2.5), min(100.0, y1 + 2.0)])
+    if "title_text" in props or "title_font_size_pt" in props:
+        if axis_name == "x":
+            bx0, by0, bx1, by1 = max(0.0, x0 - 15.0), min(100.0, y1 + 0.5), min(100.0, x1 + 15.0), 100.0
+            for ox0, oy0, ox1, _oy1 in other_rects:
+                if ox1 > bx0 and ox0 < bx1 and oy0 >= y1:
+                    by1 = min(by1, max(by0 + 1.0, oy0 - 0.5))
+            regions.append([bx0, by0, bx1, by1])
+        elif axis_name == "y":
+            lx0, ly0, lx1, ly1 = 0.0, max(0.0, y0 - 12.0), max(0.0, x0 - 0.5), min(100.0, y1 + 12.0)
+            for _ox0, oy0, ox1, oy1 in other_rects:
+                if oy1 > ly0 and oy0 < ly1 and ox1 <= x0:
+                    lx0 = max(lx0, min(lx1 - 1.0, ox1 + 0.5))
+            regions.append([lx0, ly0, lx1, ly1])
+    if not regions:
+        return None, "no axis pixel regions computed for requested changes"
+    return regions, None
 
 
 def _edit_preview_region_audit(
@@ -3740,7 +5179,125 @@ def _edit_execute_staged_change(
                     live_leg_after,
                     orig_raw_text=str(applied_meta["orig_raw_text"]),
                     rect_page_pct=live_rect,
+                    computed_anchor=applied_meta.get("computed_anchor_page_pct"),
                 )
+            elif target_kind == "axis":
+                ax_name = str(target.get("axis") or "")
+                gnm = str(target.get("title_name") or _EDIT_AXIS_TITLE_OBJ.get(ax_name, ""))
+                if ax_name not in _EDIT_AXIS_NAMES or not gnm:
+                    out["error_code"] = "ERR_TARGET_NOT_FOUND"
+                    out["detail"] = f"Invalid axis target {ax_name!r}."
+                    return out
+                live_gsnap = pio.snapshot_graph_bindings(op, gp)
+                live_layers = live_gsnap.get("layers") or []
+                pw_in = float(live_gsnap.get("page_width_in") or 8.0)
+                ph_in = float(live_gsnap.get("page_height_in") or 6.0)
+                page_layers_live: List[Dict[str, Any]] = []
+                for li, lsnap in enumerate(live_layers):
+                    ln = int(lsnap.get("layer_num", li + 1)) if isinstance(lsnap, dict) else li + 1
+                    try:
+                        al = _edit_axis_live_state(op, gp, gp[li], ln, lsnap if isinstance(lsnap, dict) else {}, pw_in=pw_in, ph_in=ph_in)
+                    except Exception as exc:
+                        al = {"capture_error": str(exc), "titles": {}}
+                    page_layers_live.append({"layer_num": ln, "axis_live": al})
+                _edit_annotate_page_axis_links(page_layers_live)
+                ob.activate_layer(op, gp, lnum)
+                live_lay = live_layers[lnum - 1] if lnum - 1 < len(live_layers) and isinstance(live_layers[lnum - 1], dict) else {}
+                live_ax_st = page_layers_live[lnum - 1]["axis_live"]
+                live_scale = str(live_lay.get(f"{ax_name}_scale") or "linear").strip().lower()
+                live_fp = _edit_compute_axis_fingerprint(
+                    page_short=str(gp.name or gname),
+                    layer_num=lnum,
+                    axis_name=ax_name,
+                    scale=live_scale,
+                    title_name=gnm,
+                )
+                if target.get("binding_fingerprint") and live_fp != str(target.get("binding_fingerprint")):
+                    out["error_code"] = "ERR_PLAN_STALE"
+                    out["detail"] = (
+                        f"Live axis fingerprint on staged copy ({live_fp}) disagrees with planned fingerprint "
+                        f"({target.get('binding_fingerprint')}); refusing to edit."
+                    )
+                    return out
+                live_lims = live_lay.get(f"{ax_name}lim")
+                live_axes_map = live_lay.get("axes") if isinstance(live_lay.get("axes"), dict) else {}
+                t_live = ((live_ax_st.get("titles") or {}).get(ax_name)) if isinstance(live_ax_st.get("titles"), dict) else {}
+                if not isinstance(t_live, dict):
+                    t_live = {}
+                live_ax_obj: Dict[str, Any] = {
+                    "axis": ax_name,
+                    "title_name": gnm,
+                    "limits": live_lims,
+                    "scale": live_scale,
+                    "opposite_synced": _edit_axis_opposite_synced(live_axes_map, ax_name, live_lims),
+                    "linked": bool(live_ax_st.get(f"{ax_name}_linked")),
+                    "linked_unknown": bool(live_ax_st.get(f"{ax_name}_linked_unknown")),
+                    "layer_scale_k": live_ax_st.get("layer_scale_k"),
+                    "title_present": bool(t_live.get("present")),
+                    "title_show": bool(t_live.get("show")),
+                    "title_raw_text": t_live.get("raw_text"),
+                    "title_font_size_pt": t_live.get("font_size_pt"),
+                    "title_rotate_deg": t_live.get("rotate_deg"),
+                }
+                if live_ax_st.get("capture_error"):
+                    live_ax_obj["capture_error"] = live_ax_st["capture_error"]
+                ax_props_live, ax_reasons_live = _edit_axis_gates(
+                    live_ax_obj,
+                    layer_is_2d=bool(live_lay.get("is_2d_cartesian")),
+                    layer_is_overlay=bool(live_lay.get("is_typography_overlay")),
+                    rect_page_pct=live_lay.get("rect_page_pct"),
+                )
+                pre_err_ax: Optional[Tuple[str, str]] = None
+                if not ax_props_live:
+                    pre_err_ax = (
+                        "ERR_TARGET_NOT_EDITABLE",
+                        "; ".join(f"{r['code']}: {r['detail']}" for r in ax_reasons_live) or "Live axis is not editable.",
+                    )
+                else:
+                    live_ax_obj["reject_reasons"] = ax_reasons_live
+                    for ch in plan.get("changes") or []:
+                        prop = str(ch.get("property") or "")
+                        if prop not in ax_props_live:
+                            pre_err_ax = _edit_axis_disallowed_reason(live_ax_obj, prop)
+                            break
+                        if prop == "limits":
+                            if not _edit_limits_close(live_lims, ch.get("expected")):
+                                pre_err_ax = (
+                                    "ERR_EXPECTED_VALUE_MISMATCH",
+                                    f"Live limits {live_lims!r} differs from expected {ch.get('expected')!r} before editing.",
+                                )
+                                break
+                        elif prop == "title_text":
+                            cur_tt = str(t_live.get("raw_text") or "")
+                            if cur_tt != str(ch.get("expected") or ""):
+                                pre_err_ax = (
+                                    "ERR_EXPECTED_VALUE_MISMATCH",
+                                    f"Live title_text {cur_tt!r} differs from expected {ch.get('expected')!r} before editing.",
+                                )
+                                break
+                        elif prop == "title_font_size_pt":
+                            cur_tf = t_live.get("font_size_pt")
+                            if (
+                                not isinstance(cur_tf, (int, float))
+                                or isinstance(cur_tf, bool)
+                                or abs(float(cur_tf) - float(ch.get("expected"))) > _EDIT_AXIS_FONT_TOL_PT
+                            ):
+                                pre_err_ax = (
+                                    "ERR_EXPECTED_VALUE_MISMATCH",
+                                    f"Live title_font_size_pt {cur_tf!r} differs from expected {ch.get('expected')!r} before editing.",
+                                )
+                                break
+                        else:
+                            pre_err_ax = ("ERR_UNSUPPORTED_PROPERTY", f"Unsupported axis edit property {prop!r}.")
+                            break
+                if pre_err_ax is not None:
+                    out["error_code"], out["detail"] = pre_err_ax
+                    return out
+                out["stage"] = "apply"
+                _edit_apply_axis_live_changes(op, gp, lnum, ax_name, plan.get("changes") or [])
+                live_lay_after = (pio.snapshot_graph_bindings(op, gp).get("layers") or [])[lnum - 1]
+                live_ax_after = _edit_axis_live_state(op, gp, gl, lnum, live_lay_after, pw_in=pw_in, ph_in=ph_in)
+                rb_ok, rb_checks = _edit_verify_axis_readback(plan, live_lay_after, live_ax_after, ax_name)
             else:
                 if pnum < 1 or pnum > len(gl.plot_list()):
                     out["error_code"] = "ERR_TARGET_NOT_FOUND"
@@ -3915,13 +5472,17 @@ def _edit_execute_staged_change(
                 out["detail"] = (
                     "Reopened candidate does not read back the requested value on the target legend."
                     if target_kind == "legend"
-                    else "Reopened candidate does not read back the requested value on the target curve."
+                    else (
+                        "Reopened candidate does not read back the requested value on the target axis."
+                        if target_kind == "axis"
+                        else "Reopened candidate does not read back the requested value on the target curve."
+                    )
                 )
                 return out
             out["stage"] = "previews"
             previews2 = _edit_export_previews(op, cand_inv.get("pages") or [], staged_dir)
             out["stage"] = "audit"
-            audit = _edit_audit_reopened(cand_inv, capture2, saved, previews2)
+            audit = _edit_audit_reopened(cand_inv, capture2, saved, previews2, base_inv=base_inv, plan=plan)
             out["stage"] = "done"
             out.update(
                 {
@@ -4299,6 +5860,17 @@ def edit_apply_plan(
                 "anchor_page_pct",
                 "editable_properties",
             )
+        elif str(planned_target.get("kind") or "") == "axis":
+            _stale_fields = (
+                "kind",
+                "axis",
+                "limits",
+                "scale",
+                "invert",
+                "title_raw_text",
+                "title_font_size_pt",
+                "editable_properties",
+            )
         else:
             _stale_fields = (
                 "kind",
@@ -4477,6 +6049,13 @@ def edit_apply_plan(
                 region_error = "target page/layer missing from the reopened candidate inventory"
             else:
                 allowed_regions, region_error = _edit_legend_allowed_regions(base_layer, target_layer)
+        elif str(target_meta.get("kind") or "") == "axis":
+            if target_page is None or not target_layer:
+                region_error = "target page/layer missing from the reopened candidate inventory"
+            else:
+                allowed_regions, region_error = _edit_axis_allowed_regions(
+                    target_page, target_layer, str(target_meta.get("axis") or ""), norm_changes
+                )
         else:
             target_plot = None
             for pl in target_layer.get("plots") or []:

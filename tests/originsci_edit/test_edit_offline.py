@@ -1642,5 +1642,531 @@ class TestD1HardeningAndD2Legend(_Base):
         self.assertEqual(stale["error_code"], "ERR_PLAN_STALE")
 
 
+class TestD2HardeningAndD3Axis(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="edit_d3_"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def assertRejected(self, res: dict, code: str):
+        self.assertEqual(res.get("status"), "rejected", res)
+        self.assertEqual(res.get("error_code"), code, res)
+
+    def test_85_d2_hardening_anchor_readback_corner_inference_and_overflow_precheck(self):
+        # D2-H1: computed_anchor mismatch must fail even if corner preset matches
+        plan_pos = {
+            "changes": [{"property": "position_preset", "expected": "custom", "value": "top_right"}],
+        }
+        rect = [10.0, 10.0, 60.0, 60.0]
+        live_drifted = {
+            "raw_text": "\\l(1) %(1)",
+            "lt_bbox_pct": [54.0, 11.0, 68.0, 19.0],  # still top_right corner, but anchor drifted > 0.15%
+            "anchor_page_pct": [54.0, 11.0],
+        }
+        ok_rb, checks_rb = ono._edit_verify_legend_readback(
+            plan_pos,
+            live_drifted,
+            orig_raw_text="\\l(1) %(1)",
+            rect_page_pct=rect,
+            computed_anchor=[53.5, 11.0],
+        )
+        self.assertFalse(ok_rb, checks_rb)
+
+        # D2-H2: interior center-right legend must infer "custom" rather than "top_right"
+        self.assertEqual(
+            ono._edit_infer_legend_position_preset(rect, [38.0, 32.0, 50.0, 39.0]),
+            "custom",
+        )
+        ws_cust, _ = fx.make_workspace(
+            self.tmp / "leg_cust",
+            legend_editable=True,
+            legend_anchor=(38.0, 32.0),
+            workspace_id="legcust",
+        )
+        lref_c = fx.legend_ref(ws_cust, "r0", 1, 1)
+        pl_snap = ono.edit_plan_change(
+            ws_cust, "r0", lref_c, [{"property": "position_preset", "expected": "custom", "value": "top_right"}]
+        )
+        self.assertEqual(pl_snap["status"], "success", pl_snap)
+
+        # D2-H5: standalone font_size_pt enlargement overflowing page bounds fails at plan-edit
+        ws_edge, _ = fx.make_workspace(
+            self.tmp / "leg_edge",
+            legend_editable=True,
+            legend_fsize_pt=18.0,
+            legend_anchor=(82.0, 14.0),  # 82 + 14*2 = 110 > 99.5
+            workspace_id="legedge",
+        )
+        lref_e = fx.legend_ref(ws_edge, "r0", 1, 1)
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_edge, "r0", lref_e, [{"property": "font_size_pt", "expected": 18.0, "value": 36.0}]
+            ),
+            "ERR_OUT_OF_RANGE",
+        )
+
+    def test_86_d2_hardening_legacy_diff_and_degraded_capture(self):
+        # D2-H3: legacy pre-D2/pre-D3 r0 manifest missing new schema metadata keys diffs cleanly against upgraded inventory
+        base_inv = fx.fake_inventory("r0", scope_token="w12345678")
+        # Strip legend to bare D1 snapshot shape and ensure no axis_objects
+        base_inv["pages"][0]["layers"][0]["legend"] = {
+            "show": True,
+            "raw_text": "\\l(1) %(1)",
+            "plain_text": "%(1)",
+            "fsize": 18.0,
+            "bbox_page_pct": [52.0, 14.0, 66.0, 22.0],
+        }
+        cand_inv = json.loads(json.dumps(base_inv, default=str))
+        cand_inv["pages"][0]["layers"][0]["legend"].update(
+            {
+                "present": True,
+                "legend_count": 1,
+                "binding_fingerprint": "legfp-1",
+                "position_preset": "top_right",
+                "editable": True,
+            }
+        )
+        cand_inv["pages"][0]["layers"][0]["axis_objects"] = {"x": {"ref": "w12345678-r1-g1-l1-axis-x", "limits": [0.0, 10.0]}}
+        self.assertEqual(ono._edit_diff_inventories(base_inv, cand_inv), [])
+
+        # Real mutation on legend.raw_text must still trigger a diff
+        cand_mut = json.loads(json.dumps(cand_inv))
+        cand_mut["pages"][0]["layers"][0]["legend"]["raw_text"] = "\\l(1) mutated"
+        diffs = ono._edit_diff_inventories(base_inv, cand_mut)
+        self.assertTrue(any(d["path"].endswith("legend.raw_text") for d in diffs), diffs)
+
+        # D2-H4: capture_error degrades only the affected legend/axis without breaking inventory
+        leg_reasons = ono._edit_legend_gates(
+            {"present": False, "legend_count": 0, "capture_error": "COM timeout"},
+            layer_is_2d=True,
+            layer_is_overlay=False,
+            rect_page_pct=[10.0, 10.0, 60.0, 60.0],
+        )
+        self.assertEqual([r["code"] for r in leg_reasons], ["ERR_LEGEND_READBACK_UNKNOWN"])
+        ax_props, ax_reasons = ono._edit_axis_gates(
+            {"axis": "x", "title_name": "XB", "capture_error": "LabTalk error"},
+            layer_is_2d=True,
+            layer_is_overlay=False,
+            rect_page_pct=[10.0, 10.0, 60.0, 60.0],
+        )
+        self.assertEqual(ax_props, [])
+        self.assertEqual([r["code"] for r in ax_reasons], ["ERR_AXIS_READBACK_UNKNOWN"])
+
+    def test_87_d3_axis_gates_and_partial_editability(self):
+        rect = [15.0, 12.0, 65.0, 68.0]
+        base_ax = {
+            "axis": "x",
+            "title_name": "XB",
+            "limits": [0.0, 10.0],
+            "scale": "linear",
+            "invert": False,
+            "opposite_synced": True,
+            "linked": False,
+            "linked_unknown": False,
+            "layer_fixed": 0,
+            "layer_scale_k": 1.0,
+            "title_present": True,
+            "title_show": True,
+            "title_raw_text": "%(?X)",
+            "title_plain_text": "%(?X)",
+            "title_font_size_pt": 22.0,
+            "title_rotate_deg": 0,
+        }
+        props, reasons = ono._edit_axis_gates(base_ax, layer_is_2d=True, layer_is_overlay=False, rect_page_pct=rect)
+        self.assertEqual(props, ["limits", "title_text", "title_font_size_pt"])
+        self.assertEqual(reasons, [])
+
+        # Partial: linked limits still allow editing XB title
+        props_l, r_l = ono._edit_axis_gates(
+            dict(base_ax, linked=True), layer_is_2d=True, layer_is_overlay=False, rect_page_pct=rect
+        )
+        self.assertEqual(props_l, ["title_text", "title_font_size_pt"])
+        self.assertIn("ERR_AXIS_LINKED", [r["code"] for r in r_l])
+
+        # Partial: hidden XB still allows editing limits
+        props_h, r_h = ono._edit_axis_gates(
+            dict(base_ax, title_show=False), layer_is_2d=True, layer_is_overlay=False, rect_page_pct=rect
+        )
+        self.assertEqual(props_h, ["limits"])
+        self.assertIn("ERR_AXIS_TITLE_HIDDEN", [r["code"] for r in r_h])
+
+        # Full gate matrix
+        cases = [
+            ({"axis": "x"}, False, False, "ERR_LAYER_NOT_2D_CARTESIAN"),
+            ({"axis": "x"}, True, True, "ERR_LAYER_NOT_2D_CARTESIAN"),
+            ({"scale": "ln"}, True, False, "ERR_AXIS_SCALE_UNSUPPORTED"),
+            ({"opposite_synced": False}, True, False, "ERR_AXIS_OPPOSITE_INDEPENDENT"),
+            ({"title_raw_text": "\\f:Arial(Voltage)"}, True, False, "ERR_AXIS_TITLE_INLINE_FONT_OVERRIDE"),
+            ({"title_rotate_deg": 45}, True, False, "ERR_AXIS_TITLE_UNSUPPORTED_ANGLE"),
+        ]
+        for patch, is2d, isov, want in cases:
+            g = dict(base_ax, **patch)
+            _p, rs = ono._edit_axis_gates(g, layer_is_2d=is2d, layer_is_overlay=isov, rect_page_pct=rect)
+            self.assertIn(want, [r["code"] for r in rs], (patch, rs))
+
+    def test_88_d3_axis_plan_validation_and_linked_objects(self):
+        ws_ax, _ = fx.make_workspace(
+            self.tmp / "ax_ws",
+            axes_editable=True,
+            xlim=(0.0, 10.0),
+            ylim=(0.0, 10.0),
+            workspace_id="axplan",
+        )
+        xref = fx.axis_ref(ws_ax, "r0", 1, 1, "x")
+        pl = ono.edit_plan_change(
+            ws_ax,
+            "r0",
+            xref,
+            [
+                {"property": "limits", "expected": [0.0, 10.0], "value": [10.0, 0.0]},
+                {"property": "title_text", "expected": "%(?X)", "value": "Time (s)"},
+                {"property": "title_font_size_pt", "expected": 22.0, "value": 16.5},
+            ],
+        )
+        self.assertEqual(pl["status"], "success", pl)
+        types = {it.get("type") for it in pl["linked_objects"]}
+        self.assertEqual(types, {"opposite_axis_sync", "axis_title_auto_link_decoupling"})
+
+        # Rejections: no-op, mismatch, lo==hi, dynamic placeholder value, newline, inline font, wrong property
+        self.assertRejected(
+            ono.edit_plan_change(ws_ax, "r0", xref, [{"property": "limits", "expected": [0.0, 10.0], "value": [0.0, 10.0]}]),
+            "ERR_NO_OP",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(ws_ax, "r0", xref, [{"property": "limits", "expected": [0.0, 5.0], "value": [1.0, 8.0]}]),
+            "ERR_EXPECTED_VALUE_MISMATCH",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(ws_ax, "r0", xref, [{"property": "limits", "expected": [0.0, 10.0], "value": [5.0, 5.0]}]),
+            "ERR_OUT_OF_RANGE",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(ws_ax, "r0", xref, [{"property": "title_text", "expected": "%(?X)", "value": "%(?Y)"}]),
+            "ERR_INVALID_TITLE_TEXT",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(ws_ax, "r0", xref, [{"property": "title_text", "expected": "%(?X)", "value": "A\nB"}]),
+            "ERR_INVALID_TITLE_TEXT",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(ws_ax, "r0", xref, [{"property": "title_text", "expected": "%(?X)", "value": "\\f:Arial(A)"}]),
+            "ERR_INVALID_TITLE_TEXT",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(ws_ax, "r0", xref, [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]),
+            "ERR_PROPERTY_NOT_APPLICABLE",
+        )
+
+        # log10 axis rejects non-positive limits
+        ws_log, _ = fx.make_workspace(
+            self.tmp / "ax_log",
+            axes_editable=True,
+            xlim=(1.0, 100.0),
+            x_scale="log10",
+            workspace_id="axlog",
+        )
+        lref_x = fx.axis_ref(ws_log, "r0", 1, 1, "x")
+        self.assertRejected(
+            ono.edit_plan_change(ws_log, "r0", lref_x, [{"property": "limits", "expected": [1.0, 100.0], "value": [0.0, 100.0]}]),
+            "ERR_OUT_OF_RANGE",
+        )
+
+        # ERR_PLAN_STALE on tampered axis target limits
+        p_file = Path(pl["plan_path"])
+        tampered = json.loads(p_file.read_text(encoding="utf-8"))
+        tampered["target"]["limits"] = [99.0, 100.0]
+        p_file.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+        stale = ono.edit_apply_plan(ws_ax, pl["plan_id"], "ax-stale-1")
+        self.assertEqual(stale["status"], "error")
+        self.assertEqual(stale["error_code"], "ERR_PLAN_STALE")
+
+    def test_89_d3_axis_diff_whitelist_and_visual_object_insertion(self):
+        base_inv = fx.fake_inventory("r0", scope_token="w12345678", legend_editable=True, axes_editable=True)
+        cand_inv = json.loads(json.dumps(base_inv, default=str))
+        b_lay = base_inv["pages"][0]["layers"][0]
+        c_lay = cand_inv["pages"][0]["layers"][0]
+        # Simulate %(?X) -> static text adding XB at index 0 BEFORE Legend in visual_objects!
+        c_lay["visual_objects"].insert(
+            0,
+            {
+                "name": "XB",
+                "kind": "axis_title",
+                "layer_num": 1,
+                "plain_text": "Time (s)",
+                "fsize_pt": 16.5,
+                "angle_deg": 0,
+            },
+        )
+        c_lay["axis_titles"]["XB"].update({"raw_text": "Time (s)", "plain_text": "Time (s)", "fsize": 16.5})
+        c_lay["axis_objects"]["x"].update(
+            {
+                "title_raw_text": "Time (s)",
+                "title_plain_text": "Time (s)",
+                "title_font_size_pt": 16.5,
+                "title_effective_physical_pt": 16.5,
+            }
+        )
+        c_lay["xlim"] = [1.0, 8.0]
+        c_lay["axes"]["x"].update({"from": 1.0, "to": 8.0})
+        c_lay["axes"]["x2"].update({"from": 1.0, "to": 8.0})
+        c_lay["axis_objects"]["x"]["limits"] = [1.0, 8.0]
+
+        plan = {
+            "target": dict(b_lay["axis_objects"]["x"], kind="axis", page_index=1, layer_num=1),
+            "changes": [
+                {"property": "limits", "expected": [0.0, 10.0], "value": [1.0, 8.0]},
+                {"property": "title_text", "expected": "%(?X)", "value": "Time (s)"},
+                {"property": "title_font_size_pt", "expected": 22.0, "value": 16.5},
+            ],
+        }
+        diffs = ono._edit_diff_inventories(base_inv, cand_inv)
+        unexpected = [
+            d for d in diffs if not ono._edit_diff_allowed(d, plan, plan["target"], base_inv=base_inv, cand_inv=cand_inv)
+        ]
+        self.assertEqual(unexpected, [], unexpected)
+
+        # Mutate Legend inside visual_objects -> must reject!
+        cand_bad = json.loads(json.dumps(cand_inv))
+        cand_bad["pages"][0]["layers"][0]["visual_objects"][1]["plain_text"] = "MUTATED"
+        diffs_bad = ono._edit_diff_inventories(base_inv, cand_bad)
+        unexpected_bad = [
+            d for d in diffs_bad if not ono._edit_diff_allowed(d, plan, plan["target"], base_inv=base_inv, cand_inv=cand_bad)
+        ]
+        self.assertTrue(unexpected_bad)
+
+        # X limits edit with static YL/XB in visual_objects: X-coord UNITS_SCALE shift allowed on YL,
+        # while Y-coord shift, text change, or Legend shift must reject.
+        base_stat = fx.fake_inventory("r0", scope_token="w12345678", legend_editable=True, axes_editable=True)
+        bs_lay = base_stat["pages"][0]["layers"][0]
+        bs_lay["visual_objects"].insert(
+            0,
+            {
+                "name": "YL",
+                "kind": "axis_title",
+                "layer_num": 1,
+                "plain_text": "Y",
+                "fsize_pt": 16.5,
+                "angle_deg": 90,
+                "is_interior": False,
+                "anchor_page_pct": [11.3, 45.0],
+                "bbox_page_pct": [10.0, 40.0, 12.6, 50.0],
+            },
+        )
+        cs_ok = json.loads(json.dumps(base_stat))
+        cl_ok = cs_ok["pages"][0]["layers"][0]
+        cl_ok["xlim"] = [0.5, 5.5]
+        cl_ok["axes"]["x"].update({"from": 0.5, "to": 5.5})
+        cl_ok["axes"]["x2"].update({"from": 0.5, "to": 5.5})
+        cl_ok["axis_objects"]["x"]["limits"] = [0.5, 5.5]
+        cl_ok["visual_objects"][0]["anchor_page_pct"][0] = -2.05
+        cl_ok["visual_objects"][0]["bbox_page_pct"][0] = -3.35
+        cl_ok["visual_objects"][0]["bbox_page_pct"][2] = -0.75
+        plan_lim = {
+            "target": dict(bs_lay["axis_objects"]["x"], kind="axis", page_index=1, layer_num=1),
+            "changes": [{"property": "limits", "expected": [0.0, 10.0], "value": [0.5, 5.5]}],
+        }
+        d_lim = ono._edit_diff_inventories(base_stat, cs_ok)
+        self.assertEqual(
+            [d for d in d_lim if not ono._edit_diff_allowed(d, plan_lim, plan_lim["target"], base_inv=base_stat, cand_inv=cs_ok)],
+            [],
+        )
+        for idx, sub_mut in (
+            (0, ("anchor_page_pct", 1, 99.0)),
+            (1, ("anchor_page_pct", 0, 12.0)),
+        ):
+            cs_bad = json.loads(json.dumps(cs_ok))
+            cs_bad["pages"][0]["layers"][0]["visual_objects"][idx][sub_mut[0]][sub_mut[1]] = sub_mut[2]
+            d_bad2 = ono._edit_diff_inventories(base_stat, cs_bad)
+            self.assertTrue(
+                any(not ono._edit_diff_allowed(d, plan_lim, plan_lim["target"], base_inv=base_stat, cand_inv=cs_bad) for d in d_bad2),
+                (idx, sub_mut),
+            )
+
+    def test_90_d3_axis_pixel_regions_and_tightened_curve_x_mask(self):
+        # 1. Axis pixel regions isolate XB title vs frame interior
+        base_inv = fx.fake_inventory("r0", scope_token="w12345678", axes_editable=True)
+        pg = base_inv["pages"][0]
+        ly = pg["layers"][0]
+        regs_xb, err_xb = ono._edit_axis_allowed_regions(
+            pg, ly, "x", [{"property": "title_text", "expected": "%(?X)", "value": "Time (s)"}]
+        )
+        self.assertIsNone(err_xb)
+        assert regs_xb is not None
+        p0 = self.tmp / "p0.jpg"
+        p_ok = self.tmp / "p_ok.jpg"
+        p_frame_leak = self.tmp / "p_leak.jpg"
+        # Image is 200x150, layer frame is x 10..70%, y 10..70% -> rows 15..105, cols 20..140.
+        # XB exterior band is y 70.5..100% -> rows 108..120, cols 40..100.
+        fx.write_preview(p0, draw_band=False)
+        fx.write_preview(p_ok, draw_band=False, extra_bands=[(110, 120, 45, 95)], color=(20, 20, 20))
+        fx.write_preview(p_frame_leak, draw_band=False, extra_bands=[(110, 120, 45, 95), (50, 58, 60, 75)], color=(20, 20, 20))
+        self.assertTrue(ono._edit_preview_region_audit(p0, p_ok, regs_xb)["ok"])
+        bad_xb = ono._edit_preview_region_audit(p0, p_frame_leak, regs_xb)
+        self.assertFalse(bad_xb["ok"])
+        self.assertGreater(bad_xb["outside_allowed_pixels"], 0)
+
+        # 2. Tightened curve X-band rejects stray pixel inside same frame outside x_data_bounds
+        plot_narrow = dict(ly["plots"][0], x_data_bounds=[2.0, 4.0], y_data_bounds=[2.0, 3.0], legend_swatch=False)
+        # x [2,4] in xlim [0,10] under rect [10,10,60,60] maps to x = [22%, 34%] (cols 44..68).
+        regs_c, err_c = ono._edit_target_page_allowed_regions(
+            pg, ly, plot_narrow, [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
+        )
+        self.assertIsNone(err_c)
+        assert regs_c is not None
+        p_curve_ok = self.tmp / "c_ok.jpg"
+        p_curve_xleak = self.tmp / "c_xleak.jpg"
+        fx.write_preview(p_curve_ok, draw_band=False, extra_bands=[(80, 86, 46, 66)], color=(23, 74, 131))
+        # Cols 110..126 is x 55..63% (inside layer frame x 10..70% and same y rows, but outside curve x-band 22..34%!)
+        fx.write_preview(p_curve_xleak, draw_band=False, extra_bands=[(80, 86, 46, 66), (80, 86, 110, 126)], color=(23, 74, 131))
+        self.assertTrue(ono._edit_preview_region_audit(p0, p_curve_ok, regs_c)["ok"])
+        bad_c = ono._edit_preview_region_audit(p0, p_curve_xleak, regs_c)
+        self.assertFalse(bad_c["ok"])
+        self.assertGreater(bad_c["outside_allowed_pixels"], 0)
+
+    def test_91_d3_axis_audit_reconcile_preserves_real_overflow(self):
+        ws_rec, _ = fx.make_workspace(self.tmp / "ws_rec", axes_editable=True)
+        ws_meta = ono.pio.edit_ws_load(ws_rec)
+        base_inv = ono.pio.edit_ws_read_revision_manifest(ws_rec, ws_meta, "r0")["inventory"]
+        base_inv["pages"][0]["layers"][0]["visual_objects"].extend(
+            [
+                {
+                    "name": "XB",
+                    "kind": "axis_title",
+                    "plain_text": "Time (s)",
+                    "fsize_pt": 14.0,
+                    "anchor_page_pct": [40.0, 88.0],
+                    "bbox_page_pct": [30.0, 85.0, 50.0, 91.0],
+                },
+                {
+                    "name": "YL",
+                    "kind": "axis_title",
+                    "plain_text": "Response",
+                    "fsize_pt": 14.0,
+                    "anchor_page_pct": [4.0, 40.0],
+                    "bbox_page_pct": [2.0, 30.0, 6.0, 50.0],
+                },
+            ]
+        )
+        xref = fx.axis_ref(ws_rec, "r0", 1, 1, "x")
+        plan_res = ono.edit_plan_change(
+            ws_rec,
+            "r0",
+            xref,
+            [{"property": "limits", "expected": [0.0, 10.0], "value": [2.0, 8.0]}],
+        )
+        self.assertEqual(plan_res.get("status"), "success", plan_res)
+        plan_lim = json.loads(Path(plan_res["plan_path"]).read_text("utf-8"))
+
+        # Simulate Origin UNITS_SCALE phantom X-shift on XB & YL after xlim change,
+        # while keeping Legend untouched and verifying orthogonal Y coordinates remain untouched.
+        cand_inv = json.loads(json.dumps(base_inv, default=str))
+        gsnap = {
+            "graph_name": "FakePage",
+            "short_name": "FakePage",
+            "layers": [
+                {
+                    "layer_num": 1,
+                    "rect_page_pct": [10.0, 10.0, 60.0, 60.0],
+                    "axes": {
+                        "x": {"min": 2.0, "max": 8.0, "scale": "linear"},
+                        "y": {"min": 0.0, "max": 100.0, "scale": "linear"},
+                    },
+                    "visual_objects": [
+                        {
+                            "name": "XB",
+                            "kind": "axis_title",
+                            "plain_text": "Time (s)",
+                            "fsize_pt": 14.0,
+                            "anchor_page_pct": [18.0, 88.0],
+                            "bbox_page_pct": [8.0, 85.0, 28.0, 91.0],
+                        },
+                        {
+                            "name": "YL",
+                            "kind": "axis_title",
+                            "plain_text": "Response",
+                            "fsize_pt": 14.0,
+                            "anchor_page_pct": [-2.06, 40.0],
+                            "bbox_page_pct": [-4.06, 30.0, -0.06, 50.0],
+                        },
+                        {
+                            "name": "Legend",
+                            "kind": "legend",
+                            "plain_text": "Series 1",
+                            "fsize_pt": 12.0,
+                            "anchor_page_pct": [15.0, 15.0],
+                            "bbox_page_pct": [12.0, 12.0, 28.0, 20.0],
+                        },
+                    ],
+                }
+            ],
+        }
+        rec = ono._edit_reconcile_axis_audit_gsnap(gsnap, base_inv=base_inv, plan=plan_lim, page_index=1)
+        vos = {v["name"]: v for v in rec["layers"][0]["visual_objects"]}
+        # YL restores phantom X-anchor (-2.06 -> base 4.0) while preserving width (4.0) and orthogonal Y (40.0 / [30, 50])
+        self.assertAlmostEqual(vos["YL"]["anchor_page_pct"][0], 4.0, places=4)
+        self.assertAlmostEqual(vos["YL"]["anchor_page_pct"][1], 40.0, places=4)
+        self.assertAlmostEqual(vos["YL"]["bbox_page_pct"][0], 2.0, places=4)
+        self.assertAlmostEqual(vos["YL"]["bbox_page_pct"][2], 6.0, places=4)
+        self.assertEqual(vos["YL"]["bbox_page_pct"][1], 30.0)
+        self.assertEqual(vos["YL"]["bbox_page_pct"][3], 50.0)
+        # XB restores base X-anchor (40.0) while preserving span 20.0
+        self.assertAlmostEqual(vos["XB"]["anchor_page_pct"][0], 40.0, places=4)
+        self.assertAlmostEqual(vos["XB"]["bbox_page_pct"][2] - vos["XB"]["bbox_page_pct"][0], 20.0, places=4)
+        # Legend remains completely untouched
+        self.assertEqual(vos["Legend"], gsnap["layers"][0]["visual_objects"][2])
+
+        # Fallback when base_vo is absent uses frame center (rect [10, 10, 60, 60] -> X center = 40.0),
+        # and a genuinely oversized XB (bw = 110%) still overflows page canvas [-2.5%, 102.5%].
+        base_no_xb = json.loads(json.dumps(base_inv, default=str))
+        base_no_xb["pages"][0]["layers"][0]["visual_objects"] = [
+            v for v in base_no_xb["pages"][0]["layers"][0]["visual_objects"] if v.get("name") != "XB"
+        ]
+        gsnap_wide = json.loads(json.dumps(gsnap))
+        gsnap_wide["layers"][0]["visual_objects"][0]["anchor_page_pct"] = [18.0, 88.0]
+        gsnap_wide["layers"][0]["visual_objects"][0]["bbox_page_pct"] = [-37.0, 85.0, 73.0, 91.0]
+        rec_wide = ono._edit_reconcile_axis_audit_gsnap(gsnap_wide, base_inv=base_no_xb, plan=plan_lim, page_index=1)
+        xb_wide = {v["name"]: v for v in rec_wide["layers"][0]["visual_objects"]}["XB"]
+        self.assertAlmostEqual(xb_wide["anchor_page_pct"][0], 40.0, places=4)
+        self.assertAlmostEqual(xb_wide["bbox_page_pct"][0], -15.0, places=4)
+        self.assertAlmostEqual(xb_wide["bbox_page_pct"][2], 95.0, places=4)
+        self.assertLess(xb_wide["bbox_page_pct"][0], -2.5)
+
+        # Verify _edit_audit_reopened forwards reconciled graph_entries into validator.audit_rendered_deliverables
+        captured: list[dict] = []
+
+        def _fake_audit(files, *, opju_snapshot=None, **_kw):
+            captured.append(opju_snapshot)
+            vos_out = (opju_snapshot or {}).get("graphs", [{}])[0].get("layers", [{}])[0].get("visual_objects", [])
+            errs = [
+                {"code": "ERR_VISUAL_TEXT_OVERFLOW", "object_name": v["name"]}
+                for v in vos_out
+                if v["bbox_page_pct"][0] < -2.5 or v["bbox_page_pct"][2] > 102.5
+            ]
+            return {"passed": not errs, "status": "ok" if not errs else "error", "blocking_errors": errs, "warnings": []}
+
+        with unittest.mock.patch("validator.audit_rendered_deliverables", side_effect=_fake_audit):
+            ok_audit = ono._edit_audit_reopened(
+                cand_inv,
+                {"graph_snaps": {"FakePage": gsnap}},
+                self.tmp / "cand.opju",
+                {},
+                base_inv=base_inv,
+                plan=plan_lim,
+            )
+            self.assertTrue(ok_audit["passed"], ok_audit)
+            bad_audit = ono._edit_audit_reopened(
+                cand_inv,
+                {"graph_snaps": {"FakePage": gsnap_wide}},
+                self.tmp / "cand.opju",
+                {},
+                base_inv=base_no_xb,
+                plan=plan_lim,
+            )
+            self.assertFalse(bad_audit["passed"])
+            self.assertEqual(bad_audit["blocking_errors"][0]["object_name"], "XB")
+            self.assertEqual(len(captured), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

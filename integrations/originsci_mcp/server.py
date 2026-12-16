@@ -453,8 +453,8 @@ server = StrictMCPServer(
     description=(
         "Copy-first inspect an Origin .opju/.opj project (path relative to an authorized input root) into an edit "
         "workspace, or re-read an existing workspace. Returns revision ids, graph pages, curves (`objects`), layer "
-        "legends (`legends`), data bindings, editable flags with rejection reasons, and preview references. Only copies "
-        "and reads; never edits the source."
+        "legends (`legends`), layer X/Y axes and titles (`axes`), data bindings, editable flags with rejection "
+        "reasons, and preview references. Only copies and reads; never edits the source."
     ),
 )
 def inspect_project(project_path: str = "", workspace_id: str = "") -> CallToolResult:
@@ -557,11 +557,12 @@ def preview_graph(workspace_id: str, revision: str, page_ref: str) -> CallToolRe
     name="plan_edit",
     description=(
         "Validate an edit request against a revision-scoped object ref and return a bound plan: target info, old and "
-        "new values, predicted linked objects (e.g. legend swatch or coordinate normalization) and rejection reasons. "
-        "Writes no project file. Supported changes: line_color (#RRGGBB), line_width_pt (0.25..20 pt), line_style "
-        "(solid|dash|dot|dash_dot), symbol_color (#RRGGBB), symbol_size_pt (1..48 pt) on plain 2D "
-        "line/scatter/line_symbol curves; and position_preset (top_right|top_left|bottom_right|bottom_left), "
-        "anchor_page_pct ([x_pct, y_pct]), font_size_pt (4..72 pt) on single live 2D layer legends."
+        "new values, predicted linked objects (e.g. legend swatch, opposite-axis sync, or coordinate normalization) "
+        "and rejection reasons. Writes no project file. Supported changes: line_color (#RRGGBB), line_width_pt "
+        "(0.25..20 pt), line_style (solid|dash|dot|dash_dot), symbol_color (#RRGGBB), symbol_size_pt (1..48 pt) on "
+        "plain 2D line/scatter/line_symbol curves; position_preset (top_right|top_left|bottom_right|bottom_left), "
+        "anchor_page_pct ([x_pct, y_pct]), font_size_pt (4..72 pt) on single live 2D layer legends; and limits "
+        "([lo, hi]), title_text, title_font_size_pt (4..72 pt) on unlinked 2D layer axes (-axis-x / -axis-y)."
     ),
 )
 def plan_edit(workspace_id: str, base_revision: str, target_ref: str, changes: List[Dict[str, Any]]) -> CallToolResult:

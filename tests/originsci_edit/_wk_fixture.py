@@ -68,6 +68,15 @@ def fake_inventory(
     legend_editable: bool = False,
     legend_fsize_pt: float = 18.0,
     legend_anchor: Tuple[float, float] = (52.0, 14.0),
+    axes_editable: bool = False,
+    xlim: Tuple[float, float] = (0.0, 10.0),
+    ylim: Tuple[float, float] = (0.0, 10.0),
+    x_scale: str = "linear",
+    y_scale: str = "linear",
+    x_title: str = "%(?X)",
+    y_title: str = "%(?Y)",
+    x_title_fsize: float = 22.0,
+    y_title_fsize: float = 22.0,
 ) -> Dict[str, Any]:
     pages_out: List[Dict[str, Any]] = []
     refs: Dict[str, Dict[str, Any]] = {}
@@ -230,6 +239,81 @@ def fake_inventory(
         else:
             leg_dict = {"show": False, "raw_text": "", "plain_text": "", "bbox_page_pct": None}
             vos = []
+        xl = [float(xlim[0]), float(xlim[1])]
+        yl = [float(ylim[0]), float(ylim[1])]
+        x_inv = xl[0] > xl[1]
+        y_inv = yl[0] > yl[1]
+        axes_snap: Dict[str, Any] = {}
+        axis_titles_snap: Dict[str, Any] = {}
+        axis_objs_snap: Dict[str, Any] = {}
+        if axes_editable:
+            axes_snap = {
+                "x": {"from": xl[0], "to": xl[1], "scale": x_scale, "invert": x_inv},
+                "x2": {"from": xl[0], "to": xl[1], "scale": x_scale, "invert": x_inv},
+                "y": {"from": yl[0], "to": yl[1], "scale": y_scale, "invert": y_inv},
+                "y2": {"from": yl[0], "to": yl[1], "scale": y_scale, "invert": y_inv},
+            }
+            axis_titles_snap = {
+                "XB": {"show": True, "raw_text": x_title, "plain_text": x_title, "fsize": x_title_fsize, "angle": 0, "color": 0},
+                "YL": {"show": True, "raw_text": y_title, "plain_text": y_title, "fsize": y_title_fsize, "angle": 90, "color": 0},
+            }
+            for ax_nm, gnm, lims, sc, inv, tt, tf, rot in (
+                ("x", "XB", xl, x_scale, x_inv, x_title, x_title_fsize, 0),
+                ("y", "YL", yl, y_scale, y_inv, y_title, y_title_fsize, 90),
+            ):
+                ax_ref = f"{pref}-l1-axis-{ax_nm}"
+                ax_fp = f"axfp-{pidx}-{ax_nm}"
+                ax_entry: Dict[str, Any] = {
+                    "ref": ax_ref,
+                    "axis": ax_nm,
+                    "title_name": gnm,
+                    "limits": lims,
+                    "scale": sc,
+                    "invert": inv,
+                    "opposite_synced": True,
+                    "linked": False,
+                    "linked_unknown": False,
+                    "layer_fixed": 0,
+                    "layer_scale_k": 1.0,
+                    "title_present": True,
+                    "title_show": True,
+                    "title_raw_text": tt,
+                    "title_plain_text": tt,
+                    "title_font_size_pt": tf,
+                    "title_effective_physical_pt": tf,
+                    "title_rotate_deg": rot,
+                    "binding_fingerprint": ax_fp,
+                    "editable": True,
+                    "editable_properties": list(ono._EDIT_AXIS_PROPERTIES),
+                    "reject_reasons": [],
+                }
+                axis_objs_snap[ax_nm] = ax_entry
+                refs[ax_ref] = {
+                    "kind": "axis",
+                    "scope_token": scope_token,
+                    "revision": rev,
+                    "page_index": pidx,
+                    "page_short_name": short,
+                    "page_long_name": long_name,
+                    "layer_num": 1,
+                    "axis": ax_nm,
+                    "title_name": gnm,
+                    "binding_fingerprint": ax_fp,
+                    "limits": lims,
+                    "scale": sc,
+                    "invert": inv,
+                    "opposite_synced": True,
+                    "linked": False,
+                    "layer_scale_k": 1.0,
+                    "title_show": True,
+                    "title_raw_text": tt,
+                    "title_plain_text": tt,
+                    "title_font_size_pt": tf,
+                    "title_effective_physical_pt": tf,
+                    "editable": True,
+                    "editable_properties": list(ono._EDIT_AXIS_PROPERTIES),
+                    "reject_reasons": [],
+                }
         layer = {
             "layer_num": 1,
             "is_2d_cartesian": True,
@@ -237,18 +321,20 @@ def fake_inventory(
             "plot_count": 1,
             "rect_page_pct": rect_pct,
             "rect_in": [0.8, 0.6, 4.8, 3.6],
-            "axis_titles": {},
+            "axis_titles": axis_titles_snap,
             "legend": leg_dict,
             "visual_objects": vos,
-            "axes": {},
-            "xlim": [0.0, 10.0],
-            "ylim": [0.0, 10.0],
-            "x_scale": "linear",
-            "y_scale": "linear",
-            "x_invert": False,
-            "y_invert": False,
+            "axes": axes_snap,
+            "xlim": xl,
+            "ylim": yl,
+            "x_scale": x_scale,
+            "y_scale": y_scale,
+            "x_invert": x_inv,
+            "y_invert": y_inv,
             "plots": [plot],
         }
+        if axes_editable:
+            layer["axis_objects"] = axis_objs_snap
         pages_out.append(
             {
                 "page_index": pidx,
@@ -326,6 +412,15 @@ def make_workspace(
     legend_editable: bool = False,
     legend_fsize_pt: float = 18.0,
     legend_anchor: Tuple[float, float] = (52.0, 14.0),
+    axes_editable: bool = False,
+    xlim: Tuple[float, float] = (0.0, 10.0),
+    ylim: Tuple[float, float] = (0.0, 10.0),
+    x_scale: str = "linear",
+    y_scale: str = "linear",
+    x_title: str = "%(?X)",
+    y_title: str = "%(?Y)",
+    x_title_fsize: float = 22.0,
+    y_title_fsize: float = 22.0,
 ) -> Tuple[Path, Path]:
     """Create `<root>/source.opju` + `<root>/ws` with a committed r0 revision. Returns (ws_dir, source_path)."""
     root = Path(root)
@@ -351,6 +446,15 @@ def make_workspace(
         legend_editable=legend_editable,
         legend_fsize_pt=legend_fsize_pt,
         legend_anchor=legend_anchor,
+        axes_editable=axes_editable,
+        xlim=xlim,
+        ylim=ylim,
+        x_scale=x_scale,
+        y_scale=y_scale,
+        x_title=x_title,
+        y_title=y_title,
+        x_title_fsize=x_title_fsize,
+        y_title_fsize=y_title_fsize,
     )
     previews = _preview_entries_for(staged, pages)
     manifest = ono._edit_build_manifest(
@@ -384,6 +488,10 @@ def plot_ref(ws_dir: Path, rev: str = "r0", page: int = 1, layer: int = 1, plot:
 
 def legend_ref(ws_dir: Path, rev: str = "r0", page: int = 1, layer: int = 1) -> str:
     return f"{scope_token(ws_dir)}-{rev}-g{page}-l{layer}-legend"
+
+
+def axis_ref(ws_dir: Path, rev: str = "r0", page: int = 1, layer: int = 1, axis: str = "x") -> str:
+    return f"{scope_token(ws_dir)}-{rev}-g{page}-l{layer}-axis-{axis}"
 
 
 def make_stub_execute(
@@ -467,6 +575,12 @@ def make_stub_execute(
         for pg in cand_inv.get("pages") or []:
             pg["ref"] = _reroute(pg.get("ref"))
             for ly in pg.get("layers") or []:
+                if isinstance(ly.get("legend"), dict) and "ref" in ly["legend"]:
+                    ly["legend"]["ref"] = _reroute(ly["legend"]["ref"])
+                if isinstance(ly.get("axis_objects"), dict):
+                    for axv in ly["axis_objects"].values():
+                        if isinstance(axv, dict) and "ref" in axv:
+                            axv["ref"] = _reroute(axv["ref"])
                 for pl in ly.get("plots") or []:
                     pl["ref"] = _reroute(pl.get("ref"))
         cand_inv["content_sha256"] = ono._edit_sha(ono._edit_comparable(cand_inv))

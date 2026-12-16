@@ -676,6 +676,256 @@ class TestNativeEditChain(unittest.TestCase):
             self.assertEqual(rej["error_code"], "ERR_TARGET_NOT_EDITABLE")
         self.assertEqual(sorted(p.name for p in (ws / "revisions").iterdir()), ["r0"])
 
+    def test_11_d3_axis_limits_titles_undo_replay_native(self):
+        """D3 native e2e: linear xlim/ylim, XB/YL CJK+subscript titles + fsize, log10 xlim, undo, replay & raw readback."""
+        import origin_builder as ob
+
+        d3_opju = self.tmp_root / "d3_axes.opju"
+        orig_leg_text = "\\l(1) %(1)"
+        with ob.origin_session() as op:
+            op.new()
+            wb = op.new_book("w", "D3Data")
+            wks = wb[0]
+            wks.from_list(0, [1.0, 2.0, 5.0, 10.0, 50.0, 100.0], lname="Time", units="s", axis="X")
+            wks.from_list(1, [5.0, 12.0, 20.0, 32.0, 44.0, 55.0], lname="Voltage", units="mV", axis="Y")
+
+            g1 = op.new_graph("D3Lin")
+            gl1 = g1[0]
+            p1 = gl1.add_plot(wks, coly=1, colx=0, type="l")
+            p1.color = "#174A83"
+            gl1.rescale()
+            gl1.axis("x").limits = (-1.0, 110.0)
+            gl1.axis("y").limits = (0.0, 60.0)
+            gl1.obj.GraphObjects("Legend").Text = orig_leg_text
+            ob.set_graph_page_inches(g1, 8.0, 6.0)
+
+            g2 = op.new_graph("D3Log")
+            gl2 = g2[0]
+            p2 = gl2.add_plot(wks, coly=1, colx=0, type="l")
+            p2.color = "#D95F02"
+            ob.activate_layer(op, g2, 1)
+            gl2.lt_exec("layer.x.type=2;")
+            gl2.axis("x").limits = (0.5, 500.0)
+            gl2.axis("y").limits = (0.0, 60.0)
+            ob.set_graph_page_inches(g2, 8.0, 6.0)
+            op.wait("r")
+            ob.save_working_project(op, d3_opju)
+
+        sha_src = _sha(d3_opju)
+        ws = self.tmp_root / "ws_d3_axes"
+        ins = ono.inspect_edit_project(d3_opju, ws)
+        self.assertEqual(ins["status"], "success", ins)
+        g1_ax_x = next(a for a in ins["axes"] if a["page_short_name"] == "D3Lin" and a["axis"] == "x")
+        g1_ax_y = next(a for a in ins["axes"] if a["page_short_name"] == "D3Lin" and a["axis"] == "y")
+        g2_ax_x = next(a for a in ins["axes"] if a["page_short_name"] == "D3Log" and a["axis"] == "x")
+        self.assertTrue(g1_ax_x["editable"] and "limits" in g1_ax_x["editable_properties"], g1_ax_x)
+        self.assertTrue(g1_ax_y["editable"] and "limits" in g1_ax_y["editable_properties"], g1_ax_y)
+        self.assertEqual(g2_ax_x["scale"], "log10")
+        self.assertIn("limits", g2_ax_x["editable_properties"])
+
+        def _ref(base_ref: str, rev: str) -> str:
+            return base_ref.replace("-r0-", f"-{rev}-")
+
+        # Turn 1 (r0 -> r1): G1 X limits
+        pl1 = ono.edit_plan_change(
+            ws, "r0", _ref(g1_ax_x["ref"], "r0"),
+            [{"property": "limits", "expected": g1_ax_x["limits"], "value": [-5.0, 120.0]}],
+        )
+        self.assertEqual(pl1["status"], "success", pl1)
+        r1 = ono.edit_apply_plan(ws, pl1["plan_id"], "d3-t1")
+        self.assertEqual(r1["status"], "success", r1)
+        self.assertTrue(r1["reopen_verified"] and r1["audit"]["passed"], r1)
+        self.assertEqual(r1["preview_comparison"]["D3Lin"]["region_audit"]["outside_allowed_pixels"], 0, r1["preview_comparison"])
+        self.assertTrue(r1["preview_comparison"]["D3Log"]["byte_identical"])
+
+        # Turn 2 (r1 -> r2): G1 Y limits
+        pl2 = ono.edit_plan_change(
+            ws, "r1", _ref(g1_ax_y["ref"], "r1"),
+            [{"property": "limits", "expected": g1_ax_y["limits"], "value": [-10.0, 80.0]}],
+        )
+        self.assertEqual(pl2["status"], "success", pl2)
+        r2 = ono.edit_apply_plan(ws, pl2["plan_id"], "d3-t2")
+        self.assertEqual(r2["status"], "success", r2)
+        self.assertTrue(r2["audit"]["passed"], r2)
+        self.assertEqual(r2["preview_comparison"]["D3Lin"]["region_audit"]["outside_allowed_pixels"], 0, r2["preview_comparison"])
+        self.assertTrue(r2["preview_comparison"]["D3Log"]["byte_identical"])
+
+        # Turn 3 (r2 -> r3): G1 XB CJK+subscript title_text + title_font_size_pt
+        xb_txt = r"时间 Time (cm\-(2) s)"
+        pl3 = ono.edit_plan_change(
+            ws, "r2", _ref(g1_ax_x["ref"], "r2"),
+            [
+                {"property": "title_text", "expected": g1_ax_x["title_raw_text"], "value": xb_txt},
+                {"property": "title_font_size_pt", "expected": g1_ax_x["title_font_size_pt"], "value": 16.5},
+            ],
+        )
+        self.assertEqual(pl3["status"], "success", pl3)
+        self.assertIn("axis_title_auto_link_decoupling", [it.get("type") for it in pl3["linked_objects"]])
+        r3 = ono.edit_apply_plan(ws, pl3["plan_id"], "d3-t3")
+        self.assertEqual(r3["status"], "success", r3)
+        self.assertTrue(r3["audit"]["passed"], r3)
+        self.assertEqual(r3["preview_comparison"]["D3Lin"]["region_audit"]["outside_allowed_pixels"], 0, r3["preview_comparison"])
+        self.assertTrue(r3["preview_comparison"]["D3Log"]["byte_identical"])
+
+        # Turn 4 (r3 -> r4): G1 YL CJK+subscript title_text + title_font_size_pt
+        yl_txt = r"电流密度 (mA cm\-(2))"
+        pl4 = ono.edit_plan_change(
+            ws, "r3", _ref(g1_ax_y["ref"], "r3"),
+            [
+                {"property": "title_text", "expected": g1_ax_y["title_raw_text"], "value": yl_txt},
+                {"property": "title_font_size_pt", "expected": g1_ax_y["title_font_size_pt"], "value": 15.5},
+            ],
+        )
+        self.assertEqual(pl4["status"], "success", pl4)
+        r4 = ono.edit_apply_plan(ws, pl4["plan_id"], "d3-t4")
+        self.assertEqual(r4["status"], "success", r4)
+        self.assertTrue(r4["audit"]["passed"], r4)
+        self.assertEqual(r4["preview_comparison"]["D3Lin"]["region_audit"]["outside_allowed_pixels"], 0, r4["preview_comparison"])
+        self.assertTrue(r4["preview_comparison"]["D3Log"]["byte_identical"])
+
+        # Turn 5 (r4 -> r5): G2 log10 X limits
+        pl5 = ono.edit_plan_change(
+            ws, "r4", _ref(g2_ax_x["ref"], "r4"),
+            [{"property": "limits", "expected": g2_ax_x["limits"], "value": [0.2, 2000.0]}],
+        )
+        self.assertEqual(pl5["status"], "success", pl5)
+        r5 = ono.edit_apply_plan(ws, pl5["plan_id"], "d3-t5")
+        self.assertEqual(r5["status"], "success", r5)
+        self.assertTrue(r5["audit"]["passed"], r5)
+        self.assertEqual(r5["preview_comparison"]["D3Log"]["region_audit"]["outside_allowed_pixels"], 0, r5["preview_comparison"])
+        self.assertTrue(r5["preview_comparison"]["D3Lin"]["byte_identical"])
+
+        # Idempotent replay & undo
+        r5b = ono.edit_apply_plan(ws, pl5["plan_id"], "d3-t5")
+        self.assertTrue(r5b["idempotent_replay"])
+        rev_hashes = {rv: _sha(ws / "revisions" / rv / "project.opju") for rv in ("r0", "r1", "r2", "r3", "r4", "r5")}
+        u1 = ono.edit_undo_change(ws, "r5", "d3-undo-1")
+        self.assertEqual(u1["status"], "success")
+        self.assertEqual(u1["revision"], "r4")
+        self.assertEqual(_sha(d3_opju), sha_src)
+        for rv, old_h in rev_hashes.items():
+            self.assertEqual(_sha(ws / "revisions" / rv / "project.opju"), old_h)
+
+        # Independent raw originpro verification on r4 and r5
+        with ob.origin_session() as op:
+            pio.reopen_project_readonly(op, ws / "revisions" / "r5" / "project.opju", open_fn=ob.open_working_project)
+            gp1 = op.find_graph("D3Lin")
+            gl1 = gp1[0]
+            ob.activate_layer(op, gp1, 1)
+            self.assertAlmostEqual(float(gl1.axis("x").sfrom), -5.0, places=3)
+            self.assertAlmostEqual(float(gl1.axis("x").sto), 120.0, places=3)
+            self.assertAlmostEqual(float(gl1.axis("y").sfrom), -10.0, places=3)
+            self.assertAlmostEqual(float(gl1.axis("y").sto), 80.0, places=3)
+            self.assertEqual(str(gl1.obj.GraphObjects("Legend").Text), orig_leg_text)
+            self.assertEqual(str(gl1.obj.GraphObjects("XB").Text), xb_txt)
+            self.assertEqual(str(gl1.obj.GraphObjects("YL").Text), yl_txt)
+            self.assertAlmostEqual(float(op.lt_float("XB.fsize")), 16.5, places=2)
+            self.assertAlmostEqual(float(op.lt_float("YL.fsize")), 15.5, places=2)
+            gp2 = op.find_graph("D3Log")
+            gl2 = gp2[0]
+            ob.activate_layer(op, gp2, 1)
+            self.assertEqual(int(gl2.axis("x").scale), 2)
+            self.assertAlmostEqual(float(gl2.axis("x").sfrom), 0.2, places=3)
+            self.assertAlmostEqual(float(gl2.axis("x").sto), 2000.0, places=2)
+
+    def test_12_d3_axis_boundaries_rejected_native(self):
+        """D3 native boundaries: linked L1/L2 X axes, hidden XB, non-linear scale, rotated YL, inline font YL, log10 <= 0."""
+        import origin_builder as ob
+
+        b_opju = self.tmp_root / "d3_ax_boundaries.opju"
+        with ob.origin_session() as op:
+            op.new()
+            wb = op.new_book("w", "D3BData")
+            wks = wb[0]
+            wks.from_list(0, [1.0, 2.0, 4.0, 8.0], lname="X", axis="X")
+            wks.from_list(1, [1.5, 2.5, 3.0, 4.5], lname="Y1", axis="Y")
+            wks.from_list(2, [2.0, 3.5, 4.0, 5.0], lname="Y2", axis="Y")
+
+            # Graph 1: 2 layers with Layer 2 X linked to Layer 1; Y stays unlinked
+            g_lnk = op.new_graph("LnkAx")
+            g_lnk[0].add_plot(wks, coly=1, colx=0, type="l")
+            g_lnk[0].rescale()
+            gl_b = g_lnk.add_layer()
+            gl_b.add_plot(wks, coly=2, colx=0, type="l")
+            gl_b.rescale()
+            ob.activate_layer(op, g_lnk, 2)
+            gl_b.lt_exec("layer.link=1; layer.x.link=1;")
+
+            # Graph 2: Hidden XB (limits stay editable), inline font YL (limits stay editable)
+            g_mix = op.new_graph("MixAx")
+            gl_m = g_mix[0]
+            gl_m.add_plot(wks, coly=1, colx=0, type="l")
+            gl_m.rescale()
+            ob.activate_layer(op, g_mix, 1)
+            gl_m.lt_exec("XB.show=0;")
+            gl_m.obj.GraphObjects("YL").Text = r"\f:Arial(Signal)"
+
+            # Graph 3: Non-linear probability X scale + rotated YL (0 deg instead of 90 deg)
+            g_non = op.new_graph("NonLinAx")
+            gl_n = g_non[0]
+            gl_n.add_plot(wks, coly=1, colx=0, type="l")
+            gl_n.rescale()
+            ob.activate_layer(op, g_non, 1)
+            gl_n.lt_exec("layer.x.type=3; YL.rotate=0;")
+
+            # Graph 4: Log10 X axis
+            g_log = op.new_graph("LogAx")
+            gl_g = g_log[0]
+            gl_g.add_plot(wks, coly=1, colx=0, type="l")
+            ob.activate_layer(op, g_log, 1)
+            gl_g.lt_exec("layer.x.type=2;")
+            gl_g.axis("x").limits = (1.0, 10.0)
+            op.wait("r")
+            ob.save_working_project(op, b_opju)
+
+        ws = self.tmp_root / "ws_d3_bound"
+        ins = ono.inspect_edit_project(b_opju, ws)
+        self.assertEqual(ins["status"], "success", ins)
+        by_key = {(a["page_short_name"], a["layer_num"], a["axis"]): a for a in ins["axes"]}
+
+        # Bidirectional ERR_AXIS_LINKED on both L1 and L2 X axes, while L1 Y remains editable
+        for lnum in (1, 2):
+            ax_lx = by_key[("LnkAx", lnum, "x")]
+            self.assertIn("ERR_AXIS_LINKED", [r["code"] for r in ax_lx["reject_reasons"]], ax_lx)
+            self.assertNotIn("limits", ax_lx["editable_properties"], ax_lx)
+            rej_lx = ono.edit_plan_change(
+                ws, "r0", ax_lx["ref"], [{"property": "limits", "expected": ax_lx["limits"], "value": [0.0, 9.0]}]
+            )
+            self.assertEqual(rej_lx["status"], "rejected")
+            self.assertIn(rej_lx["error_code"], ("ERR_AXIS_LINKED", "ERR_TARGET_NOT_EDITABLE"))
+        self.assertIn("limits", by_key[("LnkAx", 1, "y")]["editable_properties"])
+
+        # MixAx: partial editability keeps limits editable when title is hidden / has inline font override
+        mx_x = by_key[("MixAx", 1, "x")]
+        self.assertIn("ERR_AXIS_TITLE_HIDDEN", [r["code"] for r in mx_x["reject_reasons"]])
+        self.assertEqual(mx_x["editable_properties"], ["limits"])
+        rej_mx_t = ono.edit_plan_change(
+            ws, "r0", mx_x["ref"], [{"property": "title_text", "expected": mx_x["title_raw_text"], "value": "Time"}]
+        )
+        self.assertEqual(rej_mx_t["status"], "rejected")
+        self.assertEqual(rej_mx_t["error_code"], "ERR_AXIS_TITLE_HIDDEN")
+
+        mx_y = by_key[("MixAx", 1, "y")]
+        self.assertIn("ERR_AXIS_TITLE_INLINE_FONT_OVERRIDE", [r["code"] for r in mx_y["reject_reasons"]])
+        self.assertEqual(mx_y["editable_properties"], ["limits"])
+
+        # NonLinAx: unsupported probability scale on X, unsupported 0-deg rotation on YL
+        nl_x = by_key[("NonLinAx", 1, "x")]
+        self.assertIn("ERR_AXIS_SCALE_UNSUPPORTED", [r["code"] for r in nl_x["reject_reasons"]])
+        self.assertNotIn("limits", nl_x["editable_properties"])
+        nl_y = by_key[("NonLinAx", 1, "y")]
+        self.assertIn("ERR_AXIS_TITLE_UNSUPPORTED_ANGLE", [r["code"] for r in nl_y["reject_reasons"]])
+        self.assertEqual(nl_y["editable_properties"], ["limits"])
+
+        # LogAx X: log10 rejects [0.0, 100.0] at plan-edit
+        lg_x = by_key[("LogAx", 1, "x")]
+        rej_log = ono.edit_plan_change(
+            ws, "r0", lg_x["ref"], [{"property": "limits", "expected": lg_x["limits"], "value": [0.0, 100.0]}]
+        )
+        self.assertEqual(rej_log["status"], "rejected")
+        self.assertEqual(rej_log["error_code"], "ERR_OUT_OF_RANGE")
+        self.assertEqual(sorted(p.name for p in (ws / "revisions").iterdir()), ["r0"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
