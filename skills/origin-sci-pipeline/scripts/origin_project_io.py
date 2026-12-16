@@ -1887,10 +1887,12 @@ def snapshot_origin_project(
                     except Exception:
                         formula = ""
 
+                    bounds_error = False
                     try:
                         r1, r2 = wks.obj.GetBounds(ci, ci)
                         first_r, last_r = int(r1), int(r2)
                     except Exception:
+                        bounds_error = True
                         first_r, last_r = -1, -1
                     row_cnt = (last_r + 1) if last_r >= 0 else 0
 
@@ -1937,6 +1939,7 @@ def snapshot_origin_project(
                             "has_cell_formula": bool(cell_f_rows),
                             "cell_formula_rows": cell_f_rows,
                             "row_count": row_cnt,
+                            "bounds_error": bounds_error,
                             "first_row": first_r,
                             "last_row": last_r,
                             "finite_count": len(fin_nums),
@@ -8139,6 +8142,7 @@ def edit_ws_create(
         ws = {
             "schema_version": EDIT_WS_SCHEMA_VERSION,
             "workspace_id": ws_id,
+            "workspace_uuid": uuid.uuid4().hex,
             "source": {
                 "path": str(src),
                 "sha256": tc.sha256_file(src),
@@ -8186,28 +8190,37 @@ def edit_ws_verify_preview_files(
 
 def _edit_ws_collect_preview_hashes(staged_dir: Path, manifest: Dict[str, Any]) -> Dict[str, str]:
     out: Dict[str, str] = {}
-    for pv in (manifest.get("previews") or {}).values():
+    for gname, pv in (manifest.get("previews") or {}).items():
         if not isinstance(pv, dict):
             continue
         rel = pv.get("preview_rel")
         if not rel:
             continue
         p = edit_ws_member_path(staged_dir, str(rel))
-        if p.is_file():
-            out[str(rel).replace("\\", "/")] = str(pv.get("preview_sha256") or tc.sha256_file(p))
+        if not p.is_file():
+            raise FileNotFoundError(
+                f"ERR_RECEIPT_ARTIFACTS_MISSING: Staged preview for '{gname}' is missing before promotion: {rel}"
+            )
+        actual_sha = tc.sha256_file(p)
+        rec_sha = str(pv.get("preview_sha256") or "")
+        if rec_sha and actual_sha != rec_sha:
+            raise ValueError(
+                f"ERR_REVISION_TAMPERED: Staged preview for '{gname}' hash mismatch before promotion ({actual_sha} != {rec_sha})."
+            )
+        out[str(rel).replace("\\", "/")] = actual_sha
     return out
 
 
 def edit_ws_write_pending_commit(ws_root: str | Path, rev_id: str, seal: Dict[str, Any]) -> Path:
     edit_ws_validate_revision_id(rev_id)
-    p = edit_ws_paths(ws_root)["pending_commits"] / f"{rev_id}.json"
+    p = edit_ws_member_path(ws_root, f"pending_commits/{rev_id}.json")
     edit_ws_atomic_write_json(p, seal)
     return p
 
 
 def edit_ws_load_pending_commit(ws_root: str | Path, rev_id: str) -> Optional[Dict[str, Any]]:
     edit_ws_validate_revision_id(rev_id)
-    p = edit_ws_paths(ws_root)["pending_commits"] / f"{rev_id}.json"
+    p = edit_ws_member_path(ws_root, f"pending_commits/{rev_id}.json")
     if not p.is_file():
         return None
     return edit_ws_read_json(p, label=f"pending commit seal {rev_id}")
@@ -8215,7 +8228,7 @@ def edit_ws_load_pending_commit(ws_root: str | Path, rev_id: str) -> Optional[Di
 
 def edit_ws_clear_pending_commit(ws_root: str | Path, rev_id: str) -> None:
     edit_ws_validate_revision_id(rev_id)
-    p = edit_ws_paths(ws_root)["pending_commits"] / f"{rev_id}.json"
+    p = edit_ws_member_path(ws_root, f"pending_commits/{rev_id}.json")
     try:
         if p.is_file():
             p.unlink()
@@ -8381,10 +8394,14 @@ def edit_ws_read_revision_manifest(ws_root: str | Path, ws: Dict[str, Any], rev_
 
 
 def edit_ws_purge_staging(ws_root: str | Path, rev_id: Optional[str] = None) -> None:
-    staging = edit_ws_paths(ws_root)["staging"]
+    staging = edit_ws_member_path(ws_root, "staging")
     if not staging.is_dir():
         return
-    targets = [staging / rev_id] if rev_id else [p for p in staging.iterdir()]
+    if rev_id:
+        edit_ws_validate_revision_id(rev_id)
+        targets = [edit_ws_member_path(ws_root, f"staging/{rev_id}")]
+    else:
+        targets = [edit_ws_member_path(ws_root, f"staging/{p.name}") for p in staging.iterdir()]
     for t in targets:
         if is_symlink_or_junction(t):
             continue
@@ -8512,14 +8529,14 @@ def edit_ws_switch_current(ws_root: str | Path, ws: Dict[str, Any], target_rev: 
 
 def edit_ws_save_plan(ws_root: str | Path, plan: Dict[str, Any]) -> Path:
     plan_id = edit_ws_validate_plan_id(plan.get("plan_id"))
-    out = edit_ws_paths(ws_root)["plans"] / f"{plan_id}.json"
+    out = edit_ws_member_path(ws_root, f"plans/{plan_id}.json")
     edit_ws_atomic_write_json(out, plan)
     return out
 
 
 def edit_ws_load_plan(ws_root: str | Path, plan_id: str) -> Dict[str, Any]:
     pid = edit_ws_validate_plan_id(plan_id)
-    p = edit_ws_paths(ws_root)["plans"] / f"{pid}.json"
+    p = edit_ws_member_path(ws_root, f"plans/{pid}.json")
     if not p.is_file():
         raise FileNotFoundError(
             f"ERR_PLAN_NOT_FOUND: Plan {pid!r} does not exist in this workspace; run plan-edit first."
@@ -8529,14 +8546,14 @@ def edit_ws_load_plan(ws_root: str | Path, plan_id: str) -> Dict[str, Any]:
 
 def edit_ws_save_request(ws_root: str | Path, request_id: str, receipt: Dict[str, Any]) -> Path:
     rid = edit_ws_validate_request_id(request_id)
-    out = edit_ws_paths(ws_root)["requests"] / f"{rid}.json"
+    out = edit_ws_member_path(ws_root, f"requests/{rid}.json")
     edit_ws_atomic_write_json(out, receipt)
     return out
 
 
 def edit_ws_load_request(ws_root: str | Path, request_id: str) -> Optional[Dict[str, Any]]:
     rid = edit_ws_validate_request_id(request_id)
-    p = edit_ws_paths(ws_root)["requests"] / f"{rid}.json"
+    p = edit_ws_member_path(ws_root, f"requests/{rid}.json")
     if not p.is_file():
         return None
     return edit_ws_read_json(p, label=f"request receipt {rid}")

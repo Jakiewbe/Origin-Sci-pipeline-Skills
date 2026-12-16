@@ -187,6 +187,26 @@ class TestMcpProtocolAndGuardrails(_McpBase):
                     pass
             c.close()
 
+    def test_04_invalid_utf8_cli_output_returns_encoding_error(self):
+        """Non-UTF-8 bytes emitted by the CLI child must yield ERR_MCP_CLI_ENCODING, never ERR_MCP_INTERNAL."""
+        bad_py = self.tmp / "emit_bad_utf8.cmd"
+        bad_py.write_text(
+            f'@echo off\r\n"{sys.executable}" -B -c "import sys; sys.stdout.buffer.write(b\'\\x80\\xff\')"\r\n',
+            encoding="ascii",
+        )
+        ws = self.ws_root / "badutf8ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        (ws / "workspace.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+        c = self._start(cli_python=str(bad_py))
+        try:
+            c.initialize()
+            res = c.call_tool("preview_graph", {"workspace_id": "badutf8ws", "revision": "r0", "page_ref": "r0-g1"})
+            self.assertTrue(res.get("isError"))
+            pay = text_payload(res)
+            self.assertEqual(pay.get("error_code"), "ERR_MCP_CLI_ENCODING", pay)
+        finally:
+            c.close()
+
 
 @unittest.skipUnless(_cli_python() is not None, "CLI python with originpro is not available")
 class TestMcpNativeFlow(_McpBase):

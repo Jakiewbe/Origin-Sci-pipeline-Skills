@@ -158,6 +158,28 @@ class TestPlanValidation(_Base):
             self.ws, "r0", "r0-g1-l1-p1", [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
         )
         self.assertRejected(res2, "ERR_TARGET_SCOPE_MISMATCH")
+        # two distinct directories with IDENTICAL workspace_id + identical source bytes must still produce distinct refs
+        ws_dup_a, _ = fx.make_workspace(self.tmp / "dirA", color="#FF0000", workspace_id="ws")
+        ws_dup_b, _ = fx.make_workspace(self.tmp / "dirB", color="#FF0000", workspace_id="ws")
+        ref_a = fx.plot_ref(ws_dup_a, "r0", 1, 1, 1)
+        ref_b = fx.plot_ref(ws_dup_b, "r0", 1, 1, 1)
+        self.assertNotEqual(ref_a, ref_b)
+        res_dup = ono.edit_plan_change(
+            ws_dup_b, "r0", ref_a, [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
+        )
+        self.assertRejected(res_dup, "ERR_TARGET_SCOPE_MISMATCH")
+        # legacy manifest lacking scope_token must also reject unscoped ref
+        man_p = ws_dup_b / "revisions" / "r0" / "manifest.json"
+        man = json.loads(man_p.read_text(encoding="utf-8"))
+        man["inventory"].pop("scope_token", None)
+        man_sha = pio.edit_ws_atomic_write_json(man_p, man)
+        ws_json = pio.edit_ws_load(ws_dup_b, verify_files=False)
+        ws_json["revisions"]["r0"]["manifest_sha256"] = man_sha
+        pio.edit_ws_atomic_write_json(ws_dup_b / "workspace.json", ws_json)
+        res_leg = ono.edit_plan_change(
+            ws_dup_b, "r0", "r0-g1-l1-p1", [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
+        )
+        self.assertRejected(res_leg, "ERR_TARGET_SCOPE_MISMATCH")
 
     def test_19_missing_y_bounds_fails_closed_no_full_layer_fallback(self):
         page = {"height_in": 6.0}
@@ -384,12 +406,38 @@ class TestApplyFaultInjection(_Base):
                 ono.edit_apply_plan(self.ws, plan["plan_id"], "req-crash1")
         self.assertEqual(_rev_dirs(self.ws), ["r0"])
         self.assertEqual(pio.edit_ws_load(self.ws)["current_revision"], "r0")
-        self.assertIsNone(_receipt(self.ws, "req-crash1"))
-        # retry succeeds with the same request id and produces a single revision
+        rec_mid = _receipt(self.ws, "req-crash1")
+        self.assertIsNotNone(rec_mid)
+        self.assertEqual(rec_mid["status"], "in_progress")
+        self.assertEqual(rec_mid["attempt_count"], 1)
+        # single automatic recovery retry succeeds with the same request id and produces a single revision
         res = self._apply(plan["plan_id"], "req-crash1")
         self.assertEqual(res["status"], "success", res)
         self.assertEqual(res["revision"], "r1")
         self.assertEqual(_rev_dirs(self.ws), ["r0", "r1"])
+
+    def test_40b_repeated_crash_before_promotion_hits_retry_limit(self):
+        plan = fx.plan_color(self.ws)
+        stub = fx.make_stub_execute(self.pages)
+        calls = {"n": 0}
+
+        def counting_stub(**kwargs):
+            calls["n"] += 1
+            return stub(**kwargs)
+
+        with mock.patch.object(ono, "_edit_execute_staged_change", counting_stub), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash before promotion")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan["plan_id"], "req-crash-lim")
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan["plan_id"], "req-crash-lim")
+        self.assertEqual(calls["n"], 2)
+        # 3rd attempt must be blocked without invoking the native callback again
+        with mock.patch.object(ono, "_edit_execute_staged_change", counting_stub):
+            res3 = ono.edit_apply_plan(self.ws, plan["plan_id"], "req-crash-lim")
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(res3["status"], "error")
+        self.assertEqual(res3["error_code"], "ERR_RETRY_LIMIT_EXCEEDED")
 
     def test_41_crash_after_dir_promotion_before_ledger(self):
         plan = fx.plan_color(self.ws)
@@ -439,7 +487,7 @@ class TestApplyFaultInjection(_Base):
         self.assertTrue(state["fired"])
         ws_mid = pio.edit_ws_load(self.ws)
         self.assertEqual(ws_mid["current_revision"], "r1")
-        self.assertNotIn("req-crash3", [p.stem for p in (self.ws / "requests").glob("*.json")])
+        self.assertEqual(_receipt(self.ws, "req-crash3")["status"], "in_progress")
         res = self._apply(plan["plan_id"], "req-crash3")
         self.assertEqual(res["status"], "success", res)
         self.assertEqual(res["recovered"], "registered_revision_receipt_rebuilt")
@@ -451,6 +499,33 @@ class TestApplyFaultInjection(_Base):
         res3 = self._apply(plan["plan_id"], "req-crash3")
         self.assertTrue(res3["idempotent_replay"])
         self.assertEqual(_rev_dirs(self.ws), ["r0", "r1"])
+
+    def test_42b_recovery_verifies_preview_presence_and_staged_seal_rejects_missing_preview(self):
+        plan = fx.plan_color(self.ws)
+        orig_save = pio.edit_ws_save_request
+        state = {"fired": False}
+
+        def flaky_save(ws_root, request_id, receipt):
+            if (not state["fired"]) and receipt.get("status") == "committed" and receipt.get("kind") == "apply":
+                state["fired"] = True
+                raise RuntimeError("crash before receipt")
+            return orig_save(ws_root, request_id, receipt)
+
+        stub = fx.make_stub_execute(self.pages)
+        with mock.patch.object(ono, "_edit_execute_staged_change", stub), \
+                mock.patch.object(pio, "edit_ws_save_request", side_effect=flaky_save):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan["plan_id"], "req-rec-pv")
+        # delete r1 preview before recovery -> must fail closed just like normal replay
+        man_r1 = pio.edit_ws_read_revision_manifest(self.ws, pio.edit_ws_load(self.ws, verify_files=False), "r1")
+        pv_rel = man_r1["previews"]["FakePage"]["preview_rel"]
+        (self.ws / "revisions" / "r1" / pv_rel).unlink()
+        rec_res = self._apply(plan["plan_id"], "req-rec-pv")
+        self.assertEqual(rec_res["status"], "error")
+        self.assertEqual(rec_res["error_code"], "ERR_RECEIPT_ARTIFACTS_MISSING")
+        # pre-promotion preview hash collection also rejects a missing staged preview
+        with self.assertRaises(FileNotFoundError):
+            pio._edit_ws_collect_preview_hashes(self.ws / "revisions" / "r1", man_r1)
 
     def test_43_response_lost_then_retry(self):
         plan = fx.plan_color(self.ws)
@@ -543,6 +618,35 @@ class TestApplyFaultInjection(_Base):
         self.assertEqual(res_miss["status"], "error")
         self.assertEqual(res_miss["error_code"], "ERR_RECEIPT_ARTIFACTS_MISSING")
 
+    def test_47_capture_bounds_error_fails_closed(self):
+        class _FakeSheet:
+            name = "Run1"
+
+            def to_list(self, ci):
+                return [1.0, 2.0, 3.0]
+
+        class _FakeBook:
+            name = "Bk1"
+
+            def __iter__(self):
+                return iter([_FakeSheet()])
+
+        class _FakeOp:
+            def pages(self, kind):
+                return [_FakeBook()] if kind == "w" else []
+
+        fake_snap = {
+            "graphs": {},
+            "workbooks": {
+                "Bk1": {"sheets": {"Run1": {"columns": [{"short_name": "A", "row_count": 0, "bounds_error": True}]}}}
+            },
+            "operations": [],
+        }
+        with mock.patch.object(ono.ob, "snapshot_origin_project", return_value=fake_snap):
+            with self.assertRaises(RuntimeError) as ctx:
+                ono._edit_capture_project_state(_FakeOp(), self.tmp, "r0")
+        self.assertIn("ERR_CAPTURE_INCOMPLETE", str(ctx.exception))
+
 
 class TestUndoLifecycle(_Base):
     def _make_two_edits(self):
@@ -634,6 +738,27 @@ class TestUndoLifecycle(_Base):
         res3 = ono.edit_undo_change(self.ws, "r2", "undo-crash1")
         self.assertEqual(res3["revision"], "r1")
         self.assertEqual(pio.edit_ws_load(self.ws)["current_revision"], "r1")
+
+    def test_54b_pending_undo_recovery_fails_when_target_preview_missing(self):
+        self._make_two_edits()
+        orig_save = pio.edit_ws_save_request
+        state = {"fired": False}
+
+        def flaky_save(ws_root, request_id, receipt):
+            if (not state["fired"]) and receipt.get("status") == "committed" and receipt.get("kind") == "undo":
+                state["fired"] = True
+                raise RuntimeError("crash after pointer switch")
+            return orig_save(ws_root, request_id, receipt)
+
+        with mock.patch.object(pio, "edit_ws_save_request", side_effect=flaky_save):
+            with self.assertRaises(RuntimeError):
+                ono.edit_undo_change(self.ws, "r2", "undo-pv-miss")
+        man_r1 = pio.edit_ws_read_revision_manifest(self.ws, pio.edit_ws_load(self.ws, verify_files=False), "r1")
+        pv_rel = man_r1["previews"]["FakePage"]["preview_rel"]
+        (self.ws / "revisions" / "r1" / pv_rel).unlink()
+        res = ono.edit_undo_change(self.ws, "r2", "undo-pv-miss")
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["error_code"], "ERR_RECEIPT_ARTIFACTS_MISSING")
 
     def test_55_crash_before_pointer_switch_then_retry(self):
         self._make_two_edits()

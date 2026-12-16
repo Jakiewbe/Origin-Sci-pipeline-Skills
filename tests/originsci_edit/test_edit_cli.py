@@ -83,13 +83,15 @@ class TestEditCli(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(pay["status"], "rejected")
         self.assertEqual(pay["error_code"], "ERR_EXPECTED_VALUE_MISMATCH")
-        # malformed JSON -> non-zero, structured error
+        # malformed JSON -> non-zero, exact canonical error contract
         rc, pay, _, _ = _run([
             "plan-edit", "--workspace", str(self.ws), "--base-revision", "r0",
             "--target", tref, "--changes", "{not json",
         ])
         self.assertEqual(rc, 2)
         self.assertIsNotNone(pay)
+        self.assertEqual(pay.get("error_code"), "ERR_CONFIG_JSON_SYNTAX")
+        self.assertIn("hint", pay)
 
     def test_04_apply_missing_plan_and_undo_no_parent(self):
         rc, pay, _, _ = _run(["apply-edit", "--workspace", str(self.ws), "--plan-id", "pl-0000000000000000",

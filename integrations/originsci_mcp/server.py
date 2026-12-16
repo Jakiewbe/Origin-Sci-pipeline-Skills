@@ -75,11 +75,30 @@ def _input_roots() -> List[Path]:
     return roots
 
 
+def _assert_no_symlink_components(raw_path: Path, label: str) -> None:
+    """Reject any symlink/junction component along the raw un-resolved path before calling `.resolve()`."""
+    parts = raw_path.parts
+    if not parts:
+        return
+    cur = Path(parts[0])
+    for seg in parts[1:]:
+        cur = cur / seg
+        try:
+            if cur.is_symlink():
+                raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} contains a symlink component: {cur}")
+        except McpToolError:
+            raise
+        except OSError:
+            pass
+
+
 def _workspace_root() -> Path:
     raw = os.environ.get("ORIGINSCI_MCP_WORKSPACE_ROOT", "").strip()
     if not raw:
         raise McpToolError("ERR_MCP_NOT_CONFIGURED", "ORIGINSCI_MCP_WORKSPACE_ROOT is not set")
-    root = Path(os.path.expandvars(raw)).resolve()
+    raw_p = Path(os.path.expandvars(raw))
+    _assert_no_symlink_components(raw_p, "workspace root")
+    root = raw_p.resolve()
     try:
         root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -118,8 +137,7 @@ def _assert_under_input_roots(raw_path: str) -> Path:
     if not s or "\x00" in s:
         raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "workspace source path is missing or malformed")
     cand = Path(s)
-    if cand.is_symlink():
-        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "workspace source path is a symlink")
+    _assert_no_symlink_components(cand, "workspace source path")
     try:
         real = cand.resolve(strict=True)
     except OSError as exc:
@@ -265,25 +283,26 @@ def _run_cli(args: List[str], *, timeout_s: float = 900.0) -> Dict[str, Any]:
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="strict",
+            text=False,
             timeout=timeout_s,
             env=env,
             cwd=str(REPO_ROOT),
         )
-    except UnicodeDecodeError as exc:
-        return {"status": "error", "error_code": "ERR_MCP_CLI_ENCODING", "detail": f"CLI output was not valid UTF-8: {exc}"}
     except subprocess.TimeoutExpired:
         return {"status": "error", "error_code": "ERR_MCP_TIMEOUT", "detail": f"CLI timed out after {timeout_s}s"}
     except OSError as exc:
         return {"status": "error", "error_code": "ERR_MCP_CLI_SPAWN", "detail": str(exc)}
-    if proc.stderr.strip():
-        _log(f"cli[{args[0]}] stderr: {proc.stderr.strip()[:600]}")
+    try:
+        stdout_text = (proc.stdout or b"").decode("utf-8", errors="strict")
+        stderr_text = (proc.stderr or b"").decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        return {"status": "error", "error_code": "ERR_MCP_CLI_ENCODING", "detail": f"CLI output was not valid UTF-8: {exc}"}
+    if stderr_text.strip():
+        _log(f"cli[{args[0]}] stderr: {stderr_text.strip()[:600]}")
     payload: Optional[Dict[str, Any]] = None
-    if proc.stdout.strip():
+    if stdout_text.strip():
         try:
-            obj = json.loads(proc.stdout)
+            obj = json.loads(stdout_text)
             if isinstance(obj, dict):
                 payload = obj
         except ValueError:
@@ -292,7 +311,7 @@ def _run_cli(args: List[str], *, timeout_s: float = 900.0) -> Dict[str, Any]:
         payload = {
             "status": "error",
             "error_code": "ERR_MCP_BAD_CLI_OUTPUT",
-            "detail": f"CLI produced no JSON object (exit {proc.returncode}): {(proc.stdout or proc.stderr or '')[:400]}",
+            "detail": f"CLI produced no JSON object (exit {proc.returncode}): {(stdout_text or stderr_text or '')[:400]}",
         }
     payload = dict(payload)
     payload.setdefault("cli_exit_code", proc.returncode)

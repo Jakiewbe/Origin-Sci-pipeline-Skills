@@ -3112,11 +3112,14 @@ def _edit_now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
-def _edit_workspace_scope_token(ws: Dict[str, Any]) -> str:
-    """Short deterministic scope token binding object refs to one workspace + source project digest."""
+def _edit_workspace_scope_token(ws: Dict[str, Any], ws_root: Optional[str | Path] = None) -> str:
+    """Short deterministic scope token binding object refs to one workspace instance + source project digest."""
     wid = str(ws.get("workspace_id") or "")
+    ws_uid = str(ws.get("workspace_uuid") or "")
+    if not ws_uid and ws_root is not None:
+        ws_uid = os.path.normcase(str(Path(ws_root).resolve()))
     src_sha = str((ws.get("source") or {}).get("sha256") or "")
-    return "w" + hashlib.sha256(f"{wid}|{src_sha}".encode("utf-8")).hexdigest()[:8]
+    return "w" + hashlib.sha256(f"{wid}|{ws_uid}|{src_sha}".encode("utf-8")).hexdigest()[:8]
 
 
 def _edit_compute_binding_fingerprint(
@@ -3320,6 +3323,10 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
             col_digests: Dict[str, Any] = {}
             for ci, col in enumerate(sh_rec.get("columns") or []):
                 sn = str(col.get("short_name") or f"C{ci + 1}")
+                if bool(col.get("bounds_error")):
+                    raise RuntimeError(
+                        f"ERR_CAPTURE_INCOMPLETE: Failed to read row bounds for worksheet column '{bname}!{sname}!{sn}'."
+                    )
                 try:
                     raw_vals = list(wks.to_list(ci))
                 except Exception as exc:
@@ -3327,7 +3334,13 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
                         f"ERR_CAPTURE_INCOMPLETE: Failed to read worksheet column '{bname}!{sname}!{sn}': {exc}"
                     ) from exc
                 row_n = int(col.get("row_count") or 0)
-                vals = raw_vals[:row_n] if row_n > 0 else []
+                tokens_all = [_edit_value_token(v) for v in raw_vals]
+                while tokens_all and tokens_all[-1] is None:
+                    tokens_all.pop()
+                if row_n > 0:
+                    vals_tok = tokens_all if len(tokens_all) > row_n else [_edit_value_token(v) for v in raw_vals[:row_n]]
+                else:
+                    vals_tok = tokens_all
                 col_digests[sn] = {
                     "short_name": sn,
                     "long_name": str(col.get("long_name") or ""),
@@ -3337,8 +3350,8 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
                     "has_cell_formula": bool(col.get("has_cell_formula")),
                     "locked_by_op": bool(col.get("locked_by_op")),
                     "connector_locked": bool(col.get("connector_locked")),
-                    "row_count": row_n,
-                    "data_sha256": _edit_sha([_edit_value_token(v) for v in vals]),
+                    "row_count": max(row_n, len(vals_tok)),
+                    "data_sha256": _edit_sha(vals_tok),
                 }
             data_digests[f"{bname}::{sname}"] = col_digests
 
@@ -4344,7 +4357,7 @@ def inspect_edit_project(
         except Exception:
             pio.edit_ws_purge_staging(ws_root, "r0")
             raise
-        inventory = _edit_build_inventory("r0", capture, scope_token=_edit_workspace_scope_token(ws))
+        inventory = _edit_build_inventory("r0", capture, scope_token=_edit_workspace_scope_token(ws, ws_root))
         manifest = _edit_build_manifest(
             "r0", kind="source_snapshot", parent=None, ws=ws, inventory=inventory, previews=previews
         )
@@ -4370,12 +4383,22 @@ def edit_preview_graph(workspace_dir: str | Path, revision: str, page_ref: str) 
     inv = manifest.get("inventory") or {}
     refs = inv.get("refs") or {}
     ref = str(page_ref or "").strip()
-    expected_scope = _edit_workspace_scope_token(ws)
+    expected_scope = _edit_workspace_scope_token(ws, ws_root)
+    inv_scope = str(inv.get("scope_token") or "")
     m_scope = re.match(r"^(w[0-9a-f]{8})-", ref)
     if m_scope and m_scope.group(1) != expected_scope:
         raise ValueError(
             f"ERR_TARGET_SCOPE_MISMATCH: Page ref '{ref}' belongs to a different workspace/source scope "
             f"(expected prefix '{expected_scope}-')."
+        )
+    if (not m_scope) and re.fullmatch(r"r\d+-g\d+(-l\d+-p\d+)?", ref):
+        raise ValueError(
+            f"ERR_TARGET_SCOPE_MISMATCH: Page ref '{ref}' lacks a workspace scope prefix "
+            f"(expected '{expected_scope}-...')."
+        )
+    if inv_scope and inv_scope != expected_scope:
+        raise ValueError(
+            f"ERR_TARGET_SCOPE_MISMATCH: Revision {rev} inventory scope '{inv_scope}' does not match workspace scope '{expected_scope}'."
         )
     page_idx: Optional[int] = None
     if ref in refs and isinstance(refs[ref], dict):
@@ -4457,17 +4480,20 @@ def edit_plan_change(
         inv = manifest.get("inventory") or {}
         refs = inv.get("refs") or {}
         ref_s = str(target_ref or "").strip()
-        expected_scope = _edit_workspace_scope_token(ws)
+        expected_scope = _edit_workspace_scope_token(ws, ws_root)
         inv_scope = str(inv.get("scope_token") or "")
-        if inv_scope and inv_scope != expected_scope:
+        if inv_scope != expected_scope:
             return {
                 **base_out,
                 "status": "rejected",
                 "error_code": "ERR_TARGET_SCOPE_MISMATCH",
-                "detail": f"Revision {base_rev} inventory scope '{inv_scope}' does not match workspace scope '{expected_scope}'.",
+                "detail": (
+                    f"Revision {base_rev} inventory scope {inv_scope!r} is missing or does not match workspace scope "
+                    f"{expected_scope!r}; re-inspect the project into a fresh workspace."
+                ),
             }
         m_scope = re.match(r"^(w[0-9a-f]{8})-", ref_s)
-        if inv_scope and (not m_scope or m_scope.group(1) != expected_scope):
+        if not m_scope or m_scope.group(1) != expected_scope:
             return {
                 **base_out,
                 "status": "rejected",
@@ -5076,7 +5102,7 @@ def _edit_execute_staged_change(
             pio.reopen_project_readonly(op, saved, open_fn=ob.open_working_project)
             out["stage"] = "reopen_capture"
             capture2 = _edit_capture_project_state(op, staged_dir, new_rev)
-            cand_inv = _edit_build_inventory(new_rev, capture2, scope_token=_edit_workspace_scope_token(ws))
+            cand_inv = _edit_build_inventory(new_rev, capture2, scope_token=_edit_workspace_scope_token(ws, ws_root))
             diffs = _edit_diff_inventories(base_inv, cand_inv)
             unexpected = [d for d in diffs if not _edit_diff_allowed(d, plan, target)]
             out["diff"] = diffs
@@ -5199,11 +5225,12 @@ def _edit_recover_apply_request(
         try:
             pio.edit_ws_verify_revision_files(ws_root, rev_id, rec)
             manifest = pio.edit_ws_read_revision_manifest(ws_root, ws, rev_id)
+            pio.edit_ws_verify_preview_files(ws_root, rev_id, manifest.get("previews") or {})
         except Exception as exc:
             return {
                 **base_out,
                 "status": "error",
-                "error_code": "ERR_RECEIPT_ARTIFACTS_MISSING",
+                "error_code": _extract_error_code(exc, "ERR_RECEIPT_ARTIFACTS_MISSING"),
                 "detail": f"Revision {rev_id} recorded for request {rid!r} no longer verifies: {exc}",
             }
         edit = manifest.get("edit") or {}
@@ -5413,7 +5440,10 @@ def edit_apply_plan(
                 payload["idempotent_replay"] = True
                 payload["current_revision"] = ws.get("current_revision")
                 return payload
-            if existing.get("status") == "failed":
+            if existing.get("status") in ("failed", "in_progress"):
+                recovered_first = _edit_recover_apply_request(ws_root, ws, rid, effective_digest, base_out)
+                if recovered_first is not None:
+                    return recovered_first
                 prev_attempts = int(existing.get("attempt_count") or 1)
                 if prev_attempts >= 2:
                     return {
@@ -5495,7 +5525,36 @@ def edit_apply_plan(
             }
 
         new_rev = pio.edit_ws_next_revision_id(ws)
-        pio.edit_ws_purge_staging(ws_root, new_rev)
+        prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{new_rev}")
+        preserved_interrupted_rel: Optional[str] = None
+        if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress" and prior_staged_dir.is_dir():
+            keep_int = f"_interrupted_{new_rev}_{rid}_try{attempt_count - 1}"
+            keep_int_dir = pio.edit_ws_member_path(ws_root, f"staging/{keep_int}")
+            if keep_int_dir.exists():
+                shutil.rmtree(keep_int_dir, ignore_errors=True)
+            try:
+                os.rename(str(prior_staged_dir), str(keep_int_dir))
+                preserved_interrupted_rel = f"staging/{keep_int}"
+            except OSError:
+                pio.edit_ws_purge_staging(ws_root, new_rev)
+        else:
+            pio.edit_ws_purge_staging(ws_root, new_rev)
+        in_prog_receipt: Dict[str, Any] = {
+            "schema_version": EDIT_REQUEST_SCHEMA,
+            "kind": "apply",
+            "workspace_id": ws.get("workspace_id"),
+            "request_id": rid,
+            "request_digest": effective_digest,
+            "plan_id": plan_id,
+            "status": "in_progress",
+            "attempt_count": attempt_count,
+            "execution_mode": "origin_native",
+            "base_revision": base_rev,
+            "target_revision": new_rev,
+            "preserved_staging_rel": preserved_interrupted_rel,
+            "started_at": _edit_now_iso(),
+        }
+        pio.edit_ws_save_request(ws_root, rid, in_prog_receipt)
         staged_proj = pio.edit_ws_stage_project(ws_root, ws, base_rev, new_rev)
         res = _edit_execute_staged_change(
             ws_root=ws_root,
@@ -5848,6 +5907,17 @@ def edit_undo_change(
                             f"but the workspace is at {cur_now!r}; manual inspection required."
                         ),
                         "current_revision": cur_now,
+                    }
+                try:
+                    pio.edit_ws_verify_revision_files(ws_root, tgt, recs_now[tgt])
+                    tgt_manifest = pio.edit_ws_read_revision_manifest(ws_root, ws, tgt)
+                    pio.edit_ws_verify_preview_files(ws_root, tgt, tgt_manifest.get("previews") or {})
+                except Exception as exc:
+                    return {
+                        **base_out,
+                        "status": "error",
+                        "error_code": _extract_error_code(exc, "ERR_RECEIPT_ARTIFACTS_MISSING"),
+                        "detail": f"Pending undo target revision {tgt!r} failed artifact verification: {exc}",
                     }
                 receipt = _edit_finalize_undo_receipt(ws_root, ws, tgt, exp_s, rid, eff_digest)
                 pio.edit_ws_save_request(ws_root, rid, receipt)

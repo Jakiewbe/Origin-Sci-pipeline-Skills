@@ -180,25 +180,14 @@ try:
                         _ed_args.expected_revision,
                         _ed_args.request_id,
                     )
-            except Exception as _ed_exc:
+            except Exception:
                 if _ed_args.debug_traceback:
                     raise
-                _ed_msg = str(_ed_exc)
-                _ed_m = re.match(r"^(ERR_[A-Z0-9_]+)\s*:", _ed_msg)
-                _ed_code = _ed_m.group(1) if _ed_m else f"ERR_{type(_ed_exc).__name__.upper()}"
-                _ed_out = {
-                    "status": "error",
-                    "execution_mode": "error",
-                    "command": _ed_cmd,
-                    "error_code": _ed_code,
-                    "exception_type": type(_ed_exc).__name__,
-                    "message": _ed_msg,
-                    "native_origin_executed": False,
-                }
+                # Fall through to standard `main()` so `_format_cli_exception` emits the exact canonical error contract.
+                _ed_out = None
+            if _ed_out is not None:
                 print(json.dumps(_ed_out, ensure_ascii=False, indent=2))
-                sys.exit(2)
-            print(json.dumps(_ed_out, ensure_ascii=False, indent=2))
-            sys.exit(0 if isinstance(_ed_out, dict) and _ed_out.get("status") == "success" else 2)
+                sys.exit(0 if isinstance(_ed_out, dict) and _ed_out.get("status") == "success" else 2)
     import chart_grammar
     import domain_workflows
     import excel_exporter

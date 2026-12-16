@@ -196,7 +196,7 @@ def make_workspace(root: Path, *, pages: int = 1, color: str = "#FF0000",
     src.write_bytes(source_bytes)
     ws_dir = root / "ws"
     ws = pio.edit_ws_create(ws_dir, src, workspace_id=workspace_id)
-    scope = ono._edit_workspace_scope_token(ws)
+    scope = ono._edit_workspace_scope_token(ws, ws_dir)
     staged = ws_dir / "staging" / "r0"
     staged.mkdir(parents=True)
     (staged / "project.opju").write_bytes(source_bytes)
@@ -220,7 +220,7 @@ def make_workspace(root: Path, *, pages: int = 1, color: str = "#FF0000",
 
 def scope_token(ws_dir: Path) -> str:
     ws = pio.edit_ws_load(ws_dir, verify_files=False)
-    return ono._edit_workspace_scope_token(ws)
+    return ono._edit_workspace_scope_token(ws, ws_dir)
 
 
 def page_ref(ws_dir: Path, rev: str = "r0", page: int = 1) -> str:
