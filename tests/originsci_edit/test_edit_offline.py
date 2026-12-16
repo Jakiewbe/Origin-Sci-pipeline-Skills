@@ -2167,6 +2167,150 @@ class TestD2HardeningAndD3Axis(unittest.TestCase):
             self.assertEqual(bad_audit["blocking_errors"][0]["object_name"], "XB")
             self.assertEqual(len(captured), 2)
 
+    def test_92_d3_small_magnitude_si_axis_limits_and_safety_fixes(self):
+        # 1. log10 small-magnitude SI axis [1e-12, 1e-6] -> [1e-11, 1e-6]
+        ws_log, _ = fx.make_workspace(
+            self.tmp / "ws_si_log",
+            axes_editable=True,
+            xlim=(1e-12, 1e-6),
+            x_scale="log10",
+            workspace_id="silog",
+        )
+        ref_log = fx.axis_ref(ws_log, "r0", 1, 1, "x")
+        res_log = ono.edit_plan_change(
+            ws_log,
+            "r0",
+            ref_log,
+            [{"property": "limits", "expected": [1e-12, 1e-6], "value": [1e-11, 1e-6]}],
+        )
+        self.assertEqual(res_log.get("status"), "success", res_log)
+        plan_log = json.loads(Path(res_log["plan_path"]).read_text("utf-8"))
+
+        # Readback must reject unchanged [1e-12, 1e-6] and drifted [1e-9, 1e-6], while accepting 1e-7 rel drift
+        ok_rb, _ = ono._edit_verify_axis_readback(plan_log, {"xlim": [1.0000001e-11, 1e-6], "x_invert": False}, {}, "x")
+        self.assertTrue(ok_rb)
+        for bad_lim in ([1e-12, 1e-6], [1e-9, 1e-6]):
+            bad_rb, _ = ono._edit_verify_axis_readback(plan_log, {"xlim": bad_lim, "x_invert": False}, {}, "x")
+            self.assertFalse(bad_rb, bad_lim)
+
+        ws_meta = ono.pio.edit_ws_load(ws_log)
+        base_log = ono.pio.edit_ws_read_revision_manifest(ws_log, ws_meta, "r0")["inventory"]
+        for cand_lim, want_ok in (([1.0000001e-11, 1e-6], True), ([1e-12, 1e-6], False), ([1e-9, 1e-6], False)):
+            cand_log = fx.fake_inventory(
+                "r1",
+                scope_token=ono._edit_workspace_scope_token(ws_meta, ws_log),
+                axes_editable=True,
+                xlim=cand_lim,
+                x_scale="log10",
+            )
+            self.assertEqual(ono._edit_target_applied(plan_log, cand_log), want_ok, cand_lim)
+            diffs_log = ono._edit_diff_inventories(base_log, cand_log)
+            if want_ok:
+                self.assertTrue(
+                    all(
+                        ono._edit_diff_allowed(d, plan_log, plan_log["target"], base_inv=base_log, cand_inv=cand_log)
+                        for d in diffs_log
+                    ),
+                    diffs_log,
+                )
+            elif diffs_log:
+                self.assertFalse(
+                    all(
+                        ono._edit_diff_allowed(d, plan_log, plan_log["target"], base_inv=base_log, cand_inv=cand_log)
+                        for d in diffs_log
+                    ),
+                    cand_lim,
+                )
+
+        # 2. Linear tiny span [-5e-10, 5e-10] -> [-2e-10, 2e-10] plans cleanly & expected mismatch catches 0..3e-10 vs 0..1e-9
+        ws_lin, _ = fx.make_workspace(
+            self.tmp / "ws_si_lin",
+            axes_editable=True,
+            xlim=(-5e-10, 5e-10),
+            workspace_id="silin",
+        )
+        res_lin = ono.edit_plan_change(
+            ws_lin,
+            "r0",
+            fx.axis_ref(ws_lin, "r0", 1, 1, "x"),
+            [{"property": "limits", "expected": [-5e-10, 5e-10], "value": [-2e-10, 2e-10]}],
+        )
+        self.assertEqual(res_lin.get("status"), "success", res_lin)
+
+        ws_zero_small, _ = fx.make_workspace(
+            self.tmp / "ws_si_z",
+            axes_editable=True,
+            xlim=(0.0, 3e-10),
+            workspace_id="sizero",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_zero_small,
+                "r0",
+                fx.axis_ref(ws_zero_small, "r0", 1, 1, "x"),
+                [{"property": "limits", "expected": [0.0, 1e-9], "value": [0.0, 2e-9]}],
+            ),
+            "ERR_EXPECTED_VALUE_MISMATCH",
+        )
+
+        # 3. Span-scaled zero endpoint tolerance: [0, 10] accepts [1e-15, 10]; [0, 1e-9] rejects [1e-12, 1e-9]
+        self.assertTrue(
+            ono._edit_limits_close(
+                [0.0, 10.0],
+                [1e-15, 10.0],
+                rel_tol=ono._EDIT_AXIS_LIMIT_READBACK_REL_TOL,
+                zero_span_tol=ono._EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
+            )
+        )
+        self.assertFalse(ono._edit_limits_close([0.0, 1e-9], [1e-12, 1e-9]))
+        self.assertFalse(
+            ono._edit_limits_close(
+                [0.0, 1e-9],
+                [1e-12, 1e-9],
+                rel_tol=ono._EDIT_AXIS_LIMIT_READBACK_REL_TOL,
+                zero_span_tol=ono._EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
+            )
+        )
+
+        # 4. _edit_annotate_page_axis_links marks x_linked_unknown when layer_link >= 1 and x_link is None
+        layers_lnk = [
+            {"layer_num": 1, "axis_live": {"layer_link": 0, "x_link": 0, "y_link": 0}},
+            {"layer_num": 2, "axis_live": {"layer_link": 1, "x_link": None, "y_link": 0}},
+        ]
+        ono._edit_annotate_page_axis_links(layers_lnk)
+        self.assertTrue(layers_lnk[0]["axis_live"]["x_linked_unknown"])
+        self.assertTrue(layers_lnk[1]["axis_live"]["x_linked_unknown"])
+        self.assertFalse(layers_lnk[1]["axis_live"]["y_linked_unknown"])
+
+        # 5. Shrinking standalone legend font_size_pt when anchor_page_pct[0] < 0.5 succeeds
+        ws_leg, _ = fx.make_workspace(
+            self.tmp / "ws_leg_shrink",
+            legend_editable=True,
+            legend_fsize_pt=18.0,
+            legend_anchor=(0.2, 14.0),
+            workspace_id="legshr",
+        )
+        res_shrink = ono.edit_plan_change(
+            ws_leg,
+            "r0",
+            fx.legend_ref(ws_leg, "r0", 1, 1),
+            [{"property": "font_size_pt", "expected": 18.0, "value": 12.0}],
+        )
+        self.assertEqual(res_shrink.get("status"), "success", res_shrink)
+
+        # 6. pad_x_pct includes half_extent_pt even for symbol-free lines on narrow pages
+        inv_narrow = fx.fake_inventory("r0", scope_token="wnarrow01")
+        pg_n = dict(inv_narrow["pages"][0], width_in=3.4)
+        ly_n = pg_n["layers"][0]
+        plot_n = dict(ly_n["plots"][0], line_width_pt=4.0, x_data_bounds=[2.0, 4.0], y_data_bounds=[2.0, 3.0], legend_swatch=False)
+        regs_n, err_n = ono._edit_target_page_allowed_regions(
+            pg_n, ly_n, plot_n, [{"property": "line_width_pt", "expected": 4.0, "value": 4.0}]
+        )
+        self.assertIsNone(err_n)
+        assert regs_n is not None
+        # Exact tight 0.3% would give x_min = 22.0 - 0.3 = 21.7%; with half_extent_pt=(2.0+2.5=4.5pt -> 1.84% on 3.4in), x_min < 20.5%
+        self.assertLess(regs_n[0][0], 20.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

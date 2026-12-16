@@ -104,9 +104,9 @@ _EDIT_AXIS_FONT_MAX_PT = 72.0
 _EDIT_AXIS_FONT_TOL_PT = 0.02
 _EDIT_AXIS_TITLE_MAX_LEN = 256
 _EDIT_AXIS_LIMIT_REL_TOL = 1e-6
-_EDIT_AXIS_LIMIT_ABS_TOL = 1e-9
+_EDIT_AXIS_LIMIT_ZERO_SPAN_TOL = 1e-9
 _EDIT_AXIS_LIMIT_READBACK_REL_TOL = 1e-5
-_EDIT_AXIS_LIMIT_READBACK_ABS_TOL = 1e-7
+_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL = 1e-7
 _EDIT_LEGEND_PRESETS = ("top_right", "top_left", "bottom_right", "bottom_left")
 _EDIT_LEGEND_ALL_EXPECTED_PRESETS = _EDIT_LEGEND_PRESETS + ("custom",)
 _EDIT_LEGEND_FONT_MIN_PT = 4.0
@@ -1007,7 +1007,10 @@ def _edit_annotate_page_axis_links(layers_out: List[Dict[str, Any]]) -> None:
     """Compute bidirectional axis-link membership across all layers of one graph page."""
     linked_x: set[int] = set()
     linked_y: set[int] = set()
+    unknown_x: set[int] = set()
+    unknown_y: set[int] = set()
     any_err = False
+    multi = len(layers_out) > 1
     for ly in layers_out:
         lnum = int(ly.get("layer_num") or 0)
         al = ly.get("axis_live") if isinstance(ly.get("axis_live"), dict) else {}
@@ -1015,22 +1018,31 @@ def _edit_annotate_page_axis_links(layers_out: List[Dict[str, Any]]) -> None:
             any_err = True
             continue
         src_l = al.get("layer_link")
+        if multi and src_l is None:
+            any_err = True
         if isinstance(src_l, int) and src_l >= 1:
-            if al.get("x_link") not in (None, 0):
+            x_lk = al.get("x_link")
+            y_lk = al.get("y_link")
+            if x_lk is None:
+                unknown_x.add(lnum)
+                unknown_x.add(src_l)
+            elif x_lk != 0:
                 linked_x.add(lnum)
                 linked_x.add(src_l)
-            if al.get("y_link") not in (None, 0):
+            if y_lk is None:
+                unknown_y.add(lnum)
+                unknown_y.add(src_l)
+            elif y_lk != 0:
                 linked_y.add(lnum)
                 linked_y.add(src_l)
-    multi = len(layers_out) > 1
     for ly in layers_out:
         lnum = int(ly.get("layer_num") or 0)
         al = ly.get("axis_live")
         if isinstance(al, dict):
             al["x_linked"] = lnum in linked_x
             al["y_linked"] = lnum in linked_y
-            al["x_linked_unknown"] = bool(any_err and multi)
-            al["y_linked_unknown"] = bool(any_err and multi)
+            al["x_linked_unknown"] = bool((any_err and multi) or lnum in unknown_x)
+            al["y_linked_unknown"] = bool((any_err and multi) or lnum in unknown_y)
 
 
 def _edit_find_graph(op: Any, short_name: str, pe_folder: str = "") -> Any:
@@ -1538,24 +1550,48 @@ def _edit_legend_gates(
     return reasons
 
 
+def _edit_limit_val_close(
+    v1: Any,
+    v2: Any,
+    *,
+    span: float,
+    rel_tol: float = _EDIT_AXIS_LIMIT_REL_TOL,
+    zero_span_tol: float = _EDIT_AXIS_LIMIT_ZERO_SPAN_TOL,
+) -> bool:
+    if isinstance(v1, bool) or isinstance(v2, bool) or not isinstance(v1, (int, float)) or not isinstance(v2, (int, float)):
+        return False
+    f1, f2 = float(v1), float(v2)
+    if not (math.isfinite(f1) and math.isfinite(f2)):
+        return False
+    if f1 == f2 or math.isclose(f1, f2, rel_tol=rel_tol, abs_tol=0.0):
+        return True
+    if math.isfinite(span) and span > 0.0:
+        if f1 == 0.0 or f2 == 0.0:
+            return abs(f1 - f2) <= zero_span_tol * span
+        if f1 * f2 < 0.0:
+            return abs(f1 - f2) <= 1e-12 * span
+    return False
+
+
 def _edit_limits_close(
     a: Any,
     b: Any,
     *,
     rel_tol: float = _EDIT_AXIS_LIMIT_REL_TOL,
-    abs_tol: float = _EDIT_AXIS_LIMIT_ABS_TOL,
+    zero_span_tol: float = _EDIT_AXIS_LIMIT_ZERO_SPAN_TOL,
 ) -> bool:
     if not isinstance(a, (list, tuple)) or not isinstance(b, (list, tuple)) or len(a) != 2 or len(b) != 2:
         return False
-    for v1, v2 in zip(a, b):
-        if isinstance(v1, bool) or isinstance(v2, bool) or not isinstance(v1, (int, float)) or not isinstance(v2, (int, float)):
+    for v in (*a, *b):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
             return False
-        f1, f2 = float(v1), float(v2)
-        if not (math.isfinite(f1) and math.isfinite(f2)):
-            return False
-        if not math.isclose(f1, f2, rel_tol=rel_tol, abs_tol=abs_tol):
-            return False
-    return True
+    a0, a1 = float(a[0]), float(a[1])
+    b0, b1 = float(b[0]), float(b[1])
+    span = max(abs(a1 - a0), abs(b1 - b0))
+    return (
+        _edit_limit_val_close(a0, b0, span=span, rel_tol=rel_tol, zero_span_tol=zero_span_tol)
+        and _edit_limit_val_close(a1, b1, span=span, rel_tol=rel_tol, zero_span_tol=zero_span_tol)
+    )
 
 
 def _edit_axis_opposite_synced(axes_map: Any, axis_name: str, primary_limits: Any) -> Optional[bool]:
@@ -1647,7 +1683,7 @@ def _edit_axis_gates(
                 and not isinstance(limits[1], bool)
                 and math.isfinite(lo)
                 and math.isfinite(hi)
-                and abs(hi - lo) > 1e-12 * max(1.0, abs(lo), abs(hi))
+                and abs(hi - lo) > max(1e-300, 1e-12 * max(abs(lo), abs(hi)))
                 and (scale != "log10" or (lo > 0.0 and hi > 0.0))
             )
         except (TypeError, ValueError):
@@ -2535,41 +2571,39 @@ def _edit_axis_diff_allowed(
 
     if has_limits:
         want_lim = ch_map["limits"]
+        want_span = abs(float(want_lim[1]) - float(want_lim[0]))
         want_inv = float(want_lim[0]) > float(want_lim[1])
         opp_synced = target_meta.get("opposite_synced") is True
         if sub in (f"{ax}lim[0]", f"{ax}lim[1]", f"axis_objects.{ax}.limits[0]", f"axis_objects.{ax}.limits[1]"):
             idx = 0 if sub.endswith("[0]") else 1
-            if isinstance(cand, bool) or not isinstance(cand, (int, float)):
-                return False
-            return math.isclose(
-                float(cand),
-                float(want_lim[idx]),
+            return _edit_limit_val_close(
+                cand,
+                want_lim[idx],
+                span=want_span,
                 rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
-                abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+                zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
             )
         if sub in (f"{ax}_invert", f"axis_objects.{ax}.invert", f"axes.{ax}.invert"):
             return cand is want_inv
         if sub in (f"axes.{ax}.from", f"axes.{ax}.to"):
             idx = 0 if sub.endswith(".from") else 1
-            if isinstance(cand, bool) or not isinstance(cand, (int, float)):
-                return False
-            return math.isclose(
-                float(cand),
-                float(want_lim[idx]),
+            return _edit_limit_val_close(
+                cand,
+                want_lim[idx],
+                span=want_span,
                 rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
-                abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+                zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
             )
         if opp_synced and sub == f"axes.{ax}2.invert":
             return cand is want_inv
         if opp_synced and sub in (f"axes.{ax}2.from", f"axes.{ax}2.to"):
             idx = 0 if sub.endswith(".from") else 1
-            if isinstance(cand, bool) or not isinstance(cand, (int, float)):
-                return False
-            return math.isclose(
-                float(cand),
-                float(want_lim[idx]),
+            return _edit_limit_val_close(
+                cand,
+                want_lim[idx],
+                span=want_span,
                 rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
-                abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+                zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
             )
 
     if has_text:
@@ -2770,7 +2804,7 @@ def _edit_axis_limits(raw: Any, field: str, *, scale: str) -> Tuple[Optional[Lis
             return None, f"ERR_OUT_OF_RANGE: '{field}[{i}]'={fv} must be finite within [-1e100, 1e100]."
         vals.append(fv)
     lo, hi = vals
-    if abs(hi - lo) <= 1e-12 * max(1.0, abs(lo), abs(hi)):
+    if abs(hi - lo) <= max(1e-300, 1e-12 * max(abs(lo), abs(hi))):
         return None, f"ERR_OUT_OF_RANGE: '{field}'=[{lo}, {hi}] is degenerate (lo == hi)."
     if str(scale or "").strip().lower() == "log10" and (lo <= 0.0 or hi <= 0.0):
         return None, f"ERR_OUT_OF_RANGE: '{field}'=[{lo}, {hi}] must be strictly positive (> 0) for log10 axes."
@@ -3143,7 +3177,13 @@ def _edit_validate_changes(
                         ),
                     }
         elif "font_size_pt" in norm_map and "position_preset" not in norm_map:
-            if isinstance(est_size, (list, tuple)) and len(est_size) == 2:
+            cur_fs = target_ref.get("font_size_pt")
+            enlarging = (
+                isinstance(cur_fs, (int, float))
+                and not isinstance(cur_fs, bool)
+                and float(norm_map["font_size_pt"]) > float(cur_fs)
+            )
+            if enlarging and isinstance(est_size, (list, tuple)) and len(est_size) == 2:
                 ew, eh = float(est_size[0]), float(est_size[1])
                 cur_lt = target_ref.get("lt_bbox_pct")
                 cur_anch = (
@@ -3153,7 +3193,7 @@ def _edit_validate_changes(
                 )
                 if isinstance(cur_anch, (list, tuple)) and len(cur_anch) == 2:
                     ax_c, ay_c = float(cur_anch[0]), float(cur_anch[1])
-                    if ax_c < 0.5 or ay_c < 0.5 or ax_c + ew > 99.5 or ay_c + eh > 99.5:
+                    if ax_c + ew > 99.5 or ay_c + eh > 99.5:
                         return [], {
                             "code": "ERR_OUT_OF_RANGE",
                             "detail": (
@@ -4351,7 +4391,7 @@ def _edit_verify_axis_readback(
                     lim_obs,
                     val,
                     rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
-                    abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+                    zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
                 )
                 and inv_obs == want_inv
             )
@@ -4425,7 +4465,7 @@ def _edit_target_applied(plan: Dict[str, Any], cand_inv: Dict[str, Any]) -> bool
                     ax_obj.get("limits"),
                     val,
                     rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
-                    abs_tol=_EDIT_AXIS_LIMIT_READBACK_ABS_TOL,
+                    zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
                 ):
                     return False
                 if bool(ax_obj.get("invert")) != (float(val[0]) > float(val[1])):
@@ -4820,11 +4860,7 @@ def _edit_target_page_allowed_regions(
                 pass
     half_extent_pt = max(max_w_pt * 0.5 + 2.5, max_sym_pt * 0.65 + 2.0)
     pad_y_pct = half_extent_pt / 72.0 / page_h_in * 100.0 + 0.4
-    pad_x_pct = (
-        half_extent_pt / 72.0 / page_w_in * 100.0 + 0.3
-        if max_sym_pt > 0.0
-        else 0.3
-    )
+    pad_x_pct = half_extent_pt / 72.0 / page_w_in * 100.0 + 0.3
     ylim = target_layer.get("ylim")
     y_bounds = target_plot.get("y_data_bounds")
     band: List[float]
