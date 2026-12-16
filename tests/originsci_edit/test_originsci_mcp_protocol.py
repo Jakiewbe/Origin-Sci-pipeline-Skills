@@ -207,6 +207,40 @@ class TestMcpProtocolAndGuardrails(_McpBase):
         finally:
             c.close()
 
+    def test_05_windows_ntfs_junction_rejected_even_pointing_inside_root(self):
+        """Windows NTFS directory junctions (mklink /J) must be rejected on both project_path and workspace_id paths."""
+        if os.name != "nt":
+            self.skipTest("Windows NTFS junction test")
+        real_sub = self.input_root / "real_sub"
+        real_sub.mkdir(parents=True, exist_ok=True)
+        (real_sub / "sample.opju").write_bytes(b"FAKE-OPJU")
+        junc_sub = self.input_root / "junc_sub"
+        import subprocess as _sp
+
+        mk = _sp.run(["cmd", "/c", "mklink", "/J", str(junc_sub), str(real_sub)], capture_output=True, text=True)
+        if mk.returncode != 0:
+            self.skipTest(f"mklink /J unavailable: {mk.stderr}")
+        try:
+            junc_ws = self.ws_root / "juncws"
+            junc_ws.mkdir(parents=True, exist_ok=True)
+            (junc_ws / "workspace.json").write_text(
+                json.dumps({"schema_version": 1, "workspace_id": "juncws", "source": {"path": str(junc_sub / "sample.opju")}}),
+                encoding="utf-8",
+            )
+            c = self._start()
+            try:
+                c.initialize()
+                r1 = c.call_tool("inspect_project", {"project_path": "junc_sub/sample.opju"})
+                self.assertTrue(r1.get("isError"), r1)
+                self.assertIn(text_payload(r1).get("error_code"), ("ERR_PATH_OUTSIDE_ROOT", "ERR_SOURCE_NOT_FOUND"))
+                r2 = c.call_tool("inspect_project", {"workspace_id": "juncws"})
+                self.assertTrue(r2.get("isError"), r2)
+                self.assertEqual(text_payload(r2).get("error_code"), "ERR_PATH_OUTSIDE_ROOT", text_payload(r2))
+            finally:
+                c.close()
+        finally:
+            _sp.run(["cmd", "/c", "rmdir", str(junc_sub)], capture_output=True)
+
 
 @unittest.skipUnless(_cli_python() is not None, "CLI python with originpro is not available")
 class TestMcpNativeFlow(_McpBase):

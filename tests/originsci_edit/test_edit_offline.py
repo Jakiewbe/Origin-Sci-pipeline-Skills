@@ -168,7 +168,7 @@ class TestPlanValidation(_Base):
             ws_dup_b, "r0", ref_a, [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
         )
         self.assertRejected(res_dup, "ERR_TARGET_SCOPE_MISMATCH")
-        # legacy manifest lacking scope_token must also reject unscoped ref
+        # legacy manifest lacking scope_token must be rejected by plan, preview, AND inspect
         man_p = ws_dup_b / "revisions" / "r0" / "manifest.json"
         man = json.loads(man_p.read_text(encoding="utf-8"))
         man["inventory"].pop("scope_token", None)
@@ -180,6 +180,12 @@ class TestPlanValidation(_Base):
             ws_dup_b, "r0", "r0-g1-l1-p1", [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
         )
         self.assertRejected(res_leg, "ERR_TARGET_SCOPE_MISMATCH")
+        with self.assertRaises(ValueError) as ctx_pv:
+            ono.edit_preview_graph(ws_dup_b, "r0", "FakePage")
+        self.assertIn("ERR_TARGET_SCOPE_MISMATCH", str(ctx_pv.exception))
+        with self.assertRaises(ValueError) as ctx_ins:
+            ono.inspect_edit_project(self.tmp / "dirB" / "source.opju", ws_dup_b)
+        self.assertIn("ERR_TARGET_SCOPE_MISMATCH", str(ctx_ins.exception))
 
     def test_19_missing_y_bounds_fails_closed_no_full_layer_fallback(self):
         page = {"height_in": 6.0}
@@ -438,6 +444,42 @@ class TestApplyFaultInjection(_Base):
         self.assertEqual(calls["n"], 2)
         self.assertEqual(res3["status"], "error")
         self.assertEqual(res3["error_code"], "ERR_RETRY_LIMIT_EXCEEDED")
+
+    def test_40c_interrupted_requests_isolate_staging_dirs(self):
+        """Requests A and B interrupting before promotion must never claim each other's staging directories."""
+        plan_a = fx.plan_color(self.ws, value="#174A83")
+        plan_b = fx.plan_color(self.ws, value="#008800")
+
+        def make_marker_stub(marker: bytes):
+            base_stub = fx.make_stub_execute(self.pages)
+
+            def _wrapped(**kwargs):
+                res = base_stub(**kwargs)
+                Path(kwargs["staged_proj"]).write_bytes(marker)
+                return res
+
+            return _wrapped
+
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"STAGED-A")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash A")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-iso-a")
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"STAGED-B")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash B")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_b["plan_id"], "req-iso-b")
+        # Both staging dirs exist independently
+        self.assertEqual((self.ws / "staging" / "r1__req-iso-a" / "project.opju").read_bytes(), b"STAGED-A")
+        self.assertEqual((self.ws / "staging" / "r1__req-iso-b" / "project.opju").read_bytes(), b"STAGED-B")
+        # Retrying A preserves A's own staged bytes (never B's) and leaves B untouched
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"STAGED-A2")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash A2")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-iso-a")
+        rec_a = _receipt(self.ws, "req-iso-a")
+        self.assertTrue(rec_a.get("preserved_staging_rel"))
+        self.assertEqual((self.ws / rec_a["preserved_staging_rel"] / "project.opju").read_bytes(), b"STAGED-A")
+        self.assertEqual((self.ws / "staging" / "r1__req-iso-b" / "project.opju").read_bytes(), b"STAGED-B")
 
     def test_41_crash_after_dir_promotion_before_ledger(self):
         plan = fx.plan_color(self.ws)
@@ -759,6 +801,30 @@ class TestUndoLifecycle(_Base):
         res = ono.edit_undo_change(self.ws, "r2", "undo-pv-miss")
         self.assertEqual(res["status"], "error")
         self.assertEqual(res["error_code"], "ERR_RECEIPT_ARTIFACTS_MISSING")
+
+    def test_54c_undo_missing_preview_does_not_switch_pointer_first_or_pending(self):
+        self._make_two_edits()
+        man_r1 = pio.edit_ws_read_revision_manifest(self.ws, pio.edit_ws_load(self.ws, verify_files=False), "r1")
+        pv_rel = man_r1["previews"]["FakePage"]["preview_rel"]
+        pv_path = self.ws / "revisions" / "r1" / pv_rel
+        # (a) First-time undo with missing parent preview -> fails AND pointer remains r2
+        pv_bytes = pv_path.read_bytes()
+        pv_path.unlink()
+        res_first = ono.edit_undo_change(self.ws, "r2", "undo-first-nopv")
+        self.assertEqual(res_first["status"], "error")
+        self.assertEqual(res_first["error_code"], "ERR_RECEIPT_ARTIFACTS_MISSING")
+        self.assertEqual(pio.edit_ws_load(self.ws)["current_revision"], "r2")
+        # (b) Crash before switch (pending receipt persisted), then preview deleted -> retry MUST NOT switch pointer
+        pv_path.write_bytes(pv_bytes)
+        with mock.patch.object(pio, "edit_ws_switch_current", side_effect=RuntimeError("crash before switch")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_undo_change(self.ws, "r2", "undo-pend-nopv")
+        self.assertEqual(pio.edit_ws_load(self.ws)["current_revision"], "r2")
+        pv_path.unlink()
+        res_pend = ono.edit_undo_change(self.ws, "r2", "undo-pend-nopv")
+        self.assertEqual(res_pend["status"], "error")
+        self.assertEqual(res_pend["error_code"], "ERR_RECEIPT_ARTIFACTS_MISSING")
+        self.assertEqual(pio.edit_ws_load(self.ws)["current_revision"], "r2")
 
     def test_55_crash_before_pointer_switch_then_retry(self):
         self._make_two_edits()

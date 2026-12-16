@@ -4332,6 +4332,13 @@ def inspect_edit_project(
                     "Use a new workspace to inspect the updated file."
                 )
             manifest = pio.edit_ws_read_revision_manifest(ws_root, ws, cur)
+            expected_scope = _edit_workspace_scope_token(ws, ws_root)
+            inv_scope = str((manifest.get("inventory") or {}).get("scope_token") or "")
+            if inv_scope != expected_scope:
+                raise ValueError(
+                    f"ERR_TARGET_SCOPE_MISMATCH: Existing workspace '{ws.get('workspace_id')}' has a legacy or "
+                    f"incompatible scope ({inv_scope!r} != {expected_scope!r}); inspect the project into a fresh workspace."
+                )
             return _edit_build_inspect_payload(ws_root, ws, manifest, inspected_fresh=False, source_unchanged=True)
         if ws.get("revisions"):
             raise ValueError("ERR_WORKSPACE_CORRUPT: workspace.json has revisions but no valid current_revision pointer.")
@@ -4396,9 +4403,10 @@ def edit_preview_graph(workspace_dir: str | Path, revision: str, page_ref: str) 
             f"ERR_TARGET_SCOPE_MISMATCH: Page ref '{ref}' lacks a workspace scope prefix "
             f"(expected '{expected_scope}-...')."
         )
-    if inv_scope and inv_scope != expected_scope:
+    if inv_scope != expected_scope:
         raise ValueError(
-            f"ERR_TARGET_SCOPE_MISMATCH: Revision {rev} inventory scope '{inv_scope}' does not match workspace scope '{expected_scope}'."
+            f"ERR_TARGET_SCOPE_MISMATCH: Revision {rev} inventory scope {inv_scope!r} is missing or does not match "
+            f"workspace scope {expected_scope!r}; inspect the project into a fresh workspace."
         )
     page_idx: Optional[int] = None
     if ref in refs and isinstance(refs[ref], dict):
@@ -5525,7 +5533,8 @@ def edit_apply_plan(
             }
 
         new_rev = pio.edit_ws_next_revision_id(ws)
-        prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{new_rev}")
+        stage_key = f"{new_rev}__{rid}"
+        prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
         preserved_interrupted_rel: Optional[str] = None
         if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress" and prior_staged_dir.is_dir():
             keep_int = f"_interrupted_{new_rev}_{rid}_try{attempt_count - 1}"
@@ -5536,9 +5545,9 @@ def edit_apply_plan(
                 os.rename(str(prior_staged_dir), str(keep_int_dir))
                 preserved_interrupted_rel = f"staging/{keep_int}"
             except OSError:
-                pio.edit_ws_purge_staging(ws_root, new_rev)
+                pio.edit_ws_purge_staging(ws_root, stage_key)
         else:
-            pio.edit_ws_purge_staging(ws_root, new_rev)
+            pio.edit_ws_purge_staging(ws_root, stage_key)
         in_prog_receipt: Dict[str, Any] = {
             "schema_version": EDIT_REQUEST_SCHEMA,
             "kind": "apply",
@@ -5551,11 +5560,12 @@ def edit_apply_plan(
             "execution_mode": "origin_native",
             "base_revision": base_rev,
             "target_revision": new_rev,
+            "stage_key": stage_key,
             "preserved_staging_rel": preserved_interrupted_rel,
             "started_at": _edit_now_iso(),
         }
         pio.edit_ws_save_request(ws_root, rid, in_prog_receipt)
-        staged_proj = pio.edit_ws_stage_project(ws_root, ws, base_rev, new_rev)
+        staged_proj = pio.edit_ws_stage_project(ws_root, ws, base_rev, new_rev, stage_key=stage_key)
         res = _edit_execute_staged_change(
             ws_root=ws_root,
             ws=ws,
@@ -5568,19 +5578,19 @@ def edit_apply_plan(
             failed_stage = str(res.get("exception_stage") or res.get("stage") or "")
             preserved_rel: Optional[str] = None
             if failed_stage in ("save", "reopen", "reopen_capture", "previews", "audit"):
-                staged_dir_cur = pio.edit_ws_paths(ws_root)["staging"] / new_rev
+                staged_dir_cur = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
                 if staged_dir_cur.is_dir():
                     keep_name = f"_failed_{new_rev}_{rid}_try{attempt_count}"
-                    keep_dir = pio.edit_ws_paths(ws_root)["staging"] / keep_name
+                    keep_dir = pio.edit_ws_member_path(ws_root, f"staging/{keep_name}")
                     if keep_dir.exists():
                         shutil.rmtree(keep_dir, ignore_errors=True)
                     try:
                         os.rename(str(staged_dir_cur), str(keep_dir))
                         preserved_rel = f"staging/{keep_name}"
                     except OSError:
-                        pio.edit_ws_purge_staging(ws_root, new_rev)
+                        pio.edit_ws_purge_staging(ws_root, stage_key)
             else:
-                pio.edit_ws_purge_staging(ws_root, new_rev)
+                pio.edit_ws_purge_staging(ws_root, stage_key)
             fail_receipt = {
                 "schema_version": EDIT_REQUEST_SCHEMA,
                 "kind": "apply",
@@ -5658,7 +5668,7 @@ def edit_apply_plan(
                 unexplained.append(f"{gname_k}: {err}")
                 comparisons[gname_k] = {"comparable": False, "error": err}
                 continue
-            c_abs = pio.edit_ws_member_path(ws_root, f"staging/{new_rev}/{cpv['preview_rel']}")
+            c_abs = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}/{cpv['preview_rel']}")
             stats = _edit_compare_preview_images(b_abs, c_abs)
             is_target_page = int(cpv.get("page_index") or 0) == target_page_idx
             stats["target_page"] = is_target_page
@@ -5688,17 +5698,17 @@ def edit_apply_plan(
         audit_ok = bool(audit.get("passed"))
         if unexplained or not audit_ok:
             preserved_rel2: Optional[str] = None
-            staged_dir_cur2 = pio.edit_ws_paths(ws_root)["staging"] / new_rev
+            staged_dir_cur2 = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
             if staged_dir_cur2.is_dir():
                 keep_name2 = f"_failed_{new_rev}_{rid}_try{attempt_count}"
-                keep_dir2 = pio.edit_ws_paths(ws_root)["staging"] / keep_name2
+                keep_dir2 = pio.edit_ws_member_path(ws_root, f"staging/{keep_name2}")
                 if keep_dir2.exists():
                     shutil.rmtree(keep_dir2, ignore_errors=True)
                 try:
                     os.rename(str(staged_dir_cur2), str(keep_dir2))
                     preserved_rel2 = f"staging/{keep_name2}"
                 except OSError:
-                    pio.edit_ws_purge_staging(ws_root, new_rev)
+                    pio.edit_ws_purge_staging(ws_root, stage_key)
             code = "ERR_UNEXPECTED_PREVIEW_CHANGE" if unexplained else "ERR_EDIT_AUDIT_FAILED"
             detail = (
                 "Preview verification failed: " + "; ".join(unexplained[:4])
@@ -5892,12 +5902,7 @@ def edit_undo_change(
                         "detail": f"Pending undo {rid!r} references unregistered revision {tgt!r}.",
                     }
                 cur_now = ws.get("current_revision")
-                if cur_now == exp_s:
-                    pio.edit_ws_switch_current(ws_root, ws, tgt)
-                    already = False
-                elif cur_now == tgt:
-                    already = True
-                else:
+                if cur_now not in (exp_s, tgt):
                     return {
                         **base_out,
                         "status": "error",
@@ -5918,7 +5923,13 @@ def edit_undo_change(
                         "status": "error",
                         "error_code": _extract_error_code(exc, "ERR_RECEIPT_ARTIFACTS_MISSING"),
                         "detail": f"Pending undo target revision {tgt!r} failed artifact verification: {exc}",
+                        "current_revision": cur_now,
                     }
+                if cur_now == exp_s:
+                    pio.edit_ws_switch_current(ws_root, ws, tgt)
+                    already = False
+                else:
+                    already = True
                 receipt = _edit_finalize_undo_receipt(ws_root, ws, tgt, exp_s, rid, eff_digest)
                 pio.edit_ws_save_request(ws_root, rid, receipt)
                 payload = dict(receipt)
@@ -5960,7 +5971,17 @@ def edit_undo_change(
                 "detail": f"Parent revision {parent!r} of {exp_s!r} is not registered in the workspace ledger.",
                 "current_revision": cur,
             }
-        pio.edit_ws_read_revision_manifest(ws_root, ws, parent)
+        parent_manifest = pio.edit_ws_read_revision_manifest(ws_root, ws, parent)
+        try:
+            pio.edit_ws_verify_preview_files(ws_root, parent, parent_manifest.get("previews") or {})
+        except Exception as exc:
+            return {
+                **base_out,
+                "status": "error",
+                "error_code": _extract_error_code(exc, "ERR_RECEIPT_ARTIFACTS_MISSING"),
+                "detail": f"Parent revision {parent!r} failed preview verification: {exc}",
+                "current_revision": cur,
+            }
         pending_receipt: Dict[str, Any] = {
             "schema_version": EDIT_REQUEST_SCHEMA,
             "kind": "undo",

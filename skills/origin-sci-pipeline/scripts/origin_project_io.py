@@ -8012,6 +8012,7 @@ _EDIT_WS_PROJECT_NAME = "project.opju"
 _EDIT_WS_REV_RE = re.compile(r"^r[0-9]{1,6}$")
 _EDIT_WS_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EDIT_WS_PLAN_RE = re.compile(r"^pl-[0-9a-f]{16}$")
+_EDIT_WS_STAGE_RE = re.compile(r"^r[0-9]{1,6}(?:__[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
 
 
 def edit_ws_now_iso() -> str:
@@ -8393,13 +8394,19 @@ def edit_ws_read_revision_manifest(ws_root: str | Path, ws: Dict[str, Any], rev_
     return edit_ws_read_json(files["manifest_path"], label=f"manifest of {rev_id}")
 
 
+def edit_ws_validate_stage_key(raw_key: Any) -> str:
+    if not isinstance(raw_key, str) or not _EDIT_WS_STAGE_RE.fullmatch(raw_key.strip()):
+        raise ValueError(f"ERR_INVALID_STAGE: Invalid staging key {raw_key!r}.")
+    return raw_key.strip()
+
+
 def edit_ws_purge_staging(ws_root: str | Path, rev_id: Optional[str] = None) -> None:
     staging = edit_ws_member_path(ws_root, "staging")
     if not staging.is_dir():
         return
     if rev_id:
-        edit_ws_validate_revision_id(rev_id)
-        targets = [edit_ws_member_path(ws_root, f"staging/{rev_id}")]
+        skey = edit_ws_validate_stage_key(rev_id)
+        targets = [edit_ws_member_path(ws_root, f"staging/{skey}")]
     else:
         targets = [edit_ws_member_path(ws_root, f"staging/{p.name}") for p in staging.iterdir()]
     for t in targets:
@@ -8414,18 +8421,25 @@ def edit_ws_purge_staging(ws_root: str | Path, rev_id: Optional[str] = None) -> 
             pass
 
 
-def edit_ws_stage_project(ws_root: str | Path, ws: Dict[str, Any], base_rev: str, new_rev: str) -> Path:
-    """Copy the base revision project into fresh `staging/<new_rev>/project.opju` and verify its hash."""
+def edit_ws_stage_project(
+    ws_root: str | Path,
+    ws: Dict[str, Any],
+    base_rev: str,
+    new_rev: str,
+    *,
+    stage_key: Optional[str] = None,
+) -> Path:
+    """Copy the base revision project into fresh `staging/<stage_key>/project.opju` and verify its hash."""
     edit_ws_validate_revision_id(new_rev)
+    skey = edit_ws_validate_stage_key(stage_key if stage_key is not None else new_rev)
     root = Path(ws_root).resolve()
     base_rec = (ws.get("revisions") or {}).get(base_rev)
     if not isinstance(base_rec, dict):
         raise ValueError(f"ERR_REVISION_MISSING: Unknown base revision {base_rev!r}.")
     files = edit_ws_verify_revision_files(root, base_rev, base_rec)
-    stages = edit_ws_paths(root)["staging"]
-    staged_dir = stages / new_rev
+    staged_dir = edit_ws_member_path(root, f"staging/{skey}")
     if staged_dir.exists():
-        edit_ws_purge_staging(root, new_rev)
+        edit_ws_purge_staging(root, skey)
     staged_dir.mkdir(parents=True, exist_ok=False)
     dest = staged_dir / _EDIT_WS_PROJECT_NAME
     shutil.copy2(files["project_path"], dest)
@@ -8459,11 +8473,13 @@ def edit_ws_commit_revision(
     edit_ws_validate_revision_id(rev_id)
     root = Path(ws_root).resolve()
     paths = edit_ws_paths(root)
-    staged_dir = edit_ws_member_path(root, f"staging/{rev_id}")
-    staged_proj = Path(staged_project).resolve()
+    staged_proj = assert_no_symlink_lineage(staged_project, label="staged_project")
+    expected_skey = f"{rev_id}__{request_id}" if request_id and staged_proj.parent.name == f"{rev_id}__{request_id}" else rev_id
+    skey = edit_ws_validate_stage_key(expected_skey)
+    staged_dir = edit_ws_member_path(root, f"staging/{skey}")
     if staged_proj.parent != staged_dir.resolve() or not staged_proj.is_file():
         raise ValueError(f"ERR_WORKSPACE_CORRUPT: Staged project '{staged_proj}' must live in '{staged_dir}'.")
-    rev_dir = paths["revisions"] / rev_id
+    rev_dir = edit_ws_member_path(root, f"revisions/{rev_id}")
     if rev_dir.exists():
         raise RuntimeError(f"ERR_REVISION_EXISTS: Revision {rev_id} already exists in '{rev_dir}'.")
     proj_sha = tc.sha256_file(staged_proj)

@@ -59,6 +59,46 @@ def _log(msg: str) -> None:
     print(f"[originsci-mcp] {msg}", file=sys.stderr, flush=True)
 
 
+def _is_symlink_or_junction(path_obj: Path) -> bool:
+    """Detect POSIX/Windows symlinks AND Windows NTFS directory junctions without dereferencing."""
+    s = str(path_obj)
+    if os.path.islink(s):
+        return True
+    is_junc = getattr(os.path, "isjunction", None)
+    if callable(is_junc):
+        try:
+            if bool(is_junc(s)):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(s)
+        rep_tag = int(getattr(st, "st_reparse_tag", 0) or 0)
+        if rep_tag in (0xA0000003, 0xA000000C):  # IO_REPARSE_TAG_MOUNT_POINT / IO_REPARSE_TAG_SYMLINK
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _assert_no_symlink_components(raw_path: Path, label: str) -> None:
+    """Reject any symlink or NTFS junction along the lexically normalized path (without dereferencing)."""
+    abs_p = Path(os.path.abspath(str(raw_path)))
+    parts = abs_p.parts
+    if not parts:
+        return
+    cur = Path(parts[0])
+    for seg in parts[1:]:
+        cur = cur / seg
+        try:
+            if _is_symlink_or_junction(cur):
+                raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} contains a symlink or junction: {cur}")
+        except McpToolError:
+            raise
+        except OSError:
+            pass
+
+
 def _input_roots() -> List[Path]:
     raw = os.environ.get("ORIGINSCI_MCP_INPUT_ROOT", "").strip()
     if not raw:
@@ -66,30 +106,15 @@ def _input_roots() -> List[Path]:
     parts = [p.strip() for p in re.split(r"[;]", raw) if p.strip()]
     roots: List[Path] = []
     for part in parts:
-        p = Path(os.path.expandvars(part)).resolve()
+        raw_p = Path(os.path.expandvars(part))
+        _assert_no_symlink_components(raw_p, "authorized input root")
+        p = raw_p.resolve()
         if not p.is_dir():
             raise McpToolError("ERR_MCP_NOT_CONFIGURED", f"authorized input root is missing or not a directory: {part}")
         roots.append(p)
     if not roots:
         raise McpToolError("ERR_MCP_NOT_CONFIGURED", "ORIGINSCI_MCP_INPUT_ROOT has no usable directories")
     return roots
-
-
-def _assert_no_symlink_components(raw_path: Path, label: str) -> None:
-    """Reject any symlink/junction component along the raw un-resolved path before calling `.resolve()`."""
-    parts = raw_path.parts
-    if not parts:
-        return
-    cur = Path(parts[0])
-    for seg in parts[1:]:
-        cur = cur / seg
-        try:
-            if cur.is_symlink():
-                raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} contains a symlink component: {cur}")
-        except McpToolError:
-            raise
-        except OSError:
-            pass
 
 
 def _workspace_root() -> Path:
@@ -119,11 +144,10 @@ def _validate_rev(raw: Any, label: str) -> str:
 
 
 def _workspace_dir(wid: str, ws_root: Path) -> Path:
-    if ws_root.is_symlink():
-        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "workspace root must not be a symlink")
+    _assert_no_symlink_components(ws_root, "workspace root")
     p = ws_root / wid
-    if p.is_symlink():
-        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"workspace {wid!r} is a symlink")
+    if _is_symlink_or_junction(p):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"workspace {wid!r} is a symlink or junction")
     try:
         p.resolve().relative_to(ws_root.resolve())
     except ValueError as exc:
@@ -155,7 +179,7 @@ def _assert_under_input_roots(raw_path: str) -> Path:
         for seg in rel_parts:
             cur = cur / seg
             try:
-                if cur.is_symlink():
+                if _is_symlink_or_junction(cur):
                     symlink_hit = True
                     break
             except OSError:
@@ -189,11 +213,12 @@ def _resolve_input_project(rel: str) -> Path:
         for seg in segs:
             cur = cur / seg
             try:
-                if cur.is_symlink():
+                if _is_symlink_or_junction(cur):
                     symlink = True
                     break
             except OSError:
-                pass
+                symlink = True
+                break
         if symlink:
             continue
         try:

@@ -128,66 +128,6 @@ try:
                 _fast_res = _fast_tpl
             print(json.dumps(_fast_res, ensure_ascii=False, indent=2))
             sys.exit(0)
-    if (
-        __name__ == "__main__"
-        and (not _has_help)
-        and _args_no_dbg
-        and _args_no_dbg[0] in ("preview-graph", "plan-edit", "undo-edit")
-    ):
-        import origin_native_ops as _ono_fast
-
-        _ed_cmd = _args_no_dbg[0]
-        _ed_parser = argparse.ArgumentParser(prog=f"run_pipeline.py {_ed_cmd}", add_help=False)
-        _ed_parser.add_argument("--debug-traceback", action="store_true", default=False)
-        _ed_parser.add_argument("cmd", choices=[_ed_cmd])
-        if _ed_cmd == "preview-graph":
-            _ed_parser.add_argument("--workspace", required=True)
-            _ed_parser.add_argument("--revision", required=True)
-            _ed_parser.add_argument("--page", required=True)
-        elif _ed_cmd == "plan-edit":
-            _ed_parser.add_argument("--workspace", required=True)
-            _ed_parser.add_argument("--base-revision", required=True)
-            _ed_parser.add_argument("--target", dest="target_ref", required=True)
-            _ed_parser.add_argument("--changes", required=True)
-        else:
-            _ed_parser.add_argument("--workspace", required=True)
-            _ed_parser.add_argument("--expect-current", dest="expected_revision", required=True)
-            _ed_parser.add_argument("--request-id", required=True)
-        try:
-            _ed_args, _ed_unk = _ed_parser.parse_known_args(_raw_argv)
-        except SystemExit:
-            _ed_args, _ed_unk = None, ["_"]
-        if _ed_args is not None and not _ed_unk:
-            try:
-                if _ed_cmd == "preview-graph":
-                    _ed_out: Any = _ono_fast.edit_preview_graph(_ed_args.workspace, _ed_args.revision, _ed_args.page)
-                elif _ed_cmd == "plan-edit":
-                    _raw_ch_f = str(_ed_args.changes).strip()
-                    _parsed_ch_f = (
-                        json.loads(Path(_raw_ch_f[1:]).resolve().read_text(encoding="utf-8"))
-                        if _raw_ch_f.startswith("@")
-                        else json.loads(_raw_ch_f)
-                    )
-                    _ed_out = _ono_fast.edit_plan_change(
-                        _ed_args.workspace,
-                        _ed_args.base_revision,
-                        _ed_args.target_ref,
-                        _parsed_ch_f,
-                    )
-                else:
-                    _ed_out = _ono_fast.edit_undo_change(
-                        _ed_args.workspace,
-                        _ed_args.expected_revision,
-                        _ed_args.request_id,
-                    )
-            except Exception:
-                if _ed_args.debug_traceback:
-                    raise
-                # Fall through to standard `main()` so `_format_cli_exception` emits the exact canonical error contract.
-                _ed_out = None
-            if _ed_out is not None:
-                print(json.dumps(_ed_out, ensure_ascii=False, indent=2))
-                sys.exit(0 if isinstance(_ed_out, dict) and _ed_out.get("status") == "success" else 2)
     import chart_grammar
     import domain_workflows
     import excel_exporter
