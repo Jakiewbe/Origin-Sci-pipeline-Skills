@@ -5360,6 +5360,57 @@ def _edit_recover_apply_request(
     return None
 
 
+def _edit_find_unique_legacy_stage_dir(
+    ws_root: Path,
+    rid: str,
+    existing: Dict[str, Any],
+) -> Optional[Path]:
+    """Locate a pre-upgrade `staging/r<n>__<...>` directory ONLY if uniquely owned by `rid`.
+
+    Normalizes Windows trailing-dot directory names (`r1__req-a.` -> `r1__req-a`), checks exact on-disk
+    casing, and scans `requests/*.json` to fail-safe (return None, leaving disk untouched) whenever
+    another request_id maps to the same legacy staging directory or any receipt file cannot be verified.
+    """
+    raw_skey = existing.get("stage_key")
+    if not isinstance(raw_skey, str):
+        return None
+    rec_skey = raw_skey.strip()
+    if not rec_skey or not pio._EDIT_WS_LEGACY_STAGE_RE.fullmatch(rec_skey):
+        return None
+    norm_skey = rec_skey.rstrip(".") if os.name == "nt" else rec_skey
+    if not norm_skey or norm_skey.endswith(".") or not pio._EDIT_WS_LEGACY_STAGE_RE.fullmatch(norm_skey):
+        return None
+    try:
+        cand_dir = pio.edit_ws_member_path(ws_root, f"staging/{norm_skey}")
+    except ValueError:
+        return None
+    if not cand_dir.is_dir() or cand_dir.resolve().name != norm_skey:
+        return None
+    req_dir = pio.edit_ws_paths(ws_root)["requests"]
+    if not req_dir.is_dir():
+        return None
+    target_cmp = norm_skey.lower() if os.name == "nt" else norm_skey
+    for entry in req_dir.iterdir():
+        if entry.suffix.lower() != ".json":
+            continue
+        if pio.is_symlink_or_junction(entry):
+            return None
+        try:
+            other = pio.edit_ws_read_json(entry, label=f"request receipt {entry.name}")
+        except Exception:
+            return None
+        if other.get("request_id") == rid:
+            continue
+        other_raw = other.get("stage_key")
+        if not isinstance(other_raw, str) or not other_raw.strip():
+            continue
+        other_norm = other_raw.strip().rstrip(".") if os.name == "nt" else other_raw.strip()
+        other_cmp = other_norm.lower() if os.name == "nt" else other_norm
+        if other_cmp == target_cmp:
+            return None
+    return cand_dir
+
+
 def edit_apply_plan(
     workspace_dir: str | Path,
     plan_id: str,
@@ -5534,35 +5585,29 @@ def edit_apply_plan(
 
         new_rev = pio.edit_ws_next_revision_id(ws)
         stage_key = pio.edit_ws_stage_key(new_rev, rid)
-        prior_stage_key = stage_key
-        if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress":
-            rec_skey = existing.get("stage_key")
-            if (
-                isinstance(rec_skey, str)
-                and rec_skey.strip()
-                and not rec_skey.strip().endswith(".")
-                and pio._EDIT_WS_STAGE_RE.fullmatch(rec_skey.strip())
-            ):
-                prior_stage_key = rec_skey.strip()
-        prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{prior_stage_key}")
+        prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
         preserved_interrupted_rel: Optional[str] = None
-        if (
-            attempt_count > 1
-            and existing is not None
-            and existing.get("status") == "in_progress"
-            and prior_staged_dir.is_dir()
-            and prior_staged_dir.resolve().name == prior_stage_key
-        ):
+        if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress":
             keep_int = f"_interrupted_{stage_key}_try{attempt_count - 1}"
             keep_int_dir = pio.edit_ws_member_path(ws_root, f"staging/{keep_int}")
-            if keep_int_dir.exists():
-                shutil.rmtree(keep_int_dir, ignore_errors=True)
-            try:
-                os.rename(str(prior_staged_dir), str(keep_int_dir))
-                preserved_interrupted_rel = f"staging/{keep_int}"
-            except OSError:
-                pio.edit_ws_purge_staging(ws_root, prior_stage_key)
-            if prior_stage_key != stage_key:
+            if prior_staged_dir.is_dir():
+                if keep_int_dir.exists():
+                    shutil.rmtree(keep_int_dir, ignore_errors=True)
+                try:
+                    os.rename(str(prior_staged_dir), str(keep_int_dir))
+                    preserved_interrupted_rel = f"staging/{keep_int}"
+                except OSError:
+                    pio.edit_ws_purge_staging(ws_root, stage_key)
+            else:
+                legacy_dir = _edit_find_unique_legacy_stage_dir(ws_root, rid, existing)
+                if legacy_dir is not None:
+                    if keep_int_dir.exists():
+                        shutil.rmtree(keep_int_dir, ignore_errors=True)
+                    try:
+                        os.rename(str(legacy_dir), str(keep_int_dir))
+                        preserved_interrupted_rel = f"staging/{keep_int}"
+                    except OSError:
+                        pass
                 pio.edit_ws_purge_staging(ws_root, stage_key)
         else:
             pio.edit_ws_purge_staging(ws_root, stage_key)
