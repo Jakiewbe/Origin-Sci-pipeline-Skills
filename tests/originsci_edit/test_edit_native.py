@@ -511,6 +511,171 @@ class TestNativeEditChain(unittest.TestCase):
         self.assertIn("ERR_PLOT_SOURCE_FORMULA_OR_LOCKED", [r["code"] for r in by_p[5]["reject_reasons"]])
         self.assertEqual(sorted(p.name for p in (ws / "revisions").iterdir()), ["r0"])
 
+    def test_09_d2_legend_position_fsize_undo_replay_native(self):
+        """D2 native e2e: legend position_preset, fractional font_size_pt, combined anchor+fsize, replay, undo & raw readback."""
+        import origin_builder as ob
+
+        d2_opju = self.tmp_root / "d2_legend.opju"
+        with ob.origin_session() as op:
+            op.new()
+            wb = op.new_book("w", "D2LegData")
+            wks = wb[0]
+            wks.from_list(0, [0.0, 1.0, 2.0, 3.0, 4.0], lname="X", units="s", axis="X")
+            wks.from_list(1, [1.0, 2.0, 1.9, 3.1, 2.8], lname="Alpha", units="mV", axis="Y")
+            wks.from_list(2, [0.6, 1.3, 2.2, 2.6, 3.6], lname="Beta", units="mV", axis="Y")
+            gp = op.new_graph("D2Leg")
+            gl = gp[0]
+            p1 = gl.add_plot(wks, coly=1, colx=0, type="l")
+            p1.color = "#174A83"
+            p2 = gl.add_plot(wks, coly=2, colx=0, type="l")
+            p2.color = "#D95F02"
+            gl.rescale()
+            orig_leg_text = "\\l(1) %(1)\r\n\\l(2) %(2)"
+            gl.obj.GraphObjects("Legend").Text = orig_leg_text
+            ob.set_graph_page_inches(gp, 8.0, 6.0)
+            op.wait("r")
+            ob.save_working_project(op, d2_opju)
+
+        sha_src = _sha(d2_opju)
+        ws = self.tmp_root / "ws_d2_leg"
+        ins = ono.inspect_edit_project(d2_opju, ws)
+        self.assertEqual(ins["status"], "success", ins)
+        self.assertEqual(len(ins["objects"]), 2)
+        self.assertEqual(len(ins["legends"]), 1)
+        leg0 = ins["legends"][0]
+        self.assertTrue(leg0["editable"], leg0)
+        self.assertEqual(leg0["raw_text"], orig_leg_text)
+        self.assertEqual(leg0["editable_properties"], ["position_preset", "anchor_page_pct", "font_size_pt"])
+
+        def _lref(rev: str) -> str:
+            return leg0["ref"].replace("-r0-", f"-{rev}-")
+
+        # Turn 1 (r0 -> r1): position_preset -> bottom_right
+        pl1 = ono.edit_plan_change(
+            ws, "r0", _lref("r0"),
+            [{"property": "position_preset", "expected": leg0["position_preset"], "value": "bottom_right"}],
+        )
+        self.assertEqual(pl1["status"], "success", pl1)
+        r1 = ono.edit_apply_plan(ws, pl1["plan_id"], "d2-t1")
+        self.assertEqual(r1["status"], "success", r1)
+        self.assertTrue(r1["reopen_verified"])
+        self.assertTrue(r1["audit"]["passed"], r1["audit"])
+        self.assertTrue(r1["preview_comparison"]["D2Leg"]["region_audit"]["ok"], r1["preview_comparison"])
+        self.assertEqual(r1["preview_comparison"]["D2Leg"]["region_audit"]["outside_allowed_pixels"], 0)
+        man1 = pio.edit_ws_read_revision_manifest(ws, pio.edit_ws_load(ws), "r1")
+        leg1 = man1["inventory"]["pages"][0]["layers"][0]["legend"]
+        self.assertEqual(leg1["position_preset"], "bottom_right")
+        self.assertEqual(leg1["raw_text"], orig_leg_text)
+
+        # Turn 2 (r1 -> r2): fractional font_size_pt -> 14.5
+        pl2 = ono.edit_plan_change(
+            ws, "r1", _lref("r1"),
+            [{"property": "font_size_pt", "expected": leg1["font_size_pt"], "value": 14.5}],
+        )
+        self.assertEqual(pl2["status"], "success", pl2)
+        r2 = ono.edit_apply_plan(ws, pl2["plan_id"], "d2-t2")
+        self.assertEqual(r2["status"], "success", r2)
+        self.assertTrue(r2["audit"]["passed"], r2["audit"])
+        self.assertTrue(r2["preview_comparison"]["D2Leg"]["region_audit"]["ok"], r2["preview_comparison"])
+        self.assertEqual(r2["preview_comparison"]["D2Leg"]["region_audit"]["outside_allowed_pixels"], 0)
+        man2 = pio.edit_ws_read_revision_manifest(ws, pio.edit_ws_load(ws), "r2")
+        leg2 = man2["inventory"]["pages"][0]["layers"][0]["legend"]
+        self.assertAlmostEqual(float(leg2["font_size_pt"]), 14.5, places=2)
+        self.assertEqual(leg2["raw_text"], orig_leg_text)
+
+        # Turn 3 (r2 -> r3): combined anchor_page_pct + font_size_pt
+        pl3 = ono.edit_plan_change(
+            ws, "r2", _lref("r2"),
+            [
+                {"property": "anchor_page_pct", "expected": leg2["anchor_page_pct"], "value": [22.0, 20.0]},
+                {"property": "font_size_pt", "expected": 14.5, "value": 16.0},
+            ],
+        )
+        self.assertEqual(pl3["status"], "success", pl3)
+        r3 = ono.edit_apply_plan(ws, pl3["plan_id"], "d2-t3")
+        self.assertEqual(r3["status"], "success", r3)
+        self.assertTrue(r3["audit"]["passed"], r3["audit"])
+        self.assertTrue(r3["preview_comparison"]["D2Leg"]["region_audit"]["ok"], r3["preview_comparison"])
+        self.assertEqual(r3["preview_comparison"]["D2Leg"]["region_audit"]["outside_allowed_pixels"], 0)
+
+        # Idempotent replay
+        r3b = ono.edit_apply_plan(ws, pl3["plan_id"], "d2-t3")
+        self.assertTrue(r3b["idempotent_replay"])
+        self.assertEqual(r3b["revision"], "r3")
+
+        # Undo r3 -> r2 and verify hashes preserved
+        rev_hashes = {rv: _sha(ws / "revisions" / rv / "project.opju") for rv in ("r0", "r1", "r2", "r3")}
+        u1 = ono.edit_undo_change(ws, "r3", "d2-undo-1")
+        self.assertEqual(u1["status"], "success")
+        self.assertEqual(u1["revision"], "r2")
+        self.assertEqual(_sha(d2_opju), sha_src)
+        for rv, old_h in rev_hashes.items():
+            self.assertEqual(_sha(ws / "revisions" / rv / "project.opju"), old_h)
+
+        # Independent raw originpro verification on r3
+        with ob.origin_session() as op:
+            pio.reopen_project_readonly(op, ws / "revisions" / "r3" / "project.opju", open_fn=ob.open_working_project)
+            gp = op.find_graph("D2Leg")
+            gl = gp[0]
+            ob.activate_layer(op, gp, 1)
+            go = gl.obj.GraphObjects("Legend")
+            self.assertEqual(str(go.Text), orig_leg_text)
+            self.assertAlmostEqual(float(op.lt_float("Legend.fsize")), 16.0, places=2)
+            self.assertEqual(int(round(float(op.lt_float("Legend.attach")))), 1)
+
+    def test_10_d2_legend_boundaries_rejected_native(self):
+        """D2 native boundaries: hidden legend, multiple legends, inline font override, and polar non-2D layer."""
+        import origin_builder as ob
+
+        b_opju = self.tmp_root / "d2_leg_boundaries.opju"
+        with ob.origin_session() as op:
+            op.new()
+            wb = op.new_book("w", "D2BData")
+            wks = wb[0]
+            wks.from_list(0, [1.0, 2.0, 3.0, 4.0], lname="X", axis="X")
+            wks.from_list(1, [1.5, 2.5, 2.0, 3.5], lname="Y", axis="Y")
+
+            g1 = op.new_graph("HidLeg")
+            g1[0].add_plot(wks, coly=1, colx=0, type="l")
+            ob.activate_layer(op, g1, 1)
+            g1[0].lt_exec("Legend.show=0;")
+
+            g2 = op.new_graph("MulLeg")
+            g2[0].add_plot(wks, coly=1, colx=0, type="l")
+            ob.activate_layer(op, g2, 1)
+            g2[0].lt_exec('label -s -n ExtraLeg "\\l(1) Extra";')
+
+            g3 = op.new_graph("RichLeg")
+            g3[0].add_plot(wks, coly=1, colx=0, type="l")
+            g3[0].obj.GraphObjects("Legend").Text = "\\l(1) \\f:Times New Roman(%(1))"
+
+            g4 = op.new_graph("PolarLeg", template="polar")
+            g4[0].add_plot(wks, coly=1, colx=0, type="l")
+            op.wait("r")
+            ob.save_working_project(op, b_opju)
+
+        ws = self.tmp_root / "ws_d2_bound"
+        ins = ono.inspect_edit_project(b_opju, ws)
+        self.assertEqual(ins["status"], "success", ins)
+        by_g = {lg["page_short_name"]: lg for lg in ins["legends"]}
+        self.assertEqual(set(by_g.keys()), {"HidLeg", "MulLeg", "RichLeg", "PolarLeg"})
+        expected_codes = {
+            "HidLeg": "ERR_LEGEND_HIDDEN",
+            "MulLeg": "ERR_LEGEND_MULTIPLE",
+            "RichLeg": "ERR_LEGEND_INLINE_FONT_OVERRIDE",
+            "PolarLeg": "ERR_LAYER_NOT_2D_CARTESIAN",
+        }
+        for gname, want_code in expected_codes.items():
+            lg = by_g[gname]
+            self.assertFalse(lg["editable"], lg)
+            self.assertIn(want_code, [r["code"] for r in lg["reject_reasons"]], (gname, lg))
+            rej = ono.edit_plan_change(
+                ws, "r0", lg["ref"], [{"property": "font_size_pt", "expected": 18.0, "value": 14.0}]
+            )
+            self.assertEqual(rej["status"], "rejected")
+            self.assertEqual(rej["error_code"], "ERR_TARGET_NOT_EDITABLE")
+        self.assertEqual(sorted(p.name for p in (ws / "revisions").iterdir()), ["r0"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

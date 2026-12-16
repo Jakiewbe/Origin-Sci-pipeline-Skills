@@ -150,6 +150,25 @@ class TestEditCli(unittest.TestCase):
             self.assertEqual(info["rc"], expected_rc, f"{cli_args}: {info} stdout={proc.stdout}")
             self.assertEqual(info["heavy"], [], f"{cli_args} leaked heavy modules: {info['heavy']}")
 
+    def test_07_legend_plan_edit_cli_and_preview_graph(self):
+        ws_leg, _ = fx.make_workspace(self.tmp / "leg_ws", legend_editable=True, workspace_id="legcli")
+        lref = fx.legend_ref(ws_leg, "r0", 1, 1)
+        rc_pv, pay_pv, _, err_pv = _run(["preview-graph", "--workspace", str(ws_leg), "--revision", "r0", "--page", lref])
+        self.assertEqual(rc_pv, 0, err_pv)
+        self.assertEqual(pay_pv["page_short_name"], "FakePage")
+        changes = json.dumps([
+            {"property": "position_preset", "expected": "top_right", "value": "bottom_left"},
+            {"property": "font_size_pt", "expected": 18.0, "value": 14.5},
+        ])
+        rc_pl, pay_pl, out_pl, err_pl = _run([
+            "plan-edit", "--workspace", str(ws_leg), "--base-revision", "r0",
+            "--target", lref, "--changes", changes,
+        ])
+        self.assertEqual(rc_pl, 0, err_pl or out_pl)
+        self.assertEqual(pay_pl["status"], "success")
+        self.assertEqual(pay_pl["target"]["kind"], "legend")
+        self.assertEqual(pay_pl["new_values"], {"position_preset": "bottom_left", "font_size_pt": 14.5})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

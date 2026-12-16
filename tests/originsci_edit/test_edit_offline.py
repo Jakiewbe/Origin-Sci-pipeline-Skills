@@ -1343,5 +1343,304 @@ class TestD1LineStyleAndScatter(_Base):
         self.assertEqual(list((self.ws / "staging").iterdir()), [])
 
 
+class TestD1HardeningAndD2Legend(_Base):
+    def assertRejected(self, res, code):
+        self.assertEqual(res["status"], "rejected", res)
+        self.assertEqual(res["error_code"], code, res)
+
+    def test_79_symbol_size_tolerance_tightened_to_0005_pt(self):
+        ws_sc, _ = fx.make_workspace(
+            self.tmp / "sc_tol", color="#2E7D32", curve_kind="scatter", symbol_size_pt=9.0, workspace_id="sctol"
+        )
+        ref_sc = fx.plot_ref(ws_sc, "r0", 1, 1, 1)
+        bad = ono.edit_plan_change(
+            ws_sc, "r0", ref_sc, [{"property": "symbol_size_pt", "expected": 9.04, "value": 12.0}]
+        )
+        self.assertRejected(bad, "ERR_EXPECTED_VALUE_MISMATCH")
+        ok = ono.edit_plan_change(
+            ws_sc, "r0", ref_sc, [{"property": "symbol_size_pt", "expected": 9.0, "value": 12.0}]
+        )
+        self.assertEqual(ok["status"], "success", ok)
+        self.assertFalse(
+            ono._edit_diff_allowed(
+                {"path": "pages.1.layers.1.plots.1.symbol_size_pt", "base": 9.0, "candidate": 12.04},
+                ok,
+                ok["target"],
+            )
+        )
+        rb_ok, _ = ono._edit_verify_readback(ok, {"symbol_size_pt": 12.04}, {"kind": "scatter", "theme_symbol_size_pt": 12.04})
+        self.assertFalse(rb_ok)
+
+    def test_80_plan_stale_checks_line_style_symbol_color_and_symbol_size(self):
+        ws_ls, _ = fx.make_workspace(
+            self.tmp / "ls_stale",
+            color="#FF0000",
+            curve_kind="line_symbol",
+            line_style="solid",
+            symbol_color="#2E7D32",
+            symbol_size_pt=8.0,
+            workspace_id="lsstale",
+        )
+        ref_ls = fx.plot_ref(ws_ls, "r0", 1, 1, 1)
+        pl = ono.edit_plan_change(
+            ws_ls, "r0", ref_ls, [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
+        )
+        self.assertEqual(pl["status"], "success", pl)
+        plan_path = Path(pl["plan_path"])
+        for field, mutated in (("line_style", "dash"), ("symbol_color", "#174A83"), ("symbol_size_pt", 11.0)):
+            tampered = json.loads(plan_path.read_text(encoding="utf-8"))
+            tampered["target"][field] = mutated
+            plan_path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+            res = ono.edit_apply_plan(ws_ls, pl["plan_id"], f"stale-{field}")
+            self.assertEqual(res["status"], "error", (field, res))
+            self.assertEqual(res["error_code"], "ERR_PLAN_STALE", (field, res))
+
+    def test_81_unmapped_line_style_filtered_and_symbol_gates_fail_closed_on_none(self):
+        inv = fx.fake_inventory("r0", curve_kind="line")
+        inv["pages"][0]["layers"][0]["plots"][0]["line_style"] = None
+        inv["pages"][0]["layers"][0]["plots"][0]["line_style_code"] = 7
+        props = ono._edit_plot_editable_properties("line", True, None)
+        self.assertEqual(props, ["line_color", "line_width_pt"])
+        pl_ref = next(k for k, v in inv["refs"].items() if v.get("kind") == "plot")
+        inv["refs"][pl_ref]["line_style"] = None
+        inv["refs"][pl_ref]["editable_properties"] = props
+        tgt = ono._edit_plan_target_from_ref(inv, pl_ref)
+        assert tgt is not None
+        self.assertEqual(tgt["editable_properties"], ["line_color", "line_width_pt"])
+        _, err = ono._edit_validate_changes([{"property": "line_style", "expected": "solid", "value": "dash"}], tgt)
+        self.assertIsNotNone(err)
+        self.assertEqual(err["code"], "ERR_PROPERTY_NOT_APPLICABLE")
+
+        base_scatter = {
+            "kind": "scatter",
+            "is_error_bar": False,
+            "group_state": 0,
+            "colorinc": 0,
+            "colormap": "Classic",
+            "symbol_color": "#2E7D32",
+            "solid_symbol_color_hex": "#2E7D32",
+            "symbol_size_pt": 9.0,
+            "theme_symbol_fill_color_int": -9,
+            "theme_symbol_type": 0,
+            "theme_symbol_size_unit": 0,
+            "binding_status": "ok",
+            "data_kind": "worksheet",
+            "broken": False,
+            "book": "Book1",
+            "y_col": "B",
+            "fixed_row_window": None,
+            "source_column": {},
+        }
+        for key in ("theme_symbol_fill_color_int", "theme_symbol_type", "theme_symbol_size_unit"):
+            bad = dict(base_scatter)
+            bad[key] = None
+            codes = [r["code"] for r in ono._edit_plot_gates(bad, layer_is_2d=True, layer_is_overlay=False)]
+            self.assertIn("ERR_PLOT_READBACK_UNKNOWN", codes, (key, codes))
+
+    def test_82_line_symbol_auto_edge_color_decoupling_note_in_linked_objects(self):
+        ws_ls, _ = fx.make_workspace(
+            self.tmp / "ls_auto",
+            color="#AA3377",
+            curve_kind="line_symbol",
+            line_style="solid",
+            symbol_color="#AA3377",
+            symbol_size_pt=8.0,
+            theme_symbol_edge_color_int=-9,
+            workspace_id="lsauto",
+        )
+        ref_ls = fx.plot_ref(ws_ls, "r0", 1, 1, 1)
+        pl = ono.edit_plan_change(
+            ws_ls, "r0", ref_ls, [{"property": "line_color", "expected": "#AA3377", "value": "#174A83"}]
+        )
+        self.assertEqual(pl["status"], "success", pl)
+        types = [it.get("type") for it in pl["linked_objects"]]
+        self.assertIn("line_symbol_color_decoupling", types, pl["linked_objects"])
+
+    def test_83_legend_gates_reject_invalid_and_ambiguous_states(self):
+        base_leg = {
+            "present": True,
+            "legend_count": 1,
+            "legend_names": ["Legend"],
+            "extra_swatch_names": [],
+            "show": True,
+            "raw_text": "\\l(1) %(1)",
+            "plain_text": "%(1)",
+            "has_live_swatch": True,
+            "font_size_pt": 18.0,
+            "anchor_page_pct": [52.0, 14.0],
+            "lt_bbox_pct": [52.0, 14.0, 66.0, 22.0],
+            "size_page_pct": [14.0, 8.0],
+            "attach": 0,
+            "layer_fixed": 0,
+            "layer_scale_k": 1.0,
+            "rotate_deg": 0,
+            "h_align": 0,
+            "v_align": 0,
+        }
+        rect = [10.0, 10.0, 60.0, 60.0]
+        self.assertEqual(
+            ono._edit_legend_gates(base_leg, layer_is_2d=True, layer_is_overlay=False, rect_page_pct=rect),
+            [],
+        )
+        cases = [
+            ({"present": False, "legend_count": 0}, True, False, rect, "ERR_LEGEND_NOT_FOUND"),
+            ({"legend_count": 2}, True, False, rect, "ERR_LEGEND_MULTIPLE"),
+            ({"show": False}, True, False, rect, "ERR_LEGEND_HIDDEN"),
+            ({"raw_text": "", "plain_text": ""}, True, False, rect, "ERR_LEGEND_EMPTY"),
+            ({"raw_text": "Note", "plain_text": "Note", "has_live_swatch": False}, True, False, rect, "ERR_LEGEND_NO_LIVE_SWATCH"),
+            ({"raw_text": "\\l(1) \\f:Arial(A)"}, True, False, rect, "ERR_LEGEND_INLINE_FONT_OVERRIDE"),
+            ({"raw_text": "\\l(1) \\p80(A)"}, True, False, rect, "ERR_LEGEND_INLINE_FONT_OVERRIDE"),
+            ({"rotate_deg": 90}, True, False, rect, "ERR_LEGEND_ROTATED"),
+            ({"h_align": 1}, True, False, rect, "ERR_LEGEND_UNSUPPORTED_ALIGNMENT"),
+            ({"v_align": 2}, True, False, rect, "ERR_LEGEND_UNSUPPORTED_ALIGNMENT"),
+            ({"font_size_pt": None}, True, False, rect, "ERR_LEGEND_READBACK_UNKNOWN"),
+            ({}, False, False, rect, "ERR_LAYER_NOT_2D_CARTESIAN"),
+            ({}, True, True, rect, "ERR_LAYER_NOT_2D_CARTESIAN"),
+        ]
+        for patch, is2d, is_ov, rc, want in cases:
+            g = dict(base_leg, **patch)
+            codes = [r["code"] for r in ono._edit_legend_gates(g, layer_is_2d=is2d, layer_is_overlay=is_ov, rect_page_pct=rc)]
+            self.assertIn(want, codes, (patch, codes))
+
+    def test_84_legend_plan_validation_diff_whitelist_and_pixel_union(self):
+        ws_leg, _ = fx.make_workspace(self.tmp / "leg_plan", legend_editable=True, workspace_id="legplan")
+        lref = fx.legend_ref(ws_leg, "r0", 1, 1)
+
+        ok_pos = ono.edit_plan_change(
+            ws_leg,
+            "r0",
+            lref,
+            [
+                {"property": "position_preset", "expected": "top_right", "value": "bottom_left"},
+                {"property": "font_size_pt", "expected": 18.0, "value": 14.5},
+            ],
+        )
+        self.assertEqual(ok_pos["status"], "success", ok_pos)
+        self.assertIn("legend_coordinate_system", [x.get("type") for x in ok_pos["linked_objects"]])
+
+        ok_anch = ono.edit_plan_change(
+            ws_leg,
+            "r0",
+            lref,
+            [{"property": "anchor_page_pct", "expected": [52.0, 14.0], "value": [20.0, 55.0]}],
+        )
+        self.assertEqual(ok_anch["status"], "success", ok_anch)
+
+        # Rejections
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_leg,
+                "r0",
+                lref,
+                [
+                    {"property": "position_preset", "expected": "top_right", "value": "bottom_left"},
+                    {"property": "anchor_page_pct", "expected": [52.0, 14.0], "value": [20.0, 55.0]},
+                ],
+            ),
+            "ERR_CONFLICTING_CHANGES",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_leg, "r0", lref, [{"property": "font_size_pt", "expected": 18.0, "value": 18.0}]
+            ),
+            "ERR_NO_OP",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_leg, "r0", lref, [{"property": "font_size_pt", "expected": 18.0, "value": 14.55}]
+            ),
+            "ERR_OUT_OF_RANGE",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_leg, "r0", lref, [{"property": "anchor_page_pct", "expected": [52.0, 14.0], "value": [95.0, 95.0]}]
+            ),
+            "ERR_OUT_OF_RANGE",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_leg, "r0", lref, [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]
+            ),
+            "ERR_PROPERTY_NOT_APPLICABLE",
+        )
+
+        # Diff whitelist: legend & visual_objects[0] allowed, raw_text/plain_text/plot rejected
+        b_inv = json.loads((ws_leg / "revisions" / "r0" / "manifest.json").read_text(encoding="utf-8"))["inventory"]
+        c_inv = json.loads(json.dumps(b_inv))
+        meta = ok_pos["target"]
+        self.assertTrue(
+            ono._edit_diff_allowed(
+                {"path": "pages.1.layers.1.legend.position_preset", "base": "top_right", "candidate": "bottom_left"},
+                ok_pos,
+                meta,
+                base_inv=b_inv,
+                cand_inv=c_inv,
+            )
+        )
+        self.assertTrue(
+            ono._edit_diff_allowed(
+                {"path": "pages.1.layers.1.legend.font_size_pt", "base": 18.0, "candidate": 14.5},
+                ok_pos,
+                meta,
+                base_inv=b_inv,
+                cand_inv=c_inv,
+            )
+        )
+        self.assertTrue(
+            ono._edit_diff_allowed(
+                {"path": "pages.1.layers.1.visual_objects[0].fsize_pt", "base": 18.0, "candidate": 14.5},
+                ok_pos,
+                meta,
+                base_inv=b_inv,
+                cand_inv=c_inv,
+            )
+        )
+        for bad_path, bad_val in (
+            ("pages.1.layers.1.legend.raw_text", "\\l(1) mutated"),
+            ("pages.1.layers.1.legend.plain_text", "mutated"),
+            ("pages.1.layers.1.visual_objects[0].plain_text", "mutated"),
+            ("pages.1.layers.1.plots.1.line_color", "#174A83"),
+        ):
+            self.assertFalse(
+                ono._edit_diff_allowed(
+                    {"path": bad_path, "base": "x", "candidate": bad_val},
+                    ok_pos,
+                    meta,
+                    base_inv=b_inv,
+                    cand_inv=c_inv,
+                ),
+                bad_path,
+            )
+
+        # Region audit: strictly old_box union new_box (rejects unrelated pixels inside same layer frame)
+        base_ly = b_inv["pages"][0]["layers"][0]
+        cand_ly = json.loads(json.dumps(base_ly))
+        cand_ly["legend"]["attach"] = 1
+        cand_ly["legend"]["lt_bbox_pct"] = [12.0, 56.0, 26.0, 64.0]
+        regs, rerr = ono._edit_legend_allowed_regions(base_ly, cand_ly)
+        self.assertIsNone(rerr)
+        assert regs is not None
+        p_a = self.tmp / "leg_a.jpg"
+        p_b = self.tmp / "leg_b.jpg"
+        p_bad = self.tmp / "leg_bad.jpg"
+        fx.write_preview(p_a, draw_band=False, extra_bands=[(21, 33, 104, 132)], color=(20, 20, 20))
+        fx.write_preview(p_b, draw_band=False, extra_bands=[(84, 96, 24, 52)], color=(20, 20, 20))
+        # Stray pixel block at center of layer frame (y 40..45%, x 35..40%) -> inside frame, outside old U new!
+        fx.write_preview(p_bad, draw_band=False, extra_bands=[(84, 96, 24, 52), (60, 68, 70, 80)], color=(20, 20, 20))
+        self.assertTrue(ono._edit_preview_region_audit(p_a, p_b, regs)["ok"])
+        bad_audit = ono._edit_preview_region_audit(p_a, p_bad, regs)
+        self.assertFalse(bad_audit["ok"], bad_audit)
+        self.assertGreater(bad_audit["outside_allowed_pixels"], 0)
+
+        # ERR_PLAN_STALE for legend target
+        plan_path = Path(ok_pos["plan_path"])
+        tampered = json.loads(plan_path.read_text(encoding="utf-8"))
+        tampered["target"]["raw_text"] = "\\l(1) stale"
+        plan_path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+        stale = ono.edit_apply_plan(ws_leg, ok_pos["plan_id"], "leg-stale-1")
+        self.assertEqual(stale["status"], "error")
+        self.assertEqual(stale["error_code"], "ERR_PLAN_STALE")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -64,6 +64,10 @@ def fake_inventory(
     line_style: str = "solid",
     symbol_color: Optional[str] = None,
     symbol_size_pt: float = 9.0,
+    theme_symbol_edge_color_int: Optional[int] = None,
+    legend_editable: bool = False,
+    legend_fsize_pt: float = 18.0,
+    legend_anchor: Tuple[float, float] = (52.0, 14.0),
 ) -> Dict[str, Any]:
     pages_out: List[Dict[str, Any]] = []
     refs: Dict[str, Dict[str, Any]] = {}
@@ -73,7 +77,11 @@ def fake_inventory(
     eff_sym_color = (symbol_color if symbol_color is not None else color) if has_symbol else None
     eff_line_color = color if has_line else None
     theme_int = (0 if color.upper() == "#000000" else 0x010000FF) if has_line else None
-    sym_edge_int = (0 if (eff_sym_color or "").upper() == "#000000" else 0x010000FF) if has_symbol else None
+    sym_edge_int = (
+        theme_symbol_edge_color_int
+        if theme_symbol_edge_color_int is not None
+        else ((0 if (eff_sym_color or "").upper() == "#000000" else 0x010000FF) if has_symbol else None)
+    )
     ls_code = ono._EDIT_LINE_STYLE_TO_CODE.get(line_style, 0) if has_line else None
     theme_nodes = (
         ["Line", "Symbol"]
@@ -143,16 +151,95 @@ def fake_inventory(
             "editable_properties": list(ono._EDIT_KIND_PROPERTIES.get(curve_kind, ())),
             "reject_reasons": [],
         }
+        rect_pct = [10.0, 10.0, 60.0, 60.0]
+        if legend_editable:
+            leg_ref = f"{pref}-l1-legend"
+            lx0, ly0 = float(legend_anchor[0]), float(legend_anchor[1])
+            lt_bb = [lx0, ly0, round(lx0 + 14.0, 3), round(ly0 + 8.0, 3)]
+            pos_p = ono._edit_infer_legend_position_preset(rect_pct, lt_bb)
+            leg_fp = f"legfp-{pidx}"
+            leg_dict: Dict[str, Any] = {
+                "present": True,
+                "legend_count": 1,
+                "legend_names": ["Legend"],
+                "extra_swatch_names": [],
+                "show": True,
+                "raw_text": "\\l(1) %(1)",
+                "plain_text": "%(1)",
+                "has_live_swatch": True,
+                "box_frame": True,
+                "font_size_pt": legend_fsize_pt,
+                "effective_physical_pt": legend_fsize_pt,
+                "fsize": legend_fsize_pt,
+                "layer_fixed": 0,
+                "layer_scale_k": 1.0,
+                "attach": 0,
+                "dim_units": 6,
+                "h_align": 0,
+                "v_align": 0,
+                "rotate_deg": 0,
+                "anchor_page_pct": [lx0, ly0],
+                "lt_bbox_pct": lt_bb,
+                "size_page_pct": [14.0, 8.0],
+                "bbox_page_pct": lt_bb,
+                "is_interior": True,
+                "position_preset": pos_p,
+                "binding_fingerprint": leg_fp,
+                "ref": leg_ref,
+                "editable": True,
+                "editable_properties": list(ono._EDIT_LEGEND_PROPERTIES),
+                "reject_reasons": [],
+            }
+            vos = [
+                {
+                    "name": "Legend",
+                    "kind": "legend",
+                    "layer_num": 1,
+                    "plain_text": "%(1)",
+                    "fsize_pt": legend_fsize_pt,
+                    "angle_deg": 0,
+                    "box_frame": True,
+                    "horizontal": False,
+                    "is_interior": True,
+                    "anchor_page_pct": [lx0, ly0],
+                    "bbox_page_pct": lt_bb,
+                }
+            ]
+            refs[leg_ref] = {
+                "kind": "legend",
+                "scope_token": scope_token,
+                "revision": rev,
+                "page_index": pidx,
+                "page_short_name": short,
+                "page_long_name": long_name,
+                "layer_num": 1,
+                "binding_fingerprint": leg_fp,
+                "raw_text": "\\l(1) %(1)",
+                "plain_text": "%(1)",
+                "show": True,
+                "font_size_pt": legend_fsize_pt,
+                "effective_physical_pt": legend_fsize_pt,
+                "anchor_page_pct": [lx0, ly0],
+                "lt_bbox_pct": lt_bb,
+                "size_page_pct": [14.0, 8.0],
+                "position_preset": pos_p,
+                "editable": True,
+                "editable_properties": list(ono._EDIT_LEGEND_PROPERTIES),
+                "reject_reasons": [],
+            }
+        else:
+            leg_dict = {"show": False, "raw_text": "", "plain_text": "", "bbox_page_pct": None}
+            vos = []
         layer = {
             "layer_num": 1,
             "is_2d_cartesian": True,
             "is_typography_overlay": False,
             "plot_count": 1,
-            "rect_page_pct": [10.0, 10.0, 60.0, 60.0],
+            "rect_page_pct": rect_pct,
             "rect_in": [0.8, 0.6, 4.8, 3.6],
             "axis_titles": {},
-            "legend": {"show": False, "raw_text": "", "plain_text": "", "bbox_page_pct": None},
-            "visual_objects": [],
+            "legend": leg_dict,
+            "visual_objects": vos,
             "axes": {},
             "xlim": [0.0, 10.0],
             "ylim": [0.0, 10.0],
@@ -235,6 +322,10 @@ def make_workspace(
     line_style: str = "solid",
     symbol_color: Optional[str] = None,
     symbol_size_pt: float = 9.0,
+    theme_symbol_edge_color_int: Optional[int] = None,
+    legend_editable: bool = False,
+    legend_fsize_pt: float = 18.0,
+    legend_anchor: Tuple[float, float] = (52.0, 14.0),
 ) -> Tuple[Path, Path]:
     """Create `<root>/source.opju` + `<root>/ws` with a committed r0 revision. Returns (ws_dir, source_path)."""
     root = Path(root)
@@ -256,6 +347,10 @@ def make_workspace(
         line_style=line_style,
         symbol_color=symbol_color,
         symbol_size_pt=symbol_size_pt,
+        theme_symbol_edge_color_int=theme_symbol_edge_color_int,
+        legend_editable=legend_editable,
+        legend_fsize_pt=legend_fsize_pt,
+        legend_anchor=legend_anchor,
     )
     previews = _preview_entries_for(staged, pages)
     manifest = ono._edit_build_manifest(
@@ -285,6 +380,10 @@ def page_ref(ws_dir: Path, rev: str = "r0", page: int = 1) -> str:
 
 def plot_ref(ws_dir: Path, rev: str = "r0", page: int = 1, layer: int = 1, plot: int = 1) -> str:
     return f"{scope_token(ws_dir)}-{rev}-g{page}-l{layer}-p{plot}"
+
+
+def legend_ref(ws_dir: Path, rev: str = "r0", page: int = 1, layer: int = 1) -> str:
+    return f"{scope_token(ws_dir)}-{rev}-g{page}-l{layer}-legend"
 
 
 def make_stub_execute(

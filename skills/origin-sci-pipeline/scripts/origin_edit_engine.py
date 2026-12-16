@@ -61,11 +61,13 @@ def _edit_tracked_origin_session(state: Dict[str, bool]):
 # Contract (single source shared by CLI and MCP adapter):
 #   * Object refs are issued per revision: `<rev>-g<pageIndex>-l<layerNum>-p<plotNum>`
 #     (all indices 1-based; page index follows the deterministic PE BFS order stored in the manifest).
-#   * Supported D1 property set:
+#   * Supported D1+D2 property set:
 #       - `line`: `line_color`, `line_width_pt`, `line_style`
 #       - `scatter`: `symbol_color`, `symbol_size_pt`
 #       - `line_symbol`: `line_color`, `line_width_pt`, `line_style`, `symbol_color`, `symbol_size_pt`
-#   * Only plain 2D, ungrouped, solid-color line / scatter / line_symbol plots bound to unlocked worksheet columns are editable.
+#       - `legend`: `position_preset` (`top_right|top_left|bottom_right|bottom_left`), `anchor_page_pct` (`[x, y]`), `font_size_pt`
+#   * Only plain 2D, ungrouped, solid-color plots (unlocked worksheet columns) and single live 2D layer legends
+#     (non-rotated, left/top aligned, no inline font overrides) are editable.
 #   * Every mutation runs on a staged copy, is saved, the project handle is released, the candidate is
 #     reopened read-only from disk, re-inspected, structurally diffed against the base revision and audited.
 
@@ -79,6 +81,19 @@ _EDIT_ALLOWED_PROPERTIES = (
     "symbol_color",
     "symbol_size_pt",
 )
+_EDIT_LEGEND_PROPERTIES = (
+    "position_preset",
+    "anchor_page_pct",
+    "font_size_pt",
+)
+_EDIT_ALL_ALLOWED_PROPERTIES = _EDIT_ALLOWED_PROPERTIES + _EDIT_LEGEND_PROPERTIES
+_EDIT_LEGEND_PRESETS = ("top_right", "top_left", "bottom_right", "bottom_left")
+_EDIT_LEGEND_ALL_EXPECTED_PRESETS = _EDIT_LEGEND_PRESETS + ("custom",)
+_EDIT_LEGEND_FONT_MIN_PT = 4.0
+_EDIT_LEGEND_FONT_MAX_PT = 72.0
+_EDIT_LEGEND_FONT_TOL_PT = 0.02
+_EDIT_LEGEND_POS_TOL_PCT = 0.15
+_EDIT_LEGEND_INLINE_FONT_RE = re.compile(r"\\(?:f:[^()]+|p\d+(?:\.\d+)?|z\d+(?:\.\d+)?)\(", re.IGNORECASE)
 _EDIT_EDITABLE_KINDS = ("line", "scatter", "line_symbol")
 _EDIT_KIND_PROPERTIES: Dict[str, Tuple[str, ...]] = {
     "line": ("line_color", "line_width_pt", "line_style"),
@@ -97,6 +112,7 @@ _EDIT_LINE_WIDTH_MIN_PT = 0.25
 _EDIT_LINE_WIDTH_MAX_PT = 20.0
 _EDIT_SYMBOL_SIZE_MIN_PT = 1.0
 _EDIT_SYMBOL_SIZE_MAX_PT = 48.0
+_EDIT_SYMBOL_SIZE_TOL_PT = 0.005
 _EDIT_PREVIEW_STEM_FALLBACK = "Graph"
 
 _EDIT_DIFF_PAGE_KEYS = ("short_name", "long_name", "pe_folder", "width_in", "height_in", "layer_count")
@@ -204,6 +220,96 @@ def _edit_compute_binding_fingerprint(
             "dataset_name": str(dataset_name or ""),
         }
     )[:16]
+
+
+def _edit_compute_legend_fingerprint(
+    *,
+    page_short: str,
+    layer_num: int,
+    raw_text: str,
+) -> str:
+    return _edit_sha(
+        {
+            "page": page_short,
+            "layer_num": int(layer_num),
+            "object_name": "Legend",
+            "raw_text": str(raw_text or ""),
+        }
+    )[:16]
+
+
+def _edit_infer_legend_position_preset(
+    rect_page_pct: Any,
+    lt_bbox_pct: Any,
+) -> str:
+    if (
+        not isinstance(rect_page_pct, (list, tuple))
+        or len(rect_page_pct) != 4
+        or not isinstance(lt_bbox_pct, (list, tuple))
+        or len(lt_bbox_pct) != 4
+    ):
+        return "custom"
+    try:
+        fl, ft, fw, fh = [float(v) for v in rect_page_pct]
+        lx0, ly0, lx1, ly1 = [float(v) for v in lt_bbox_pct]
+    except (TypeError, ValueError):
+        return "custom"
+    if not all(math.isfinite(v) for v in (fl, ft, fw, fh, lx0, ly0, lx1, ly1)) or fw <= 0.0 or fh <= 0.0:
+        return "custom"
+    tol = 1.5
+    if lx0 >= fl - tol and lx1 <= fl + fw + tol and ly0 >= ft - tol and ly1 <= ft + fh + tol:
+        cx = 0.5 * (lx0 + lx1)
+        cy = 0.5 * (ly0 + ly1)
+        mx = fl + 0.5 * fw
+        my = ft + 0.5 * fh
+        if cy >= my:
+            return "bottom_right" if cx >= mx else "bottom_left"
+        return "top_right" if cx >= mx else "top_left"
+    return "custom"
+
+
+def _edit_compute_legend_corner_anchor(
+    rect_page_pct: Any,
+    size_page_pct: Any,
+    preset: str,
+) -> Tuple[Optional[Tuple[float, float]], Optional[str]]:
+    if not isinstance(rect_page_pct, (list, tuple)) or len(rect_page_pct) != 4:
+        return None, "ERR_LEGEND_READBACK_UNKNOWN: Layer rect_page_pct is unavailable for corner placement."
+    if not isinstance(size_page_pct, (list, tuple)) or len(size_page_pct) != 2:
+        return None, "ERR_LEGEND_READBACK_UNKNOWN: Legend size_page_pct is unavailable for corner placement."
+    try:
+        fl, ft, fw, fh = [float(v) for v in rect_page_pct]
+        lw, lh = [float(v) for v in size_page_pct]
+    except (TypeError, ValueError):
+        return None, "ERR_LEGEND_READBACK_UNKNOWN: Layer rect or legend size is not numeric."
+    if not all(math.isfinite(v) for v in (fl, ft, fw, fh, lw, lh)) or fw <= 0.0 or fh <= 0.0 or lw <= 0.0 or lh <= 0.0:
+        return None, "ERR_LEGEND_READBACK_UNKNOWN: Layer rect or legend size is non-positive."
+    if lw > fw - 1.6 or lh > fh - 1.6:
+        return None, (
+            f"ERR_LEGEND_TOO_LARGE_FOR_FRAME: Legend size ({lw:.2f}% x {lh:.2f}%) exceeds usable interior of "
+            f"layer frame ({fw:.2f}% x {fh:.2f}%)."
+        )
+    eff_pl = min(2.5, max(0.8, (fw - lw) * 0.25))
+    eff_pr = min(2.5, max(0.8, (fw - lw) * 0.25))
+    eff_pt = min(2.5, max(0.8, (fh - lh) * 0.25))
+    eff_pb = min(3.5, max(1.0, (fh - lh) * 0.30))
+    if preset == "top_left":
+        x_pct = fl + eff_pl
+        y_pct = ft + eff_pt
+    elif preset == "top_right":
+        x_pct = fl + fw - lw - eff_pr
+        y_pct = ft + eff_pt
+    elif preset == "bottom_left":
+        x_pct = fl + eff_pl
+        y_pct = ft + fh - lh - eff_pb
+    elif preset == "bottom_right":
+        x_pct = fl + fw - lw - eff_pr
+        y_pct = ft + fh - lh - eff_pb
+    else:
+        return None, f"ERR_INVALID_POSITION_PRESET: Unsupported legend position_preset {preset!r}."
+    x_pct = max(fl + 0.8, min(fl + fw - lw - 0.8, x_pct))
+    y_pct = max(ft + 0.8, min(ft + fh - lh - 0.8, y_pct))
+    return (round(x_pct, 2), round(y_pct, 2)), None
 
 
 def _edit_value_token(v: Any) -> Any:
@@ -477,7 +583,7 @@ def _edit_resolve_plot_props(kind: str, style_rec: Dict[str, Any], live: Dict[st
         th_sz_f = float(th_sz) if isinstance(th_sz, (int, float)) and not isinstance(th_sz, bool) and float(th_sz) > 0 else None
         st_sz_f = float(st_sz) if isinstance(st_sz, (int, float)) and not isinstance(st_sz, bool) and float(st_sz) > 0 else None
         if th_sz_f is not None and st_sz_f is not None:
-            symbol_size_pt = round(th_sz_f, 2) if abs(th_sz_f - st_sz_f) <= 0.05 else None
+            symbol_size_pt = round(th_sz_f, 2) if abs(th_sz_f - st_sz_f) <= _EDIT_SYMBOL_SIZE_TOL_PT else None
         elif th_sz_f is not None or st_sz_f is not None:
             symbol_size_pt = round(th_sz_f if th_sz_f is not None else float(st_sz_f), 2)
         si = live.get("theme_symbol_interior")
@@ -508,6 +614,187 @@ def _edit_resolve_plot_props(kind: str, style_rec: Dict[str, Any], live: Dict[st
         "symbol_shape": symbol_shape,
         "primary_color": primary_color,
     }
+
+
+def _edit_legend_live_state(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    l_idx: int,
+    lay_num: int,
+    lay_snap: Dict[str, Any],
+    *,
+    pw_in: float,
+    ph_in: float,
+) -> Dict[str, Any]:
+    """Capture live Legend state inside an open Origin session using only safe known Theme keys + LabTalk reads."""
+    import origin_builder as ob
+
+    ob.activate_layer(op, gp, lay_num)
+    st: Dict[str, Any] = {
+        "present": False,
+        "legend_count": 0,
+        "legend_names": [],
+        "extra_swatch_names": [],
+        "show": False,
+        "raw_text": "",
+        "plain_text": "",
+        "has_live_swatch": False,
+        "box_frame": False,
+        "font_size_pt": None,
+        "effective_physical_pt": None,
+        "layer_fixed": None,
+        "layer_scale_k": None,
+        "attach": None,
+        "dim_units": None,
+        "h_align": None,
+        "v_align": None,
+        "rotate_deg": None,
+        "anchor_page_pct": None,
+        "lt_bbox_pct": None,
+        "size_page_pct": None,
+    }
+    legend_objs: List[Tuple[str, Any]] = []
+    extra_swatch_names: List[str] = []
+    primary_go: Any = None
+    try:
+        g_objs = list(gl.obj.GraphObjects)
+    except Exception:
+        g_objs = []
+    for go in g_objs:
+        nm = str(getattr(go, "Name", "") or "").strip()
+        if not nm or nm.startswith("_"):
+            continue
+        nm_low = nm.lower()
+        if nm_low == "legend" or re.fullmatch(r"legend\d+", nm_low):
+            legend_objs.append((nm, go))
+            if nm_low == "legend" and primary_go is None:
+                primary_go = go
+            continue
+        if nm.upper() in ("XB", "YL", "YR", "XT", "ZF", "ZB", "SPECTRUM1", "COLORSCALE"):
+            continue
+        try:
+            txt_g = str(getattr(go, "Text", "") or "")
+        except Exception:
+            txt_g = ""
+        if "\\l(" in txt_g:
+            sh_g = oc.lt_float_safe(op, f"{nm}.show")
+            is_vis = bool(int(round(sh_g)) != 0) if (sh_g is not None and math.isfinite(sh_g)) else bool(getattr(go, "Show", 1))
+            if is_vis:
+                extra_swatch_names.append(nm)
+
+    st["legend_names"] = [nm for nm, _ in legend_objs]
+    st["extra_swatch_names"] = extra_swatch_names
+    st["legend_count"] = len(legend_objs) + len(extra_swatch_names)
+    if primary_go is None:
+        return st
+
+    st["present"] = True
+    try:
+        raw_text = str(getattr(primary_go, "Text", "") or "")
+    except Exception:
+        raw_text = ""
+    st["raw_text"] = raw_text
+    st["plain_text"] = ot.strip_origin_rich_text(raw_text).strip()
+    st["has_live_swatch"] = bool("\\l(" in raw_text)
+
+    sh_lt = oc.lt_float_safe(op, "Legend.show")
+    if sh_lt is not None and math.isfinite(sh_lt):
+        st["show"] = bool(int(round(sh_lt)) != 0)
+    else:
+        try:
+            st["show"] = bool(int(getattr(primary_go, "Show", 0)) != 0)
+        except Exception:
+            st["show"] = False
+
+    bg_v = oc.lt_float_safe(op, "Legend.background")
+    bx_v = oc.lt_float_safe(op, "Legend.box")
+    bg_i = int(round(bg_v)) if (bg_v is not None and math.isfinite(bg_v)) else 0
+    bx_i = int(round(bx_v)) if (bx_v is not None and math.isfinite(bx_v)) else 0
+    st["box_frame"] = bool(bg_i in (1, 2, 3, 4) or bx_i != 0)
+
+    try:
+        th = primary_go.Theme
+    except Exception:
+        th = None
+    fnt_node = _edit_theme_child(th, "Font") if th is not None else None
+    aln_node = _edit_theme_child(th, "Alignment") if th is not None else None
+    dim_node = _edit_theme_child(th, "Dimension") if th is not None else None
+
+    th_fsize = _edit_theme_node_double(fnt_node, "Size")
+    lt_fsize = oc.lt_float_safe(op, "Legend.fsize")
+    lt_fs_ok = lt_fsize is not None and math.isfinite(lt_fsize) and lt_fsize > 0.0
+    th_fs_ok = th_fsize is not None and math.isfinite(th_fsize) and th_fsize > 0.0
+    if lt_fs_ok and th_fs_ok:
+        if abs(float(lt_fsize) - float(th_fsize)) <= 0.05:
+            st["font_size_pt"] = round(float(lt_fsize), 2)
+    elif lt_fs_ok:
+        st["font_size_pt"] = round(float(lt_fsize), 2)
+    elif th_fs_ok:
+        st["font_size_pt"] = round(float(th_fsize), 2)
+
+    st["h_align"] = _edit_theme_node_int(aln_node, "Horizontal")
+    st["v_align"] = _edit_theme_node_int(aln_node, "Vertical")
+    st["dim_units"] = _edit_theme_node_int(dim_node, "Units")
+    th_angle = _edit_theme_node_int(th, "Angle") if th is not None else None
+    lt_rot = oc.lt_float_safe(op, "Legend.rotate")
+    if lt_rot is not None and math.isfinite(lt_rot):
+        st["rotate_deg"] = int(round(lt_rot))
+    else:
+        st["rotate_deg"] = th_angle
+
+    att_lt = oc.lt_float_safe(op, "Legend.attach")
+    if att_lt is not None and math.isfinite(att_lt):
+        st["attach"] = int(round(att_lt))
+
+    lf_fixed = oc.lt_float_safe(op, "layer.fixed")
+    layer_fixed = int(round(lf_fixed)) if (lf_fixed is not None and math.isfinite(lf_fixed)) else None
+    st["layer_fixed"] = layer_fixed
+    lf_fac = oc.lt_float_safe(op, "layer.factor")
+    factor_f = float(lf_fac) if (lf_fac is not None and math.isfinite(lf_fac) and lf_fac > 0.0) else 1.0
+    rect_in = lay_snap.get("rect_in")
+    if layer_fixed == 1:
+        st["layer_scale_k"] = round(factor_f, 4)
+    elif (
+        layer_fixed == 0
+        and isinstance(rect_in, (list, tuple))
+        and len(rect_in) == 4
+        and pw_in > 0.0
+        and ph_in > 0.0
+    ):
+        st["layer_scale_k"] = round(
+            ot.compute_origin_layer_scale(float(rect_in[2]), float(rect_in[3]), float(pw_in), float(ph_in)) * factor_f,
+            4,
+        )
+    if st["font_size_pt"] is not None and st["layer_scale_k"] is not None:
+        st["effective_physical_pt"] = round(float(st["font_size_pt"]) * float(st["layer_scale_k"]), 2)
+
+    pw_lt = oc.lt_float_safe(op, "page.width")
+    ph_lt = oc.lt_float_safe(op, "page.height")
+    lf = oc.lt_float_safe(op, "Legend.left")
+    tp = oc.lt_float_safe(op, "Legend.top")
+    wd = oc.lt_float_safe(op, "Legend.width")
+    ht = oc.lt_float_safe(op, "Legend.height")
+    if (
+        all(v is not None and math.isfinite(v) for v in (pw_lt, ph_lt, lf, tp, wd, ht))
+        and float(pw_lt) > 0.0
+        and float(ph_lt) > 0.0
+        and float(wd) > 0.0
+        and float(ht) > 0.0
+    ):
+        lx0 = round(float(lf) / float(pw_lt) * 100.0, 3)
+        ly0 = round(float(tp) / float(ph_lt) * 100.0, 3)
+        lw_pct = round(float(wd) / float(pw_lt) * 100.0, 3)
+        lh_pct = round(float(ht) / float(ph_lt) * 100.0, 3)
+        st["lt_bbox_pct"] = [lx0, ly0, round(lx0 + lw_pct, 3), round(ly0 + lh_pct, 3)]
+        st["size_page_pct"] = [lw_pct, lh_pct]
+
+    anch = oc.query_grobj_page_pct(op, gp.name, l_idx, "Legend")
+    if anch is not None and all(math.isfinite(v) for v in anch):
+        st["anchor_page_pct"] = [round(float(anch[0]), 2), round(float(anch[1]), 2)]
+    elif st["lt_bbox_pct"] is not None:
+        st["anchor_page_pct"] = [round(float(st["lt_bbox_pct"][0]), 2), round(float(st["lt_bbox_pct"][1]), 2)]
+    return st
 
 
 def _edit_find_graph(op: Any, short_name: str, pe_folder: str = "") -> Any:
@@ -611,6 +898,8 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
                 lname_val = str(getattr(gp, "lname", "") or "")
             except Exception:
                 lname_val = ""
+        pw_in = float(g_snap.get("page_width_in") or 8.0)
+        ph_in = float(g_snap.get("page_height_in") or 6.0)
         layers_out: List[Dict[str, Any]] = []
         for l_idx, lay_snap in enumerate(g_snap.get("layers") or []):
             lay_num = int(lay_snap.get("layer_num", l_idx + 1))
@@ -631,6 +920,14 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
                 st = _edit_plot_live_state(dp)
                 st["plot_num"] = p_i + 1
                 plots_live.append(st)
+            try:
+                legend_live = _edit_legend_live_state(
+                    op, gp, gp[l_idx], l_idx, lay_num, lay_snap, pw_in=pw_in, ph_in=ph_in
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"ERR_CAPTURE_INCOMPLETE: Failed to read legend state on '{gn}' layer {lay_num}: {exc}"
+                ) from exc
             layers_out.append(
                 {
                     "layer_num": lay_num,
@@ -641,6 +938,7 @@ def _edit_capture_project_state(op: Any, work_dir: str | Path, revision: str) ->
                     "rect_in": lay_snap.get("rect_in"),
                     "axis_titles": lay_snap.get("axis_titles") or {},
                     "legend": lay_snap.get("legend"),
+                    "legend_live": legend_live,
                     "visual_objects": lay_snap.get("visual_objects") or [],
                     "axes": lay_snap.get("axes") or {},
                     "xlim": lay_snap.get("xlim") or [],
@@ -707,7 +1005,15 @@ def _edit_plot_gates(
     if has_line:
         req_keys.extend(["line_color", "line_width_pt", "line_style_code"])
     if has_symbol:
-        req_keys.extend(["symbol_color", "symbol_size_pt"])
+        req_keys.extend(
+            [
+                "symbol_color",
+                "symbol_size_pt",
+                "theme_symbol_fill_color_int",
+                "theme_symbol_type",
+                "theme_symbol_size_unit",
+            ]
+        )
     unknown = [k for k in req_keys if plot_out.get(k) is None]
     if unknown:
         reasons.append(
@@ -870,6 +1176,118 @@ def _edit_plot_gates(
     return reasons
 
 
+def _edit_legend_gates(
+    leg_out: Dict[str, Any],
+    *,
+    layer_is_2d: bool,
+    layer_is_overlay: bool,
+    rect_page_pct: Any,
+) -> List[Dict[str, str]]:
+    reasons: List[Dict[str, str]] = []
+    if not layer_is_2d or layer_is_overlay:
+        reasons.append(
+            {
+                "code": "ERR_LAYER_NOT_2D_CARTESIAN",
+                "detail": "Layer is not a 2D Cartesian data layer (3D/ternary/polar/overlay legends are not editable).",
+            }
+        )
+    leg_cnt = int(leg_out.get("legend_count") or 0)
+    present = bool(leg_out.get("present"))
+    if leg_cnt == 0 or not present:
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_NOT_FOUND",
+                "detail": "Layer has no native Legend object to refine.",
+            }
+        )
+        return reasons
+    if leg_cnt > 1:
+        extra = leg_out.get("extra_swatch_names") or []
+        names = leg_out.get("legend_names") or []
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_MULTIPLE",
+                "detail": f"Layer has multiple legend/swatch objects ({names + extra}); only single-legend layers are editable.",
+            }
+        )
+    if not bool(leg_out.get("show")):
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_HIDDEN",
+                "detail": "Legend is hidden (show=0); hidden legends cannot be edited.",
+            }
+        )
+    raw_text = str(leg_out.get("raw_text") or "")
+    plain_text = str(leg_out.get("plain_text") or "")
+    if not raw_text.strip() or not plain_text.strip():
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_EMPTY",
+                "detail": "Legend text is empty.",
+            }
+        )
+    elif not bool(leg_out.get("has_live_swatch")):
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_NO_LIVE_SWATCH",
+                "detail": "Legend has no live \\l(i) swatch binding; plain text boxes are not edited as legends.",
+            }
+        )
+    if raw_text and _EDIT_LEGEND_INLINE_FONT_RE.search(raw_text):
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_INLINE_FONT_OVERRIDE",
+                "detail": "Legend contains inline rich-text font/size escape (\\f:, \\p, or \\z); refusing to overwrite per-run sizing.",
+            }
+        )
+    rot = leg_out.get("rotate_deg")
+    if rot is not None and rot != 0:
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_ROTATED",
+                "detail": f"Rotated legends (rotate_deg={rot}) are not editable.",
+            }
+        )
+    h_al = leg_out.get("h_align")
+    v_al = leg_out.get("v_align")
+    if (h_al is not None and h_al != 0) or (v_al is not None and v_al != 0):
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_UNSUPPORTED_ALIGNMENT",
+                "detail": f"Only left/top aligned legends (Horizontal=0, Vertical=0) are editable; got ({h_al}, {v_al}).",
+            }
+        )
+    req_fields = (
+        "font_size_pt",
+        "anchor_page_pct",
+        "lt_bbox_pct",
+        "size_page_pct",
+        "attach",
+        "layer_fixed",
+        "layer_scale_k",
+        "rotate_deg",
+        "h_align",
+        "v_align",
+    )
+    missing = [k for k in req_fields if leg_out.get(k) is None]
+    if not isinstance(rect_page_pct, (list, tuple)) or len(rect_page_pct) != 4:
+        missing.append("rect_page_pct")
+    if missing:
+        reasons.append(
+            {
+                "code": "ERR_LEGEND_READBACK_UNKNOWN",
+                "detail": f"Unreadable legend state/geometry fields: {', '.join(missing)}; modification disabled for safety.",
+            }
+        )
+    return reasons
+
+
+def _edit_plot_editable_properties(kind: str, editable: bool, line_style: Optional[str]) -> List[str]:
+    if not editable:
+        return []
+    return [p for p in _EDIT_KIND_PROPERTIES.get(kind, ()) if not (p == "line_style" and line_style is None)]
+
+
 def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token: str = "") -> Dict[str, Any]:
     """Normalize a raw capture into the revision inventory (pages/layers/plots + scoped refs + digests)."""
     wbs = capture.get("workbooks") or {}
@@ -900,8 +1318,18 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
             bindings = layer.get("plots_binding") or []
             styles = layer.get("plots_style") or []
             lives = layer.get("plots_live") or []
-            legend = layer.get("legend") if isinstance(layer.get("legend"), dict) else {}
-            legend_raw = str(legend.get("raw_text") or "")
+            legend_raw_snap = layer.get("legend") if isinstance(layer.get("legend"), dict) else {}
+            legend_live = layer.get("legend_live") if isinstance(layer.get("legend_live"), dict) else {}
+            legend_raw = str(
+                legend_live.get("raw_text")
+                if legend_live.get("present")
+                else (legend_raw_snap.get("raw_text") or "")
+            )
+            legend_plain = str(
+                legend_live.get("plain_text")
+                if legend_live.get("present")
+                else (legend_raw_snap.get("plain_text") or "")
+            )
             plots_out: List[Dict[str, Any]] = []
             n_plots = max(len(bindings), len(styles), len(lives))
             for i in range(n_plots):
@@ -1010,8 +1438,8 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                         }
                     )
                 plot_out["editable"] = len(reasons) == 0
-                plot_out["editable_properties"] = (
-                    list(_EDIT_KIND_PROPERTIES.get(plot_kind, ())) if plot_out["editable"] else []
+                plot_out["editable_properties"] = _edit_plot_editable_properties(
+                    plot_kind, plot_out["editable"], plot_out["line_style"]
                 )
                 plot_out["reject_reasons"] = reasons
                 plots_out.append(plot_out)
@@ -1037,16 +1465,71 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "editable_properties": plot_out["editable_properties"],
                     "reject_reasons": [r["code"] for r in reasons],
                 }
+            leg_ref = f"{p_ref}-l{lnum}-legend"
+            lt_bbox_pct = legend_live.get("lt_bbox_pct") if legend_live else legend_raw_snap.get("lt_bbox_pct")
+            rect_pct = layer.get("rect_page_pct")
+            pos_preset = _edit_infer_legend_position_preset(rect_pct, lt_bbox_pct)
+            leg_fp = _edit_compute_legend_fingerprint(
+                page_short=page_short,
+                layer_num=lnum,
+                raw_text=legend_raw,
+            )
+            leg_merged: Dict[str, Any] = dict(legend_raw_snap)
+            if legend_live:
+                leg_merged.update(legend_live)
+            else:
+                leg_merged.setdefault("present", bool(legend_raw_snap.get("show")))
+                leg_merged.setdefault("legend_count", 1 if leg_merged["present"] else 0)
+                leg_merged.setdefault("legend_names", ["Legend"] if leg_merged["present"] else [])
+                leg_merged.setdefault("extra_swatch_names", [])
+            leg_merged["raw_text"] = legend_raw
+            leg_merged["plain_text"] = legend_plain
+            leg_merged["position_preset"] = pos_preset
+            leg_merged["binding_fingerprint"] = leg_fp
+            leg_reasons = _edit_legend_gates(
+                leg_merged,
+                layer_is_2d=bool(layer.get("is_2d_cartesian")),
+                layer_is_overlay=bool(layer.get("is_typography_overlay")),
+                rect_page_pct=rect_pct,
+            )
+            leg_editable = len(leg_reasons) == 0
+            leg_props = list(_EDIT_LEGEND_PROPERTIES) if leg_editable else []
+            leg_merged["ref"] = leg_ref
+            leg_merged["editable"] = leg_editable
+            leg_merged["editable_properties"] = leg_props
+            leg_merged["reject_reasons"] = leg_reasons
+            refs[leg_ref] = {
+                "kind": "legend",
+                "scope_token": scope_token,
+                "revision": revision,
+                "page_index": pidx,
+                "page_short_name": page_short,
+                "page_long_name": page_long,
+                "layer_num": lnum,
+                "binding_fingerprint": leg_fp,
+                "raw_text": legend_raw,
+                "plain_text": legend_plain,
+                "show": bool(leg_merged.get("show")),
+                "font_size_pt": leg_merged.get("font_size_pt"),
+                "effective_physical_pt": leg_merged.get("effective_physical_pt"),
+                "anchor_page_pct": leg_merged.get("anchor_page_pct"),
+                "lt_bbox_pct": lt_bbox_pct,
+                "size_page_pct": leg_merged.get("size_page_pct"),
+                "position_preset": pos_preset,
+                "editable": leg_editable,
+                "editable_properties": leg_props,
+                "reject_reasons": [r["code"] for r in leg_reasons],
+            }
             layers_out.append(
                 {
                     "layer_num": lnum,
                     "is_2d_cartesian": bool(layer.get("is_2d_cartesian")),
                     "is_typography_overlay": bool(layer.get("is_typography_overlay")),
                     "plot_count": int(layer.get("plot_count") or n_plots),
-                    "rect_page_pct": layer.get("rect_page_pct"),
+                    "rect_page_pct": rect_pct,
                     "rect_in": layer.get("rect_in"),
                     "axis_titles": layer.get("axis_titles") or {},
-                    "legend": legend,
+                    "legend": leg_merged,
                     "visual_objects": layer.get("visual_objects") or [],
                     "axes": layer.get("axes") or {},
                     "xlim": layer.get("xlim") or [],
@@ -1100,6 +1583,10 @@ def _edit_comparable(inv: Dict[str, Any]) -> Dict[str, Any]:
             for pl in ly.get("plots") or []:
                 plots[str(pl.get("plot_num"))] = {k: pl.get(k) for k in _EDIT_DIFF_PLOT_KEYS}
             lay_cmp = {k: ly.get(k) for k in _EDIT_DIFF_LAYER_KEYS}
+            if isinstance(lay_cmp.get("legend"), dict) and "ref" in lay_cmp["legend"]:
+                leg_cmp = dict(lay_cmp["legend"])
+                leg_cmp.pop("ref", None)
+                lay_cmp["legend"] = leg_cmp
             lay_cmp["plots"] = plots
             layers[str(ly.get("layer_num"))] = lay_cmp
         page_cmp = {k: p.get(k) for k in _EDIT_DIFF_PAGE_KEYS}
@@ -1156,6 +1643,20 @@ def _edit_parse_plot_diff_path(path: str) -> Optional[Tuple[int, int, int, str]]
     return int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
 
 
+def _edit_parse_legend_diff_path(path: str) -> Optional[Tuple[int, int, str]]:
+    m = re.fullmatch(r"pages\.(\d+)\.layers\.(\d+)\.legend\.(.+)", str(path))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), m.group(3)
+
+
+def _edit_parse_visual_obj_diff_path(path: str) -> Optional[Tuple[int, int, int, str]]:
+    m = re.fullmatch(r"pages\.(\d+)\.layers\.(\d+)\.visual_objects\[(\d+)\]\.(.+)", str(path))
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+
+
 def _edit_expected_target_diff_values(plan: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     target_kind = str((plan.get("target") or {}).get("kind") or "line")
@@ -1180,8 +1681,130 @@ def _edit_expected_target_diff_values(plan: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _edit_diff_allowed(diff_item: Dict[str, Any], plan: Dict[str, Any], target_meta: Dict[str, Any]) -> bool:
-    parsed = _edit_parse_plot_diff_path(str(diff_item.get("path") or ""))
+def _edit_legend_diff_allowed(
+    path: str,
+    cand: Any,
+    plan: Dict[str, Any],
+    target_meta: Dict[str, Any],
+    *,
+    base_inv: Optional[Dict[str, Any]] = None,
+    cand_inv: Optional[Dict[str, Any]] = None,
+) -> bool:
+    t_pidx = int(target_meta.get("page_index") or 0)
+    t_lnum = int(target_meta.get("layer_num") or 0)
+    ch_map = {str(ch.get("property") or ""): ch.get("value") for ch in (plan.get("changes") or [])}
+    has_font = "font_size_pt" in ch_map
+    has_pos = ("position_preset" in ch_map) or ("anchor_page_pct" in ch_map)
+    scale_k = target_meta.get("layer_scale_k")
+
+    parsed_leg = _edit_parse_legend_diff_path(path)
+    if parsed_leg is not None:
+        p_idx, l_num, sub = parsed_leg
+        if (p_idx, l_num) != (t_pidx, t_lnum):
+            return False
+        if sub in ("fsize", "font_size_pt"):
+            if not has_font or isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            return math.isclose(float(cand), float(ch_map["font_size_pt"]), rel_tol=0.0, abs_tol=_EDIT_LEGEND_FONT_TOL_PT)
+        if sub == "effective_physical_pt":
+            if not has_font or isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            if isinstance(scale_k, (int, float)) and not isinstance(scale_k, bool):
+                want_phys = float(ch_map["font_size_pt"]) * float(scale_k)
+                return math.isclose(float(cand), want_phys, rel_tol=0.0, abs_tol=0.15)
+            return True
+        if sub in ("size_page_pct[0]", "size_page_pct[1]", "lt_bbox_pct[2]", "lt_bbox_pct[3]"):
+            if sub in ("size_page_pct[0]", "size_page_pct[1]"):
+                return has_font and isinstance(cand, (int, float)) and not isinstance(cand, bool) and float(cand) > 0.0
+            return (has_font or has_pos) and isinstance(cand, (int, float)) and not isinstance(cand, bool)
+        if sub in ("lt_bbox_pct[0]", "lt_bbox_pct[1]", "anchor_page_pct[0]", "anchor_page_pct[1]"):
+            if not has_pos or isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            if sub.startswith("anchor_page_pct[") and "anchor_page_pct" in ch_map:
+                idx = 0 if sub.endswith("[0]") else 1
+                want_anch = ch_map["anchor_page_pct"][idx]
+                return math.isclose(float(cand), float(want_anch), rel_tol=0.0, abs_tol=_EDIT_LEGEND_POS_TOL_PCT)
+            return True
+        if sub in ("bbox_page_pct[0]", "bbox_page_pct[1]", "bbox_page_pct[2]", "bbox_page_pct[3]"):
+            return (has_font or has_pos) and isinstance(cand, (int, float)) and not isinstance(cand, bool)
+        if sub == "is_interior":
+            return (has_font or has_pos) and isinstance(cand, bool)
+        if sub == "attach":
+            return has_pos and cand == 1
+        if sub == "dim_units":
+            return has_pos and cand == 7
+        if sub == "position_preset":
+            if "position_preset" in ch_map:
+                return cand == ch_map["position_preset"]
+            if "anchor_page_pct" in ch_map:
+                return cand in _EDIT_LEGEND_ALL_EXPECTED_PRESETS
+            return has_font and cand in _EDIT_LEGEND_ALL_EXPECTED_PRESETS
+        return False
+
+    parsed_vo = _edit_parse_visual_obj_diff_path(path)
+    if parsed_vo is not None:
+        p_idx, l_num, vo_idx, sub = parsed_vo
+        if (p_idx, l_num) != (t_pidx, t_lnum):
+            return False
+        if base_inv is None or cand_inv is None:
+            return False
+        b_lay = _edit_find_layer_entry(base_inv, p_idx, l_num) or {}
+        c_lay = _edit_find_layer_entry(cand_inv, p_idx, l_num) or {}
+        b_vos = b_lay.get("visual_objects") or []
+        c_vos = c_lay.get("visual_objects") or []
+        if vo_idx >= len(b_vos) or vo_idx >= len(c_vos):
+            return False
+        b_vo = b_vos[vo_idx] if isinstance(b_vos[vo_idx], dict) else {}
+        c_vo = c_vos[vo_idx] if isinstance(c_vos[vo_idx], dict) else {}
+        if (
+            str(b_vo.get("kind") or "").lower() != "legend"
+            or str(c_vo.get("kind") or "").lower() != "legend"
+            or str(b_vo.get("name") or "").lower() != "legend"
+            or str(c_vo.get("name") or "").lower() != "legend"
+        ):
+            return False
+        if sub == "fsize_pt":
+            if not has_font or isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            if isinstance(scale_k, (int, float)) and not isinstance(scale_k, bool):
+                want_phys = max(5.0, float(ch_map["font_size_pt"]) * float(scale_k))
+                return math.isclose(float(cand), want_phys, rel_tol=0.0, abs_tol=0.15)
+            return True
+        if sub in ("anchor_page_pct[0]", "anchor_page_pct[1]"):
+            if not has_pos or isinstance(cand, bool) or not isinstance(cand, (int, float)):
+                return False
+            if "anchor_page_pct" in ch_map:
+                idx = 0 if sub.endswith("[0]") else 1
+                return math.isclose(float(cand), float(ch_map["anchor_page_pct"][idx]), rel_tol=0.0, abs_tol=_EDIT_LEGEND_POS_TOL_PCT)
+            return True
+        if sub in ("bbox_page_pct[0]", "bbox_page_pct[1]", "bbox_page_pct[2]", "bbox_page_pct[3]"):
+            return (has_font or has_pos) and isinstance(cand, (int, float)) and not isinstance(cand, bool)
+        if sub == "is_interior":
+            return (has_font or has_pos) and isinstance(cand, bool)
+        return False
+
+    return False
+
+
+def _edit_diff_allowed(
+    diff_item: Dict[str, Any],
+    plan: Dict[str, Any],
+    target_meta: Dict[str, Any],
+    *,
+    base_inv: Optional[Dict[str, Any]] = None,
+    cand_inv: Optional[Dict[str, Any]] = None,
+) -> bool:
+    path = str(diff_item.get("path") or "")
+    if str(target_meta.get("kind") or "") == "legend":
+        return _edit_legend_diff_allowed(
+            path,
+            diff_item.get("candidate"),
+            plan,
+            target_meta,
+            base_inv=base_inv,
+            cand_inv=cand_inv,
+        )
+    parsed = _edit_parse_plot_diff_path(path)
     if parsed is None:
         return False
     p_idx, l_num, p_num, field = parsed
@@ -1197,7 +1820,8 @@ def _edit_diff_allowed(diff_item: Dict[str, Any], plan: Dict[str, Any], target_m
     cand = diff_item.get("candidate")
     want = exp[field]
     if isinstance(want, (int, float)) and isinstance(cand, (int, float)) and not isinstance(cand, bool):
-        return math.isclose(float(cand), float(want), rel_tol=0.0, abs_tol=0.02)
+        tol = _EDIT_SYMBOL_SIZE_TOL_PT if field == "symbol_size_pt" else 0.02
+        return math.isclose(float(cand), float(want), rel_tol=0.0, abs_tol=tol)
     return cand == want
 
 
@@ -1264,6 +1888,49 @@ def _edit_symbol_size_pt(raw: Any, field: str) -> Tuple[Optional[float], Optiona
     return round(fv, 2), None
 
 
+def _edit_legend_font_size_pt(raw: Any, field: str) -> Tuple[Optional[float], Optional[str]]:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None, f"ERR_INVALID_NUMBER: '{field}' must be a number (pt), got {raw!r}."
+    fv = float(raw)
+    if not math.isfinite(fv):
+        return None, f"ERR_INVALID_NUMBER: '{field}' must be finite, got {raw!r}."
+    if fv < _EDIT_LEGEND_FONT_MIN_PT or fv > _EDIT_LEGEND_FONT_MAX_PT:
+        return None, (
+            f"ERR_OUT_OF_RANGE: '{field}'={fv} pt is outside the supported range "
+            f"[{_EDIT_LEGEND_FONT_MIN_PT}, {_EDIT_LEGEND_FONT_MAX_PT}] pt."
+        )
+    if abs(fv * 10.0 - round(fv * 10.0)) > 1e-6:
+        return None, f"ERR_OUT_OF_RANGE: '{field}'={fv} pt must have at most 1 decimal place (0.1 pt step)."
+    return round(fv, 1), None
+
+
+def _edit_legend_anchor_pct(raw: Any, field: str) -> Tuple[Optional[List[float]], Optional[str]]:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None, f"ERR_INVALID_ANCHOR: '{field}' must be a 2-element [x_pct, y_pct] array, got {raw!r}."
+    out: List[float] = []
+    for axis_i, v in enumerate(raw):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None, f"ERR_INVALID_ANCHOR: '{field}[{axis_i}]' must be numeric, got {v!r}."
+        fv = float(v)
+        if not math.isfinite(fv):
+            return None, f"ERR_INVALID_ANCHOR: '{field}[{axis_i}]' must be finite, got {v!r}."
+        if fv < 0.0 or fv > 100.0:
+            return None, f"ERR_OUT_OF_RANGE: '{field}[{axis_i}]'={fv} is outside [0, 100] page %."
+        out.append(round(fv, 2))
+    return out, None
+
+
+def _edit_normalize_position_preset(raw: Any, field: str, *, allow_custom: bool = False) -> Tuple[Optional[str], Optional[str]]:
+    if not isinstance(raw, str):
+        allowed = _EDIT_LEGEND_ALL_EXPECTED_PRESETS if allow_custom else _EDIT_LEGEND_PRESETS
+        return None, f"ERR_INVALID_POSITION_PRESET: '{field}' must be one of {', '.join(allowed)}, got {raw!r}."
+    norm = raw.strip().lower()
+    allowed = _EDIT_LEGEND_ALL_EXPECTED_PRESETS if allow_custom else _EDIT_LEGEND_PRESETS
+    if norm not in allowed:
+        return None, f"ERR_INVALID_POSITION_PRESET: '{field}'={raw!r} is not supported; allowed: {', '.join(allowed)}."
+    return norm, None
+
+
 def _edit_validate_changes(
     raw_changes: Any,
     target_ref: Dict[str, Any],
@@ -1275,7 +1942,11 @@ def _edit_validate_changes(
             "detail": "'changes' must be a non-empty array of change objects.",
         }
     target_kind = str(target_ref.get("kind") or "line")
-    applicable_props = _EDIT_KIND_PROPERTIES.get(target_kind, ())
+    applicable_props = (
+        _EDIT_LEGEND_PROPERTIES
+        if target_kind == "legend"
+        else _EDIT_KIND_PROPERTIES.get(target_kind, ())
+    )
     allowed_keys = {"property", "expected", "value"}
     norm: List[Dict[str, Any]] = []
     seen_props: set[str] = set()
@@ -1295,16 +1966,16 @@ def _edit_validate_changes(
                 "detail": f"changes[{idx}] is missing required field(s): {', '.join(missing)}.",
             }
         prop = ch.get("property")
-        if prop not in _EDIT_ALLOWED_PROPERTIES:
+        if prop not in _EDIT_ALL_ALLOWED_PROPERTIES:
             return [], {
                 "code": "ERR_UNSUPPORTED_PROPERTY",
-                "detail": f"Unsupported property {prop!r}; allowed: {', '.join(_EDIT_ALLOWED_PROPERTIES)}.",
+                "detail": f"Unsupported property {prop!r}; allowed: {', '.join(_EDIT_ALL_ALLOWED_PROPERTIES)}.",
             }
         if prop not in applicable_props:
             return [], {
                 "code": "ERR_PROPERTY_NOT_APPLICABLE",
                 "detail": (
-                    f"Property {prop!r} does not apply to curve kind '{target_kind}'; "
+                    f"Property {prop!r} does not apply to target kind '{target_kind}'; "
                     f"applicable properties: {', '.join(applicable_props)}."
                 ),
             }
@@ -1352,6 +2023,15 @@ def _edit_validate_changes(
                 }
             norm.append({"property": "line_width_pt", "expected": exp_w, "value": val_w})
         elif prop == "line_style":
+            if target_ref.get("line_style") is None:
+                return [], {
+                    "code": "ERR_PROPERTY_NOT_APPLICABLE",
+                    "detail": (
+                        f"Property 'line_style' is not editable on {target_ref.get('ref')}: "
+                        f"current line_style_code={target_ref.get('line_style_code')!r} is outside supported styles "
+                        f"({', '.join(_EDIT_LINE_STYLE_TO_CODE.keys())})."
+                    ),
+                }
             exp_ls, err_le = _edit_normalize_line_style(ch.get("expected"), "expected")
             if err_le:
                 return [], {"code": err_le.split(":", 1)[0], "detail": err_le}
@@ -1387,7 +2067,7 @@ def _edit_validate_changes(
             if (
                 not isinstance(observed_sz, (int, float))
                 or isinstance(observed_sz, bool)
-                or abs(float(observed_sz) - exp_sz) > 0.05
+                or abs(float(observed_sz) - exp_sz) > _EDIT_SYMBOL_SIZE_TOL_PT
             ):
                 return [], {
                     "code": "ERR_EXPECTED_VALUE_MISMATCH",
@@ -1397,6 +2077,111 @@ def _edit_validate_changes(
                     ),
                 }
             norm.append({"property": "symbol_size_pt", "expected": exp_sz, "value": val_sz})
+        elif prop == "font_size_pt":
+            exp_fs, err_fe = _edit_legend_font_size_pt(ch.get("expected"), "expected")
+            if err_fe:
+                return [], {"code": err_fe.split(":", 1)[0], "detail": err_fe}
+            val_fs, err_fv = _edit_legend_font_size_pt(ch.get("value"), "value")
+            if err_fv:
+                return [], {"code": err_fv.split(":", 1)[0], "detail": err_fv}
+            assert exp_fs is not None and val_fs is not None
+            if math.isclose(exp_fs, val_fs, rel_tol=0.0, abs_tol=1e-9):
+                return [], {"code": "ERR_NO_OP", "detail": "font_size_pt expected value equals requested value (no-op)."}
+            observed_fs = target_ref.get("font_size_pt")
+            if (
+                not isinstance(observed_fs, (int, float))
+                or isinstance(observed_fs, bool)
+                or abs(float(observed_fs) - exp_fs) > _EDIT_LEGEND_FONT_TOL_PT
+            ):
+                return [], {
+                    "code": "ERR_EXPECTED_VALUE_MISMATCH",
+                    "detail": (
+                        f"font_size_pt expected={exp_fs} does not match the inspected value "
+                        f"{observed_fs if observed_fs is not None else 'unknown'} of {target_ref.get('ref')}."
+                    ),
+                }
+            norm.append({"property": "font_size_pt", "expected": exp_fs, "value": val_fs})
+        elif prop == "position_preset":
+            exp_pp, err_pe = _edit_normalize_position_preset(ch.get("expected"), "expected", allow_custom=True)
+            if err_pe:
+                return [], {"code": err_pe.split(":", 1)[0], "detail": err_pe}
+            val_pp, err_pv = _edit_normalize_position_preset(ch.get("value"), "value", allow_custom=False)
+            if err_pv:
+                return [], {"code": err_pv.split(":", 1)[0], "detail": err_pv}
+            assert exp_pp is not None and val_pp is not None
+            if exp_pp == val_pp:
+                return [], {"code": "ERR_NO_OP", "detail": "position_preset expected value equals requested value (no-op)."}
+            observed_pp = str(target_ref.get("position_preset") or "")
+            if observed_pp != exp_pp:
+                return [], {
+                    "code": "ERR_EXPECTED_VALUE_MISMATCH",
+                    "detail": (
+                        f"position_preset expected={exp_pp!r} does not match the inspected value "
+                        f"{observed_pp!r} of {target_ref.get('ref')}."
+                    ),
+                }
+            norm.append({"property": "position_preset", "expected": exp_pp, "value": val_pp})
+        elif prop == "anchor_page_pct":
+            exp_an, err_ae = _edit_legend_anchor_pct(ch.get("expected"), "expected")
+            if err_ae:
+                return [], {"code": err_ae.split(":", 1)[0], "detail": err_ae}
+            val_an, err_av = _edit_legend_anchor_pct(ch.get("value"), "value")
+            if err_av:
+                return [], {"code": err_av.split(":", 1)[0], "detail": err_av}
+            assert exp_an is not None and val_an is not None
+            if abs(val_an[0] - exp_an[0]) <= 0.05 and abs(val_an[1] - exp_an[1]) <= 0.05:
+                return [], {"code": "ERR_NO_OP", "detail": "anchor_page_pct expected value equals requested value (no-op)."}
+            observed_an = target_ref.get("anchor_page_pct")
+            if (
+                not isinstance(observed_an, (list, tuple))
+                or len(observed_an) != 2
+                or abs(float(observed_an[0]) - exp_an[0]) > _EDIT_LEGEND_POS_TOL_PCT
+                or abs(float(observed_an[1]) - exp_an[1]) > _EDIT_LEGEND_POS_TOL_PCT
+            ):
+                return [], {
+                    "code": "ERR_EXPECTED_VALUE_MISMATCH",
+                    "detail": (
+                        f"anchor_page_pct expected={exp_an} does not match the inspected value "
+                        f"{observed_an if observed_an is not None else 'unknown'} of {target_ref.get('ref')}."
+                    ),
+                }
+            norm.append({"property": "anchor_page_pct", "expected": exp_an, "value": val_an})
+
+    if target_kind == "legend":
+        if "position_preset" in seen_props and "anchor_page_pct" in seen_props:
+            return [], {
+                "code": "ERR_CONFLICTING_CHANGES",
+                "detail": "Cannot specify both 'position_preset' and 'anchor_page_pct' in the same edit plan.",
+            }
+        norm_map = {c["property"]: c["value"] for c in norm}
+        est_size = target_ref.get("size_page_pct")
+        if (
+            "font_size_pt" in norm_map
+            and isinstance(est_size, (list, tuple))
+            and len(est_size) == 2
+            and isinstance(target_ref.get("font_size_pt"), (int, float))
+            and float(target_ref["font_size_pt"]) > 0.0
+        ):
+            ratio = float(norm_map["font_size_pt"]) / float(target_ref["font_size_pt"])
+            est_size = [round(float(est_size[0]) * ratio, 3), round(float(est_size[1]) * ratio, 3)]
+        if "position_preset" in norm_map:
+            _anch, err_pos = _edit_compute_legend_corner_anchor(
+                target_ref.get("rect_page_pct"), est_size, str(norm_map["position_preset"])
+            )
+            if err_pos:
+                return [], {"code": err_pos.split(":", 1)[0], "detail": err_pos}
+        if "anchor_page_pct" in norm_map:
+            ax, ay = norm_map["anchor_page_pct"]
+            if isinstance(est_size, (list, tuple)) and len(est_size) == 2:
+                ew, eh = float(est_size[0]), float(est_size[1])
+                if ax < 0.5 or ay < 0.5 or ax + ew > 99.5 or ay + eh > 99.5:
+                    return [], {
+                        "code": "ERR_OUT_OF_RANGE",
+                        "detail": (
+                            f"anchor_page_pct={norm_map['anchor_page_pct']} with legend size "
+                            f"({ew:.2f}% x {eh:.2f}%) overflows safe page bounds [0.5%, 99.5%]."
+                        ),
+                    }
     return norm, None
 
 
@@ -1425,7 +2210,43 @@ def _edit_find_layer_entry(inventory: Dict[str, Any], page_index: int, layer_num
 
 def _edit_plan_target_from_ref(inventory: Dict[str, Any], target_ref: str) -> Optional[Dict[str, Any]]:
     rec = (inventory.get("refs") or {}).get(target_ref)
-    if not isinstance(rec, dict) or rec.get("kind") != "plot":
+    if not isinstance(rec, dict):
+        return None
+    rkind = str(rec.get("kind") or "")
+    if rkind == "legend":
+        ly = _edit_find_layer_entry(inventory, int(rec.get("page_index") or 0), int(rec.get("layer_num") or 0))
+        if ly is None:
+            return None
+        leg = ly.get("legend") if isinstance(ly.get("legend"), dict) else {}
+        editable = bool(leg.get("editable"))
+        return {
+            "ref": target_ref,
+            "revision": rec.get("revision"),
+            "page_index": rec.get("page_index"),
+            "page_short_name": rec.get("page_short_name"),
+            "page_long_name": rec.get("page_long_name"),
+            "layer_num": rec.get("layer_num"),
+            "kind": "legend",
+            "binding_fingerprint": rec.get("binding_fingerprint"),
+            "raw_text": leg.get("raw_text"),
+            "plain_text": leg.get("plain_text"),
+            "show": bool(leg.get("show")),
+            "font_size_pt": leg.get("font_size_pt"),
+            "effective_physical_pt": leg.get("effective_physical_pt"),
+            "layer_fixed": leg.get("layer_fixed"),
+            "layer_scale_k": leg.get("layer_scale_k"),
+            "attach": leg.get("attach"),
+            "dim_units": leg.get("dim_units"),
+            "anchor_page_pct": leg.get("anchor_page_pct"),
+            "lt_bbox_pct": leg.get("lt_bbox_pct"),
+            "size_page_pct": leg.get("size_page_pct"),
+            "position_preset": leg.get("position_preset"),
+            "rect_page_pct": ly.get("rect_page_pct"),
+            "editable": editable,
+            "editable_properties": list(_EDIT_LEGEND_PROPERTIES) if editable else [],
+            "reject_reasons": leg.get("reject_reasons") or [],
+        }
+    if rkind != "plot":
         return None
     plot = _edit_find_plot_entry(inventory, rec)
     if plot is None:
@@ -1461,7 +2282,7 @@ def _edit_plan_target_from_ref(inventory: Dict[str, Any], target_ref: str) -> Op
         "colorinc": plot.get("colorinc"),
         "colormap": plot.get("colormap"),
         "editable": editable,
-        "editable_properties": list(_EDIT_KIND_PROPERTIES.get(pkind, ())) if editable else [],
+        "editable_properties": _edit_plot_editable_properties(pkind, editable, ls),
         "reject_reasons": plot.get("reject_reasons") or [],
     }
 
@@ -1580,7 +2401,7 @@ def _edit_compact_plot(pl: Dict[str, Any]) -> Dict[str, Any]:
         "colorinc": pl.get("colorinc"),
         "colormap": pl.get("colormap"),
         "editable": editable,
-        "editable_properties": list(_EDIT_KIND_PROPERTIES.get(pkind, ())) if editable else [],
+        "editable_properties": _edit_plot_editable_properties(pkind, editable, ls),
         "reject_reasons": pl.get("reject_reasons") or [],
     }
 
@@ -1624,11 +2445,38 @@ def _edit_build_inspect_payload(
     previews = manifest.get("previews") or {}
     pages_view: List[Dict[str, Any]] = []
     objects: List[Dict[str, Any]] = []
+    legends_view: List[Dict[str, Any]] = []
     for p in inv.get("pages") or []:
         pv = _edit_preview_payload(ws_root, rev, p, previews.get(p.get("short_name")) or {})
         layers_view: List[Dict[str, Any]] = []
         for ly in p.get("layers") or []:
             legend = ly.get("legend") if isinstance(ly.get("legend"), dict) else {}
+            leg_ref = legend.get("ref")
+            if not leg_ref:
+                scope_tok = str(inv.get("scope_token") or "")
+                prefix = f"{scope_tok}-{rev}" if scope_tok else rev
+                leg_ref = f"{prefix}-g{p.get('page_index')}-l{ly.get('layer_num')}-legend"
+            leg_entry = {
+                "ref": leg_ref,
+                "kind": "legend",
+                "page_short_name": p.get("short_name"),
+                "page_long_name": p.get("long_name"),
+                "layer_num": ly.get("layer_num"),
+                "show": legend.get("show"),
+                "plain_text": legend.get("plain_text"),
+                "raw_text": legend.get("raw_text"),
+                "font_size_pt": legend.get("font_size_pt"),
+                "effective_physical_pt": legend.get("effective_physical_pt"),
+                "anchor_page_pct": legend.get("anchor_page_pct"),
+                "lt_bbox_pct": legend.get("lt_bbox_pct"),
+                "bbox_page_pct": legend.get("bbox_page_pct"),
+                "size_page_pct": legend.get("size_page_pct"),
+                "position_preset": legend.get("position_preset"),
+                "editable": bool(legend.get("editable")),
+                "editable_properties": list(legend.get("editable_properties") or []),
+                "reject_reasons": list(legend.get("reject_reasons") or []),
+            }
+            legends_view.append(leg_entry)
             plots_view: List[Dict[str, Any]] = []
             for pl in ly.get("plots") or []:
                 cp = _edit_compact_plot(pl)
@@ -1661,9 +2509,19 @@ def _edit_build_inspect_payload(
                     "xlim": ly.get("xlim"),
                     "ylim": ly.get("ylim"),
                     "legend": {
+                        "ref": leg_ref,
                         "show": legend.get("show"),
                         "plain_text": legend.get("plain_text"),
                         "raw_text": legend.get("raw_text"),
+                        "font_size_pt": legend.get("font_size_pt"),
+                        "effective_physical_pt": legend.get("effective_physical_pt"),
+                        "anchor_page_pct": legend.get("anchor_page_pct"),
+                        "lt_bbox_pct": legend.get("lt_bbox_pct"),
+                        "bbox_page_pct": legend.get("bbox_page_pct"),
+                        "position_preset": legend.get("position_preset"),
+                        "editable": bool(legend.get("editable")),
+                        "editable_properties": list(legend.get("editable_properties") or []),
+                        "reject_reasons": list(legend.get("reject_reasons") or []),
                     },
                     "plots": plots_view,
                 }
@@ -1728,6 +2586,7 @@ def _edit_build_inspect_payload(
         "index_bases": inv.get("index_bases"),
         "pages": pages_view,
         "objects": objects,
+        "legends": legends_view,
         "workbooks": workbooks_view,
         "selection_policy": (
             "Display names and colors only help filtering. Object refs are revision-scoped; multiple objects may match "
@@ -1843,7 +2702,7 @@ def edit_preview_graph(workspace_dir: str | Path, revision: str, page_ref: str) 
             f"ERR_TARGET_SCOPE_MISMATCH: Page ref '{ref}' belongs to a different workspace/source scope "
             f"(expected prefix '{expected_scope}-')."
         )
-    if (not m_scope) and re.fullmatch(r"r\d+-g\d+(-l\d+-p\d+)?", ref):
+    if (not m_scope) and re.fullmatch(r"r\d+-g\d+(-l\d+-(?:p\d+|legend))?", ref):
         raise ValueError(
             f"ERR_TARGET_SCOPE_MISMATCH: Page ref '{ref}' lacks a workspace scope prefix "
             f"(expected '{expected_scope}-...')."
@@ -1963,12 +2822,15 @@ def edit_plan_change(
                 "error_code": "ERR_TARGET_NOT_FOUND",
                 "detail": f"Object ref '{ref_s}' is unknown in revision {base_rev} (refs are workspace- and revision-scoped; index base is 1).",
             }
-        if refs[ref_s].get("kind") != "plot":
+        if refs[ref_s].get("kind") not in ("plot", "legend"):
             return {
                 **base_out,
                 "status": "rejected",
                 "error_code": "ERR_TARGET_NOT_EDITABLE",
-                "detail": f"'{ref_s}' is a page ref, not an editable curve; use a plot ref like '{base_rev}-g2-l1-p2'.",
+                "detail": (
+                    f"'{ref_s}' is a page ref, not an editable curve or legend; "
+                    f"use a plot ref like '{expected_scope}-{base_rev}-g1-l1-p1' or a legend ref like '{expected_scope}-{base_rev}-g1-l1-legend'."
+                ),
             }
         target = _edit_plan_target_from_ref(inv, ref_s)
         if target is None:
@@ -1998,23 +2860,59 @@ def edit_plan_change(
                 "target": target,
             }
         linked: List[Dict[str, Any]] = []
-        layer_entry = _edit_find_layer_entry(inv, int(target["page_index"]), int(target["layer_num"])) or {}
-        legend = layer_entry.get("legend") if isinstance(layer_entry.get("legend"), dict) else {}
-        legend_raw = str(legend.get("raw_text") or "")
-        for ch in norm_changes:
-            if f"\\l({int(target['plot_num'])})" in legend_raw:
+        changed_props_set = {str(ch.get("property") or "") for ch in norm_changes}
+        if target.get("kind") == "legend":
+            if (
+                ("position_preset" in changed_props_set or "anchor_page_pct" in changed_props_set)
+                and target.get("attach") != 1
+            ):
                 linked.append(
                     {
-                        "type": "legend_line_swatch",
+                        "type": "legend_coordinate_system",
                         "layer_num": target["layer_num"],
-                        "plot_num": target["plot_num"],
                         "note": (
-                            f"Legend line sample \\l({int(target['plot_num'])}) follows the plot style automatically; "
-                            "legend text and position stay unchanged."
+                            f"Legend attachment was {target.get('attach')!r}; moving will normalize it to page-% "
+                            "(Attach=1, Units=Page) while preserving Legend.Text and \\l(i) swatches verbatim."
                         ),
                     }
                 )
-                break
+        else:
+            layer_entry = _edit_find_layer_entry(inv, int(target["page_index"]), int(target["layer_num"])) or {}
+            legend = layer_entry.get("legend") if isinstance(layer_entry.get("legend"), dict) else {}
+            legend_raw = str(legend.get("raw_text") or "")
+            for ch in norm_changes:
+                if f"\\l({int(target['plot_num'])})" in legend_raw:
+                    linked.append(
+                        {
+                            "type": "legend_line_swatch",
+                            "layer_num": target["layer_num"],
+                            "plot_num": target["plot_num"],
+                            "note": (
+                                f"Legend line sample \\l({int(target['plot_num'])}) follows the plot style automatically; "
+                                "legend text and position stay unchanged."
+                            ),
+                        }
+                    )
+                    break
+            if (
+                target.get("kind") == "line_symbol"
+                and "line_color" in changed_props_set
+                and "symbol_color" not in changed_props_set
+            ):
+                plot_rec = _edit_find_plot_entry(inv, refs[ref_s]) or {}
+                if plot_rec.get("theme_symbol_edge_color_int") == -9:
+                    linked.append(
+                        {
+                            "type": "line_symbol_color_decoupling",
+                            "layer_num": target["layer_num"],
+                            "plot_num": target["plot_num"],
+                            "note": (
+                                f"Symbol.EdgeColor was Auto (-9, following Line.Color={target.get('symbol_color')}); "
+                                f"only line_color will change and symbol_color will be explicitly preserved as "
+                                f"{target.get('symbol_color')}."
+                            ),
+                        }
+                    )
         old_values = {ch["property"]: ch["expected"] for ch in norm_changes}
         new_values = {ch["property"]: ch["value"] for ch in norm_changes}
         digest_src = {
@@ -2156,7 +3054,7 @@ def _edit_verify_readback(plan: Dict[str, Any], style_rec: Dict[str, Any], live:
             good = (
                 isinstance(got, (int, float))
                 and not isinstance(got, bool)
-                and abs(float(got) - float(ch.get("value"))) <= 0.05
+                and abs(float(got) - float(ch.get("value"))) <= _EDIT_SYMBOL_SIZE_TOL_PT
             )
             checks.append({"property": "symbol_size_pt", "expected": ch.get("value"), "observed": got, "ok": bool(good)})
         else:
@@ -2166,8 +3064,153 @@ def _edit_verify_readback(plan: Dict[str, Any], style_rec: Dict[str, Any], live:
     return ok, checks
 
 
+def _edit_apply_legend_live_changes(
+    op: Any,
+    gp: Any,
+    layer_num: int,
+    changes: Sequence[Dict[str, Any]],
+    *,
+    rect_page_pct: Any,
+) -> Dict[str, Any]:
+    import origin_builder as ob
+
+    ob.activate_layer(op, gp, layer_num)
+    gl = gp[layer_num - 1]
+    go = None
+    for item in gl.obj.GraphObjects:
+        if str(getattr(item, "Name", "") or "").strip().lower() == "legend":
+            go = item
+            break
+    if go is None:
+        raise ValueError(f"ERR_LEGEND_NOT_FOUND: Legend object missing on '{gp.name}' layer {layer_num}.")
+    orig_raw_text = str(getattr(go, "Text", "") or "")
+    ch_map = {str(ch.get("property") or ""): ch.get("value") for ch in changes}
+    applied_meta: Dict[str, Any] = {"orig_raw_text": orig_raw_text}
+
+    if "font_size_pt" in ch_map:
+        fval = float(ch_map["font_size_pt"])
+        gl.lt_exec(f"Legend.fsize={fval:.4g};")
+        op.wait("r")
+
+    if "position_preset" in ch_map:
+        preset = str(ch_map["position_preset"])
+        pw_lt = oc.lt_float_safe(op, "page.width")
+        ph_lt = oc.lt_float_safe(op, "page.height")
+        wd = oc.lt_float_safe(op, "Legend.width")
+        ht = oc.lt_float_safe(op, "Legend.height")
+        if not all(v is not None and math.isfinite(v) and float(v) > 0.0 for v in (pw_lt, ph_lt, wd, ht)):
+            raise RuntimeError("ERR_LEGEND_READBACK_UNKNOWN: Could not read live Legend dimensions before corner placement.")
+        live_size = [round(float(wd) / float(pw_lt) * 100.0, 3), round(float(ht) / float(ph_lt) * 100.0, 3)]
+        anch_xy, err_pos = _edit_compute_legend_corner_anchor(rect_page_pct, live_size, preset)
+        if err_pos or anch_xy is None:
+            raise RuntimeError(err_pos or "ERR_LEGEND_MOVE_FAILED: Could not compute corner anchor.")
+        ok_pos = oc.set_grobj_page_pct(
+            op, gp.name, layer_num - 1, "Legend", float(anch_xy[0]), float(anch_xy[1]), left_pct=float(anch_xy[0])
+        )
+        if not ok_pos:
+            raise RuntimeError("ERR_LEGEND_MOVE_FAILED: set_grobj_page_pct returned False for Legend.")
+        applied_meta["computed_anchor_page_pct"] = [anch_xy[0], anch_xy[1]]
+        op.wait("r")
+    elif "anchor_page_pct" in ch_map:
+        anch = ch_map["anchor_page_pct"]
+        ok_pos = oc.set_grobj_page_pct(
+            op, gp.name, layer_num - 1, "Legend", float(anch[0]), float(anch[1]), left_pct=float(anch[0])
+        )
+        if not ok_pos:
+            raise RuntimeError("ERR_LEGEND_MOVE_FAILED: set_grobj_page_pct returned False for Legend.")
+        applied_meta["computed_anchor_page_pct"] = [float(anch[0]), float(anch[1])]
+        op.wait("r")
+
+    after_raw_text = str(getattr(go, "Text", "") or "")
+    if after_raw_text != orig_raw_text:
+        raise RuntimeError(
+            f"ERR_LEGEND_TEXT_MUTATED: Legend.Text changed during native edit ({orig_raw_text!r} -> {after_raw_text!r})."
+        )
+    return applied_meta
+
+
+def _edit_verify_legend_readback(
+    plan: Dict[str, Any],
+    live_after: Dict[str, Any],
+    *,
+    orig_raw_text: str,
+    rect_page_pct: Any,
+) -> Tuple[bool, List[Dict[str, Any]]]:
+    checks: List[Dict[str, Any]] = []
+    txt_ok = str(live_after.get("raw_text") or "") == orig_raw_text
+    checks.append(
+        {
+            "property": "raw_text_preserved",
+            "expected": orig_raw_text,
+            "observed": live_after.get("raw_text"),
+            "ok": txt_ok,
+        }
+    )
+    ok = txt_ok
+    pos_preset_after = _edit_infer_legend_position_preset(rect_page_pct, live_after.get("lt_bbox_pct"))
+    for ch in plan.get("changes") or []:
+        prop = str(ch.get("property") or "")
+        val = ch.get("value")
+        if prop == "font_size_pt":
+            got = live_after.get("font_size_pt")
+            good = (
+                isinstance(got, (int, float))
+                and not isinstance(got, bool)
+                and abs(float(got) - float(val)) <= _EDIT_LEGEND_FONT_TOL_PT
+            )
+            checks.append({"property": "font_size_pt", "expected": val, "observed": got, "ok": bool(good)})
+        elif prop == "position_preset":
+            good = pos_preset_after == val
+            checks.append({"property": "position_preset", "expected": val, "observed": pos_preset_after, "ok": bool(good)})
+        elif prop == "anchor_page_pct":
+            got_a = live_after.get("anchor_page_pct")
+            good = (
+                isinstance(got_a, (list, tuple))
+                and len(got_a) == 2
+                and abs(float(got_a[0]) - float(val[0])) <= _EDIT_LEGEND_POS_TOL_PCT
+                and abs(float(got_a[1]) - float(val[1])) <= _EDIT_LEGEND_POS_TOL_PCT
+            )
+            checks.append({"property": "anchor_page_pct", "expected": val, "observed": got_a, "ok": bool(good)})
+        else:
+            good = False
+            checks.append({"property": prop, "expected": val, "observed": None, "ok": False})
+        ok = ok and bool(good)
+    return ok, checks
+
+
 def _edit_target_applied(plan: Dict[str, Any], cand_inv: Dict[str, Any]) -> bool:
     target = plan.get("target") or {}
+    if str(target.get("kind") or "") == "legend":
+        ly = _edit_find_layer_entry(
+            cand_inv, int(target.get("page_index") or 0), int(target.get("layer_num") or 0)
+        )
+        if ly is None or not isinstance(ly.get("legend"), dict):
+            return False
+        leg = ly["legend"]
+        if str(leg.get("raw_text") or "") != str(target.get("raw_text") or ""):
+            return False
+        for ch in plan.get("changes") or []:
+            prop = str(ch.get("property") or "")
+            val = ch.get("value")
+            if prop == "font_size_pt":
+                got = leg.get("font_size_pt")
+                if not isinstance(got, (int, float)) or isinstance(got, bool) or abs(float(got) - float(val)) > _EDIT_LEGEND_FONT_TOL_PT:
+                    return False
+            elif prop == "position_preset":
+                if leg.get("position_preset") != val:
+                    return False
+            elif prop == "anchor_page_pct":
+                got_a = leg.get("anchor_page_pct")
+                if (
+                    not isinstance(got_a, (list, tuple))
+                    or len(got_a) != 2
+                    or abs(float(got_a[0]) - float(val[0])) > _EDIT_LEGEND_POS_TOL_PCT
+                    or abs(float(got_a[1]) - float(val[1])) > _EDIT_LEGEND_POS_TOL_PCT
+                ):
+                    return False
+            else:
+                return False
+        return True
     found = None
     for p in cand_inv.get("pages") or []:
         if int(p.get("page_index") or 0) != int(target.get("page_index") or 0):
@@ -2198,7 +3241,7 @@ def _edit_target_applied(plan: Dict[str, Any], cand_inv: Dict[str, Any]) -> bool
                 return False
         elif prop == "symbol_size_pt":
             got = found.get("symbol_size_pt")
-            if not isinstance(got, (int, float)) or isinstance(got, bool) or abs(float(got) - float(ch.get("value"))) > 0.05:
+            if not isinstance(got, (int, float)) or isinstance(got, bool) or abs(float(got) - float(ch.get("value"))) > _EDIT_SYMBOL_SIZE_TOL_PT:
                 return False
         else:
             return False
@@ -2476,6 +3519,41 @@ def _edit_target_page_allowed_regions(
     return regions, None
 
 
+def _edit_legend_pixel_box(legend: Dict[str, Any]) -> Tuple[Optional[List[float]], Optional[str]]:
+    lt_bb = legend.get("lt_bbox_pct")
+    if not isinstance(lt_bb, (list, tuple)) or len(lt_bb) != 4:
+        return None, "legend has no verified lt_bbox_pct; cannot localize legend pixels"
+    try:
+        lx0, ly0, lx1, ly1 = [float(v) for v in lt_bb]
+    except (TypeError, ValueError):
+        return None, "legend lt_bbox_pct is not numeric"
+    if not all(math.isfinite(v) for v in (lx0, ly0, lx1, ly1)) or lx1 <= lx0 or ly1 <= ly0:
+        return None, "legend lt_bbox_pct is degenerate"
+    lw = lx1 - lx0
+    lh = ly1 - ly0
+    if legend.get("attach") == 1:
+        box = [lx0 - 1.8, ly0 - 1.2, lx1 + 2.2, ly1 + 3.2]
+    else:
+        box = [lx0 - 3.2, ly0 - 1.5, lx1 + 0.35 * lw + 2.5, ly1 + 0.65 * lh + 3.2]
+    return [max(0.0, min(100.0, box[0])), max(0.0, min(100.0, box[1])), max(0.0, min(100.0, box[2])), max(0.0, min(100.0, box[3]))], None
+
+
+def _edit_legend_allowed_regions(
+    base_layer: Dict[str, Any],
+    cand_layer: Dict[str, Any],
+) -> Tuple[Optional[List[List[float]]], Optional[str]]:
+    """Allowed changed-pixel regions (page %) for legend edits: strictly old legend bbox union new legend bbox."""
+    b_leg = base_layer.get("legend") if isinstance(base_layer.get("legend"), dict) else {}
+    c_leg = cand_layer.get("legend") if isinstance(cand_layer.get("legend"), dict) else {}
+    b_box, b_err = _edit_legend_pixel_box(b_leg)
+    if b_err or b_box is None:
+        return None, f"base {b_err or 'legend bbox missing'}"
+    c_box, c_err = _edit_legend_pixel_box(c_leg)
+    if c_err or c_box is None:
+        return None, f"candidate {c_err or 'legend bbox missing'}"
+    return [b_box, c_box], None
+
+
 def _edit_preview_region_audit(
     before_path: Any,
     after_path: Any,
@@ -2568,141 +3646,239 @@ def _edit_execute_staged_change(
                 out["error_code"] = "ERR_TARGET_NOT_FOUND"
                 out["detail"] = f"Graph page '{gname}' was not found in the staged project copy."
                 return out
-            if lnum < 1 or lnum > len(gp) or pnum < 1 or pnum > len(gp[lnum - 1].plot_list()):
+            if lnum < 1 or lnum > len(gp):
                 out["error_code"] = "ERR_TARGET_NOT_FOUND"
-                out["detail"] = f"Layer {lnum} / plot {pnum} does not exist on graph '{gname}'."
+                out["detail"] = f"Layer {lnum} does not exist on graph '{gname}'."
                 return out
-            out["stage"] = "precheck"
+            target_kind = str(target.get("kind") or "")
             gl = gp[lnum - 1]
-            live_gsnap = pio.snapshot_graph_bindings(op, gp)
-            live_layers = live_gsnap.get("layers") or []
-            live_lay = live_layers[lnum - 1] if lnum - 1 < len(live_layers) and isinstance(live_layers[lnum - 1], dict) else {}
-            live_plots_b = live_lay.get("plots") or []
-            live_b = live_plots_b[pnum - 1] if pnum - 1 < len(live_plots_b) and isinstance(live_plots_b[pnum - 1], dict) else {}
-            live_fp = _edit_compute_binding_fingerprint(
-                page_short=str(gp.name or gname),
-                layer_num=lnum,
-                plot_num=pnum,
-                range_string=str(live_b.get("range_string") or ""),
-                book=str(live_b.get("book") or ""),
-                sheet=str(live_b.get("sheet") or ""),
-                x_col=str(live_b.get("x_col") or ""),
-                y_col=str(live_b.get("y_col") or ""),
-                dataset_name=str(live_b.get("dataset_name") or live_b.get("name") or ""),
-            )
-            if target.get("binding_fingerprint") and live_fp != str(target.get("binding_fingerprint")):
-                out["error_code"] = "ERR_PLAN_STALE"
-                out["detail"] = (
-                    f"Live binding fingerprint on staged copy ({live_fp}) disagrees with planned fingerprint "
-                    f"({target.get('binding_fingerprint')}); refusing to edit."
+            out["stage"] = "precheck"
+            if target_kind == "legend":
+                live_gsnap = pio.snapshot_graph_bindings(op, gp)
+                live_layers = live_gsnap.get("layers") or []
+                live_lay = live_layers[lnum - 1] if lnum - 1 < len(live_layers) and isinstance(live_layers[lnum - 1], dict) else {}
+                pw_in = float(live_gsnap.get("page_width_in") or 8.0)
+                ph_in = float(live_gsnap.get("page_height_in") or 6.0)
+                live_leg = _edit_legend_live_state(op, gp, gl, lnum - 1, lnum, live_lay, pw_in=pw_in, ph_in=ph_in)
+                live_fp = _edit_compute_legend_fingerprint(
+                    page_short=str(gp.name or gname),
+                    layer_num=lnum,
+                    raw_text=str(live_leg.get("raw_text") or ""),
                 )
-                return out
-            live = _edit_plot_live_state(gl.plot_list()[pnum - 1])
-            try:
-                style_now = pio._read_layer_plots_style(op, gp, gl, lnum)
-            except Exception:
-                style_now = []
-            cur_style = style_now[pnum - 1] if pnum - 1 < len(style_now) and isinstance(style_now[pnum - 1], dict) else {}
-            live_kind = str(live.get("kind") or "unknown")
-            planned_kind = str(target.get("kind") or "line")
-            cur_props = _edit_resolve_plot_props(live_kind, cur_style, live)
-            pre_err: Optional[Tuple[str, str]] = None
-            colormap_low = str(live.get("colormap") or "").strip().lower()
-            has_line = live_kind in ("line", "line_symbol")
-            has_symbol = live_kind in ("scatter", "line_symbol")
-            if live_kind not in _EDIT_EDITABLE_KINDS or live_kind != planned_kind:
-                pre_err = (
-                    "ERR_TARGET_NOT_EDITABLE",
-                    f"Live curve kind is '{live_kind}', expected '{planned_kind}'.",
+                if target.get("binding_fingerprint") and live_fp != str(target.get("binding_fingerprint")):
+                    out["error_code"] = "ERR_PLAN_STALE"
+                    out["detail"] = (
+                        f"Live legend fingerprint on staged copy ({live_fp}) disagrees with planned fingerprint "
+                        f"({target.get('binding_fingerprint')}); refusing to edit."
+                    )
+                    return out
+                live_rect = live_lay.get("rect_page_pct")
+                leg_reasons = _edit_legend_gates(
+                    live_leg,
+                    layer_is_2d=bool(live_lay.get("is_2d_cartesian")),
+                    layer_is_overlay=bool(live_lay.get("is_typography_overlay")),
+                    rect_page_pct=live_rect,
                 )
-            elif (
-                live.get("group_state") not in (0,)
-                or live.get("colorinc") not in (0,)
-                or colormap_low not in ("", "classic")
-            ):
-                pre_err = (
-                    "ERR_TARGET_NOT_EDITABLE",
-                    "Live project state is not an ungrouped solid-color plot "
-                    f"(group={live.get('group_state')}, colorinc={live.get('colorinc')}, "
-                    f"colormap={live.get('colormap')!r}).",
-                )
-            elif has_line and (live.get("theme_line_color_int") is None or live.get("theme_line_connect") == 0):
-                pre_err = (
-                    "ERR_TARGET_NOT_EDITABLE",
-                    f"Live line state is not editable (solid_color={live.get('theme_line_color_int')!r}, "
-                    f"line_connect={live.get('theme_line_connect')!r}).",
-                )
-            elif has_symbol and (
-                live.get("solid_symbol_color_hex") is None
-                or (live.get("theme_symbol_fill_color_int") is not None and live.get("theme_symbol_fill_color_int") != -9)
-                or (live.get("theme_symbol_type") is not None and live.get("theme_symbol_type") != 0)
-                or (live.get("theme_symbol_size_unit") is not None and live.get("theme_symbol_size_unit") != 0)
-            ):
-                pre_err = (
-                    "ERR_TARGET_NOT_EDITABLE",
-                    "Live symbol state is not a single-color fixed-pt standard symbol "
-                    f"(solid_symbol={live.get('solid_symbol_color_hex')!r}, fill={live.get('theme_symbol_fill_color_int')!r}, "
-                    f"type={live.get('theme_symbol_type')!r}, size_unit={live.get('theme_symbol_size_unit')!r}).",
-                )
-            else:
+                if leg_reasons:
+                    out["error_code"] = "ERR_TARGET_NOT_EDITABLE"
+                    out["detail"] = "; ".join(f"{r['code']}: {r['detail']}" for r in leg_reasons)
+                    return out
+                live_preset = _edit_infer_legend_position_preset(live_rect, live_leg.get("lt_bbox_pct"))
+                pre_err_leg: Optional[Tuple[str, str]] = None
                 for ch in plan.get("changes") or []:
                     prop = str(ch.get("property") or "")
-                    if prop in ("line_color", "symbol_color"):
-                        cur_c = cur_props.get(prop)
-                        if not isinstance(cur_c, str) or ot.normalize_hex(cur_c) != ch.get("expected"):
-                            pre_err = (
+                    if prop == "font_size_pt":
+                        cur_fs = live_leg.get("font_size_pt")
+                        if (
+                            not isinstance(cur_fs, (int, float))
+                            or isinstance(cur_fs, bool)
+                            or abs(float(cur_fs) - float(ch.get("expected"))) > _EDIT_LEGEND_FONT_TOL_PT
+                        ):
+                            pre_err_leg = (
                                 "ERR_EXPECTED_VALUE_MISMATCH",
-                                f"Live {prop} {cur_c!r} differs from expected {ch.get('expected')!r} before editing.",
+                                f"Live font_size_pt {cur_fs!r} differs from expected {ch.get('expected')!r} before editing.",
                             )
                             break
-                    elif prop == "line_width_pt":
-                        cur_w = cur_props.get("line_width_pt")
-                        if not isinstance(cur_w, (int, float)) or isinstance(cur_w, bool) or abs(float(cur_w) - float(ch.get("expected"))) > 0.005:
-                            pre_err = (
+                    elif prop == "position_preset":
+                        if live_preset != ch.get("expected"):
+                            pre_err_leg = (
                                 "ERR_EXPECTED_VALUE_MISMATCH",
-                                f"Live line_width_pt {cur_w!r} differs from expected {ch.get('expected')!r} before editing.",
+                                f"Live position_preset {live_preset!r} differs from expected {ch.get('expected')!r} before editing.",
                             )
                             break
-                    elif prop == "line_style":
-                        cur_ls = cur_props.get("line_style")
-                        if cur_ls != ch.get("expected"):
-                            pre_err = (
+                    elif prop == "anchor_page_pct":
+                        cur_a = live_leg.get("anchor_page_pct")
+                        exp_a = ch.get("expected")
+                        if (
+                            not isinstance(cur_a, (list, tuple))
+                            or len(cur_a) != 2
+                            or abs(float(cur_a[0]) - float(exp_a[0])) > _EDIT_LEGEND_POS_TOL_PCT
+                            or abs(float(cur_a[1]) - float(exp_a[1])) > _EDIT_LEGEND_POS_TOL_PCT
+                        ):
+                            pre_err_leg = (
                                 "ERR_EXPECTED_VALUE_MISMATCH",
-                                f"Live line_style {cur_ls!r} differs from expected {ch.get('expected')!r} before editing.",
-                            )
-                            break
-                    elif prop == "symbol_size_pt":
-                        cur_sz = cur_props.get("symbol_size_pt")
-                        if not isinstance(cur_sz, (int, float)) or isinstance(cur_sz, bool) or abs(float(cur_sz) - float(ch.get("expected"))) > 0.05:
-                            pre_err = (
-                                "ERR_EXPECTED_VALUE_MISMATCH",
-                                f"Live symbol_size_pt {cur_sz!r} differs from expected {ch.get('expected')!r} before editing.",
+                                f"Live anchor_page_pct {cur_a!r} differs from expected {exp_a!r} before editing.",
                             )
                             break
                     else:
-                        pre_err = ("ERR_UNSUPPORTED_PROPERTY", f"Unsupported edit property {prop!r}.")
+                        pre_err_leg = ("ERR_UNSUPPORTED_PROPERTY", f"Unsupported legend edit property {prop!r}.")
                         break
-            if pre_err is not None:
-                out["error_code"], out["detail"] = pre_err
-                return out
-            out["stage"] = "apply"
-            _edit_apply_live_changes(
-                op,
-                gp,
-                lnum,
-                pnum,
-                plan.get("changes") or [],
-                kind=live_kind,
-                cur_props=cur_props,
-            )
-            op.wait("r")
-            try:
-                rb = pio._read_layer_plots_style(op, gp, gl, lnum)
-            except Exception:
-                rb = []
-            rb_rec = rb[pnum - 1] if pnum - 1 < len(rb) and isinstance(rb[pnum - 1], dict) else {}
-            live_after = _edit_plot_live_state(gl.plot_list()[pnum - 1])
-            rb_ok, rb_checks = _edit_verify_readback(plan, rb_rec, live_after)
+                if pre_err_leg is not None:
+                    out["error_code"], out["detail"] = pre_err_leg
+                    return out
+                out["stage"] = "apply"
+                applied_meta = _edit_apply_legend_live_changes(
+                    op,
+                    gp,
+                    lnum,
+                    plan.get("changes") or [],
+                    rect_page_pct=live_rect,
+                )
+                live_leg_after = _edit_legend_live_state(op, gp, gl, lnum - 1, lnum, live_lay, pw_in=pw_in, ph_in=ph_in)
+                rb_ok, rb_checks = _edit_verify_legend_readback(
+                    plan,
+                    live_leg_after,
+                    orig_raw_text=str(applied_meta["orig_raw_text"]),
+                    rect_page_pct=live_rect,
+                )
+            else:
+                if pnum < 1 or pnum > len(gl.plot_list()):
+                    out["error_code"] = "ERR_TARGET_NOT_FOUND"
+                    out["detail"] = f"Layer {lnum} / plot {pnum} does not exist on graph '{gname}'."
+                    return out
+                live_gsnap = pio.snapshot_graph_bindings(op, gp)
+                live_layers = live_gsnap.get("layers") or []
+                live_lay = live_layers[lnum - 1] if lnum - 1 < len(live_layers) and isinstance(live_layers[lnum - 1], dict) else {}
+                live_plots_b = live_lay.get("plots") or []
+                live_b = live_plots_b[pnum - 1] if pnum - 1 < len(live_plots_b) and isinstance(live_plots_b[pnum - 1], dict) else {}
+                live_fp = _edit_compute_binding_fingerprint(
+                    page_short=str(gp.name or gname),
+                    layer_num=lnum,
+                    plot_num=pnum,
+                    range_string=str(live_b.get("range_string") or ""),
+                    book=str(live_b.get("book") or ""),
+                    sheet=str(live_b.get("sheet") or ""),
+                    x_col=str(live_b.get("x_col") or ""),
+                    y_col=str(live_b.get("y_col") or ""),
+                    dataset_name=str(live_b.get("dataset_name") or live_b.get("name") or ""),
+                )
+                if target.get("binding_fingerprint") and live_fp != str(target.get("binding_fingerprint")):
+                    out["error_code"] = "ERR_PLAN_STALE"
+                    out["detail"] = (
+                        f"Live binding fingerprint on staged copy ({live_fp}) disagrees with planned fingerprint "
+                        f"({target.get('binding_fingerprint')}); refusing to edit."
+                    )
+                    return out
+                live = _edit_plot_live_state(gl.plot_list()[pnum - 1])
+                try:
+                    style_now = pio._read_layer_plots_style(op, gp, gl, lnum)
+                except Exception:
+                    style_now = []
+                cur_style = style_now[pnum - 1] if pnum - 1 < len(style_now) and isinstance(style_now[pnum - 1], dict) else {}
+                live_kind = str(live.get("kind") or "unknown")
+                planned_kind = str(target.get("kind") or "line")
+                cur_props = _edit_resolve_plot_props(live_kind, cur_style, live)
+                pre_err: Optional[Tuple[str, str]] = None
+                colormap_low = str(live.get("colormap") or "").strip().lower()
+                has_line = live_kind in ("line", "line_symbol")
+                has_symbol = live_kind in ("scatter", "line_symbol")
+                if live_kind not in _EDIT_EDITABLE_KINDS or live_kind != planned_kind:
+                    pre_err = (
+                        "ERR_TARGET_NOT_EDITABLE",
+                        f"Live curve kind is '{live_kind}', expected '{planned_kind}'.",
+                    )
+                elif (
+                    live.get("group_state") not in (0,)
+                    or live.get("colorinc") not in (0,)
+                    or colormap_low not in ("", "classic")
+                ):
+                    pre_err = (
+                        "ERR_TARGET_NOT_EDITABLE",
+                        "Live project state is not an ungrouped solid-color plot "
+                        f"(group={live.get('group_state')}, colorinc={live.get('colorinc')}, "
+                        f"colormap={live.get('colormap')!r}).",
+                    )
+                elif has_line and (live.get("theme_line_color_int") is None or live.get("theme_line_connect") == 0):
+                    pre_err = (
+                        "ERR_TARGET_NOT_EDITABLE",
+                        f"Live line state is not editable (solid_color={live.get('theme_line_color_int')!r}, "
+                        f"line_connect={live.get('theme_line_connect')!r}).",
+                    )
+                elif has_symbol and (
+                    live.get("solid_symbol_color_hex") is None
+                    or live.get("theme_symbol_fill_color_int") != -9
+                    or live.get("theme_symbol_type") != 0
+                    or live.get("theme_symbol_size_unit") != 0
+                ):
+                    pre_err = (
+                        "ERR_TARGET_NOT_EDITABLE",
+                        "Live symbol state is not a single-color fixed-pt standard symbol "
+                        f"(solid_symbol={live.get('solid_symbol_color_hex')!r}, fill={live.get('theme_symbol_fill_color_int')!r}, "
+                        f"type={live.get('theme_symbol_type')!r}, size_unit={live.get('theme_symbol_size_unit')!r}).",
+                    )
+                else:
+                    for ch in plan.get("changes") or []:
+                        prop = str(ch.get("property") or "")
+                        if prop in ("line_color", "symbol_color"):
+                            cur_c = cur_props.get(prop)
+                            if not isinstance(cur_c, str) or ot.normalize_hex(cur_c) != ch.get("expected"):
+                                pre_err = (
+                                    "ERR_EXPECTED_VALUE_MISMATCH",
+                                    f"Live {prop} {cur_c!r} differs from expected {ch.get('expected')!r} before editing.",
+                                )
+                                break
+                        elif prop == "line_width_pt":
+                            cur_w = cur_props.get("line_width_pt")
+                            if not isinstance(cur_w, (int, float)) or isinstance(cur_w, bool) or abs(float(cur_w) - float(ch.get("expected"))) > 0.005:
+                                pre_err = (
+                                    "ERR_EXPECTED_VALUE_MISMATCH",
+                                    f"Live line_width_pt {cur_w!r} differs from expected {ch.get('expected')!r} before editing.",
+                                )
+                                break
+                        elif prop == "line_style":
+                            cur_ls = cur_props.get("line_style")
+                            if cur_ls != ch.get("expected"):
+                                pre_err = (
+                                    "ERR_EXPECTED_VALUE_MISMATCH",
+                                    f"Live line_style {cur_ls!r} differs from expected {ch.get('expected')!r} before editing.",
+                                )
+                                break
+                        elif prop == "symbol_size_pt":
+                            cur_sz = cur_props.get("symbol_size_pt")
+                            if (
+                                not isinstance(cur_sz, (int, float))
+                                or isinstance(cur_sz, bool)
+                                or abs(float(cur_sz) - float(ch.get("expected"))) > _EDIT_SYMBOL_SIZE_TOL_PT
+                            ):
+                                pre_err = (
+                                    "ERR_EXPECTED_VALUE_MISMATCH",
+                                    f"Live symbol_size_pt {cur_sz!r} differs from expected {ch.get('expected')!r} before editing.",
+                                )
+                                break
+                        else:
+                            pre_err = ("ERR_UNSUPPORTED_PROPERTY", f"Unsupported edit property {prop!r}.")
+                            break
+                if pre_err is not None:
+                    out["error_code"], out["detail"] = pre_err
+                    return out
+                out["stage"] = "apply"
+                _edit_apply_live_changes(
+                    op,
+                    gp,
+                    lnum,
+                    pnum,
+                    plan.get("changes") or [],
+                    kind=live_kind,
+                    cur_props=cur_props,
+                )
+                op.wait("r")
+                try:
+                    rb = pio._read_layer_plots_style(op, gp, gl, lnum)
+                except Exception:
+                    rb = []
+                rb_rec = rb[pnum - 1] if pnum - 1 < len(rb) and isinstance(rb[pnum - 1], dict) else {}
+                live_after = _edit_plot_live_state(gl.plot_list()[pnum - 1])
+                rb_ok, rb_checks = _edit_verify_readback(plan, rb_rec, live_after)
             if not rb_ok:
                 out["error_code"] = "ERR_EDIT_READBACK_MISMATCH"
                 out["detail"] = "In-session readback after the native edit did not match the requested value."
@@ -2721,7 +3897,11 @@ def _edit_execute_staged_change(
             capture2 = _edit_capture_project_state(op, staged_dir, new_rev)
             cand_inv = _edit_build_inventory(new_rev, capture2, scope_token=_edit_workspace_scope_token(ws, ws_root))
             diffs = _edit_diff_inventories(base_inv, cand_inv)
-            unexpected = [d for d in diffs if not _edit_diff_allowed(d, plan, target)]
+            unexpected = [
+                d
+                for d in diffs
+                if not _edit_diff_allowed(d, plan, target, base_inv=base_inv, cand_inv=cand_inv)
+            ]
             out["diff"] = diffs
             if unexpected:
                 out["error_code"] = "ERR_UNEXPECTED_SIDE_EFFECT"
@@ -2732,7 +3912,11 @@ def _edit_execute_staged_change(
                 return out
             if not _edit_target_applied(plan, cand_inv):
                 out["error_code"] = "ERR_EDIT_NOT_APPLIED"
-                out["detail"] = "Reopened candidate does not read back the requested value on the target curve."
+                out["detail"] = (
+                    "Reopened candidate does not read back the requested value on the target legend."
+                    if target_kind == "legend"
+                    else "Reopened candidate does not read back the requested value on the target curve."
+                )
                 return out
             out["stage"] = "previews"
             previews2 = _edit_export_previews(op, cand_inv.get("pages") or [], staged_dir)
@@ -3106,11 +4290,30 @@ def edit_apply_plan(
                 "detail": f"Plan target ref '{ref_s}' no longer resolves in base revision {base_rev}.",
             }
         planned_target = plan.get("target") or {}
+        if str(planned_target.get("kind") or "") == "legend":
+            _stale_fields: Tuple[str, ...] = (
+                "kind",
+                "raw_text",
+                "font_size_pt",
+                "position_preset",
+                "anchor_page_pct",
+                "editable_properties",
+            )
+        else:
+            _stale_fields = (
+                "kind",
+                "line_color",
+                "line_width_pt",
+                "line_style",
+                "symbol_color",
+                "symbol_size_pt",
+                "editable_properties",
+            )
         if (
             target_now.get("binding_fingerprint") != planned_target.get("binding_fingerprint")
             or not target_now.get("editable")
-            or {k: target_now.get(k) for k in ("line_color", "line_width_pt")}
-            != {k: planned_target.get(k) for k in ("line_color", "line_width_pt")}
+            or {k: target_now.get(k) for k in _stale_fields}
+            != {k: planned_target.get(k) for k in _stale_fields}
         ):
             return {
                 **base_out,
@@ -3258,25 +4461,33 @@ def edit_apply_plan(
                 base_previews_abs[gname_k] = pio.edit_ws_member_path(ws_root, f"revisions/{base_rev}/{bpv['preview_rel']}")
         target_meta = plan.get("target") or {}
         target_page_idx = int(target_meta.get("page_index") or 0)
+        target_lnum = int(target_meta.get("layer_num") or 0)
         target_page = next(
             (p for p in cand_inv.get("pages") or [] if int(p.get("page_index") or 0) == target_page_idx),
             None,
         )
-        target_layer = _edit_find_layer_entry(cand_inv, target_page_idx, int(target_meta.get("layer_num") or 0)) or {}
-        target_plot = None
-        for pl in target_layer.get("plots") or []:
-            if int(pl.get("plot_num") or 0) == int(target_meta.get("plot_num") or 0):
-                target_plot = pl
+        base_layer = _edit_find_layer_entry(inv, target_page_idx, target_lnum) or {}
+        target_layer = _edit_find_layer_entry(cand_inv, target_page_idx, target_lnum) or {}
         comparisons: Dict[str, Any] = {}
         unexplained: List[str] = []
         allowed_regions: Optional[List[List[float]]] = None
         region_error: Optional[str] = None
-        if target_page is None or target_plot is None:
-            region_error = "target page/layer/plot missing from the reopened candidate inventory"
+        if str(target_meta.get("kind") or "") == "legend":
+            if target_page is None or not target_layer:
+                region_error = "target page/layer missing from the reopened candidate inventory"
+            else:
+                allowed_regions, region_error = _edit_legend_allowed_regions(base_layer, target_layer)
         else:
-            allowed_regions, region_error = _edit_target_page_allowed_regions(
-                target_page, target_layer, target_plot, norm_changes
-            )
+            target_plot = None
+            for pl in target_layer.get("plots") or []:
+                if int(pl.get("plot_num") or 0) == int(target_meta.get("plot_num") or 0):
+                    target_plot = pl
+            if target_page is None or target_plot is None:
+                region_error = "target page/layer/plot missing from the reopened candidate inventory"
+            else:
+                allowed_regions, region_error = _edit_target_page_allowed_regions(
+                    target_page, target_layer, target_plot, norm_changes
+                )
         if region_error:
             unexplained.append(f"pixel localization unavailable: {region_error}")
         for gname_k, cpv in previews2.items():
@@ -3653,12 +4864,12 @@ def add_edit_subparsers(sub: Any) -> None:
     p_epreview = sub.add_parser("preview-graph", help="Return the stored thumbnail path of one graph page in a workspace revision")
     p_epreview.add_argument("--workspace", required=True)
     p_epreview.add_argument("--revision", required=True, help="Workspace revision id (e.g. r0)")
-    p_epreview.add_argument("--page", required=True, help="Page ref (e.g. r0-g2), plot ref, or graph page short name")
+    p_epreview.add_argument("--page", required=True, help="Page ref (e.g. r0-g2), plot/legend ref, or graph page short name")
 
     p_eplan = sub.add_parser("plan-edit", help="Validate an edit request against a revision-scoped object ref and write a bound edit plan")
     p_eplan.add_argument("--workspace", required=True)
     p_eplan.add_argument("--base-revision", dest="base_revision", required=True, help="Base revision id the target ref was issued for")
-    p_eplan.add_argument("--target", dest="target_ref", required=True, help="Plot ref from inspect-project (e.g. r0-g2-l1-p2)")
+    p_eplan.add_argument("--target", dest="target_ref", required=True, help="Plot or legend ref from inspect-project (e.g. <scope>-r0-g1-l1-p1 or <scope>-r0-g1-l1-legend)")
     p_eplan.add_argument("--changes", required=True, help="JSON array of {property, expected, value} changes, or @path/to/changes.json")
 
     p_eapply = sub.add_parser(

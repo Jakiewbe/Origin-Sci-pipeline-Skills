@@ -20,7 +20,7 @@ description: OriginPro-native scientific plotting, template reuse, and cross-OPJ
 - **Key Contracts**:
   - **Journal width**: Set `export.crop: "page"` for exact outer column width (`tight_in_page` trims margins). **Waterfall**: `mode: "waterfall"`, `x_window`, `reference_sticks`.
   - **Safe `.opju` update (`update_existing`)**: Inspect first; copy-first by default (`writeback.enabled: false`). For writeback under `rescale: "preserve"`, set `clipping: "error"` and `writeback: {"enabled": true, "expected_sha256": "<sha256>"}`.
-  - **Edit curve (`inspect-project` / `preview-graph` / `plan-edit` / `apply-edit` / `undo-edit`)**: Copy-first 2D `line`/`scatter`/`line_symbol` edits (`line_color`/`line_width_pt`/`line_style`/`symbol_color`/`symbol_size_pt`) in `--workspace` with scoped refs, reopen-verified diff, and undo; list candidates on ambiguity.
+  - **Edit curve & legend (`inspect-project` / `preview-graph` / `plan-edit` / `apply-edit` / `undo-edit`)**: Copy-first 2D `line`/`scatter`/`line_symbol` (`line_color`/`line_width_pt`/`line_style`/`symbol_color`/`symbol_size_pt`) and live `legend` (`position_preset`/`anchor_page_pct`/`font_size_pt`) edits in `--workspace` with scoped refs, reopen-verified diff, and undo; list candidates on ambiguity.
 - **Execution Honesty & Scientific Judgment**:
   - Verify output JSON and `quality_audit.json`: claim `.opju` delivery ONLY when `status == "success"`, `execution_mode == "origin_native"`, and `opju` is non-empty; inspect `_qa_previews/*_preview.jpg` when multimodal or explicitly state if visual inspection was skipped.
   - Read [scientific_guardrails.md](references/scientific_guardrails.md) when interpreting experimental metadata, replicates, fitting bounds, or rejected writebacks.
