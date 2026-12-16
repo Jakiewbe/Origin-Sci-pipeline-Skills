@@ -5544,21 +5544,31 @@ def edit_apply_plan(
                 and rec_skey.strip().endswith(f"___{rid_suffix}")
             ):
                 prior_stage_key = rec_skey.strip()
-        prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{prior_stage_key}")
         preserved_interrupted_rel: Optional[str] = None
-        if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress" and prior_staged_dir.is_dir():
-            keep_int = f"_interrupted_{prior_stage_key}_try{attempt_count - 1}"
-            keep_int_dir = pio.edit_ws_member_path(ws_root, f"staging/{keep_int}")
-            if keep_int_dir.exists():
-                shutil.rmtree(keep_int_dir, ignore_errors=True)
-            try:
-                os.rename(str(prior_staged_dir), str(keep_int_dir))
-                preserved_interrupted_rel = f"staging/{keep_int}"
-            except OSError:
-                if prior_stage_key == stage_key:
-                    pio.edit_ws_purge_staging(ws_root, stage_key)
+        if attempt_count > 1 and existing is not None and existing.get("status") == "in_progress":
             if prior_stage_key != stage_key:
+                # Different revision prefix (`r1___<hash>` vs `r2___<hash>`): already disjoint, so keep in place.
+                try:
+                    prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{prior_stage_key}")
+                    if prior_staged_dir.is_dir():
+                        preserved_interrupted_rel = f"staging/{prior_stage_key}"
+                except OSError:
+                    pass
                 pio.edit_ws_purge_staging(ws_root, stage_key)
+            else:
+                prior_staged_dir = pio.edit_ws_member_path(ws_root, f"staging/{stage_key}")
+                keep_int = f"_interrupted_{stage_key}_try{attempt_count - 1}"
+                keep_int_dir = pio.edit_ws_member_path(ws_root, f"staging/{keep_int}")
+                if prior_staged_dir.is_dir():
+                    if keep_int_dir.exists():
+                        shutil.rmtree(keep_int_dir, ignore_errors=True)
+                    try:
+                        os.rename(str(prior_staged_dir), str(keep_int_dir))
+                        preserved_interrupted_rel = f"staging/{keep_int}"
+                    except OSError:
+                        pio.edit_ws_purge_staging(ws_root, stage_key)
+                elif keep_int_dir.is_dir():
+                    preserved_interrupted_rel = f"staging/{keep_int}"
         else:
             pio.edit_ws_purge_staging(ws_root, stage_key)
         in_prog_receipt: Dict[str, Any] = {

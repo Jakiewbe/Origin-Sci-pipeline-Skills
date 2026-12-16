@@ -617,7 +617,10 @@ class TestApplyFaultInjection(_Base):
         self.assertEqual(res_undo["status"], "success", res_undo)
         self.assertEqual(pio.edit_ws_load(self.ws)["current_revision"], "r0")
         self.assertEqual(pio.edit_ws_next_revision_id(pio.edit_ws_load(self.ws)), "r2")
-        # 3. Retrying A (now targeting r2) must preserve `r1___<hash(A)>` under `preserved_staging_rel`
+        # 3. Retrying A (now targeting r2) keeps `r1___<hash(A)>` in place and survives a crash before receipt write
+        with mock.patch.object(pio, "edit_ws_save_request", side_effect=RuntimeError("crash before r2 receipt")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-undo-retry-a")
         with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"A-TRY2-R2")), \
                 mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash A r2")):
             with self.assertRaises(RuntimeError):
@@ -626,10 +629,9 @@ class TestApplyFaultInjection(_Base):
         self.assertEqual(rec_a["attempt_count"], 2)
         self.assertEqual(rec_a["target_revision"], "r2")
         self.assertEqual(rec_a["stage_key"], pio.edit_ws_stage_key("r2", "req-undo-retry-a"))
-        self.assertTrue(rec_a.get("preserved_staging_rel"))
+        self.assertEqual(rec_a.get("preserved_staging_rel"), f"staging/{sk_a_r1}")
         self.assertEqual((self.ws / rec_a["preserved_staging_rel"] / "project.opju").read_bytes(), b"A-TRY1-R1")
-        self.assertFalse((self.ws / "staging" / sk_a_r1).exists())
-        # 4. If `os.rename` fails on an older-rev stage dir, it must NOT be purged
+        # 4. PermissionError inspecting older-rev stage dir must NOT block the r3 retry
         with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"C-TRY1-R2")), \
                 mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash C r2")):
             with self.assertRaises(RuntimeError):
@@ -638,21 +640,40 @@ class TestApplyFaultInjection(_Base):
         res_d = self._apply(plan_b["plan_id"], "req-undo-retry-d")
         self.assertEqual(res_d["revision"], "r2")
         ono.edit_undo_change(self.ws, "r2", "undo-for-retry-2")
-        orig_rename = ono.os.rename
+        orig_member = pio.edit_ws_member_path
 
-        def deny_old_rename(src, dst):
-            if str(src).endswith(sk_c_r2):
-                raise PermissionError("simulated lock on older rev stage dir")
-            return orig_rename(src, dst)
+        def deny_old_member(ws_root, rel):
+            if rel == f"staging/{sk_c_r2}":
+                raise PermissionError("simulated permission error inspecting older rev dir")
+            return orig_member(ws_root, rel)
 
-        with mock.patch.object(ono.os, "rename", side_effect=deny_old_rename), \
+        with mock.patch.object(pio, "edit_ws_member_path", side_effect=deny_old_member), \
                 mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"C-TRY2-R3")), \
                 mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash C r3")):
             with self.assertRaises(RuntimeError):
                 ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-undo-retry-c")
         rec_c = _receipt(self.ws, "req-undo-retry-c")
+        self.assertEqual(rec_c["attempt_count"], 2)
+        self.assertEqual(rec_c["target_revision"], "r3")
         self.assertIsNone(rec_c.get("preserved_staging_rel"))
         self.assertEqual((self.ws / "staging" / sk_c_r2 / "project.opju").read_bytes(), b"C-TRY1-R2")
+        # 5. Same-rev retry crashing after rename and before receipt write still recovers `preserved_staging_rel`
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"E-TRY1-R3")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash E r3")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-same-rev-e")
+        with mock.patch.object(pio, "edit_ws_save_request", side_effect=RuntimeError("crash after rename before receipt")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-same-rev-e")
+        with mock.patch.object(ono, "_edit_execute_staged_change", make_marker_stub(b"E-TRY2-R3")), \
+                mock.patch.object(pio, "edit_ws_commit_revision", side_effect=RuntimeError("crash E r3 try2")):
+            with self.assertRaises(RuntimeError):
+                ono.edit_apply_plan(self.ws, plan_a["plan_id"], "req-same-rev-e")
+        sk_e_r3 = pio.edit_ws_stage_key("r3", "req-same-rev-e")
+        rec_e = _receipt(self.ws, "req-same-rev-e")
+        self.assertEqual(rec_e["attempt_count"], 2)
+        self.assertEqual(rec_e.get("preserved_staging_rel"), f"staging/_interrupted_{sk_e_r3}_try1")
+        self.assertEqual((self.ws / rec_e["preserved_staging_rel"] / "project.opju").read_bytes(), b"E-TRY1-R3")
 
     def test_41_crash_after_dir_promotion_before_ledger(self):
         plan = fx.plan_color(self.ws)
