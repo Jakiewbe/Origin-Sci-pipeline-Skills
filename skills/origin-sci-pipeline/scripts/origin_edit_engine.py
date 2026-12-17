@@ -15,6 +15,7 @@ Layering invariants:
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import math
@@ -3430,6 +3431,45 @@ def _edit_export_previews(op: Any, graphs: Sequence[Dict[str, Any]], out_dir: Pa
     return previews
 
 
+def _edit_normalize_reconciled_axis_titles(
+    raw: Any,
+) -> Dict[str, Dict[str, Dict[str, Dict[str, float]]]]:
+    """Validate and deep-copy `{page_short_name: {layer_num_str: {vo_name: {'x'|'y': float}}}}`."""
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, Dict[str, Dict[str, Dict[str, float]]]] = {}
+    for page_name, layers_raw in raw.items():
+        pname = str(page_name or "").strip()
+        if not pname or not isinstance(layers_raw, dict):
+            continue
+        layers_clean: Dict[str, Dict[str, Dict[str, float]]] = {}
+        for lkey, vos_raw in layers_raw.items():
+            try:
+                lnum = int(str(lkey).strip())
+            except (TypeError, ValueError):
+                continue
+            if lnum <= 0 or not isinstance(vos_raw, dict):
+                continue
+            vos_clean: Dict[str, Dict[str, float]] = {}
+            for vo_name, axes_raw in vos_raw.items():
+                vname = str(vo_name or "").strip()
+                if vname not in ("XB", "YL", "XT", "YR") or not isinstance(axes_raw, dict):
+                    continue
+                axes_clean: Dict[str, float] = {}
+                for ax_k, val in axes_raw.items():
+                    if ax_k not in ("x", "y"):
+                        continue
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                        axes_clean[ax_k] = round(float(val), 4)
+                if axes_clean:
+                    vos_clean[vname] = axes_clean
+            if vos_clean:
+                layers_clean[str(lnum)] = vos_clean
+        if layers_clean:
+            out[pname] = layers_clean
+    return out
+
+
 def _edit_build_manifest(
     revision: str,
     *,
@@ -3439,6 +3479,7 @@ def _edit_build_manifest(
     inventory: Dict[str, Any],
     previews: Dict[str, Any],
     edit_info: Optional[Dict[str, Any]] = None,
+    audit_reconciled_axis_titles: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     src = ws.get("source") or {}
     manifest: Dict[str, Any] = {
@@ -3456,6 +3497,9 @@ def _edit_build_manifest(
     }
     if edit_info:
         manifest["edit"] = edit_info
+    norm_rec = _edit_normalize_reconciled_axis_titles(audit_reconciled_axis_titles)
+    if norm_rec:
+        manifest["audit_reconciled_axis_titles"] = norm_rec
     return manifest
 
 
@@ -5071,28 +5115,19 @@ def _edit_reconcile_axis_audit_gsnap(
     base_inv: Optional[Dict[str, Any]],
     plan: Optional[Dict[str, Any]],
     page_index: int,
+    prior_reconciled: Optional[Dict[str, Any]] = None,
+    out_reconciled: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Reconcile phantom UNITS_SCALE axis-title shifts along the edited limits axis only.
+    """Reconcile phantom UNITS_SCALE axis-title shifts along edited limits axes across revisions.
 
     Changing layer limits moves Origin UNITS_SCALE title anchors in the edited axis
     coordinate while real rendered pixels keep the frame-anchored title inside the page.
-    Preserve real rendered width/height (bbox span) and orthogonal coordinates so genuine
-    text overflows are still flagged by ERR_VISUAL_TEXT_OVERFLOW.
+    Once a limits edit triggers this shift on a page/layer, later reopened snapshots of
+    other edits also observe those shifted cached anchors, so prior pre-drift baselines
+    must be carried forward by revision. Always preserve real rendered width/height (bbox
+    span) and any non-reconciled coordinates so genuine text overflows still fail.
     """
-    if not isinstance(gsnap, dict) or not isinstance(plan, dict) or not isinstance(base_inv, dict):
-        return gsnap
-    target_meta = plan.get("target") or {}
-    if str(target_meta.get("kind") or "") != "axis":
-        return gsnap
-    if int(target_meta.get("page_index") or 0) != int(page_index):
-        return gsnap
-    ax = str(target_meta.get("axis") or "")
-    if ax not in ("x", "y"):
-        return gsnap
-    if not any(isinstance(ch, dict) and ch.get("property") == "limits" for ch in (plan.get("changes") or [])):
-        return gsnap
-    target_lnum = int(target_meta.get("layer_num") or 0)
-    if target_lnum <= 0:
+    if not isinstance(gsnap, dict):
         return gsnap
 
     def _num_seq(seq: Any, length: int) -> bool:
@@ -5102,26 +5137,79 @@ def _edit_reconcile_axis_audit_gsnap(
             and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in seq)
         )
 
-    base_layer = _edit_find_layer_entry(base_inv, int(page_index), target_lnum) or {}
-    base_vos = base_layer.get("visual_objects") or []
-    base_by_name = {
-        str(v.get("name") or ""): v
-        for v in base_vos
-        if isinstance(v, dict)
-        and str(v.get("kind") or "").lower() == "axis_title"
-        and str(v.get("name") or "") in ("XB", "YL", "XT", "YR")
-    }
-    dim_idx = 0 if ax == "x" else 1
-    bb_lo_idx, bb_hi_idx = (0, 2) if ax == "x" else (1, 3)
+    page_short_name = str(gsnap.get("short_name") or gsnap.get("graph_name") or "").strip()
+    norm_prior = _edit_normalize_reconciled_axis_titles(prior_reconciled)
+    page_targets: Dict[str, Dict[str, Dict[str, float]]] = copy.deepcopy(norm_prior.get(page_short_name) or {})
+
+    target_meta = (plan.get("target") or {}) if isinstance(plan, dict) else {}
+    is_limits_edit_for_page = (
+        isinstance(plan, dict)
+        and isinstance(base_inv, dict)
+        and str(target_meta.get("kind") or "") == "axis"
+        and int(target_meta.get("page_index") or 0) == int(page_index)
+        and str(target_meta.get("axis") or "") in ("x", "y")
+        and any(isinstance(ch, dict) and ch.get("property") == "limits" for ch in (plan.get("changes") or []))
+    )
+    if is_limits_edit_for_page:
+        ax = str(target_meta.get("axis") or "")
+        target_lnum = int(target_meta.get("layer_num") or 0)
+        if target_lnum > 0:
+            base_layer = _edit_find_layer_entry(base_inv, int(page_index), target_lnum) or {}
+            base_vos = base_layer.get("visual_objects") or []
+            base_by_name = {
+                str(v.get("name") or ""): v
+                for v in base_vos
+                if isinstance(v, dict)
+                and str(v.get("kind") or "").lower() == "axis_title"
+                and str(v.get("name") or "") in ("XB", "YL", "XT", "YR")
+            }
+            dim_idx = 0 if ax == "x" else 1
+            t_lay_key = str(target_lnum)
+            lay_rec = page_targets.setdefault(t_lay_key, {})
+            for lay in gsnap.get("layers") or []:
+                if not isinstance(lay, dict) or int(lay.get("layer_num") or 0) != target_lnum:
+                    continue
+                rect = lay.get("rect_page_pct") if _num_seq(lay.get("rect_page_pct"), 4) else base_layer.get("rect_page_pct")
+                axis_center = (float(rect[dim_idx]) + 0.5 * float(rect[dim_idx + 2])) if _num_seq(rect, 4) else None
+                for vo in lay.get("visual_objects") or []:
+                    if (
+                        not isinstance(vo, dict)
+                        or str(vo.get("kind") or "").lower() != "axis_title"
+                        or str(vo.get("name") or "") not in ("XB", "YL", "XT", "YR")
+                    ):
+                        continue
+                    vo_name = str(vo.get("name") or "")
+                    vo_axes = lay_rec.setdefault(vo_name, {})
+                    if ax in vo_axes:
+                        # Priority 1: preserve the original pre-drift baseline across repeated limits edits.
+                        continue
+                    b_vo = base_by_name.get(vo_name)
+                    if isinstance(b_vo, dict) and _num_seq(b_vo.get("anchor_page_pct"), 2):
+                        vo_axes[ax] = round(float(b_vo["anchor_page_pct"][dim_idx]), 4)
+                    elif axis_center is not None and (
+                        (ax == "x" and vo_name in ("XB", "XT")) or (ax == "y" and vo_name in ("YL", "YR"))
+                    ):
+                        vo_axes[ax] = round(float(axis_center), 4)
+            if not lay_rec:
+                page_targets.pop(t_lay_key, None)
+
+    if not page_targets:
+        return gsnap
+
+    if out_reconciled is not None and page_short_name:
+        out_reconciled[page_short_name] = copy.deepcopy(page_targets)
 
     new_layers: List[Any] = []
     changed = False
     for lay in gsnap.get("layers") or []:
-        if not isinstance(lay, dict) or int(lay.get("layer_num") or 0) != target_lnum:
+        if not isinstance(lay, dict):
             new_layers.append(lay)
             continue
-        rect = lay.get("rect_page_pct") if _num_seq(lay.get("rect_page_pct"), 4) else base_layer.get("rect_page_pct")
-        axis_center = (float(rect[dim_idx]) + 0.5 * float(rect[dim_idx + 2])) if _num_seq(rect, 4) else None
+        lkey = str(int(lay.get("layer_num") or 0))
+        lay_targets = page_targets.get(lkey)
+        if not lay_targets:
+            new_layers.append(lay)
+            continue
         new_vos: List[Any] = []
         layer_changed = False
         for vo in lay.get("visual_objects") or []:
@@ -5133,14 +5221,8 @@ def _edit_reconcile_axis_audit_gsnap(
                 new_vos.append(vo)
                 continue
             vo_name = str(vo.get("name") or "")
-            b_vo = base_by_name.get(vo_name)
-            if isinstance(b_vo, dict) and _num_seq(b_vo.get("anchor_page_pct"), 2):
-                target_val = float(b_vo["anchor_page_pct"][dim_idx])
-            elif axis_center is not None and (
-                (ax == "x" and vo_name in ("XB", "XT")) or (ax == "y" and vo_name in ("YL", "YR"))
-            ):
-                target_val = axis_center
-            else:
+            vo_axes = lay_targets.get(vo_name)
+            if not vo_axes:
                 new_vos.append(vo)
                 continue
             c_anch = list(vo["anchor_page_pct"]) if _num_seq(vo.get("anchor_page_pct"), 2) else None
@@ -5148,15 +5230,29 @@ def _edit_reconcile_axis_audit_gsnap(
             if c_anch is None and c_bb is None:
                 new_vos.append(vo)
                 continue
-            if c_anch is not None:
-                cur_val = float(c_anch[dim_idx])
-                c_anch[dim_idx] = round(target_val, 4)
-            else:
-                cur_val = 0.5 * (float(c_bb[bb_lo_idx]) + float(c_bb[bb_hi_idx]))
-            delta = target_val - cur_val
-            if c_bb is not None:
-                c_bb[bb_lo_idx] = round(float(c_bb[bb_lo_idx]) + delta, 4)
-                c_bb[bb_hi_idx] = round(float(c_bb[bb_hi_idx]) + delta, 4)
+            vo_changed = False
+            for dim_ax in ("x", "y"):
+                if dim_ax not in vo_axes:
+                    continue
+                target_val = float(vo_axes[dim_ax])
+                dim_idx = 0 if dim_ax == "x" else 1
+                bb_lo_idx, bb_hi_idx = (0, 2) if dim_ax == "x" else (1, 3)
+                if c_anch is not None:
+                    cur_val = float(c_anch[dim_idx])
+                else:
+                    cur_val = 0.5 * (float(c_bb[bb_lo_idx]) + float(c_bb[bb_hi_idx]))
+                delta = target_val - cur_val
+                if abs(delta) <= 1e-4:
+                    continue
+                if c_anch is not None:
+                    c_anch[dim_idx] = round(target_val, 4)
+                if c_bb is not None:
+                    c_bb[bb_lo_idx] = round(float(c_bb[bb_lo_idx]) + delta, 4)
+                    c_bb[bb_hi_idx] = round(float(c_bb[bb_hi_idx]) + delta, 4)
+                vo_changed = True
+            if not vo_changed:
+                new_vos.append(vo)
+                continue
             new_vo = dict(vo)
             if c_anch is not None:
                 new_vo["anchor_page_pct"] = c_anch
@@ -5182,6 +5278,8 @@ def _edit_audit_reopened(
     *,
     base_inv: Optional[Dict[str, Any]] = None,
     plan: Optional[Dict[str, Any]] = None,
+    base_reconciled_axis_titles: Optional[Dict[str, Any]] = None,
+    out_reconciled: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     try:
         import validator as _val_mod
@@ -5194,6 +5292,7 @@ def _edit_audit_reopened(
             "blocking_errors": [{"code": "ERR_AUDIT_UNAVAILABLE", "detail": str(exc)}],
             "warnings": [],
             "warning_count": 0,
+            "axis_title_reconciled": False,
         }
     if not callable(audit_fn):
         return {
@@ -5202,11 +5301,17 @@ def _edit_audit_reopened(
             "blocking_errors": [{"code": "ERR_AUDIT_UNAVAILABLE", "detail": "audit_rendered_deliverables is unavailable."}],
             "warnings": [],
             "warning_count": 0,
+            "axis_title_reconciled": False,
         }
     graph_snaps = capture.get("graph_snaps") or {}
     entries: List[Dict[str, Any]] = []
     reconciled_pages: List[Dict[str, Any]] = []
+    carried = _edit_normalize_reconciled_axis_titles(base_reconciled_axis_titles)
+    merged_reconciled: Dict[str, Any] = copy.deepcopy(carried)
     target_meta_rec = (plan.get("target") or {}) if isinstance(plan, dict) else {}
+    plan_has_limits = isinstance(plan, dict) and any(
+        isinstance(ch, dict) and ch.get("property") == "limits" for ch in (plan.get("changes") or [])
+    )
     for gi, pg in enumerate(cand_inv.get("pages") or []):
         gsnap = graph_snaps.get(pg.get("short_name"))
         if not isinstance(gsnap, dict):
@@ -5217,16 +5322,33 @@ def _edit_audit_reopened(
             base_inv=base_inv,
             plan=plan,
             page_index=pidx_cur,
+            prior_reconciled=carried,
+            out_reconciled=merged_reconciled,
         )
         if gsnap_audit is not gsnap:
-            reconciled_pages.append(
-                {
-                    "page_short_name": pg.get("short_name"),
-                    "page_index": pidx_cur,
-                    "layer_num": target_meta_rec.get("layer_num"),
-                    "axis": target_meta_rec.get("axis"),
-                }
-            )
+            if (
+                str(target_meta_rec.get("kind") or "") == "axis"
+                and int(target_meta_rec.get("page_index") or 0) == pidx_cur
+                and plan_has_limits
+            ):
+                reconciled_pages.append(
+                    {
+                        "page_short_name": pg.get("short_name"),
+                        "page_index": pidx_cur,
+                        "layer_num": target_meta_rec.get("layer_num"),
+                        "axis": target_meta_rec.get("axis"),
+                    }
+                )
+            else:
+                pg_key = str(pg.get("short_name") or gsnap.get("short_name") or gsnap.get("graph_name") or "")
+                reconciled_pages.append(
+                    {
+                        "page_short_name": pg.get("short_name"),
+                        "page_index": pidx_cur,
+                        "inherited": True,
+                        "layers": sorted(int(k) for k in (merged_reconciled.get(pg_key) or {}).keys()),
+                    }
+                )
         entries.append(
             {
                 **gsnap_audit,
@@ -5235,6 +5357,9 @@ def _edit_audit_reopened(
                 "axis_targets": _build_axis_targets_from_graph_snap(gsnap_audit),
             }
         )
+    if out_reconciled is not None:
+        out_reconciled.clear()
+        out_reconciled.update(_edit_normalize_reconciled_axis_titles(merged_reconciled))
     files: List[str] = [str(saved_path)]
     for pv in (previews or {}).values():
         if not isinstance(pv, dict):
@@ -5259,6 +5384,7 @@ def _edit_audit_reopened(
             "blocking_errors": [{"code": "ERR_AUDIT_EXCEPTION", "detail": str(exc)}],
             "warnings": [],
             "warning_count": 0,
+            "axis_title_reconciled": False,
         }
     blocking = [
         dict(b) if isinstance(b, dict) else {"code": "ERR_AUDIT", "detail": str(b)}
@@ -6082,7 +6208,17 @@ def _edit_execute_staged_change(
             out["stage"] = "previews"
             previews2 = _edit_export_previews(op, cand_inv.get("pages") or [], staged_dir)
             out["stage"] = "audit"
-            audit = _edit_audit_reopened(cand_inv, capture2, saved, previews2, base_inv=base_inv, plan=plan)
+            reconciled_axis_titles: Dict[str, Any] = {}
+            audit = _edit_audit_reopened(
+                cand_inv,
+                capture2,
+                saved,
+                previews2,
+                base_inv=base_inv,
+                plan=plan,
+                base_reconciled_axis_titles=base_manifest.get("audit_reconciled_axis_titles"),
+                out_reconciled=reconciled_axis_titles,
+            )
             out["stage"] = "done"
             out.update(
                 {
@@ -6090,6 +6226,7 @@ def _edit_execute_staged_change(
                     "candidate_inventory": cand_inv,
                     "candidate_previews": previews2,
                     "audit": audit,
+                    "audit_reconciled_axis_titles": reconciled_axis_titles,
                     "reopen_verified": True,
                     "saved_project": str(saved),
                 }
@@ -6792,6 +6929,7 @@ def edit_apply_plan(
             inventory=cand_inv,
             previews=previews2,
             edit_info=edit_info,
+            audit_reconciled_axis_titles=res.get("audit_reconciled_axis_titles"),
         )
         ws = pio.edit_ws_commit_revision(
             ws_root,

@@ -2625,6 +2625,429 @@ class TestD2HardeningAndD3Axis(unittest.TestCase):
             "ERR_NO_OP",
         )
 
+    def test_95_d3_limits_reconcile_persists_across_subsequent_edits(self):
+        ws_p, _ = fx.make_workspace(
+            self.tmp / "ws_persist",
+            pages=2,
+            axes_editable=True,
+            xlim=(0.0, 10.0),
+            workspace_id="persist",
+        )
+        ws_m = ono.pio.edit_ws_load(ws_p)
+        base_inv = ono.pio.edit_ws_read_revision_manifest(ws_p, ws_m, "r0")["inventory"]
+        p1_name = base_inv["pages"][0]["short_name"]
+        p2_name = base_inv["pages"][1]["short_name"]
+        # Seed realistic Page1 YL/XB visual_objects before D3 x.limits edit
+        p1_vo_init = [
+            {
+                "name": "YL",
+                "kind": "axis_title",
+                "plain_text": "Voltage (mV)",
+                "fsize_pt": 14.0,
+                "anchor_page_pct": [11.333, 47.25],
+                "bbox_page_pct": [9.58, 39.83, 13.086, 54.67],
+            },
+            {
+                "name": "XB",
+                "kind": "axis_title",
+                "plain_text": "Cycle",
+                "fsize_pt": 14.0,
+                "anchor_page_pct": [52.0, 92.44],
+                "bbox_page_pct": [47.5, 90.11, 56.5, 94.78],
+            },
+        ]
+        base_inv["pages"][0]["layers"][0]["visual_objects"] = json.loads(json.dumps(p1_vo_init))
+        p2_vo_init = [
+            {
+                "name": "YL",
+                "kind": "axis_title",
+                "plain_text": "Voltage (mV)",
+                "fsize_pt": 14.0,
+                "anchor_page_pct": [11.333, 47.25],
+                "bbox_page_pct": [9.58, 39.83, 13.086, 54.67],
+            },
+        ]
+
+        pl_d3 = ono.edit_plan_change(
+            ws_p,
+            "r0",
+            fx.axis_ref(ws_p, "r0", 1, 1, "x"),
+            [{"property": "limits", "expected": [0.0, 10.0], "value": [0.5, 5.5]}],
+        )
+        self.assertEqual(pl_d3["status"], "success", pl_d3)
+        plan_d3 = json.loads(Path(pl_d3["plan_path"]).read_text("utf-8"))
+
+        # Reopened snapshot after D3 x.limits edit has phantom YL at [-2.062, 47.25] (bbox [-3.816, -0.309])
+        p1_vo_phantom = [
+            {
+                "name": "YL",
+                "kind": "axis_title",
+                "plain_text": "Voltage (mV)",
+                "fsize_pt": 14.0,
+                "anchor_page_pct": [-2.062, 47.25],
+                "bbox_page_pct": [-3.816, 39.83, -0.309, 54.67],
+            },
+            {
+                "name": "XB",
+                "kind": "axis_title",
+                "plain_text": "Cycle",
+                "fsize_pt": 14.0,
+                "anchor_page_pct": [79.271, 92.44],
+                "bbox_page_pct": [74.771, 90.11, 83.771, 94.78],
+            },
+        ]
+        gsnap_p1_phantom = {
+            "graph_name": p1_name,
+            "short_name": p1_name,
+            "layers": [{"layer_num": 1, "rect_page_pct": [17.92, 11.58, 68.17, 71.83], "visual_objects": json.loads(json.dumps(p1_vo_phantom))}],
+        }
+        gsnap_p2 = {
+            "graph_name": p2_name,
+            "short_name": p2_name,
+            "layers": [{"layer_num": 1, "rect_page_pct": [17.92, 11.58, 68.17, 71.83], "visual_objects": json.loads(json.dumps(p2_vo_init))}],
+        }
+
+        def _fake_overflow_audit(files, *, opju_snapshot=None, **_kw):
+            errs = []
+            for g in (opju_snapshot or {}).get("graphs") or []:
+                for ly in g.get("layers") or []:
+                    for v in ly.get("visual_objects") or []:
+                        bb = v.get("bbox_page_pct") or [0, 0, 0, 0]
+                        if bb[0] < -2.5 or bb[2] > 102.5 or bb[1] < -2.5 or bb[3] > 102.5:
+                            errs.append({"code": "ERR_VISUAL_TEXT_OVERFLOW", "graph": g.get("short_name"), "object_name": v.get("name")})
+            return {"passed": not errs, "status": "ok" if not errs else "error", "blocking_errors": errs, "warnings": []}
+
+        cand_r1 = json.loads(json.dumps(base_inv, default=str))
+        cand_r1["revision"] = "r1"
+        cand_r1["pages"][0]["layers"][0]["visual_objects"] = json.loads(json.dumps(p1_vo_phantom))
+
+        # 1. r0 -> r1 (D3 limits): passes and persists p1_name.1 YL/XB x baselines
+        rec_r1: dict = {}
+        with unittest.mock.patch("validator.audit_rendered_deliverables", side_effect=_fake_overflow_audit):
+            aud_r1 = ono._edit_audit_reopened(
+                cand_r1,
+                {"graph_snaps": {p1_name: gsnap_p1_phantom, p2_name: gsnap_p2}},
+                self.tmp / "r1.opju",
+                {},
+                base_inv=base_inv,
+                plan=plan_d3,
+                out_reconciled=rec_r1,
+            )
+        self.assertTrue(aud_r1["passed"], aud_r1)
+        self.assertTrue(aud_r1["axis_title_reconciled"], aud_r1)
+        self.assertEqual(rec_r1[p1_name]["1"]["YL"]["x"], 11.333)
+        self.assertEqual(rec_r1[p1_name]["1"]["XB"]["x"], 52.0)
+
+        # 2. r1 -> r2 (D4 copy_from on p2_name while p1_name YL still carries phantom -3.816):
+        #    without base_reconciled_axis_titles -> FAILS ERR_VISUAL_TEXT_OVERFLOW; with it -> PASSES (inherited=True)
+        pl_d4 = {
+            "target": {"kind": "plot", "page_index": 2, "layer_num": 1, "plot_num": 1},
+            "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
+        }
+        with unittest.mock.patch("validator.audit_rendered_deliverables", side_effect=_fake_overflow_audit):
+            aud_r2_no_carry = ono._edit_audit_reopened(
+                cand_r1,
+                {"graph_snaps": {p1_name: gsnap_p1_phantom, p2_name: gsnap_p2}},
+                self.tmp / "r2a.opju",
+                {},
+                base_inv=cand_r1,
+                plan=pl_d4,
+            )
+            self.assertFalse(aud_r2_no_carry["passed"])
+            self.assertEqual(aud_r2_no_carry["blocking_errors"][0]["code"], "ERR_VISUAL_TEXT_OVERFLOW")
+
+            rec_r2: dict = {}
+            aud_r2_carry = ono._edit_audit_reopened(
+                cand_r1,
+                {"graph_snaps": {p1_name: gsnap_p1_phantom, p2_name: gsnap_p2}},
+                self.tmp / "r2b.opju",
+                {},
+                base_inv=cand_r1,
+                plan=pl_d4,
+                base_reconciled_axis_titles=rec_r1,
+                out_reconciled=rec_r2,
+            )
+        self.assertTrue(aud_r2_carry["passed"], aud_r2_carry)
+        self.assertTrue(aud_r2_carry["axis_title_reconciled"], aud_r2_carry)
+        self.assertEqual(aud_r2_carry["axis_title_reconciled_details"], [{"page_short_name": p1_name, "page_index": 1, "inherited": True, "layers": [1]}])
+        self.assertEqual(rec_r2, rec_r1)
+
+        # 3. Second D3 limits edit from r1 (where base_inv already has drifted -2.062) preserves original 11.333 baseline
+        pl_d3_second = {
+            "target": {"kind": "axis", "page_index": 1, "layer_num": 1, "axis": "x"},
+            "changes": [{"property": "limits", "expected": [0.5, 5.5], "value": [1.0, 4.0]}],
+        }
+        rec_r2b: dict = {}
+        with unittest.mock.patch("validator.audit_rendered_deliverables", side_effect=_fake_overflow_audit):
+            aud_r2b = ono._edit_audit_reopened(
+                cand_r1,
+                {"graph_snaps": {p1_name: gsnap_p1_phantom, p2_name: gsnap_p2}},
+                self.tmp / "r2c.opju",
+                {},
+                base_inv=cand_r1,
+                plan=pl_d3_second,
+                base_reconciled_axis_titles=rec_r1,
+                out_reconciled=rec_r2b,
+            )
+        self.assertTrue(aud_r2b["passed"], aud_r2b)
+        self.assertEqual(rec_r2b[p1_name]["1"]["YL"]["x"], 11.333)
+        self.assertEqual(rec_r2b[p1_name]["1"]["XB"]["x"], 52.0)
+
+        # 4. Genuinely oversized XB (width=110%) still fails ERR_VISUAL_TEXT_OVERFLOW even with reconciled anchor
+        gsnap_wide = json.loads(json.dumps(gsnap_p1_phantom))
+        gsnap_wide["layers"][0]["visual_objects"][1]["bbox_page_pct"] = [24.271, 90.11, 134.271, 94.78]
+        with unittest.mock.patch("validator.audit_rendered_deliverables", side_effect=_fake_overflow_audit):
+            aud_wide = ono._edit_audit_reopened(
+                cand_r1,
+                {"graph_snaps": {p1_name: gsnap_wide, p2_name: gsnap_p2}},
+                self.tmp / "r2d.opju",
+                {},
+                base_inv=cand_r1,
+                plan=pl_d4,
+                base_reconciled_axis_titles=rec_r1,
+            )
+        self.assertFalse(aud_wide["passed"])
+        self.assertEqual(aud_wide["blocking_errors"][0]["code"], "ERR_VISUAL_TEXT_OVERFLOW")
+        self.assertEqual(aud_wide["blocking_errors"][0]["object_name"], "XB")
+
+        # 5. Early-return error branches in _edit_audit_reopened include axis_title_reconciled=False
+        with unittest.mock.patch("validator.audit_rendered_deliverables", side_effect=RuntimeError("boom")):
+            aud_err = ono._edit_audit_reopened(cand_r1, {"graph_snaps": {p1_name: gsnap_p1_phantom}}, self.tmp / "r2e.opju", {})
+        self.assertFalse(aud_err["passed"])
+        self.assertIn("axis_title_reconciled", aud_err)
+        self.assertFalse(aud_err["axis_title_reconciled"])
+
+        # 6. Full edit_apply_plan -> undo_edit chain persists audit_reconciled_axis_titles across r1->r2 and drops on undo->r0
+        ws_full, _ = fx.make_workspace(
+            self.tmp / "ws_full",
+            pages=2,
+            axes_editable=True,
+            xlim=(0.0, 10.0),
+            workspace_id="wsfull",
+        )
+        ws_fm = ono.pio.edit_ws_load(ws_full)
+        r0_man_p = ws_full / "revisions" / "r0" / "manifest.json"
+        r0_man = json.loads(r0_man_p.read_text("utf-8"))
+        f_p1_name = r0_man["inventory"]["pages"][0]["short_name"]
+        f_p2_name = r0_man["inventory"]["pages"][1]["short_name"]
+        r0_man["inventory"]["pages"][0]["layers"][0]["visual_objects"] = json.loads(json.dumps(p1_vo_init))
+        r0_sha = ono.pio.edit_ws_atomic_write_json(r0_man_p, r0_man)
+        ws_fm["revisions"]["r0"]["manifest_sha256"] = r0_sha
+        ono.pio.edit_ws_atomic_write_json(ono.pio.edit_ws_paths(ws_full)["workspace_json"], ws_fm)
+
+        pl1_res = ono.edit_plan_change(
+            ws_full, "r0", fx.axis_ref(ws_full, "r0", 1, 1, "x"), [{"property": "limits", "expected": [0.0, 10.0], "value": [0.5, 5.5]}]
+        )
+        self.assertEqual(pl1_res["status"], "success", pl1_res)
+
+        def _stub_chain(*, ws_root, ws, base_manifest, plan, new_rev, staged_proj):
+            staged_dir = Path(staged_proj).parent
+            b_inv = base_manifest.get("inventory") or {}
+            c_inv = json.loads(json.dumps(b_inv))
+            c_inv["revision"] = new_rev
+            tgt = plan.get("target") or {}
+            pv_dir = staged_dir / "previews" / "_qa_previews"
+            pv_dir.mkdir(parents=True, exist_ok=True)
+            previews_out = {}
+            base_previews_m = base_manifest.get("previews") or {}
+            old_rev_s = str(base_manifest.get("revision") or "r0")
+            for pg in c_inv.get("pages") or []:
+                pidx = int(pg["page_index"])
+                gname = pg["short_name"]
+                pv_file = pv_dir / f"0{pidx}_{gname}_preview.jpg"
+                if pidx == int(tgt.get("page_index") or 0):
+                    fx.write_preview(pv_file, draw_band=True)
+                else:
+                    src_pv = ws_root / "revisions" / old_rev_s / base_previews_m[gname]["preview_rel"]
+                    shutil.copy2(src_pv, pv_file)
+                previews_out[gname] = {
+                    "page_index": pidx,
+                    "preview_rel": f"previews/_qa_previews/0{pidx}_{gname}_preview.jpg",
+                    "preview_sha256": ono.tc.sha256_file(pv_file),
+                }
+            if tgt.get("kind") == "axis":
+                ly = c_inv["pages"][0]["layers"][0]
+                ly["xlim"] = [0.5, 5.5]
+                ly["axis_objects"]["x"]["limits"] = [0.5, 5.5]
+                ly["visual_objects"] = json.loads(json.dumps(p1_vo_phantom))
+            else:
+                pl_obj = c_inv["pages"][1]["layers"][0]["plots"][0]
+                pl_obj["line_color"] = "#174A83"
+                pl_obj["primary_color"] = "#174A83"
+                pl_obj["solid_color_hex"] = "#174A83"
+            scope_s = str(c_inv.get("scope_token") or "")
+            old_px = f"{scope_s}-{old_rev_s}-g" if scope_s else f"{old_rev_s}-g"
+            new_px = f"{scope_s}-{new_rev}-g" if scope_s else f"{new_rev}-g"
+            _reroute_s = lambda v: (new_px + v[len(old_px):]) if isinstance(v, str) and v.startswith(old_px) else v
+            c_inv["refs"] = {
+                _reroute_s(rk): ({**rv, "revision": new_rev} if isinstance(rv, dict) else rv)
+                for rk, rv in (c_inv.get("refs") or {}).items()
+            }
+            for pg_c in c_inv.get("pages") or []:
+                pg_c["ref"] = _reroute_s(pg_c.get("ref"))
+                for ly_c in pg_c.get("layers") or []:
+                    if isinstance(ly_c.get("legend"), dict) and "ref" in ly_c["legend"]:
+                        ly_c["legend"]["ref"] = _reroute_s(ly_c["legend"]["ref"])
+                    if isinstance(ly_c.get("axis_objects"), dict):
+                        for ax_c in ly_c["axis_objects"].values():
+                            if isinstance(ax_c, dict) and "ref" in ax_c:
+                                ax_c["ref"] = _reroute_s(ax_c["ref"])
+                    for pl_c in ly_c.get("plots") or []:
+                        pl_c["ref"] = _reroute_s(pl_c.get("ref"))
+            c_inv["content_sha256"] = ono._edit_sha(ono._edit_comparable(c_inv))
+            Path(staged_proj).write_bytes(Path(staged_proj).read_bytes() + b"-cand")
+            snaps = {
+                f_p1_name: {"graph_name": f_p1_name, "short_name": f_p1_name, "layers": c_inv["pages"][0]["layers"]},
+                f_p2_name: {"graph_name": f_p2_name, "short_name": f_p2_name, "layers": c_inv["pages"][1]["layers"]},
+            }
+            rec_out: dict = {}
+            with unittest.mock.patch("validator.audit_rendered_deliverables", side_effect=_fake_overflow_audit):
+                aud = ono._edit_audit_reopened(
+                    c_inv,
+                    {"graph_snaps": snaps},
+                    staged_proj,
+                    previews_out,
+                    base_inv=b_inv,
+                    plan=plan,
+                    base_reconciled_axis_titles=base_manifest.get("audit_reconciled_axis_titles"),
+                    out_reconciled=rec_out,
+                )
+            return {
+                "ok": True,
+                "candidate_inventory": c_inv,
+                "candidate_previews": previews_out,
+                "audit": aud,
+                "audit_reconciled_axis_titles": rec_out,
+                "diff": [],
+            }
+
+        with unittest.mock.patch.object(ono, "_edit_execute_staged_change", _stub_chain):
+            ap1 = ono.edit_apply_plan(ws_full, pl1_res["plan_id"], "req-chain-1")
+            self.assertEqual(ap1["status"], "success", ap1)
+            self.assertEqual(ap1["revision"], "r1")
+            man_r1 = ono.pio.edit_ws_read_revision_manifest(ws_full, ono.pio.edit_ws_load(ws_full), "r1")
+            self.assertEqual(man_r1.get("audit_reconciled_axis_titles", {}).get(f_p1_name, {}).get("1", {}).get("YL"), {"x": 11.333})
+
+            pl2_res = ono.edit_plan_change(
+                ws_full,
+                "r1",
+                fx.plot_ref(ws_full, "r1", 2, 1, 1),
+                [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
+            )
+            self.assertEqual(pl2_res["status"], "success", pl2_res)
+            ap2 = ono.edit_apply_plan(ws_full, pl2_res["plan_id"], "req-chain-2")
+            self.assertEqual(ap2["status"], "success", ap2)
+            self.assertEqual(ap2["revision"], "r2")
+            self.assertTrue(ap2["audit"]["axis_title_reconciled"])
+            man_r2 = ono.pio.edit_ws_read_revision_manifest(ws_full, ono.pio.edit_ws_load(ws_full), "r2")
+            self.assertEqual(man_r2.get("audit_reconciled_axis_titles"), man_r1.get("audit_reconciled_axis_titles"))
+
+        un = ono.edit_undo_change(ws_full, "r2", "req-undo-2-to-1")
+        self.assertEqual(un["status"], "success", un)
+        un2 = ono.edit_undo_change(ws_full, "r1", "req-undo-1-to-0")
+        self.assertEqual(un2["status"], "success", un2)
+        man_r0_after = ono.pio.edit_ws_read_revision_manifest(ws_full, ono.pio.edit_ws_load(ws_full), "r0")
+        self.assertNotIn("audit_reconciled_axis_titles", man_r0_after)
+
+        # 7. Real validator.audit_rendered_deliverables (unmocked):
+        #    (a) fails ERR_VISUAL_TEXT_OVERFLOW without carried baselines, passes with rec_r1
+        #    (b) directional slight-overflow (right edge 103.0 > 102.5 while left edge 1.0 > -2.5) still fails
+        #    (c) zero-delta anchor sets axis_title_reconciled=False while keeping rec_r1
+        real_opju = self.tmp / "real_header.opju"
+        real_opju.write_bytes(b"CPYUA\x00" * 200)
+        pv1 = self.tmp / "01_p1_preview.jpg"
+        pv2 = self.tmp / "02_p2_preview.jpg"
+        fx.write_preview(pv1, draw_band=True)
+        fx.write_preview(pv2, draw_band=True)
+        real_pvs = {
+            p1_name: {"page_index": 1, "preview": str(pv1)},
+            p2_name: {"page_index": 2, "preview": str(pv2)},
+        }
+        gsnap_p1_real = {
+            "graph_name": p1_name,
+            "short_name": p1_name,
+            "layers": [
+                {
+                    "layer_num": 1,
+                    "rect_page_pct": [17.92, 11.58, 68.17, 71.83],
+                    "xlim": [0.5, 5.5],
+                    "ylim": [0.0, 10.0],
+                    "plots": [{"plot_num": 1, "kind": "line", "point_count": 10}],
+                    "visual_objects": json.loads(json.dumps(p1_vo_phantom)),
+                }
+            ],
+        }
+        gsnap_p2_real = {
+            "graph_name": p2_name,
+            "short_name": p2_name,
+            "layers": [
+                {
+                    "layer_num": 1,
+                    "rect_page_pct": [17.92, 11.58, 68.17, 71.83],
+                    "xlim": [0.0, 10.0],
+                    "ylim": [0.0, 10.0],
+                    "plots": [{"plot_num": 1, "kind": "line", "point_count": 10}],
+                    "visual_objects": json.loads(json.dumps(p2_vo_init)),
+                }
+            ],
+        }
+        aud_real_fail = ono._edit_audit_reopened(
+            cand_r1,
+            {"graph_snaps": {p1_name: gsnap_p1_real, p2_name: gsnap_p2_real}},
+            real_opju,
+            real_pvs,
+            base_inv=cand_r1,
+            plan=pl_d4,
+        )
+        self.assertFalse(aud_real_fail["passed"])
+        self.assertEqual(aud_real_fail["blocking_errors"][0]["code"], "ERR_VISUAL_TEXT_OVERFLOW")
+
+        aud_real_ok = ono._edit_audit_reopened(
+            cand_r1,
+            {"graph_snaps": {p1_name: gsnap_p1_real, p2_name: gsnap_p2_real}},
+            real_opju,
+            real_pvs,
+            base_inv=cand_r1,
+            plan=pl_d4,
+            base_reconciled_axis_titles=rec_r1,
+        )
+        self.assertTrue(aud_real_ok["passed"], aud_real_ok)
+        self.assertTrue(aud_real_ok["axis_title_reconciled"], aud_real_ok)
+
+        # (b) Directional slight overflow: XB width=102.0% shifted from 79.271 -> 52.0 gives [1.0, 103.0] (right > 102.5)
+        gsnap_slight = json.loads(json.dumps(gsnap_p1_real))
+        gsnap_slight["layers"][0]["visual_objects"][1]["bbox_page_pct"] = [28.271, 90.11, 130.271, 94.78]
+        aud_slight = ono._edit_audit_reopened(
+            cand_r1,
+            {"graph_snaps": {p1_name: gsnap_slight, p2_name: gsnap_p2_real}},
+            real_opju,
+            real_pvs,
+            base_inv=cand_r1,
+            plan=pl_d4,
+            base_reconciled_axis_titles=rec_r1,
+        )
+        self.assertFalse(aud_slight["passed"])
+        self.assertEqual(aud_slight["blocking_errors"][0]["code"], "ERR_VISUAL_TEXT_OVERFLOW")
+        self.assertEqual(aud_slight["blocking_errors"][0]["object_name"], "XB")
+
+        # (c) Zero-delta anchor (already at 11.333 / 52.0): axis_title_reconciled is False while rec_zero retains rec_r1
+        gsnap_zero = json.loads(json.dumps(gsnap_p1_real))
+        gsnap_zero["layers"][0]["visual_objects"] = json.loads(json.dumps(p1_vo_init))
+        rec_zero: dict = {}
+        aud_zero = ono._edit_audit_reopened(
+            cand_r1,
+            {"graph_snaps": {p1_name: gsnap_zero, p2_name: gsnap_p2_real}},
+            real_opju,
+            real_pvs,
+            base_inv=cand_r1,
+            plan=pl_d4,
+            base_reconciled_axis_titles=rec_r1,
+            out_reconciled=rec_zero,
+        )
+        self.assertTrue(aud_zero["passed"], aud_zero)
+        self.assertFalse(aud_zero["axis_title_reconciled"], aud_zero)
+        self.assertEqual(rec_zero, rec_r1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
