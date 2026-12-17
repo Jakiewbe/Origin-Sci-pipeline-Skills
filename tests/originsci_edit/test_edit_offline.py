@@ -3099,13 +3099,31 @@ class TestD2HardeningAndD3Axis(unittest.TestCase):
             pl.get("linked_objects"),
         )
 
-        # S5: Cross-layer shared legend (Layer 1 Legend holds \l(2.1) for Layer 2 plot 1)
+        # S5 & Round-2 Blocker #2: Cross-layer shared legend MUST require layer prefix (\l(L.p)), never unqualified \l(p)
+        self.assertFalse(ono._edit_legend_has_plot_swatch("\\l(1) Sample A", 2, 1, require_layer_prefix=True))
+        self.assertTrue(ono._edit_legend_has_plot_swatch("\\l(2.1) Right Y", 2, 1, require_layer_prefix=True))
+
         layer2 = json.loads(json.dumps(layer))
         layer2["layer_num"] = 2
         layer2["legend"] = {"show": False, "present": False, "raw_text": ""}
         layer2_plot1 = json.loads(json.dumps(p1))
         layer2_plot1["plot_num"] = 1
         layer2_plot1["legend_swatch"] = False
+
+        # Negative test: Layer 1 legend has ONLY unqualified \l(1) (belongs strictly to Layer 1, NOT Layer 2)
+        layer["legend"]["raw_text"] = "\\l(1) Sample A"
+        page_unshared = dict(page, layers=[layer, layer2])
+        regions_unshared, uerr = ono._edit_target_page_allowed_regions(
+            page_unshared,
+            layer2,
+            layer2_plot1,
+            [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
+        )
+        self.assertIsNone(uerr)
+        self.assertIsNotNone(regions_unshared)
+        self.assertEqual(len(regions_unshared), 1, regions_unshared)
+
+        # Positive test: Layer 1 legend explicitly references \l(2.1) -> Layer 1 legend region included
         layer["legend"]["raw_text"] = "\\l(1.1) Sample A\r\n\\l(2.1) Right Y"
         page_shared = dict(page, layers=[layer, layer2])
         regions_shared, serr = ono._edit_target_page_allowed_regions(

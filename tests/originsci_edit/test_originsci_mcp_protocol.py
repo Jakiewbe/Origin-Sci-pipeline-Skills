@@ -572,18 +572,97 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             outside_theme.write_text("{}", encoding="utf-8")
             bad_ps = self.input_root / "bad_paper_style.json"
             bad_ps.write_text(json.dumps({"paper_id": "p1", "base_theme": str(outside_theme)}), encoding="utf-8")
+            bad_ps_alias = self.input_root / "bad_paper_style_alias.json"
+            bad_ps_alias.write_text(json.dumps({"paper_id": "p2", "style_preset": str(outside_theme)}), encoding="utf-8")
+            nested_theme_ps = self.input_root / "nested_theme_ps.json"
+            nested_theme_ps.write_text(
+                json.dumps({"preset_id": "nt1", "paper_style": {"base_theme": str(outside_theme)}}),
+                encoding="utf-8",
+            )
+            nested_theme_sp = self.input_root / "nested_theme_sp.json"
+            nested_theme_sp.write_text(
+                json.dumps({"preset_id": "nt2", "paper_style": {"style_preset": str(outside_theme)}}),
+                encoding="utf-8",
+            )
 
             escape_cases = [
                 ("compose_source_image", {"mode": "compose_figure", "panels": [{"panel_id": "a", "kind": "image", "source_image": str(outside_img)}]}),
                 ("render_template_str", {"mode": "render_template", "template": "../outside.otpu", "theme": str(outside_theme)}),
                 ("contour_top_path", {"mode": "contour_pseudocolor_2d", "path": str(outside_csv)}),
                 ("contour_curves_path", {"mode": "contour_pseudocolor_2d", "curves": [{"path": "../outside_secret.csv"}]}),
+                ("contour_curves_str", {"mode": "contour_pseudocolor_2d", "curves": [str(outside_csv), "../outside_secret.csv"]}),
+                ("contour_series_str", {"mode": "contour_pseudocolor_2d", "series": ["../outside_secret.csv"]}),
                 ("paper_style_2hop_base_theme", {**copy.deepcopy(cfg), "paper_style": "bad_paper_style.json"}),
+                ("paper_style_2hop_style_preset", {**copy.deepcopy(cfg), "paper_style": "bad_paper_style_alias.json"}),
+                ("theme_nested_ps_via_style_preset", {**copy.deepcopy(cfg), "style_preset": "nested_theme_ps.json"}),
+                ("theme_nested_ps_via_base_theme", {**copy.deepcopy(cfg), "base_theme": "nested_theme_ps.json"}),
+                ("theme_nested_ps_via_theme", {**copy.deepcopy(cfg), "theme": "nested_theme_ps.json"}),
+                ("theme_nested_ps_alias", {**copy.deepcopy(cfg), "style_preset": "nested_theme_sp.json"}),
             ]
             for label_ec, bad_cfg in escape_cases:
                 r_ec = c.call_tool("validate_plot_config", {"config": bad_cfg})
                 self.assertTrue(r_ec.get("isError"), label_ec)
                 self.assertEqual(text_payload(r_ec)["error_code"], "ERR_PATH_OUTSIDE_ROOT", (label_ec, r_ec))
+
+            # Cycle detection & internal _source_dir spoofing rejection
+            cyc_a = self.input_root / "theme_cycle_a.json"
+            cyc_b = self.input_root / "theme_cycle_b.json"
+            cyc_a.write_text(json.dumps({"preset_id": "ca", "base_theme": "theme_cycle_b.json"}), encoding="utf-8")
+            cyc_b.write_text(json.dumps({"preset_id": "cb", "base_theme": "theme_cycle_a.json"}), encoding="utf-8")
+            r_cyc = c.call_tool("validate_plot_config", {"config": {**copy.deepcopy(cfg), "style_preset": "theme_cycle_a.json"}})
+            self.assertTrue(r_cyc.get("isError"))
+            self.assertEqual(text_payload(r_cyc)["error_code"], "ERR_INVALID_ARGUMENT", r_cyc)
+
+            r_spoof = c.call_tool(
+                "validate_plot_config",
+                {
+                    "config": {
+                        **copy.deepcopy(cfg),
+                        "paper_style": {"paper_id": "spoof", "_source_dir": str(self.tmp), "base_theme": "outside_theme.json"},
+                    }
+                },
+            )
+            self.assertTrue(r_spoof.get("isError"))
+            self.assertEqual(text_payload(r_spoof)["error_code"], "ERR_FORBIDDEN_CONFIG_KEY", r_spoof)
+
+            # Advisory #1 regression: UTF-8-with-BOM paper_style.json referencing an authorized relative theme JSON
+            local_theme = self.input_root / "local_theme.json"
+            local_theme.write_text(json.dumps({"preset_id": "local_ok", "font_family": "Arial"}), encoding="utf-8")
+            bom_ps = self.input_root / "bom_paper_style.json"
+            bom_ps.write_text(
+                json.dumps({"paper_id": "bom_ok", "base_theme": "local_theme.json"}),
+                encoding="utf-8-sig",
+            )
+            val_bom = text_payload(
+                c.call_tool(
+                    "validate_plot_config",
+                    {"config": {**copy.deepcopy(cfg), "paper_style": "bom_paper_style.json"}, "journal_spec": "nature_single_89mm"},
+                )
+            )
+            self.assertEqual(val_bom["status"], "valid", val_bom)
+
+            # Advisory #2 regression: edit-tool errors scrub embedded host ws_root / input_root paths
+            for bad_edit in (
+                ("inspect_project", {"project_path": "missing_proj.opju"}),
+                ("plan_edit", {"workspace_id": "missing_ws_id", "base_revision": "r0", "target_ref": "r0-g0-l1-p1", "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]}),
+            ):
+                r_be = c.call_tool(bad_edit[0], bad_edit[1])
+                self.assertTrue(r_be.get("isError"))
+                be_dump = json.dumps(text_payload(r_be), ensure_ascii=False)
+                self.assertNotIn(str(self.ws_root), be_dump)
+                self.assertNotIn(str(self.input_root), be_dump)
+
+            fake_ws = self.ws_root / "errws"
+            fake_ws.mkdir(parents=True, exist_ok=True)
+            (fake_ws / "workspace.json").write_text(
+                json.dumps({"workspace_id": "errws", "current_revision": "r0", "revisions": {"r0": {}}, "source": {"path": str(dummy_opju)}}),
+                encoding="utf-8",
+            )
+            r_pv_err = c.call_tool("preview_graph", {"workspace_id": "errws", "revision": "r0", "page_ref": "r0-g0"})
+            self.assertTrue(r_pv_err.get("isError"))
+            pv_err_dump = json.dumps(text_payload(r_pv_err), ensure_ascii=False)
+            self.assertNotIn(str(self.ws_root), pv_err_dump)
+            self.assertNotIn(str(self.input_root), pv_err_dump)
 
             # S3 regression: CLI error details must scrub embedded host-absolute input/ws root paths
             bad_col_cfg = copy.deepcopy(cfg)

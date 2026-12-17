@@ -1794,21 +1794,43 @@ def _edit_plot_editable_properties(kind: str, editable: bool, line_style: Option
     return [p for p in _EDIT_KIND_PROPERTIES.get(kind, ()) if not (p == "line_style" and line_style is None)]
 
 
-def _edit_legend_match_plot_swatch(legend_raw: str, layer_num: int, plot_num: int) -> Optional[str]:
+def _edit_legend_match_plot_swatch(
+    legend_raw: str,
+    layer_num: int,
+    plot_num: int,
+    *,
+    require_layer_prefix: bool = False,
+) -> Optional[str]:
     """Return the matched Origin legend swatch token (\\l(p) or \\l(L.p)) for a layer plot, if present."""
     if not legend_raw or int(plot_num) <= 0:
         return None
     p = int(plot_num)
     lnum = int(layer_num)
-    layer_alt = f"|{lnum}\\.{p}" if lnum > 0 else ""
-    pat = rf"\\l\(\s*(?:{p}{layer_alt})\s*(?:,[^)]*)?\)"
+    if require_layer_prefix:
+        if lnum <= 0:
+            return None
+        pat = rf"\\l\(\s*{lnum}\.{p}\s*(?:,[^)]*)?\)"
+    else:
+        layer_alt = f"|{lnum}\\.{p}" if lnum > 0 else ""
+        pat = rf"\\l\(\s*(?:{p}{layer_alt})\s*(?:,[^)]*)?\)"
     m = re.search(pat, str(legend_raw))
     return m.group(0) if m else None
 
 
-def _edit_legend_has_plot_swatch(legend_raw: str, layer_num: int, plot_num: int) -> bool:
+def _edit_legend_has_plot_swatch(
+    legend_raw: str,
+    layer_num: int,
+    plot_num: int,
+    *,
+    require_layer_prefix: bool = False,
+) -> bool:
     """Return True when legend_raw contains a live swatch token for the given layer/plot index."""
-    return _edit_legend_match_plot_swatch(legend_raw, layer_num, plot_num) is not None
+    return _edit_legend_match_plot_swatch(
+        legend_raw,
+        layer_num,
+        plot_num,
+        require_layer_prefix=require_layer_prefix,
+    ) is not None
 
 
 def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token: str = "") -> Dict[str, Any]:
@@ -5652,7 +5674,10 @@ def _edit_target_page_allowed_regions(
             continue
         other_leg = other_layer.get("legend") if isinstance(other_layer.get("legend"), dict) else {}
         if bool(other_leg.get("show")) and _edit_legend_has_plot_swatch(
-            str(other_leg.get("raw_text") or ""), target_lnum, target_pnum
+            str(other_leg.get("raw_text") or ""),
+            target_lnum,
+            target_pnum,
+            require_layer_prefix=True,
         ):
             _append_legend_region(other_leg)
     return regions, None
