@@ -926,6 +926,213 @@ class TestNativeEditChain(unittest.TestCase):
         self.assertEqual(rej_log["error_code"], "ERR_OUT_OF_RANGE")
         self.assertEqual(sorted(p.name for p in (ws / "revisions").iterdir()), ["r0"])
 
+    def test_13_d4_cross_graph_and_cross_project_style_copy_and_5_edits_2_undos_native(self):
+        """D4 exit gate: 5 consecutive edits, 2 undos + branch edit, cross-graph & cross-project style copy."""
+        import origin_builder as ob
+
+        main_opju = self.tmp_root / "d4_main.opju"
+        ext_opju = self.tmp_root / "d4_ext_ref.opju"
+        raw_x = [0.0, 2.0, 4.0, 6.0, 8.0]
+        raw_y1 = [1.0, 4.0, 3.0, 5.0, 4.5]
+        raw_y2 = [2.0, 2.5, 4.0, 3.5, 5.5]
+        with ob.origin_session() as op:
+            op.new()
+            wb = op.new_book("w", "D4MainData")
+            wks = wb[0]
+            wks.from_list(0, raw_x, lname="Time", axis="X")
+            wks.from_list(1, raw_y1, lname="SampleA", axis="Y")
+            wks.from_list(2, raw_y2, lname="SampleB", axis="Y")
+
+            for gname, coly in (("D4G1", 1), ("D4G2", 2)):
+                gp = op.new_graph(gname)
+                gl = gp[0]
+                gl.add_plot(wks, coly=coly, colx=0, type="l")
+                gl.rescale()
+                ob.activate_layer(op, gp, 1)
+                gl.lt_exec(
+                    f"range rp=[{gname}]1!1; set rp -c color(#FF0000); set rp -w 250; set rp -d 0; del -v rp; "
+                    "XB.fsize=22; YL.fsize=22; legend -r; Legend.fsize=18;"
+                )
+            op.wait("r")
+            ob.save_working_project(op, main_opju)
+
+            # Separate reference project B for cross-project style copy
+            op.new()
+            wb2 = op.new_book("w", "D4ExtData")
+            wks2 = wb2[0]
+            wks2.from_list(0, [10.0, 20.0, 30.0], lname="Voltage", axis="X")
+            wks2.from_list(1, [0.1, 0.5, 0.9], lname="Current", axis="Y")
+            gp_ext = op.new_graph("ExtStyle")
+            gl_ext = gp_ext[0]
+            gl_ext.add_plot(wks2, coly=1, colx=0, type="l")
+            gl_ext.rescale()
+            ob.activate_layer(op, gp_ext, 1)
+            gl_ext.lt_exec(
+                "range rp=[ExtStyle]1!1; set rp -c color(#2E7D32); set rp -w 1250; set rp -d 1; del -v rp; "
+                "XB.fsize=16; Legend.fsize=14;"
+            )
+            op.wait("r")
+            ob.save_working_project(op, ext_opju)
+
+        sha_main_src = _sha(main_opju)
+        sha_ext_src = _sha(ext_opju)
+        ws_main = self.tmp_root / "ws_d4_main"
+        ws_ext = self.tmp_root / "ws_d4_ext"
+        ins_ext = ono.inspect_edit_project(ext_opju, ws_ext)
+        ins_main = ono.inspect_edit_project(main_opju, ws_main)
+        self.assertEqual(ins_ext["status"], "success", ins_ext)
+        self.assertEqual(ins_main["status"], "success", ins_main)
+
+        g1_p = next(o for o in ins_main["objects"] if o["page_short_name"] == "D4G1" and o["plot_num"] == 1)
+        g2_p = next(o for o in ins_main["objects"] if o["page_short_name"] == "D4G2" and o["plot_num"] == 1)
+        g1_leg = next(lg for lg in ins_main["legends"] if lg["page_short_name"] == "D4G1")
+        g2_leg = next(lg for lg in ins_main["legends"] if lg["page_short_name"] == "D4G2")
+        g1_ax = next(ax for ax in ins_main["axes"] if ax["page_short_name"] == "D4G1" and ax["axis"] == "x")
+        g2_ax = next(ax for ax in ins_main["axes"] if ax["page_short_name"] == "D4G2" and ax["axis"] == "x")
+        g2_xlim_orig = list(g2_ax["limits"])
+        g2_xtitle_orig = str(g2_ax["title_raw_text"])
+
+        def _commit_plan(plan_res, req_id):
+            self.assertEqual(plan_res.get("status"), "success", (req_id, plan_res))
+            ap = ono.edit_apply_plan(ws_main, plan_res["plan_id"], req_id)
+            self.assertEqual(ap.get("status"), "success", (req_id, ap))
+            self.assertTrue(ap.get("reopen_verified"))
+            self.assertTrue((ap.get("audit") or {}).get("passed"), ap.get("audit"))
+            return ap
+
+        # 5 consecutive edits r0 -> r5 (D1 curve, D2 legend, D3 axis fsize, D4 cross-graph copy)
+        ap1 = _commit_plan(
+            ono.edit_plan_change(ws_main, "r0", g1_p["ref"], [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}]),
+            "d4-e1",
+        )
+        self.assertEqual(ap1["revision"], "r1")
+
+        ap2 = _commit_plan(
+            ono.edit_plan_change(
+                ws_main,
+                "r1",
+                g1_p["ref"].replace("-r0-", "-r1-"),
+                [
+                    {"property": "line_width_pt", "expected": 0.5, "value": 2.0},
+                    {"property": "line_style", "expected": "solid", "value": "dash"},
+                ],
+            ),
+            "d4-e2",
+        )
+        self.assertEqual(ap2["revision"], "r2")
+
+        ap3 = _commit_plan(
+            ono.edit_plan_change(
+                ws_main,
+                "r2",
+                g1_leg["ref"].replace("-r0-", "-r2-"),
+                [
+                    {"property": "position_preset", "expected": g1_leg["position_preset"], "value": "bottom_right"},
+                    {"property": "font_size_pt", "expected": g1_leg["font_size_pt"], "value": 15.0},
+                ],
+            ),
+            "d4-e3",
+        )
+        self.assertEqual(ap3["revision"], "r3")
+
+        ap4 = _commit_plan(
+            ono.edit_plan_change(
+                ws_main,
+                "r3",
+                g1_ax["ref"].replace("-r0-", "-r3-"),
+                [{"property": "title_font_size_pt", "expected": g1_ax["title_font_size_pt"], "value": 18.0}],
+            ),
+            "d4-e4",
+        )
+        self.assertEqual(ap4["revision"], "r4")
+
+        # Edit 5: Same-project cross-graph copy D4G1 curve style -> D4G2 curve style
+        ap5 = _commit_plan(
+            ono.edit_plan_change(
+                ws_main,
+                "r4",
+                g2_p["ref"].replace("-r0-", "-r4-"),
+                copy_from={"source_ref": g1_p["ref"].replace("-r0-", "-r4-")},
+            ),
+            "d4-e5",
+        )
+        self.assertEqual(ap5["revision"], "r5")
+        self.assertTrue(ap5["preview_comparison"]["D4G1"]["byte_identical"])
+        self.assertEqual(ap5["preview_comparison"]["D4G2"]["region_audit"]["outside_allowed_pixels"], 0)
+
+        # Undo 2 steps: r5 -> r4 -> r3, verifying all revision hashes stay intact
+        rev_hashes_5 = {rv: _sha(ws_main / "revisions" / rv / "project.opju") for rv in ("r0", "r1", "r2", "r3", "r4", "r5")}
+        u1 = ono.edit_undo_change(ws_main, "r5", "d4-u1")
+        self.assertEqual((u1["status"], u1["revision"]), ("success", "r4"))
+        u2 = ono.edit_undo_change(ws_main, "r4", "d4-u2")
+        self.assertEqual((u2["status"], u2["revision"]), ("success", "r3"))
+
+        # Branch edits after 2 undos: cross-project style copy from ext_opju -> D4G2 curve (r6), legend (r7), axis fsize (r8)
+        ext_p = ins_ext["objects"][0]
+        ext_leg = ins_ext["legends"][0]
+        ext_ax = next(a for a in ins_ext["axes"] if a["axis"] == "x")
+
+        pl6 = ono.edit_plan_change(
+            ws_main,
+            "r3",
+            g2_p["ref"].replace("-r0-", "-r3-"),
+            copy_from={"source_ref": ext_p["ref"], "source_workspace": str(ws_ext)},
+        )
+        self.assertEqual(pl6["new_values"], {"line_color": "#2E7D32", "line_width_pt": 2.5, "line_style": "dash"})
+        ap6 = _commit_plan(pl6, "d4-b6")
+        self.assertEqual(ap6["revision"], "r6")
+
+        pl7 = ono.edit_plan_change(
+            ws_main,
+            "r6",
+            g2_leg["ref"].replace("-r0-", "-r6-"),
+            copy_from={"source_ref": ext_leg["ref"], "source_workspace": str(ws_ext), "properties": ["font_size_pt"]},
+        )
+        ap7 = _commit_plan(pl7, "d4-b7")
+        self.assertEqual(ap7["revision"], "r7")
+
+        pl8 = ono.edit_plan_change(
+            ws_main,
+            "r7",
+            g2_ax["ref"].replace("-r0-", "-r7-"),
+            copy_from={"source_ref": ext_ax["ref"], "source_workspace": str(ws_ext)},
+        )
+        self.assertEqual(pl8["new_values"], {"title_font_size_pt": 16.0})
+        ap8 = _commit_plan(pl8, "d4-b8")
+        self.assertEqual(ap8["revision"], "r8")
+
+        for rv, old_h in rev_hashes_5.items():
+            self.assertEqual(_sha(ws_main / "revisions" / rv / "project.opju"), old_h)
+        self.assertEqual(_sha(main_opju), sha_main_src)
+        self.assertEqual(_sha(ext_opju), sha_ext_src)
+
+        # Independent raw originpro verification on r5 (cross-graph branch) and r8 (cross-project branch)
+        with ob.origin_session() as op:
+            pio.reopen_project_readonly(op, ws_main / "revisions" / "r5" / "project.opju", open_fn=ob.open_working_project)
+            st_r5 = pio._read_layer_plots_style(op, op.find_graph("D4G2"), op.find_graph("D4G2")[0], 1)[0]
+            self.assertEqual(ono.ot.normalize_hex(st_r5["line_color"]), "#174A83")
+            self.assertAlmostEqual(float(st_r5["line_width_pt"]), 2.0, places=2)
+            self.assertEqual(int(st_r5["line_style_code"]), 1)
+
+            pio.reopen_project_readonly(op, ws_main / "revisions" / "r8" / "project.opju", open_fn=ob.open_working_project)
+            gp2 = op.find_graph("D4G2")
+            gl2 = gp2[0]
+            ob.activate_layer(op, gp2, 1)
+            st_r8 = pio._read_layer_plots_style(op, gp2, gl2, 1)[0]
+            self.assertEqual(ono.ot.normalize_hex(st_r8["line_color"]), "#2E7D32")
+            self.assertAlmostEqual(float(st_r8["line_width_pt"]), 2.5, places=2)
+            self.assertEqual(int(st_r8["line_style_code"]), 1)
+            self.assertAlmostEqual(float(op.lt_float("XB.fsize")), 16.0, places=2)
+            self.assertAlmostEqual(float(op.lt_float("Legend.fsize")), 14.0, places=2)
+            # Target data, limits, and title text remain strictly untouched
+            self.assertAlmostEqual(float(gl2.axis("x").sfrom), g2_xlim_orig[0], places=4)
+            self.assertAlmostEqual(float(gl2.axis("x").sto), g2_xlim_orig[1], places=4)
+            self.assertEqual(str(gl2.obj.GraphObjects("XB").Text), g2_xtitle_orig)
+            wks_rb = op.find_sheet("w", "D4MainData")
+            self.assertEqual(wks_rb.to_list(0), raw_x)
+            self.assertEqual(wks_rb.to_list(1), raw_y1)
+            self.assertEqual(wks_rb.to_list(2), raw_y2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

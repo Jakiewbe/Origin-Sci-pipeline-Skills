@@ -90,8 +90,11 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             by_name = {t["name"]: t for t in tools}
             self.assertEqual(
                 sorted((by_name["plan_edit"]["inputSchema"].get("required") or [])),
-                ["base_revision", "changes", "target_ref", "workspace_id"],
+                ["base_revision", "target_ref", "workspace_id"],
             )
+            pl_props = (by_name["plan_edit"]["inputSchema"].get("properties") or {})
+            self.assertIn("changes", pl_props)
+            self.assertIn("copy_from", pl_props)
             self.assertEqual(
                 sorted((by_name["apply_edit"]["inputSchema"].get("required") or [])),
                 ["plan_id", "request_id", "workspace_id"],
@@ -317,6 +320,126 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             self.assertEqual(pay_ax["new_values"]["title_text"], "Potential (V)")
         finally:
             c.close()
+
+    def test_07_d4_copy_from_mcp_guardrails_and_cross_workspace(self):
+        """Offline MCP stdio tests for cross-workspace copy_from and path/field guardrails."""
+        import _wk_fixture as fx  # noqa: E402
+        import subprocess as _sp  # noqa: E402
+
+        src_proj_in = self.input_root / "d4_src_proj.opju"
+        tgt_proj_in = self.input_root / "d4_tgt_proj.opju"
+        src_proj_in.write_bytes(b"FAKE-SRC-OPJU")
+        tgt_proj_in.write_bytes(b"FAKE-TGT-OPJU")
+
+        ws_src, _ = fx.make_workspace(
+            self.tmp / "d4_mcp_src",
+            color="#174A83",
+            line_style="dash",
+            source_bytes=b"FAKE-SRC-OPJU",
+            axes_editable=True,
+            x_title_fsize=17.0,
+            workspace_id="mcpsrcws",
+        )
+        ws_tgt, _ = fx.make_workspace(
+            self.tmp / "d4_mcp_tgt",
+            color="#FF0000",
+            line_style="solid",
+            source_bytes=b"FAKE-TGT-OPJU",
+            axes_editable=True,
+            x_title_fsize=22.0,
+            workspace_id="mcptgtws",
+        )
+        for ws_tmp, authorized_p in ((ws_src, src_proj_in), (ws_tgt, tgt_proj_in)):
+            meta_p = ws_tmp / "workspace.json"
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            meta["source"]["path"] = str(authorized_p)
+            meta_p.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        shutil.move(str(ws_src), str(self.ws_root / "mcpsrcws"))
+        shutil.move(str(ws_tgt), str(self.ws_root / "mcptgtws"))
+        src_p = fx.plot_ref(self.ws_root / "mcpsrcws", "r0", 1, 1, 1)
+        tgt_p = fx.plot_ref(self.ws_root / "mcptgtws", "r0", 1, 1, 1)
+
+        # Outside workspace symlink/junction check on source_workspace_id
+        real_out = self.tmp / "outside_src_ws"
+        real_out.mkdir(parents=True, exist_ok=True)
+        junc_sw = self.ws_root / "juncsrcws"
+        mk = _sp.run(["cmd", "/c", "mklink", "/J", str(junc_sw), str(real_out)], capture_output=True, text=True)
+
+        c = self._start()
+        try:
+            c.initialize()
+            # Valid cross-workspace copy_from via MCP stdio
+            ok_cf = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "mcptgtws",
+                    "base_revision": "r0",
+                    "target_ref": tgt_p,
+                    "copy_from": {"source_ref": src_p, "source_workspace_id": "mcpsrcws"},
+                },
+            )
+            self.assertFalse(ok_cf.get("isError"), ok_cf)
+            pay = text_payload(ok_cf)
+            self.assertEqual(pay["new_values"], {"line_color": "#174A83", "line_style": "dash"})
+            self.assertTrue(pay["source_provenance"]["cross_workspace"])
+
+            # Both changes & copy_from -> ERR_CONFLICTING_CHANGES
+            both_r = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "mcptgtws",
+                    "base_revision": "r0",
+                    "target_ref": tgt_p,
+                    "changes": [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
+                    "copy_from": {"source_ref": src_p, "source_workspace_id": "mcpsrcws"},
+                },
+            )
+            self.assertTrue(both_r.get("isError"))
+            self.assertEqual(text_payload(both_r)["error_code"], "ERR_CONFLICTING_CHANGES")
+
+            # Unknown key in copy_from -> ERR_UNKNOWN_FIELD
+            unk_r = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "mcptgtws",
+                    "base_revision": "r0",
+                    "target_ref": tgt_p,
+                    "copy_from": {"source_ref": src_p, "source_workspace": str(self.ws_root / "mcpsrcws")},
+                },
+            )
+            self.assertTrue(unk_r.get("isError"))
+            self.assertEqual(text_payload(unk_r)["error_code"], "ERR_UNKNOWN_FIELD")
+
+            # Path traversal on source_workspace_id -> ERR_INVALID_ARGUMENT
+            trav_r = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "mcptgtws",
+                    "base_revision": "r0",
+                    "target_ref": tgt_p,
+                    "copy_from": {"source_ref": src_p, "source_workspace_id": "../escape"},
+                },
+            )
+            self.assertTrue(trav_r.get("isError"))
+            self.assertEqual(text_payload(trav_r)["error_code"], "ERR_INVALID_ARGUMENT")
+
+            if mk.returncode == 0:
+                jr = c.call_tool(
+                    "plan_edit",
+                    {
+                        "workspace_id": "mcptgtws",
+                        "base_revision": "r0",
+                        "target_ref": tgt_p,
+                        "copy_from": {"source_ref": src_p, "source_workspace_id": "juncsrcws"},
+                    },
+                )
+                self.assertTrue(jr.get("isError"))
+                self.assertEqual(text_payload(jr)["error_code"], "ERR_PATH_OUTSIDE_ROOT")
+        finally:
+            c.close()
+            if mk.returncode == 0:
+                _sp.run(["cmd", "/c", "rmdir", str(junc_sw)], capture_output=True)
 
 
 @unittest.skipUnless(_cli_python() is not None, "CLI python with originpro is not available")
@@ -591,6 +714,115 @@ class TestMcpNativeFlow(_McpBase):
             un = c.call_tool("undo_edit", {"workspace_id": "mcpd2d3", "expect_current_revision": "r2", "request_id": "mcp-d3-undo"})
             self.assertFalse(un.get("isError"), un)
             self.assertEqual(text_payload(un)["revision"], "r1")
+        finally:
+            c.close()
+
+    def test_14_d4_copy_style_e2e_over_mcp_stdio(self):
+        """Real OriginPro 2024 cross-graph & cross-workspace style copy + undo over MCP stdio."""
+        import origin_builder as ob  # noqa: E402
+
+        src_opju = self.input_root / "d4_mcp_style_src.opju"
+        with ob.origin_session() as op:
+            op.new()
+            wb = op.new_book("w", "StyleSrcData")
+            wks = wb[0]
+            wks.from_list(0, [0.0, 1.0, 2.0, 3.0], lname="Time", axis="X")
+            wks.from_list(1, [1.0, 3.0, 2.0, 4.0], lname="RefCurve", axis="Y")
+            gp = op.new_graph("StyleRef")
+            gl = gp[0]
+            gl.add_plot(wks, coly=1, colx=0, type="l")
+            gl.rescale()
+            ob.activate_layer(op, gp, 1)
+            gl.lt_exec("range rp=[StyleRef]1!1; set rp -c color(#174A83); set rp -w 1000; set rp -d 2; del -v rp;")
+            gl.lt_exec("XB.fsize=17;")
+            op.wait("r")
+            ob.save_working_project(op, src_opju)
+
+        c = self._start()
+        try:
+            c.initialize()
+            ins_s_r = c.call_tool("inspect_project", {"project_path": "d4_mcp_style_src.opju", "workspace_id": "d4stylesrc"}, timeout=180)
+            ins_t_r = c.call_tool("inspect_project", {"project_path": self.s1_rel, "workspace_id": "d4target"}, timeout=180)
+            self.assertFalse(ins_s_r.get("isError"), ins_s_r)
+            self.assertFalse(ins_t_r.get("isError"), ins_t_r)
+            ins_s = text_payload(ins_s_r)
+            ins_t = text_payload(ins_t_r)
+
+            src_curve = ins_s["objects"][0]
+            src_ax = next(a for a in ins_s["axes"] if a["axis"] == "x")
+            tgt_curve = next(o for o in ins_t["objects"] if o["page_short_name"] == "CycleB" and o["plot_num"] == 2)
+            tgt_ax = next(a for a in ins_t["axes"] if a["page_short_name"] == "CycleB" and a["axis"] == "x")
+
+            # 1. Cross-workspace curve copy r0 -> r1
+            pl_c = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "d4target",
+                    "base_revision": "r0",
+                    "target_ref": tgt_curve["ref"],
+                    "copy_from": {"source_ref": src_curve["ref"], "source_workspace_id": "d4stylesrc"},
+                },
+            )
+            self.assertFalse(pl_c.get("isError"), pl_c)
+            pl_c_pay = text_payload(pl_c)
+            self.assertTrue(pl_c_pay["source_provenance"]["cross_workspace"])
+            self.assertEqual(pl_c_pay["new_values"]["line_color"], "#174A83")
+            ap_c = c.call_tool(
+                "apply_edit",
+                {"workspace_id": "d4target", "plan_id": pl_c_pay["plan_id"], "request_id": "mcp-d4-curve"},
+                timeout=300,
+            )
+            self.assertFalse(ap_c.get("isError"), ap_c)
+            ap_c_pay = text_payload(ap_c)
+            self.assertEqual(ap_c_pay["revision"], "r1")
+            self.assertTrue(ap_c_pay["preview_comparison"]["CycleA"]["byte_identical"])
+            self.assertEqual(ap_c_pay["preview_comparison"]["CycleB"]["region_audit"]["outside_allowed_pixels"], 0)
+
+            # 2. Cross-workspace axis title_font_size_pt copy r1 -> r2 (limits & title_text preserved)
+            tgt_ax_r1 = tgt_ax["ref"].replace("-r0-", "-r1-")
+            pl_a = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "d4target",
+                    "base_revision": "r1",
+                    "target_ref": tgt_ax_r1,
+                    "copy_from": {"source_ref": src_ax["ref"], "source_workspace_id": "d4stylesrc"},
+                },
+            )
+            self.assertFalse(pl_a.get("isError"), pl_a)
+            self.assertEqual(text_payload(pl_a)["new_values"], {"title_font_size_pt": 17.0})
+            ap_a = c.call_tool(
+                "apply_edit",
+                {"workspace_id": "d4target", "plan_id": text_payload(pl_a)["plan_id"], "request_id": "mcp-d4-ax"},
+                timeout=300,
+            )
+            self.assertFalse(ap_a.get("isError"), ap_a)
+            self.assertEqual(text_payload(ap_a)["revision"], "r2")
+
+            # 3. Same-workspace cross-graph curve copy r2 -> r3 (CycleB.p2 -> CycleA.p2) + undo r3 -> r2
+            cyc_a_p2_r2 = next(o["ref"] for o in ins_t["objects"] if o["page_short_name"] == "CycleA" and o["plot_num"] == 2).replace("-r0-", "-r2-")
+            cyc_b_p2_r2 = tgt_curve["ref"].replace("-r0-", "-r2-")
+            pl_same = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "d4target",
+                    "base_revision": "r2",
+                    "target_ref": cyc_a_p2_r2,
+                    "copy_from": {"source_ref": cyc_b_p2_r2},
+                },
+            )
+            self.assertFalse(pl_same.get("isError"), pl_same)
+            ap_s = c.call_tool(
+                "apply_edit",
+                {"workspace_id": "d4target", "plan_id": text_payload(pl_same)["plan_id"], "request_id": "mcp-d4-same"},
+                timeout=300,
+            )
+            self.assertFalse(ap_s.get("isError"), ap_s)
+            self.assertEqual(text_payload(ap_s)["revision"], "r3")
+
+            un = c.call_tool("undo_edit", {"workspace_id": "d4target", "expect_current_revision": "r3", "request_id": "mcp-d4-undo"})
+            self.assertFalse(un.get("isError"), un)
+            self.assertEqual(text_payload(un)["revision"], "r2")
         finally:
             c.close()
 

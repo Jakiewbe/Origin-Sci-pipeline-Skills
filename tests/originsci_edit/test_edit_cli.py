@@ -205,6 +205,64 @@ class TestEditCli(unittest.TestCase):
         self.assertEqual(pay_pl["new_values"]["title_text"], "Potential (V)")
         self.assertEqual(pay_pl["new_values"]["title_font_size_pt"], 16.5)
 
+    def test_09_d4_copy_from_cli_and_zero_numpy_isolation(self):
+        ws_src, _ = fx.make_workspace(
+            self.tmp / "copy_src_ws",
+            color="#174A83",
+            line_style="dash",
+            legend_editable=True,
+            legend_fsize_pt=14.0,
+            axes_editable=True,
+            x_title_fsize=17.0,
+            workspace_id="copysrc",
+        )
+        ws_tgt, _ = fx.make_workspace(
+            self.tmp / "copy_tgt_ws",
+            color="#FF0000",
+            line_style="solid",
+            legend_editable=True,
+            legend_fsize_pt=18.0,
+            axes_editable=True,
+            x_title_fsize=22.0,
+            workspace_id="copytgt",
+        )
+        src_p = fx.plot_ref(ws_src, "r0", 1, 1, 1)
+        tgt_p = fx.plot_ref(ws_tgt, "r0", 1, 1, 1)
+        probe_src = (
+            "import json, runpy, sys\n"
+            f"argv = [{str(RUN_PIPELINE)!r}, 'plan-edit', '--workspace', {str(ws_tgt)!r}, '--base-revision', 'r0', '--target', {tgt_p!r}, "
+            f"'--copy-from-ref', {src_p!r}, '--copy-from-workspace', {str(ws_src)!r}, '--copy-properties', 'line_color,line_style']\n"
+            "sys.argv = argv\n"
+            "try:\n"
+            f"    runpy.run_path({str(RUN_PIPELINE)!r}, run_name='__main__')\n"
+            "    rc = 0\n"
+            "except SystemExit as exc:\n"
+            "    rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)\n"
+            "heavy = sorted(m for m in ('numpy', 'pandas', 'scipy', 'matplotlib', 'PIL', 'origin_builder') if m in sys.modules)\n"
+            "sys.stderr.write('D4_ISO=' + json.dumps({'rc': rc, 'heavy': heavy}) + '\\n')\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", probe_src], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        marker = next((ln for ln in reversed(proc.stderr.splitlines()) if ln.startswith("D4_ISO=")), "")
+        self.assertTrue(marker, proc.stderr)
+        info = json.loads(marker[len("D4_ISO="):])
+        self.assertEqual(info["rc"], 0, proc.stdout or proc.stderr)
+        self.assertEqual(info["heavy"], [], info)
+        pay = json.loads(proc.stdout)
+        self.assertEqual(pay["status"], "success")
+        self.assertEqual(pay["new_values"], {"line_color": "#174A83", "line_style": "dash"})
+        self.assertTrue(pay["source_provenance"]["cross_workspace"])
+
+        # Same-workspace copy-from rejected with ERR_COPY_PROPERTY_FORBIDDEN for limits
+        rc_bad, pay_bad, _, _ = _run([
+            "plan-edit", "--workspace", str(ws_tgt), "--base-revision", "r0",
+            "--target", fx.axis_ref(ws_tgt, "r0", 1, 1, "x"),
+            "--copy-from-ref", fx.axis_ref(ws_src, "r0", 1, 1, "x"),
+            "--copy-from-workspace", str(ws_src),
+            "--copy-properties", '["limits"]',
+        ])
+        self.assertNotEqual(rc_bad, 0)
+        self.assertEqual(pay_bad["error_code"], "ERR_COPY_PROPERTY_FORBIDDEN")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

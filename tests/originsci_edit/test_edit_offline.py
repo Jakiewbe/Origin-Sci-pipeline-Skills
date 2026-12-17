@@ -2311,6 +2311,320 @@ class TestD2HardeningAndD3Axis(unittest.TestCase):
         # Exact tight 0.3% would give x_min = 22.0 - 0.3 = 21.7%; with half_extent_pt=(2.0+2.5=4.5pt -> 1.84% on 3.4in), x_min < 20.5%
         self.assertLess(regs_n[0][0], 20.5)
 
+    def test_93_d3_large_offset_axis_tolerance_and_reconciled_flag(self):
+        # 1. Large-offset, small-span axes: [1e6, 1e6+10] -> [1e6+0.5, 1e6+10] & date [45000, 45001] -> [45000.2, 45001]
+        for label, lim0, lim1, stale_drift in (
+            ("large_off", (1_000_000.0, 1_000_010.0), [1_000_000.5, 1_000_010.0], [1_000_000.0, 1_000_010.0]),
+            ("date_axis", (45000.0, 45001.0), [45000.2, 45001.0], [45000.0, 45001.0]),
+        ):
+            ws_o, _ = fx.make_workspace(
+                self.tmp / f"ws_{label}",
+                axes_editable=True,
+                xlim=lim0,
+                workspace_id=f"w{label}",
+            )
+            xref = fx.axis_ref(ws_o, "r0", 1, 1, "x")
+            res_p = ono.edit_plan_change(
+                ws_o, "r0", xref, [{"property": "limits", "expected": list(lim0), "value": lim1}]
+            )
+            self.assertEqual(res_p.get("status"), "success", (label, res_p))
+            plan_o = json.loads(Path(res_p["plan_path"]).read_text("utf-8"))
+
+            # Readback/applied reject unchanged old values (1e-5 * 1e6 = 10 would have passed without span cap!)
+            ok_rb_jit, _ = ono._edit_verify_axis_readback(
+                plan_o, {"xlim": [lim1[0] + 1e-9, lim1[1]], "x_invert": False}, {}, "x"
+            )
+            self.assertTrue(ok_rb_jit, label)
+            bad_rb, _ = ono._edit_verify_axis_readback(
+                plan_o, {"xlim": stale_drift, "x_invert": False}, {}, "x"
+            )
+            self.assertFalse(bad_rb, label)
+
+            ws_m = ono.pio.edit_ws_load(ws_o)
+            base_o = ono.pio.edit_ws_read_revision_manifest(ws_o, ws_m, "r0")["inventory"]
+            cand_stale = fx.fake_inventory(
+                "r1", scope_token=ono._edit_workspace_scope_token(ws_m, ws_o), axes_editable=True, xlim=tuple(stale_drift)
+            )
+            self.assertFalse(ono._edit_target_applied(plan_o, cand_stale), label)
+            cand_ok = fx.fake_inventory(
+                "r1",
+                scope_token=ono._edit_workspace_scope_token(ws_m, ws_o),
+                axes_editable=True,
+                xlim=(lim1[0] + 1e-9, lim1[1]),
+            )
+            self.assertTrue(ono._edit_target_applied(plan_o, cand_ok), label)
+            diffs_ok = ono._edit_diff_inventories(base_o, cand_ok)
+            self.assertTrue(
+                all(ono._edit_diff_allowed(d, plan_o, plan_o["target"], base_inv=base_o, cand_inv=cand_ok) for d in diffs_ok),
+                diffs_ok,
+            )
+
+        # 2. _edit_audit_reopened records axis_title_reconciled=True/False explicitly
+        ws_a, _ = fx.make_workspace(self.tmp / "ws_aud_flag", axes_editable=True, workspace_id="audflg")
+        ws_am = ono.pio.edit_ws_load(ws_a)
+        base_a = ono.pio.edit_ws_read_revision_manifest(ws_a, ws_am, "r0")["inventory"]
+        base_a["pages"][0]["layers"][0]["visual_objects"].append(
+            {
+                "name": "YL",
+                "kind": "axis_title",
+                "plain_text": "Y",
+                "fsize_pt": 14.0,
+                "anchor_page_pct": [4.0, 40.0],
+                "bbox_page_pct": [2.0, 30.0, 6.0, 50.0],
+            }
+        )
+        pl_a = ono.edit_plan_change(
+            ws_a, "r0", fx.axis_ref(ws_a, "r0", 1, 1, "x"), [{"property": "limits", "expected": [0.0, 10.0], "value": [2.0, 8.0]}]
+        )
+        plan_a = json.loads(Path(pl_a["plan_path"]).read_text("utf-8"))
+        cand_a = json.loads(json.dumps(base_a, default=str))
+        gsnap_shift = {
+            "graph_name": "FakePage",
+            "short_name": "FakePage",
+            "layers": [
+                {
+                    "layer_num": 1,
+                    "rect_page_pct": [10.0, 10.0, 60.0, 60.0],
+                    "visual_objects": [
+                        {
+                            "name": "YL",
+                            "kind": "axis_title",
+                            "plain_text": "Y",
+                            "fsize_pt": 14.0,
+                            "anchor_page_pct": [-2.06, 40.0],
+                            "bbox_page_pct": [-4.06, 30.0, -0.06, 50.0],
+                        }
+                    ],
+                }
+            ],
+        }
+        gsnap_plain = {"graph_name": "FakePage", "short_name": "FakePage", "layers": [{"layer_num": 1, "visual_objects": []}]}
+        with unittest.mock.patch(
+            "validator.audit_rendered_deliverables",
+            side_effect=lambda *_a, **_kw: {"passed": True, "status": "ok", "blocking_errors": [], "warnings": []},
+        ):
+            a_rec = ono._edit_audit_reopened(
+                cand_a, {"graph_snaps": {"FakePage": gsnap_shift}}, self.tmp / "c1.opju", {}, base_inv=base_a, plan=plan_a
+            )
+            self.assertTrue(a_rec["axis_title_reconciled"], a_rec)
+            self.assertEqual(len(a_rec["axis_title_reconciled_details"]), 1)
+            a_no = ono._edit_audit_reopened(
+                cand_a, {"graph_snaps": {"FakePage": gsnap_plain}}, self.tmp / "c2.opju", {}, base_inv=base_a, plan=plan_a
+            )
+            self.assertFalse(a_no["axis_title_reconciled"], a_no)
+            self.assertNotIn("axis_title_reconciled_details", a_no)
+
+    def test_94_d4_copy_from_same_and_cross_workspace_semantics(self):
+        # Source workspace A: 2 pages, styled line_symbol curve on g1, custom-legend / black curve on g2
+        ws_a, _ = fx.make_workspace(
+            self.tmp / "ws_a",
+            pages=2,
+            color="#174A83",
+            curve_kind="line_symbol",
+            line_style="dash",
+            symbol_color="#008000",
+            symbol_size_pt=12.0,
+            legend_editable=True,
+            legend_fsize_pt=15.0,
+            legend_anchor=(50.0, 14.0),  # bottom-left preset? Wait let's let fixture compute or override in inv
+            axes_editable=True,
+            x_title_fsize=17.0,
+            workspace_id="srca",
+        )
+        # Target workspace B: editable 2D line on g1, same legend top_right fsize 18, axis x title fsize 22
+        ws_b, _ = fx.make_workspace(
+            self.tmp / "ws_b",
+            pages=2,
+            color="#FF0000",
+            curve_kind="line",
+            line_style="solid",
+            legend_editable=True,
+            legend_fsize_pt=18.0,
+            axes_editable=True,
+            x_title_fsize=22.0,
+            workspace_id="tgtb",
+        )
+        # 1. Cross-workspace omitted-properties intersection: line_symbol (src_a) -> line (tgt_b)
+        src_p = fx.plot_ref(ws_a, "r0", 1, 1, 1)
+        tgt_p = fx.plot_ref(ws_b, "r0", 1, 1, 1)
+        res_x = ono.edit_plan_change(
+            ws_b,
+            "r0",
+            tgt_p,
+            copy_from={"source_ref": src_p, "source_workspace": str(ws_a)},
+        )
+        self.assertEqual(res_x.get("status"), "success", res_x)
+        self.assertEqual(res_x["new_values"], {"line_color": "#174A83", "line_style": "dash"})
+        self.assertEqual(sorted(res_x["copied_properties"]), ["line_color", "line_style"])
+        skip_map = {s["property"]: s["reason"] for s in res_x["skipped_properties"]}
+        self.assertEqual(skip_map.get("line_width_pt"), "already_matches_target")
+        self.assertEqual(skip_map.get("symbol_color"), "not_applicable_to_target")
+        self.assertEqual(skip_map.get("symbol_size_pt"), "not_applicable_to_target")
+        self.assertTrue(res_x["source_provenance"]["cross_workspace"])
+        self.assertEqual(res_x["source_provenance"]["source_ref"], src_p)
+
+        # Applying this D4 cross-workspace plan through fake executor commits cleanly & preserves non-target data
+        tgt_stub = fx.make_stub_execute(pages=2, target_page_index=1)
+        with mock.patch.object(ono, "_edit_execute_staged_change", tgt_stub):
+            ap_x = ono.edit_apply_plan(ws_b, res_x["plan_id"], "d4-xws-apply")
+        self.assertEqual(ap_x["status"], "success", ap_x)
+        inv_r1_x = ono.pio.edit_ws_read_revision_manifest(ws_b, ono.pio.edit_ws_load(ws_b), "r1")["inventory"]
+        pl_after_x = inv_r1_x["pages"][0]["layers"][0]["plots"][0]
+        self.assertEqual(pl_after_x["line_color"], "#174A83")
+        self.assertEqual(pl_after_x["line_style"], "dash")
+
+        # 2. Same-workspace cross-page legend + axis copy (explicit properties & omitted properties)
+        # Re-read ws_b at r1
+        src_leg_b = fx.legend_ref(ws_b, "r1", 2, 1)
+        tgt_leg_b = fx.legend_ref(ws_b, "r1", 1, 1)
+        res_leg_same = ono.edit_plan_change(
+            ws_b,
+            "r1",
+            tgt_leg_b,
+            copy_from={"source_ref": src_leg_b},
+        )
+        # Both pages on ws_b started identical (fsize=18.0, top_right) -> omitted copy returns ERR_NO_OP
+        self.assertRejected(res_leg_same, "ERR_NO_OP")
+
+        # Copy legend from ws_a (fsize=15.0) to ws_b r1 legend (fsize=18.0, top_right)
+        res_leg_x = ono.edit_plan_change(
+            ws_b,
+            "r1",
+            tgt_leg_b,
+            copy_from={"source_ref": fx.legend_ref(ws_a, "r0", 1, 1), "source_workspace": str(ws_a), "properties": ["font_size_pt"]},
+        )
+        self.assertEqual(res_leg_x.get("status"), "success", res_leg_x)
+        self.assertEqual(res_leg_x["new_values"], {"font_size_pt": 15.0})
+
+        # Copy axis title_font_size_pt from ws_a (17.0) to ws_b r1 (22.0), never limits or title_text
+        res_ax_x = ono.edit_plan_change(
+            ws_b,
+            "r1",
+            fx.axis_ref(ws_b, "r1", 1, 1, "x"),
+            copy_from={"source_ref": fx.axis_ref(ws_a, "r0", 1, 1, "x"), "source_workspace": str(ws_a)},
+        )
+        self.assertEqual(res_ax_x.get("status"), "success", res_ax_x)
+        self.assertEqual(res_ax_x["new_values"], {"title_font_size_pt": 17.0})
+
+        # 3. Formula-backed solid source curve still readable as copy source
+        ws_frm, _ = fx.make_workspace(self.tmp / "ws_frm", color="#008000", workspace_id="srcfrm")
+        ws_fm = ono.pio.edit_ws_load(ws_frm)
+        mf = ono.pio.edit_ws_read_revision_manifest(ws_frm, ws_fm, "r0")
+        mf["inventory"]["pages"][0]["layers"][0]["plots"][0].update({"editable": False, "formula_or_locked": True})
+        mf_p = ws_frm / "revisions" / "r0" / "manifest.json"
+        ono.pio.edit_ws_atomic_write_json(mf_p, mf)
+        ws_fm["revisions"]["r0"]["manifest_sha256"] = ono.tc.sha256_file(mf_p)
+        ono.pio.edit_ws_atomic_write_json(ws_frm / "workspace.json", ws_fm)
+        res_frm_src = ono.edit_plan_change(
+            ws_b,
+            "r1",
+            fx.plot_ref(ws_b, "r1", 2, 1, 1),
+            copy_from={"source_ref": fx.plot_ref(ws_frm, "r0", 1, 1, 1), "source_workspace": str(ws_frm), "properties": ["line_color"]},
+        )
+        self.assertEqual(res_frm_src.get("status"), "success", res_frm_src)
+        self.assertEqual(res_frm_src["new_values"], {"line_color": "#008000"})
+
+        # 4. Guardrails & rejections
+        # 4a. Pure black source curve -> ERR_UNSUPPORTED_COLOR (no silent #010101 conversion; hints #010101)
+        ws_blk, _ = fx.make_workspace(self.tmp / "ws_blk", color="#000000", workspace_id="srcblk")
+        res_blk = ono.edit_plan_change(
+            ws_b,
+            "r1",
+            fx.plot_ref(ws_b, "r1", 2, 1, 1),
+            copy_from={"source_ref": fx.plot_ref(ws_blk, "r0", 1, 1, 1), "source_workspace": str(ws_blk), "properties": ["line_color"]},
+        )
+        self.assertRejected(res_blk, "ERR_UNSUPPORTED_COLOR")
+        self.assertIn("#010101", res_blk.get("detail", ""))
+        # 4b. Forbidden properties (limits, title_text) -> ERR_COPY_PROPERTY_FORBIDDEN
+        for bad_prop in ("limits", "title_text"):
+            self.assertRejected(
+                ono.edit_plan_change(
+                    ws_b,
+                    "r1",
+                    fx.axis_ref(ws_b, "r1", 1, 1, "x"),
+                    copy_from={"source_ref": fx.axis_ref(ws_a, "r0", 1, 1, "x"), "source_workspace": str(ws_a), "properties": [bad_prop]},
+                ),
+                "ERR_COPY_PROPERTY_FORBIDDEN",
+            )
+        # 4c. Incompatible property on explicit list (line_symbol -> line symbol_size_pt) -> ERR_PROPERTY_NOT_APPLICABLE
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_b,
+                "r1",
+                fx.plot_ref(ws_b, "r1", 2, 1, 1),
+                copy_from={"source_ref": src_p, "source_workspace": str(ws_a), "properties": ["symbol_size_pt"]},
+            ),
+            "ERR_PROPERTY_NOT_APPLICABLE",
+        )
+        # 4d. Cross-family copy (axis -> legend) -> ERR_COPY_INCOMPATIBLE_TARGET
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_b,
+                "r1",
+                tgt_leg_b,
+                copy_from={"source_ref": fx.axis_ref(ws_a, "r0", 1, 1, "x"), "source_workspace": str(ws_a)},
+            ),
+            "ERR_COPY_INCOMPATIBLE_TARGET",
+        )
+        # 4e. Legend custom position skipped cleanly when properties omitted, rejected when explicitly requested
+        ws_cust, _ = fx.make_workspace(
+            self.tmp / "ws_cust",
+            legend_editable=True,
+            legend_fsize_pt=14.0,
+            legend_anchor=(32.0, 28.0),
+            workspace_id="srccust",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_b,
+                "r1",
+                tgt_leg_b,
+                copy_from={"source_ref": fx.legend_ref(ws_cust, "r0", 1, 1), "source_workspace": str(ws_cust), "properties": ["position_preset"]},
+            ),
+            "ERR_COPY_SOURCE_UNSUPPORTED",
+        )
+        res_cust_auto = ono.edit_plan_change(
+            ws_b,
+            "r1",
+            tgt_leg_b,
+            copy_from={"source_ref": fx.legend_ref(ws_cust, "r0", 1, 1), "source_workspace": str(ws_cust)},
+        )
+        self.assertEqual(res_cust_auto.get("status"), "success", res_cust_auto)
+        self.assertEqual(res_cust_auto["new_values"], {"font_size_pt": 14.0})
+        self.assertEqual(
+            {s["property"]: s["reason"] for s in res_cust_auto["skipped_properties"]}.get("position_preset"),
+            "source_custom_position_requires_explicit_anchor_page_pct",
+        )
+        # 4f. Both changes and copy_from -> ERR_CONFLICTING_CHANGES; unknown keys -> ERR_UNKNOWN_FIELD; self-copy -> ERR_NO_OP
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_b,
+                "r1",
+                tgt_leg_b,
+                [{"property": "font_size_pt", "expected": 18.0, "value": 15.0}],
+                copy_from={"source_ref": fx.legend_ref(ws_a, "r0", 1, 1), "source_workspace": str(ws_a)},
+            ),
+            "ERR_CONFLICTING_CHANGES",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_b,
+                "r1",
+                tgt_leg_b,
+                copy_from={"source_ref": fx.legend_ref(ws_a, "r0", 1, 1), "bad_key": 1},
+            ),
+            "ERR_UNKNOWN_FIELD",
+        )
+        self.assertRejected(
+            ono.edit_plan_change(
+                ws_b,
+                "r1",
+                tgt_leg_b,
+                copy_from={"source_ref": tgt_leg_b},
+            ),
+            "ERR_NO_OP",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

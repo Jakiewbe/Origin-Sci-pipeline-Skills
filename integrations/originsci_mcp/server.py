@@ -556,22 +556,31 @@ def preview_graph(workspace_id: str, revision: str, page_ref: str) -> CallToolRe
 @server.tool(
     name="plan_edit",
     description=(
-        "Validate an edit request against a revision-scoped object ref and return a bound plan: target info, old and "
-        "new values, predicted linked objects (e.g. legend swatch, opposite-axis sync, or coordinate normalization) "
-        "and rejection reasons. Writes no project file. Supported changes: line_color (#RRGGBB), line_width_pt "
+        "Validate a direct edit (`changes`) or selective style copy (`copy_from`) against a revision-scoped object "
+        "ref and return a bound plan: target info, old/new values, predicted linked objects, source provenance, and "
+        "rejection reasons. Writes no project file. Supported direct properties: line_color (#RRGGBB), line_width_pt "
         "(0.25..20 pt), line_style (solid|dash|dot|dash_dot), symbol_color (#RRGGBB), symbol_size_pt (1..48 pt) on "
         "plain 2D line/scatter/line_symbol curves; position_preset (top_right|top_left|bottom_right|bottom_left), "
         "anchor_page_pct ([x_pct, y_pct]), font_size_pt (4..72 pt) on single live 2D layer legends; and limits "
-        "([lo, hi]), title_text, title_font_size_pt (4..72 pt) on unlinked 2D layer axes (-axis-x / -axis-y)."
+        "([lo, hi]), title_text, title_font_size_pt (4..72 pt) on unlinked 2D layer axes (-axis-x / -axis-y). "
+        "Alternatively pass copy_from={source_ref, [source_workspace_id], [source_revision], [properties]} to copy "
+        "compatible style properties across graphs or inspected workspaces (data, axis limits, and title_text are excluded)."
     ),
 )
-def plan_edit(workspace_id: str, base_revision: str, target_ref: str, changes: List[Dict[str, Any]]) -> CallToolResult:
+def plan_edit(
+    workspace_id: str,
+    base_revision: str,
+    target_ref: str,
+    changes: Optional[List[Dict[str, Any]]] = None,
+    copy_from: Optional[Dict[str, Any]] = None,
+) -> CallToolResult:
     t0 = time.time()
     params = {
         "workspace_id": workspace_id,
         "base_revision": base_revision,
         "target_ref": target_ref,
         "changes": changes,
+        "copy_from": copy_from,
     }
     try:
         ws_root = _workspace_root()
@@ -580,31 +589,84 @@ def plan_edit(workspace_id: str, base_revision: str, target_ref: str, changes: L
         tref = str(target_ref or "").strip()
         if not tref:
             raise McpToolError("ERR_INVALID_ARGUMENT", "target_ref must be an object ref from inspect_project")
-        if not isinstance(changes, list) or not changes:
-            raise McpToolError("ERR_INVALID_CHANGES", "changes must be a non-empty array of {property, expected, value}")
-        try:
-            changes_json = json.dumps(changes, ensure_ascii=False)
-        except (TypeError, ValueError) as exc:
-            raise McpToolError("ERR_INVALID_CHANGES", f"changes is not JSON-serialisable: {exc}") from exc
-        if len(changes_json.encode("utf-8")) > _MAX_CHANGES_BYTES:
-            raise McpToolError("ERR_INVALID_CHANGES", "changes payload is too large")
+        if changes is not None and copy_from is not None:
+            raise McpToolError("ERR_CONFLICTING_CHANGES", "provide either 'changes' or 'copy_from', not both")
+        if changes is None and copy_from is None:
+            raise McpToolError("ERR_INVALID_CHANGES", "either 'changes' or 'copy_from' must be provided")
         ws_dir = _workspace_dir(wid, ws_root)
         if not (ws_dir / "workspace.json").is_file():
             raise McpToolError("ERR_WORKSPACE_MISSING", f"workspace {wid!r} does not exist")
+
+        cli_args = [
+            "plan-edit",
+            "--workspace",
+            str(ws_dir),
+            "--base-revision",
+            rev,
+            "--target",
+            tref,
+        ]
+        if changes is not None:
+            if not isinstance(changes, list) or not changes:
+                raise McpToolError("ERR_INVALID_CHANGES", "changes must be a non-empty array of {property, expected, value}")
+            try:
+                changes_json = json.dumps(changes, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                raise McpToolError("ERR_INVALID_CHANGES", f"changes is not JSON-serialisable: {exc}") from exc
+            if len(changes_json.encode("utf-8")) > _MAX_CHANGES_BYTES:
+                raise McpToolError("ERR_INVALID_CHANGES", "changes payload is too large")
+            cli_args.extend(["--changes", changes_json])
+        else:
+            if not isinstance(copy_from, dict):
+                raise McpToolError("ERR_INVALID_CHANGES", "copy_from must be an object with source_ref")
+            allowed_cf = {"source_ref", "source_workspace_id", "source_revision", "properties"}
+            unknown_cf = sorted(set(copy_from.keys()) - allowed_cf)
+            if unknown_cf:
+                raise McpToolError("ERR_UNKNOWN_FIELD", f"unknown field(s) in copy_from: {', '.join(unknown_cf)}")
+            src_ref = str(copy_from.get("source_ref") or "").strip()
+            if not src_ref:
+                raise McpToolError("ERR_INVALID_ARGUMENT", "copy_from.source_ref must be an object ref from inspect_project")
+            cli_args.extend(["--copy-from-ref", src_ref])
+            if copy_from.get("source_workspace_id") is not None:
+                sw_raw = str(copy_from.get("source_workspace_id") or "").strip()
+                if not sw_raw:
+                    raise McpToolError("ERR_INVALID_ARGUMENT", "copy_from.source_workspace_id cannot be empty when supplied")
+                swid = _validate_id(sw_raw, "source_workspace_id")
+                sw_dir = _workspace_dir(swid, ws_root)
+                if not (sw_dir / "workspace.json").is_file():
+                    raise McpToolError(
+                        "ERR_WORKSPACE_MISSING",
+                        f"source workspace {swid!r} does not exist; call inspect_project first",
+                    )
+                try:
+                    sw_meta = json.loads((sw_dir / "workspace.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise McpToolError("ERR_WORKSPACE_CORRUPT", f"cannot read source workspace.json: {exc}") from exc
+                sw_src_str = str((sw_meta.get("source") or {}).get("path") or "")
+                if not sw_src_str:
+                    raise McpToolError("ERR_WORKSPACE_CORRUPT", "source workspace.json has no recorded source path")
+                _assert_under_input_roots(sw_src_str)
+                cli_args.extend(["--copy-from-workspace", str(sw_dir)])
+            if copy_from.get("source_revision") is not None:
+                srev = _validate_rev(copy_from.get("source_revision"), "source_revision")
+                cli_args.extend(["--copy-from-revision", srev])
+            if copy_from.get("properties") is not None:
+                cp_props = copy_from.get("properties")
+                if not isinstance(cp_props, list) or not cp_props:
+                    raise McpToolError(
+                        "ERR_INVALID_CHANGES",
+                        "copy_from.properties must be a non-empty array of property names",
+                    )
+                try:
+                    cp_json = json.dumps(cp_props, ensure_ascii=False)
+                except (TypeError, ValueError) as exc:
+                    raise McpToolError("ERR_INVALID_CHANGES", f"copy_from.properties is not JSON-serialisable: {exc}") from exc
+                if len(cp_json.encode("utf-8")) > _MAX_CHANGES_BYTES:
+                    raise McpToolError("ERR_INVALID_CHANGES", "copy_from.properties payload is too large")
+                cli_args.extend(["--copy-properties", cp_json])
+
         with _native_lock(ws_root):
-            payload = _run_cli(
-                [
-                    "plan-edit",
-                    "--workspace",
-                    str(ws_dir),
-                    "--base-revision",
-                    rev,
-                    "--target",
-                    tref,
-                    "--changes",
-                    changes_json,
-                ]
-            )
+            payload = _run_cli(cli_args)
         return _tool_result(payload, tool="plan_edit", params=params, t0=t0)
     except McpToolError as exc:
         return _tool_error(exc.code, exc.detail, tool="plan_edit", params=params, t0=t0)

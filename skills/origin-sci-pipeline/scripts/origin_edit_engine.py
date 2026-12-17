@@ -105,8 +105,16 @@ _EDIT_AXIS_FONT_TOL_PT = 0.02
 _EDIT_AXIS_TITLE_MAX_LEN = 256
 _EDIT_AXIS_LIMIT_REL_TOL = 1e-6
 _EDIT_AXIS_LIMIT_ZERO_SPAN_TOL = 1e-9
+_EDIT_AXIS_LIMIT_SPAN_CAP_TOL = 1e-5
 _EDIT_AXIS_LIMIT_READBACK_REL_TOL = 1e-5
 _EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL = 1e-7
+_EDIT_AXIS_LIMIT_READBACK_SPAN_CAP_TOL = 1e-4
+_EDIT_COPY_ALLOWED_KEYS = frozenset({"source_ref", "source_workspace", "source_revision", "properties"})
+_EDIT_COPY_FORBIDDEN_PROPERTIES = frozenset({"limits", "title_text"})
+_EDIT_COPY_CURVE_PROPS = ("line_color", "line_width_pt", "line_style", "symbol_color", "symbol_size_pt")
+_EDIT_COPY_LEGEND_AUTO_PROPS = ("font_size_pt", "position_preset")
+_EDIT_COPY_LEGEND_ALL_PROPS = ("font_size_pt", "position_preset", "anchor_page_pct")
+_EDIT_COPY_AXIS_PROPS = ("title_font_size_pt",)
 _EDIT_LEGEND_PRESETS = ("top_right", "top_left", "bottom_right", "bottom_left")
 _EDIT_LEGEND_ALL_EXPECTED_PRESETS = _EDIT_LEGEND_PRESETS + ("custom",)
 _EDIT_LEGEND_FONT_MIN_PT = 4.0
@@ -1557,15 +1565,21 @@ def _edit_limit_val_close(
     span: float,
     rel_tol: float = _EDIT_AXIS_LIMIT_REL_TOL,
     zero_span_tol: float = _EDIT_AXIS_LIMIT_ZERO_SPAN_TOL,
+    span_cap_tol: float = _EDIT_AXIS_LIMIT_SPAN_CAP_TOL,
 ) -> bool:
     if isinstance(v1, bool) or isinstance(v2, bool) or not isinstance(v1, (int, float)) or not isinstance(v2, (int, float)):
         return False
     f1, f2 = float(v1), float(v2)
     if not (math.isfinite(f1) and math.isfinite(f2)):
         return False
-    if f1 == f2 or math.isclose(f1, f2, rel_tol=rel_tol, abs_tol=0.0):
+    if f1 == f2:
         return True
-    if math.isfinite(span) and span > 0.0:
+    rel_bound = rel_tol * max(abs(f1), abs(f2))
+    has_span = math.isfinite(span) and span > 0.0
+    eff_bound = min(rel_bound, span_cap_tol * span) if has_span else rel_bound
+    if abs(f1 - f2) <= eff_bound:
+        return True
+    if has_span:
         if f1 == 0.0 or f2 == 0.0:
             return abs(f1 - f2) <= zero_span_tol * span
         if f1 * f2 < 0.0:
@@ -1579,6 +1593,7 @@ def _edit_limits_close(
     *,
     rel_tol: float = _EDIT_AXIS_LIMIT_REL_TOL,
     zero_span_tol: float = _EDIT_AXIS_LIMIT_ZERO_SPAN_TOL,
+    span_cap_tol: float = _EDIT_AXIS_LIMIT_SPAN_CAP_TOL,
 ) -> bool:
     if not isinstance(a, (list, tuple)) or not isinstance(b, (list, tuple)) or len(a) != 2 or len(b) != 2:
         return False
@@ -1589,8 +1604,22 @@ def _edit_limits_close(
     b0, b1 = float(b[0]), float(b[1])
     span = max(abs(a1 - a0), abs(b1 - b0))
     return (
-        _edit_limit_val_close(a0, b0, span=span, rel_tol=rel_tol, zero_span_tol=zero_span_tol)
-        and _edit_limit_val_close(a1, b1, span=span, rel_tol=rel_tol, zero_span_tol=zero_span_tol)
+        _edit_limit_val_close(
+            a0,
+            b0,
+            span=span,
+            rel_tol=rel_tol,
+            zero_span_tol=zero_span_tol,
+            span_cap_tol=span_cap_tol,
+        )
+        and _edit_limit_val_close(
+            a1,
+            b1,
+            span=span,
+            rel_tol=rel_tol,
+            zero_span_tol=zero_span_tol,
+            span_cap_tol=span_cap_tol,
+        )
     )
 
 
@@ -2582,6 +2611,7 @@ def _edit_axis_diff_allowed(
                 span=want_span,
                 rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
                 zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
+                span_cap_tol=_EDIT_AXIS_LIMIT_READBACK_SPAN_CAP_TOL,
             )
         if sub in (f"{ax}_invert", f"axis_objects.{ax}.invert", f"axes.{ax}.invert"):
             return cand is want_inv
@@ -2593,6 +2623,7 @@ def _edit_axis_diff_allowed(
                 span=want_span,
                 rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
                 zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
+                span_cap_tol=_EDIT_AXIS_LIMIT_READBACK_SPAN_CAP_TOL,
             )
         if opp_synced and sub == f"axes.{ax}2.invert":
             return cand is want_inv
@@ -2604,6 +2635,7 @@ def _edit_axis_diff_allowed(
                 span=want_span,
                 rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
                 zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
+                span_cap_tol=_EDIT_AXIS_LIMIT_READBACK_SPAN_CAP_TOL,
             )
 
     if has_text:
@@ -3848,26 +3880,440 @@ def edit_preview_graph(workspace_dir: str | Path, revision: str, page_ref: str) 
     }
 
 
+def _edit_object_family(kind: Any) -> str:
+    k = str(kind or "").strip().lower()
+    if k in ("line", "scatter", "line_symbol"):
+        return "curve"
+    if k == "legend":
+        return "legend"
+    if k == "axis":
+        return "axis"
+    return ""
+
+
+def _edit_copy_source_style_values(
+    src_target: Dict[str, Any],
+) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Extract verified, unambiguous style values from an inspected source target."""
+    values: Dict[str, Any] = {}
+    unavailable: Dict[str, str] = {}
+    kind = str(src_target.get("kind") or "unknown")
+    family = _edit_object_family(kind)
+    if family == "curve":
+        cmap_low = str(src_target.get("colormap") or "").strip().lower()
+        cinc = src_target.get("colorinc")
+        color_solid_ok = cmap_low in ("", "classic") and cinc in (None, 0)
+        if kind in ("line", "line_symbol"):
+            if not color_solid_ok:
+                unavailable["line_color"] = (
+                    f"source line_color uses colormap={src_target.get('colormap')!r}/colorinc={cinc!r}, "
+                    "not a single solid color"
+                )
+            else:
+                lc = src_target.get("line_color")
+                try:
+                    values["line_color"] = ot.normalize_hex(str(lc)) if lc else None
+                except Exception:
+                    values["line_color"] = None
+                if values.get("line_color") is None:
+                    values.pop("line_color", None)
+                    unavailable["line_color"] = "source curve has no readable solid line_color"
+            lw = src_target.get("line_width_pt")
+            if isinstance(lw, (int, float)) and not isinstance(lw, bool) and math.isfinite(float(lw)) and float(lw) > 0.0:
+                values["line_width_pt"] = round(float(lw), 4)
+            else:
+                unavailable["line_width_pt"] = "source curve line_width_pt is unavailable"
+            ls = src_target.get("line_style")
+            if isinstance(ls, str) and ls in _EDIT_LINE_STYLE_TO_CODE:
+                values["line_style"] = ls
+            else:
+                unavailable["line_style"] = f"source curve line_style {ls!r} is unmapped or unavailable"
+        if kind in ("scatter", "line_symbol"):
+            if not color_solid_ok:
+                unavailable["symbol_color"] = (
+                    f"source symbol_color uses colormap={src_target.get('colormap')!r}/colorinc={cinc!r}, "
+                    "not a single solid color"
+                )
+            else:
+                sc = src_target.get("symbol_color")
+                try:
+                    values["symbol_color"] = ot.normalize_hex(str(sc)) if sc else None
+                except Exception:
+                    values["symbol_color"] = None
+                if values.get("symbol_color") is None:
+                    values.pop("symbol_color", None)
+                    unavailable["symbol_color"] = "source curve has no readable solid symbol_color"
+            ss = src_target.get("symbol_size_pt")
+            if isinstance(ss, (int, float)) and not isinstance(ss, bool) and math.isfinite(float(ss)) and float(ss) > 0.0:
+                values["symbol_size_pt"] = round(float(ss), 4)
+            else:
+                unavailable["symbol_size_pt"] = "source curve symbol_size_pt is unavailable"
+        return values, unavailable
+
+    if family == "legend":
+        if not bool(src_target.get("show")):
+            for p in _EDIT_COPY_LEGEND_ALL_PROPS:
+                unavailable[p] = "source legend is hidden"
+            return values, unavailable
+        raw_txt = str(src_target.get("raw_text") or "")
+        if _EDIT_LEGEND_INLINE_FONT_RE.search(raw_txt):
+            unavailable["font_size_pt"] = "source legend contains inline font overrides"
+        else:
+            fs = src_target.get("font_size_pt")
+            if isinstance(fs, (int, float)) and not isinstance(fs, bool) and math.isfinite(float(fs)) and _EDIT_LEGEND_FONT_MIN_PT <= float(fs) <= _EDIT_LEGEND_FONT_MAX_PT:
+                values["font_size_pt"] = round(float(fs), 4)
+            else:
+                unavailable["font_size_pt"] = "source legend font_size_pt is unavailable or out of range"
+        pos_p = str(src_target.get("position_preset") or "")
+        if pos_p in _EDIT_LEGEND_PRESETS:
+            values["position_preset"] = pos_p
+        elif pos_p == "custom":
+            unavailable["position_preset"] = (
+                "source legend position_preset is 'custom'; specify anchor_page_pct explicitly to copy coordinates"
+            )
+        else:
+            unavailable["position_preset"] = f"source legend position_preset {pos_p!r} is unavailable"
+        anch = src_target.get("anchor_page_pct")
+        if (
+            isinstance(anch, (list, tuple))
+            and len(anch) == 2
+            and not isinstance(anch[0], bool)
+            and not isinstance(anch[1], bool)
+            and isinstance(anch[0], (int, float))
+            and isinstance(anch[1], (int, float))
+            and math.isfinite(float(anch[0]))
+            and math.isfinite(float(anch[1]))
+        ):
+            values["anchor_page_pct"] = [round(float(anch[0]), 4), round(float(anch[1]), 4)]
+        else:
+            unavailable["anchor_page_pct"] = "source legend anchor_page_pct is unavailable"
+        return values, unavailable
+
+    if family == "axis":
+        if not bool(src_target.get("title_show")):
+            unavailable["title_font_size_pt"] = "source axis title is hidden"
+            return values, unavailable
+        if _EDIT_LEGEND_INLINE_FONT_RE.search(str(src_target.get("title_raw_text") or "")):
+            unavailable["title_font_size_pt"] = "source axis title contains inline font overrides"
+            return values, unavailable
+        tfs = src_target.get("title_font_size_pt")
+        if isinstance(tfs, (int, float)) and not isinstance(tfs, bool) and math.isfinite(float(tfs)) and _EDIT_AXIS_FONT_MIN_PT <= float(tfs) <= _EDIT_AXIS_FONT_MAX_PT:
+            values["title_font_size_pt"] = round(float(tfs), 4)
+        else:
+            unavailable["title_font_size_pt"] = "source axis title_font_size_pt is unavailable or out of range"
+        return values, unavailable
+
+    return values, unavailable
+
+
+def _edit_target_observed_value(target: Dict[str, Any], prop: str) -> Any:
+    if prop in (
+        "line_color",
+        "line_width_pt",
+        "line_style",
+        "symbol_color",
+        "symbol_size_pt",
+        "font_size_pt",
+        "position_preset",
+        "anchor_page_pct",
+        "title_font_size_pt",
+    ):
+        return target.get(prop)
+    return None
+
+
+def _edit_prop_already_matches(prop: str, tgt_val: Any, src_val: Any) -> bool:
+    if prop in ("line_color", "symbol_color"):
+        return isinstance(tgt_val, str) and isinstance(src_val, str) and tgt_val.upper() == src_val.upper()
+    if prop in ("line_width_pt", "symbol_size_pt", "font_size_pt", "title_font_size_pt"):
+        return (
+            isinstance(tgt_val, (int, float))
+            and not isinstance(tgt_val, bool)
+            and isinstance(src_val, (int, float))
+            and not isinstance(src_val, bool)
+            and math.isclose(float(tgt_val), float(src_val), rel_tol=0.0, abs_tol=1e-9)
+        )
+    if prop in ("line_style", "position_preset"):
+        return str(tgt_val or "") == str(src_val or "")
+    if prop == "anchor_page_pct":
+        return (
+            isinstance(tgt_val, (list, tuple))
+            and len(tgt_val) == 2
+            and isinstance(src_val, (list, tuple))
+            and len(src_val) == 2
+            and abs(float(tgt_val[0]) - float(src_val[0])) <= 0.05
+            and abs(float(tgt_val[1]) - float(src_val[1])) <= 0.05
+        )
+    return False
+
+
+def _edit_synthesize_copy_changes(
+    target: Dict[str, Any],
+    src_target: Dict[str, Any],
+    src_values: Dict[str, Any],
+    src_unavailable: Dict[str, str],
+    req_props: Any,
+) -> Tuple[List[Dict[str, Any]], List[str], List[Dict[str, Any]], Optional[Dict[str, str]]]:
+    """Build validated change items for selective copy_from without copying data, limits, or titles."""
+    src_family = _edit_object_family(src_target.get("kind"))
+    tgt_family = _edit_object_family(target.get("kind"))
+    if not src_family or src_family != tgt_family:
+        return [], [], [], {
+            "code": "ERR_COPY_INCOMPATIBLE_TARGET",
+            "detail": (
+                f"Cannot copy style from source kind {src_target.get('kind')!r} "
+                f"to target kind {target.get('kind')!r}."
+            ),
+        }
+    tgt_editable = list(target.get("editable_properties") or [])
+    skipped: List[Dict[str, Any]] = []
+    synthesized: List[Dict[str, Any]] = []
+
+    if req_props is not None:
+        if not isinstance(req_props, (list, tuple)) or not req_props:
+            return [], [], [], {
+                "code": "ERR_INVALID_CHANGES",
+                "detail": "copy_from.properties must be a non-empty list of property names when provided.",
+            }
+        props_list: List[str] = []
+        seen_p: set[str] = set()
+        for raw_p in req_props:
+            if not isinstance(raw_p, str) or not raw_p.strip():
+                return [], [], [], {
+                    "code": "ERR_INVALID_CHANGES",
+                    "detail": f"copy_from.properties entries must be non-empty strings, got {raw_p!r}.",
+                }
+            pname = raw_p.strip()
+            if pname in _EDIT_COPY_FORBIDDEN_PROPERTIES:
+                return [], [], [], {
+                    "code": "ERR_COPY_PROPERTY_FORBIDDEN",
+                    "detail": (
+                        f"Property '{pname}' cannot be copied with copy_from; only visual style properties are "
+                        "copied so source data, axis limits, and title text stay independent."
+                    ),
+                }
+            if pname not in _EDIT_ALL_ALLOWED_PROPERTIES:
+                return [], [], [], {
+                    "code": "ERR_UNSUPPORTED_PROPERTY",
+                    "detail": f"Unsupported copy property {pname!r}.",
+                }
+            if pname in seen_p:
+                return [], [], [], {
+                    "code": "ERR_INVALID_CHANGES",
+                    "detail": f"Duplicate property {pname!r} in copy_from.properties.",
+                }
+            seen_p.add(pname)
+            props_list.append(pname)
+        if "position_preset" in seen_p and "anchor_page_pct" in seen_p:
+            return [], [], [], {
+                "code": "ERR_CONFLICTING_CHANGES",
+                "detail": "copy_from.properties cannot combine 'position_preset' and 'anchor_page_pct'.",
+            }
+        for pname in props_list:
+            if pname not in tgt_editable:
+                return [], [], [], {
+                    "code": "ERR_PROPERTY_NOT_APPLICABLE",
+                    "detail": f"Property '{pname}' is not editable on target '{target.get('ref')}' (kind={target.get('kind')}).",
+                }
+            if pname not in src_values:
+                reason = src_unavailable.get(pname) or f"property '{pname}' is not available on source '{src_target.get('ref')}'"
+                return [], [], [], {
+                    "code": "ERR_COPY_SOURCE_UNSUPPORTED",
+                    "detail": reason + ".",
+                }
+            src_val = src_values[pname]
+            tgt_val = _edit_target_observed_value(target, pname)
+            if _edit_prop_already_matches(pname, tgt_val, src_val):
+                skipped.append({"property": pname, "reason": "already_matches_target", "value": src_val})
+                continue
+            synthesized.append({"property": pname, "expected": tgt_val, "value": src_val})
+        if not synthesized:
+            return [], [], skipped, {
+                "code": "ERR_NO_OP",
+                "detail": "All requested style properties already match the target object.",
+            }
+        return synthesized, [c["property"] for c in synthesized], skipped, None
+
+    # Omitted properties: auto-select verified intersection of source & target editable styles.
+    canonical = (
+        _EDIT_COPY_CURVE_PROPS
+        if tgt_family == "curve"
+        else (_EDIT_COPY_LEGEND_AUTO_PROPS if tgt_family == "legend" else _EDIT_COPY_AXIS_PROPS)
+    )
+    matched_any = False
+    for pname in canonical:
+        if pname not in tgt_editable:
+            skipped.append({"property": pname, "reason": "not_applicable_to_target"})
+            continue
+        if pname not in src_values:
+            if tgt_family == "legend" and pname == "position_preset" and str(src_target.get("position_preset") or "") == "custom":
+                skipped.append(
+                    {
+                        "property": pname,
+                        "reason": "source_custom_position_requires_explicit_anchor_page_pct",
+                    }
+                )
+            else:
+                skipped.append(
+                    {
+                        "property": pname,
+                        "reason": src_unavailable.get(pname) or "not_available_on_source",
+                    }
+                )
+            continue
+        src_val = src_values[pname]
+        tgt_val = _edit_target_observed_value(target, pname)
+        if _edit_prop_already_matches(pname, tgt_val, src_val):
+            matched_any = True
+            skipped.append({"property": pname, "reason": "already_matches_target", "value": src_val})
+            continue
+        synthesized.append({"property": pname, "expected": tgt_val, "value": src_val})
+    if not synthesized:
+        if matched_any:
+            return [], [], skipped, {
+                "code": "ERR_NO_OP",
+                "detail": "All compatible style properties already match the target object.",
+            }
+        return [], [], skipped, {
+            "code": "ERR_COPY_NO_COMPATIBLE_PROPERTIES",
+            "detail": (
+                f"No compatible editable style properties found between source '{src_target.get('ref')}' "
+                f"(kind={src_target.get('kind')}) and target '{target.get('ref')}' (kind={target.get('kind')})."
+            ),
+        }
+    return synthesized, [c["property"] for c in synthesized], skipped, None
+
+
+def _edit_compute_plan_digest(
+    *,
+    workspace_id: Any,
+    base_revision: Any,
+    target_ref: Any,
+    binding_fingerprint: Any,
+    changes: Any,
+    source_provenance: Any = None,
+) -> str:
+    digest_src: Dict[str, Any] = {
+        "workspace_id": workspace_id,
+        "base_revision": base_revision,
+        "target_ref": target_ref,
+        "binding_fingerprint": binding_fingerprint,
+        "changes": changes,
+    }
+    if source_provenance is not None:
+        digest_src["source_provenance"] = source_provenance
+    return _edit_sha(digest_src)
+
+
 def edit_plan_change(
     workspace_dir: str | Path,
     base_revision: str,
     target_ref: str,
-    changes: Any,
+    changes: Any = None,
     *,
+    copy_from: Optional[Dict[str, Any]] = None,
     timeout_sec: float = 5.0,
 ) -> Dict[str, Any]:
-    """Validate an edit request against a revision-scoped object ref and persist a bound edit plan (no COM, no writes)."""
+    """Validate a direct edit or selective `copy_from` request and persist a bound edit plan (no COM, no writes)."""
     ws_root = pio.assert_no_symlink_lineage(workspace_dir, label="edit_workspace")
     base_rev = pio.edit_ws_validate_revision_id(base_revision)
-    with pio.edit_ws_lock(ws_root, timeout_sec=timeout_sec):
-        ws = pio.edit_ws_load(ws_root, verify_files=True, verify_revisions=[base_rev])
-        base_out: Dict[str, Any] = {
-            "execution_mode": "offline_plan",
-            "workspace_id": ws.get("workspace_id"),
-            "base_revision": base_rev,
-            "target_ref": target_ref,
-            "current_revision": ws.get("current_revision"),
+    base_out: Dict[str, Any] = {
+        "execution_mode": "offline_plan",
+        "workspace_id": None,
+        "base_revision": base_rev,
+        "target_ref": target_ref,
+        "current_revision": None,
+    }
+    if changes is not None and copy_from is not None:
+        return {
+            **base_out,
+            "status": "rejected",
+            "error_code": "ERR_CONFLICTING_CHANGES",
+            "detail": "Provide either 'changes' or 'copy_from', not both.",
         }
+    if changes is None and copy_from is None:
+        return {
+            **base_out,
+            "status": "rejected",
+            "error_code": "ERR_INVALID_CHANGES",
+            "detail": "Either 'changes' or 'copy_from' must be provided.",
+        }
+    src_ws_root: Path = ws_root
+    src_ref_s = ""
+    src_rev_arg: Optional[str] = None
+    copy_props_arg: Any = None
+    if copy_from is not None:
+        if not isinstance(copy_from, dict):
+            return {
+                **base_out,
+                "status": "rejected",
+                "error_code": "ERR_INVALID_CHANGES",
+                "detail": "copy_from must be an object containing source_ref and optional source_workspace/source_revision/properties.",
+            }
+        extra_cf = sorted(k for k in copy_from.keys() if k not in _EDIT_COPY_ALLOWED_KEYS)
+        if extra_cf:
+            return {
+                **base_out,
+                "status": "rejected",
+                "error_code": "ERR_UNKNOWN_FIELD",
+                "detail": f"Unsupported fields in copy_from: {', '.join(extra_cf)}.",
+            }
+        src_ref_s = str(copy_from.get("source_ref") or "").strip()
+        if not src_ref_s:
+            return {
+                **base_out,
+                "status": "rejected",
+                "error_code": "ERR_INVALID_ARGUMENT",
+                "detail": "copy_from.source_ref must be an inspected object ref.",
+            }
+        raw_sw = copy_from.get("source_workspace")
+        if raw_sw is not None and str(raw_sw).strip():
+            src_ws_root = pio.assert_no_symlink_lineage(str(raw_sw), label="source_edit_workspace")
+        raw_sr = copy_from.get("source_revision")
+        if raw_sr is not None and str(raw_sr).strip():
+            src_rev_arg = pio.edit_ws_validate_revision_id(raw_sr)
+        copy_props_arg = copy_from.get("properties")
+
+    lock_roots = sorted({ws_root.resolve(), src_ws_root.resolve()}, key=lambda p: str(p).lower())
+    with contextlib.ExitStack() as lock_stack:
+        for lr in lock_roots:
+            lock_stack.enter_context(pio.edit_ws_lock(lr, timeout_sec=timeout_sec))
+        same_ws = ws_root.resolve() == src_ws_root.resolve()
+        ws_revs_to_verify = [base_rev]
+        resolved_src_rev: Optional[str] = None
+        if copy_from is not None:
+            m_src_scope = re.match(r"^(w[0-9a-f]{8})-(r\d+)-", src_ref_s)
+            if not m_src_scope:
+                ws_tmp = pio.edit_ws_load(ws_root, verify_files=True, verify_revisions=[base_rev])
+                base_out["workspace_id"] = ws_tmp.get("workspace_id")
+                base_out["current_revision"] = ws_tmp.get("current_revision")
+                return {
+                    **base_out,
+                    "status": "rejected",
+                    "error_code": "ERR_TARGET_SCOPE_MISMATCH",
+                    "detail": f"Source ref '{src_ref_s}' is not a valid revision-scoped object ref.",
+                }
+            ref_rev = m_src_scope.group(2)
+            if src_rev_arg is not None and src_rev_arg != ref_rev:
+                ws_tmp = pio.edit_ws_load(ws_root, verify_files=True, verify_revisions=[base_rev])
+                base_out["workspace_id"] = ws_tmp.get("workspace_id")
+                base_out["current_revision"] = ws_tmp.get("current_revision")
+                return {
+                    **base_out,
+                    "status": "rejected",
+                    "error_code": "ERR_TARGET_SCOPE_MISMATCH",
+                    "detail": (
+                        f"copy_from.source_revision {src_rev_arg!r} does not match revision {ref_rev!r} "
+                        f"embedded in source_ref '{src_ref_s}'."
+                    ),
+                }
+            resolved_src_rev = src_rev_arg or ref_rev
+            if same_ws:
+                ws_revs_to_verify = sorted({base_rev, resolved_src_rev})
+
+        ws = pio.edit_ws_load(ws_root, verify_files=True, verify_revisions=ws_revs_to_verify)
+        base_out["workspace_id"] = ws.get("workspace_id")
+        base_out["current_revision"] = ws.get("current_revision")
         if base_rev not in (ws.get("revisions") or {}):
             return {
                 **base_out,
@@ -3952,15 +4398,108 @@ def edit_plan_change(
                 "reasons": reasons,
                 "target": target,
             }
-        norm_changes, err = _edit_validate_changes(changes, target)
+
+        source_provenance: Optional[Dict[str, Any]] = None
+        copied_props: Optional[List[str]] = None
+        skipped_props: Optional[List[Dict[str, Any]]] = None
+        effective_changes: Any = changes
+        if copy_from is not None:
+            assert resolved_src_rev is not None
+            src_ws = ws if same_ws else pio.edit_ws_load(src_ws_root, verify_files=True, verify_revisions=[resolved_src_rev])
+            if resolved_src_rev not in (src_ws.get("revisions") or {}):
+                return {
+                    **base_out,
+                    "status": "rejected",
+                    "error_code": "ERR_REVISION_MISSING",
+                    "detail": (
+                        f"source_revision {resolved_src_rev!r} is not registered in source workspace "
+                        f"{src_ws.get('workspace_id')!r}."
+                    ),
+                }
+            if same_ws and resolved_src_rev == base_rev and src_ref_s == ref_s:
+                return {
+                    **base_out,
+                    "status": "rejected",
+                    "error_code": "ERR_NO_OP",
+                    "detail": f"Source ref '{src_ref_s}' is identical to target ref '{ref_s}' in revision {base_rev}.",
+                    "target": target,
+                }
+            src_manifest = manifest if (same_ws and resolved_src_rev == base_rev) else pio.edit_ws_read_revision_manifest(src_ws_root, src_ws, resolved_src_rev)
+            src_inv = src_manifest.get("inventory") or {}
+            src_refs = src_inv.get("refs") or {}
+            src_expected_scope = _edit_workspace_scope_token(src_ws, src_ws_root)
+            src_inv_scope = str(src_inv.get("scope_token") or "")
+            if src_inv_scope != src_expected_scope or not src_ref_s.startswith(f"{src_expected_scope}-{resolved_src_rev}-"):
+                return {
+                    **base_out,
+                    "status": "rejected",
+                    "error_code": "ERR_TARGET_SCOPE_MISMATCH",
+                    "detail": (
+                        f"Source ref '{src_ref_s}' does not match source workspace scope "
+                        f"'{src_expected_scope}-{resolved_src_rev}-...'."
+                    ),
+                }
+            if src_ref_s not in src_refs or not isinstance(src_refs.get(src_ref_s), dict):
+                return {
+                    **base_out,
+                    "status": "rejected",
+                    "error_code": "ERR_TARGET_NOT_FOUND",
+                    "detail": f"Source ref '{src_ref_s}' was not found in source revision {resolved_src_rev}.",
+                }
+            if src_refs[src_ref_s].get("kind") not in ("plot", "legend", "axis"):
+                return {
+                    **base_out,
+                    "status": "rejected",
+                    "error_code": "ERR_COPY_INCOMPATIBLE_TARGET",
+                    "detail": f"Source ref '{src_ref_s}' has non-style kind {src_refs[src_ref_s].get('kind')!r}.",
+                }
+            src_target = _edit_plan_target_from_ref(src_inv, src_ref_s)
+            if src_target is None:
+                return {
+                    **base_out,
+                    "status": "rejected",
+                    "error_code": "ERR_TARGET_NOT_FOUND",
+                    "detail": f"Source ref '{src_ref_s}' could not be resolved against source inventory.",
+                }
+            src_values, src_unavailable = _edit_copy_source_style_values(src_target)
+            effective_changes, copied_props, skipped_props, syn_err = _edit_synthesize_copy_changes(
+                target, src_target, src_values, src_unavailable, copy_props_arg
+            )
+            if syn_err is not None:
+                rej: Dict[str, Any] = {
+                    **base_out,
+                    "status": "rejected",
+                    "error_code": syn_err["code"],
+                    "detail": syn_err["detail"],
+                    "target": target,
+                }
+                if skipped_props:
+                    rej["skipped_properties"] = skipped_props
+                return rej
+            source_provenance = {
+                "source_workspace_id": src_ws.get("workspace_id"),
+                "source_workspace_uuid": src_ws.get("workspace_uuid"),
+                "source_revision": resolved_src_rev,
+                "source_ref": src_ref_s,
+                "source_kind": src_target.get("kind"),
+                "source_binding_fingerprint": src_target.get("binding_fingerprint"),
+                "cross_workspace": not same_ws,
+                "copied_properties": list(copied_props or []),
+                "skipped_properties": list(skipped_props or []),
+            }
+
+        norm_changes, err = _edit_validate_changes(effective_changes, target)
         if err is not None:
-            return {
+            rej_val: Dict[str, Any] = {
                 **base_out,
                 "status": "rejected",
                 "error_code": err["code"],
                 "detail": err["detail"],
                 "target": target,
             }
+            if skipped_props:
+                rej_val["skipped_properties"] = skipped_props
+            return rej_val
         linked: List[Dict[str, Any]] = []
         changed_props_set = {str(ch.get("property") or "") for ch in norm_changes}
         if target.get("kind") == "legend":
@@ -4044,14 +4583,14 @@ def edit_plan_change(
                     )
         old_values = {ch["property"]: ch["expected"] for ch in norm_changes}
         new_values = {ch["property"]: ch["value"] for ch in norm_changes}
-        digest_src = {
-            "workspace_id": ws.get("workspace_id"),
-            "base_revision": base_rev,
-            "target_ref": ref_s,
-            "binding_fingerprint": target.get("binding_fingerprint"),
-            "changes": norm_changes,
-        }
-        digest = _edit_sha(digest_src)
+        digest = _edit_compute_plan_digest(
+            workspace_id=ws.get("workspace_id"),
+            base_revision=base_rev,
+            target_ref=ref_s,
+            binding_fingerprint=target.get("binding_fingerprint"),
+            changes=norm_changes,
+            source_provenance=source_provenance,
+        )
         plan_id = "pl-" + digest[:16]
         plan: Dict[str, Any] = {
             "schema_version": EDIT_PLAN_SCHEMA,
@@ -4069,8 +4608,10 @@ def edit_plan_change(
             "created_at": _edit_now_iso(),
             "request_digest": digest,
         }
+        if source_provenance is not None:
+            plan["source_provenance"] = source_provenance
         plan_path = pio.edit_ws_save_plan(ws_root, plan)
-        return {
+        out_res: Dict[str, Any] = {
             **base_out,
             "status": "success",
             "plan_id": plan_id,
@@ -4082,6 +4623,11 @@ def edit_plan_change(
             "new_values": new_values,
             "linked_objects": linked,
         }
+        if source_provenance is not None:
+            out_res["source_provenance"] = source_provenance
+            out_res["copied_properties"] = list(copied_props or [])
+            out_res["skipped_properties"] = list(skipped_props or [])
+        return out_res
 
 
 def _edit_apply_live_change(
@@ -4392,6 +4938,7 @@ def _edit_verify_axis_readback(
                     val,
                     rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
                     zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
+                    span_cap_tol=_EDIT_AXIS_LIMIT_READBACK_SPAN_CAP_TOL,
                 )
                 and inv_obs == want_inv
             )
@@ -4466,6 +5013,7 @@ def _edit_target_applied(plan: Dict[str, Any], cand_inv: Dict[str, Any]) -> bool
                     val,
                     rel_tol=_EDIT_AXIS_LIMIT_READBACK_REL_TOL,
                     zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
+                    span_cap_tol=_EDIT_AXIS_LIMIT_READBACK_SPAN_CAP_TOL,
                 ):
                     return False
                 if bool(ax_obj.get("invert")) != (float(val[0]) > float(val[1])):
@@ -4657,16 +5205,28 @@ def _edit_audit_reopened(
         }
     graph_snaps = capture.get("graph_snaps") or {}
     entries: List[Dict[str, Any]] = []
+    reconciled_pages: List[Dict[str, Any]] = []
+    target_meta_rec = (plan.get("target") or {}) if isinstance(plan, dict) else {}
     for gi, pg in enumerate(cand_inv.get("pages") or []):
         gsnap = graph_snaps.get(pg.get("short_name"))
         if not isinstance(gsnap, dict):
             continue
+        pidx_cur = int(pg.get("page_index") or (gi + 1))
         gsnap_audit = _edit_reconcile_axis_audit_gsnap(
             gsnap,
             base_inv=base_inv,
             plan=plan,
-            page_index=int(pg.get("page_index") or (gi + 1)),
+            page_index=pidx_cur,
         )
+        if gsnap_audit is not gsnap:
+            reconciled_pages.append(
+                {
+                    "page_short_name": pg.get("short_name"),
+                    "page_index": pidx_cur,
+                    "layer_num": target_meta_rec.get("layer_num"),
+                    "axis": target_meta_rec.get("axis"),
+                }
+            )
         entries.append(
             {
                 **gsnap_audit,
@@ -4709,13 +5269,17 @@ def _edit_audit_reopened(
         for w in (res.get("warnings") or [])
     ]
     passed = bool(res.get("passed")) and not blocking
-    return {
+    out_audit: Dict[str, Any] = {
         "passed": passed,
         "status": str(res.get("status") or ("ok" if passed else "error")),
         "blocking_errors": blocking[:20],
         "warnings": warnings_l[:20],
         "warning_count": len(warnings_l),
+        "axis_title_reconciled": bool(reconciled_pages),
     }
+    if reconciled_pages:
+        out_audit["axis_title_reconciled_details"] = reconciled_pages
+    return out_audit
 
 
 _EDIT_PREVIEW_DIFF_THRESHOLD = 16
@@ -4947,9 +5511,9 @@ def _edit_legend_pixel_box(legend: Dict[str, Any]) -> Tuple[Optional[List[float]
     lw = lx1 - lx0
     lh = ly1 - ly0
     if legend.get("attach") == 1:
-        box = [lx0 - 1.8, ly0 - 1.2, lx1 + 2.2, ly1 + 3.2]
+        box = [lx0 - 1.8, ly0 - 1.2, lx1 + 0.30 * lw + 1.8, ly1 + 3.2]
     else:
-        box = [lx0 - 3.2, ly0 - 1.5, lx1 + 0.35 * lw + 2.5, ly1 + 0.65 * lh + 3.2]
+        box = [lx0 - 3.2, ly0 - 1.5, lx1 + 0.55 * lw + 3.5, ly1 + 0.65 * lh + 3.2]
     return [max(0.0, min(100.0, box[0])), max(0.0, min(100.0, box[1])), max(0.0, min(100.0, box[2])), max(0.0, min(100.0, box[3]))], None
 
 
@@ -5772,26 +6336,27 @@ def edit_apply_plan(
                 f"not {ws.get('workspace_id')!r}."
             )
         norm_changes = plan.get("changes") or []
-        expected_plan_digest = _edit_sha(
-            {
-                "workspace_id": ws.get("workspace_id"),
-                "base_revision": base_rev,
-                "target_ref": plan.get("target_ref"),
-                "binding_fingerprint": (plan.get("target") or {}).get("binding_fingerprint"),
-                "changes": norm_changes,
-            }
+        plan_provenance = plan.get("source_provenance")
+        expected_plan_digest = _edit_compute_plan_digest(
+            workspace_id=ws.get("workspace_id"),
+            base_revision=base_rev,
+            target_ref=plan.get("target_ref"),
+            binding_fingerprint=(plan.get("target") or {}).get("binding_fingerprint"),
+            changes=norm_changes,
+            source_provenance=plan_provenance,
         )
         if plan.get("request_digest") != expected_plan_digest or plan_id != "pl-" + expected_plan_digest[:16]:
             raise ValueError(
                 f"ERR_INVALID_PLAN: Plan {plan_id!r} digest verification failed (plan file may have been tampered with)."
             )
-        effective_digest = _edit_sha(
-            {
-                "base_revision": base_rev,
-                "target_ref": plan.get("target_ref"),
-                "changes": norm_changes,
-            }
-        )
+        eff_digest_src: Dict[str, Any] = {
+            "base_revision": base_rev,
+            "target_ref": plan.get("target_ref"),
+            "changes": norm_changes,
+        }
+        if plan_provenance is not None:
+            eff_digest_src["source_provenance"] = plan_provenance
+        effective_digest = _edit_sha(eff_digest_src)
         base_out: Dict[str, Any] = {
             "execution_mode": "origin_native",
             "workspace_id": ws.get("workspace_id"),
@@ -6481,11 +7046,15 @@ def add_edit_subparsers(sub: Any) -> None:
     p_epreview.add_argument("--revision", required=True, help="Workspace revision id (e.g. r0)")
     p_epreview.add_argument("--page", required=True, help="Page ref (e.g. r0-g2), plot/legend ref, or graph page short name")
 
-    p_eplan = sub.add_parser("plan-edit", help="Validate an edit request against a revision-scoped object ref and write a bound edit plan")
+    p_eplan = sub.add_parser("plan-edit", help="Validate an edit request or selective style copy against a revision-scoped object ref and write a bound edit plan")
     p_eplan.add_argument("--workspace", required=True)
     p_eplan.add_argument("--base-revision", dest="base_revision", required=True, help="Base revision id the target ref was issued for")
-    p_eplan.add_argument("--target", dest="target_ref", required=True, help="Plot or legend ref from inspect-project (e.g. <scope>-r0-g1-l1-p1 or <scope>-r0-g1-l1-legend)")
-    p_eplan.add_argument("--changes", required=True, help="JSON array of {property, expected, value} changes, or @path/to/changes.json")
+    p_eplan.add_argument("--target", dest="target_ref", required=True, help="Plot, legend, or axis ref from inspect-project (e.g. <scope>-r0-g1-l1-p1, -legend, -axis-x)")
+    p_eplan.add_argument("--changes", default=None, help="JSON array of {property, expected, value} changes, or @path/to/changes.json")
+    p_eplan.add_argument("--copy-from-ref", dest="copy_from_ref", default=None, help="Source object ref for selective style copy (data, limits, title_text excluded)")
+    p_eplan.add_argument("--copy-from-workspace", dest="copy_from_workspace", default=None, help="Optional source workspace directory for cross-project style copy")
+    p_eplan.add_argument("--copy-from-revision", dest="copy_from_revision", default=None, help="Optional source revision id (defaults to revision encoded in --copy-from-ref)")
+    p_eplan.add_argument("--copy-properties", dest="copy_properties", default=None, help="Optional JSON array or comma-separated list of style properties to copy")
 
     p_eapply = sub.add_parser(
         "apply-edit",
@@ -6512,16 +7081,39 @@ def dispatch_edit_cli_args(args: Any) -> Dict[str, Any]:
     if args.cmd == "preview-graph":
         return edit_preview_graph(args.workspace, args.revision, args.page)
     if args.cmd == "plan-edit":
-        raw_ch = str(args.changes).strip()
-        if raw_ch.startswith("@"):
-            raw_changes = json.loads(Path(raw_ch[1:]).resolve().read_text(encoding="utf-8"))
-        else:
-            raw_changes = json.loads(raw_ch)
+        raw_changes: Any = None
+        if getattr(args, "changes", None) is not None:
+            raw_ch = str(args.changes).strip()
+            if raw_ch.startswith("@"):
+                raw_changes = json.loads(Path(raw_ch[1:]).resolve().read_text(encoding="utf-8"))
+            else:
+                raw_changes = json.loads(raw_ch)
+        copy_from_payload: Optional[Dict[str, Any]] = None
+        has_copy_args = any(
+            getattr(args, attr, None) is not None
+            for attr in ("copy_from_ref", "copy_from_workspace", "copy_from_revision", "copy_properties")
+        )
+        if has_copy_args:
+            copy_from_payload = {"source_ref": getattr(args, "copy_from_ref", None)}
+            if getattr(args, "copy_from_workspace", None) is not None:
+                copy_from_payload["source_workspace"] = args.copy_from_workspace
+            if getattr(args, "copy_from_revision", None) is not None:
+                copy_from_payload["source_revision"] = args.copy_from_revision
+            raw_cp = getattr(args, "copy_properties", None)
+            if raw_cp is not None:
+                s_cp = str(raw_cp).strip()
+                if s_cp.startswith("["):
+                    copy_from_payload["properties"] = json.loads(s_cp)
+                elif s_cp:
+                    copy_from_payload["properties"] = [item.strip() for item in s_cp.split(",") if item.strip()]
+                else:
+                    copy_from_payload["properties"] = []
         return edit_plan_change(
             args.workspace,
             args.base_revision,
             args.target_ref,
             raw_changes,
+            copy_from=copy_from_payload,
         )
     if args.cmd == "apply-edit":
         return edit_apply_plan(args.workspace, args.plan_id, args.request_id)

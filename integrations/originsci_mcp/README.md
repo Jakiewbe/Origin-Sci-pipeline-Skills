@@ -10,17 +10,17 @@ with the configured scientific Python interpreter.
 
 | Tool | Inputs | Returns / limits |
 | --- | --- | --- |
-| `inspect_project` | `project_path` (relative to an authorized input root) or existing `workspace_id`, optional `workspace_id` | Copy-first snapshot into revision `r0`: pages, curves, data bindings, editable flags + rejection reasons, preview refs. Read-only on the source. |
+| `inspect_project` | `project_path` (relative to an authorized input root) or existing `workspace_id`, optional `workspace_id` | Copy-first snapshot into revision `r0`: pages, curves (`objects`), layer legends (`legends`), layer axes (`axes`), data bindings, editable flags + rejection reasons, preview refs. Read-only on the source. |
 | `preview_graph` | `workspace_id`, `revision`, `page_ref` | Stored full-page thumbnail (`<=960 px` QA JPEG) as an MCP image block plus `preview_rel` relative to the workspace root; `image_included=false` with a note when no image can be attached. |
-| `plan_edit` | `workspace_id`, `base_revision`, `target_ref`, `changes` (`[{property, expected, value}]`) | Validated plan: target binding, old/new values, predicted linked objects (legend swatch), rejection reasons, `plan_id`. Writes no project file. |
-| `apply_edit` | `workspace_id`, `plan_id`, `request_id` | Runs the native edit on a staged copy, reopens it read-only from disk, diffs every page/layer/curve, audits and localizes preview changes, commits the new revision and an idempotent receipt (after-previews, diff, reopen/audit results). |
+| `plan_edit` | `workspace_id`, `base_revision`, `target_ref`, plus either `changes` (`[{property, expected, value}]`) or `copy_from` (`{source_ref, [source_workspace_id], [source_revision], [properties]}`) | Validated plan: target binding, old/new values, predicted linked objects, source provenance (for `copy_from`), rejection reasons, `plan_id`. Writes no project file. |
+| `apply_edit` | `workspace_id`, `plan_id`, `request_id` | Runs the native edit on a staged copy, reopens it read-only from disk, diffs every page/layer/curve/legend/axis, audits and localizes preview changes, commits the new revision and an idempotent receipt (after-previews, diff, reopen/audit results). |
 | `undo_edit` | `workspace_id`, `expect_current_revision`, `request_id` | Repoints the current revision to the verified parent; repeated calls with the same `request_id` replay the receipt and never step back twice. |
 
-Supported edit properties: `line_color` (`#RRGGBB`, `expected` must equal the observed colour, pure black rejected
-because Origin remaps it) and `line_width_pt` (pt, 0.25–20, 1/500 pt steps). Only plain 2D, ungrouped, solid line
-plots bound to unlocked worksheet columns are editable; grouped/color-list/formula/locked targets are rejected with
-explicit codes (`ERR_PLOT_GROUPED`, `ERR_PLOT_COLOR_MAPPED`, `ERR_PLOT_COLOR_NOT_SOLID`,
-`ERR_PLOT_SOURCE_FORMULA_OR_LOCKED`, `ERR_LAYER_AXIS_NONLINEAR`, ...).
+Supported edit targets & properties:
+- **Curves** (`line`, `scatter`, `line_symbol`): `line_color` (`#RRGGBB`, pure `#000000` rejected with `#010101` hint because Origin remaps index 0), `line_width_pt` (0.25–20 pt, 1/500 pt steps), `line_style` (`solid|dash|dot|dash_dot`), `symbol_color` (`#RRGGBB`), `symbol_size_pt` (1–48 pt). Ungrouped, solid-color, unlocked worksheet columns only.
+- **Legends** (`-legend`): `position_preset` (`top_right|top_left|bottom_right|bottom_left`), `anchor_page_pct` (`[x_pct, y_pct]`), `font_size_pt` (4–72 pt). Single live non-rotated left/top-aligned 2D layer legend without inline font overrides.
+- **Axes & Titles** (`-axis-x` / `-axis-y`): `limits` (`[lo, hi]`), `title_text`, `title_font_size_pt` (4–72 pt). Unlinked linear/`log10` 2D axes (`XB` 0 deg / `YL` 90 deg without inline font overrides).
+- **Selective Style Copy** (`plan_edit(..., copy_from=...)` / CLI `plan-edit --copy-from-ref ...`): copies compatible curve styles, legend font/position, or `title_font_size_pt` across graph pages or inspected workspaces while explicitly excluding data, axis `limits`, and `title_text` (unavailable/non-editable targets fail with `ERR_PLOT_GROUPED`, `ERR_PLOT_COLOR_MAPPED`, `ERR_AXIS_LINKED`, `ERR_COPY_PROPERTY_FORBIDDEN`, etc.).
 
 ## Install
 
