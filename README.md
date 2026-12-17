@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/hero_banner.jpg" alt="OriginSci v9.3 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
+  <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.3.1-1D4ED8?style=flat-square" alt="Version 9.3.1" />
+  <img src="https://img.shields.io/badge/version-9.4.0-1D4ED8?style=flat-square" alt="Version 9.4.0" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-44%20canonical%20%C2%B7%2083%20CLI-334155?style=flat-square" alt="44 canonical modes / 83 CLI entries" />
-  <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2030%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 30 Modules" />
+  <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
   <img src="https://img.shields.io/badge/agents-WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
   <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License" />
 </p>
@@ -82,7 +82,7 @@ OriginSci 从第一天起只有一条约束：把原始数据在一次无头 Ori
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.3.1-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.4.0-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
 
 ### 常用命令（三路入口 · 沙箱事务 · 五步防幻觉）
 
@@ -171,7 +171,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## 核心能力（v9.3）
+## 核心能力（v9.4）
 
 <p align="center">
   <img src="assets/compose_and_style.svg" alt="OriginSci v9.3 五层样式解析优先级与跨 OPJU 原生组图架构" width="100%" />
@@ -182,6 +182,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 3. **五层样式与版面求解**：[`origin_theme.py`](./skills/origin-sci-pipeline/scripts/origin_theme.py) 经 `resolve_style_bundle` 按 `UNIFIED_SPEC < preset < paper_style < journal_spec < style_overrides` 单次顺序覆盖并输出字段级 `_provenance`；[`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py) 提供物理数据感知图例选角（四角落均拥挤时自动升级 `interior_top`）、多面板 `layout` 求解与共享边整数 LU 量化。
 4. **顶刊声明式原生原语**：OriginPro 2024 实机验证两步原生标签、XPS 半透明面积填充指峰箭头、原生单层 3D 饼图与 EIS 等效电路矢量宏；跨工程组图前先把源 `.opju` 复制到临时隔离目录并以 `doc -a` 追加至独立 PE 文件夹，源文件全程零改写，合成后子图仍为实时链接（`oc_type_id == 18`）。
 5. **受控扩展与零 COM 四重像素审计**：每次正式导出后自动运行 `audit_rendered_deliverables` 并写入 `quality_audit.json`，基于快照包围盒到渲染像素的精确仿射变换，零额外 COM 开销硬阻断曲线穿图例（`ERR_VISUAL_LEGEND_COLLISION`）、文字重叠（`ERR_VISUAL_TEXT_OVERLAP`）、文字越框（`ERR_VISUAL_TEXT_OVERFLOW`）与画框缩水（`ERR_VISUAL_PLOT_AREA_TOO_SMALL`）；`export.trim_pad_px: 24` 支持 `tight_in_page` 精确留白。需要底层样式微调时可显式传 `--allow-origin-extension`，由 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) 强制校验文件 SHA-256、17 项受控 LabTalk 属性白名单或在 `python -I -S` 隔离进程中生成补丁。
+6. **已有 `.opju` 副本优先局部编辑工作区（D1–D4）与可选 MCP 适配器**：[`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) 在独立 `--workspace` 中维护版本修订、暂存执行、只读重开 diff 与可回退撤销，支持 2D 非分组曲线（D1）、单层图例（D2）、非联动坐标轴/标题（D3）及跨图/跨工作区选择性样式复制（D4，`--copy-from-ref`）；可选 [`integrations/originsci_mcp/`](integrations/originsci_mcp/README.md) 暴露 5 个受限 stdio MCP 工具供 Hermes 等客户端调用，普通 CLI 无需安装 `mcp`。
 
 ### 单一事实来源（SSOT）
 
@@ -345,8 +346,9 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # 插件清单 (v9.3.1)
+├── plugin.json                                     # 插件清单 (v9.4.0)
 ├── README.md
+├── integrations/originsci_mcp/                     # 可选 MCP stdio 适配器（5 工具，隔离原工程，普通 CLI 零依赖）
 ├── assets/
 │   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.3 实体光影版）
 │   ├── hero_banner.svg                             # 顶部门头图纯矢量版本（v9.3）
@@ -354,7 +356,7 @@ origin-sci-pipeline/
 │   ├── workflow_banner.svg                         # v9.3 三路安全入口、确定性沙箱与四重像素门禁架构图
 │   ├── compose_and_style.svg                       # 五层样式解析与跨 OPJU 组图架构图
 │   └── gallery/                                    # OriginPro 2024 实机合成展示图（7 组拼版 + 单图）
-└── skills/origin-sci-pipeline/                     # 独立技能树（30 个 Python 模块 · 4 层无环架构）
+└── skills/origin-sci-pipeline/                     # 独立技能树（31 个 Python 模块 · 4 层无环架构）
     ├── SKILL.md                                    # 跨 Agent 技能入口与防幻觉工作流
     ├── presets/                                    # 双预设、9 种期刊栏宽、图型目录与可选谱学预设
     └── scripts/                                    # 4 层无环架构（L0 基础 -> L1 几何/I-O -> L2 引擎 -> L3 编排）
@@ -367,6 +369,7 @@ origin-sci-pipeline/
         ├── plotter.py                              # [L2] 无 Origin 高质量离线预览渲染器（mathtext 零缺字告警）
         ├── origin_extension.py                     # [L2] 受控 L3 扩展沙箱（SHA-256 锁定、17 项白名单、-I -S 隔离）
         ├── origin_builder.py                       # [L2] Origin 会话状态（含共享会话）、出版级导出与原生绘图原语
+        ├── origin_edit_engine.py                   # [L2] 局部编辑工作区引擎（D1–D4 曲线/图例/坐标轴编辑与跨图样式复制）
         ├── origin_domain_builders.py               # [L2] 12 个过程式表征/电化学工程构建器
         ├── origin_native_ops.py                    # [L2] render_template、update_existing、compose_figure 与 L3 扩展应用
         ├── origin_renderer.py                      # [L2] 声明式图型原生渲染引擎与面板图例/布局绑定
@@ -384,24 +387,31 @@ GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含多宿主原子安装
 
 ---
 
-## 局部改色 / 线宽：编辑工作区 CLI 与可选 MCP 适配器
+## 已有 .opju 局部编辑工作区（D1–D4）与可选 MCP 适配器
 
-面向已有 `.opju` 的「只改一条曲线」窄入口：复制为工作区版本，按修订作用域对象引用定位曲线，执行后重开磁盘工程逐页比对并输出前后预览；原始工程只读。首个支持属性为 `line_color`（`#RRGGBB`）与 `line_width_pt`（0.25–20 pt）。
+面向已有 `.opju` 的副本优先局部编辑工作区：导入 `--workspace` 复制为初始修订 `r0`（源工程全程只读），按修订作用域对象引用精准定位目标；每次 `apply-edit` 在暂存副本执行原生修改后重开磁盘工程，逐页比对结构、数据绑定、公式与锁，审计并生成前后局部高亮预览；支持一键回退 `undo-edit`。
+
+- **D1 曲线样式**（2D 非分组、实色、未锁定列 `line` / `scatter` / `line_symbol`）：`line_color`（`#RRGGBB`，拒纯黑 `#000000` 并提示 `#010101` 避免 Origin 索引重映射）、`line_width_pt`（0.25–20 pt）、`line_style`（`solid|dash|dot|dash_dot`）、`symbol_color`（`#RRGGBB`）、`symbol_size_pt`（1–48 pt）。
+- **D2 图例编辑**（单层活动、未旋转且左/上对齐的无内联字体覆盖 2D 图例，引用后缀 `-legend`）：`position_preset`（`top_right|top_left|bottom_right|bottom_left`）、`anchor_page_pct`（`[x_pct, y_pct]`）、`font_size_pt`（4–72 pt）。
+- **D3 坐标轴与标题**（非联动线性 / `log10` 2D 轴 `XB`/`YL`，引用后缀 `-axis-x` / `-axis-y`）：`limits`（`[lo, hi]`）、`title_text`、`title_font_size_pt`（4–72 pt）。
+- **D4 跨图 / 跨工程选择性样式复制**（`plan-edit --copy-from-ref` / MCP `plan_edit(..., copy_from=...)`）：支持同工程跨页或同工作区根下跨已检视工作区复制兼容曲线样式、图例字号/位置或轴标题字号，明确排除数据、`limits` 与 `title_text`（不兼容目标返回 `ERR_PLOT_GROUPED`、`ERR_PLOT_COLOR_MAPPED`、`ERR_AXIS_LINKED`、`ERR_COPY_PROPERTY_FORBIDDEN` 等结构化错误）。
 
 ```powershell
-# 1. 检查（复制到工作区 r0，输出图页/曲线/绑定/可编辑原因/预览）
+# 1. 检视工程（复制到工作区 r0，输出图页/曲线/图例/坐标轴/可编辑原因/预览）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py inspect-project "D:\Data\Figure.opju" --workspace "D:\Work\ws1"
-# 2. 预览某个图页（工作区相对路径；ref 带工作区+源摘要前缀，来自 inspect-project）
+# 2. 预览图页（工作区相对路径；ref 带工作区+源摘要前缀，来自 inspect-project）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py preview-graph --workspace "D:\Work\ws1" --revision r0 --page w<8hex>-r0-g1
-# 3. 生成绑定版本的修改计划（不写工程；拒绝跨工作区引用、不支持的目标与无效字段）
+# 3. 生成绑定版本的直接修改计划（不写工程；拒绝跨工作区引用、不支持目标与无效字段）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g1-l1-p2 --changes '[{\"property\":\"line_color\",\"expected\":\"#FF0000\",\"value\":\"#174A83\"}]'
-# 4. 执行（暂存副本 → Origin 原生修改 → 另存 → 释放 → 只读重开 → 结构 diff → 审计 → 预览区域校验 → 提交新版本 r1）
+# 4. 或跨图/跨工作区选择性样式复制计划（排除数据、limits 与 title_text）
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g2-l1-p1 --copy-from-ref w<8hex>-r0-g1-l1-p2
+# 5. 执行（暂存副本 → Origin 原生修改 → 另存 → 释放 → 只读重开 → 结构 diff → 审计 → 预览区域校验 → 提交新版本 r1）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py apply-edit --workspace "D:\Work\ws1" --plan-id pl-<16 hex> --request-id req-001
-# 5. 撤销（只切回已校验父版本，保留全部版本）
+# 6. 撤销（仅切回已校验父版本，保留全部历史版本）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspace "D:\Work\ws1" --expect-current r1 --request-id undo-001
 ```
 
-可复建样例：`python -B examples\build_edit_samples.py --out-dir verified_demos\edit_samples`（S1 双图改色/线宽、S2 能力边界、S3 中文复杂路径）。可选 MCP 适配器与独立安装说明见 [integrations/originsci_mcp/README.md](integrations/originsci_mcp/README.md)，专项测试见 `tests/originsci_edit/run_edit_tests.py`。
+可选 MCP stdio 适配器 [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md) 暴露 `inspect_project`、`preview_graph`、`plan_edit`、`apply_edit`、`undo_edit` 五个受限工具，通过工作区根进程间互斥锁保证单原生会话串行（并发冲突返回 `ERR_MCP_BUSY`）并严格限制路径沙箱；普通 CLI 全程零 `mcp` 依赖。可复建样例见 `examples\build_edit_samples.py`（`--out-dir verified_demos\edit_samples`），专项回归测试见 `tests/originsci_edit/run_edit_tests.py`。
 
 ---
 

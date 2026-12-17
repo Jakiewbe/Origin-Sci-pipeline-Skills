@@ -1,9 +1,9 @@
 ---
 name: origin-sci-pipeline
-description: OriginPro-native scientific plotting, template reuse, and cross-OPJU composition pipeline (v9.3). Use for plotting CSV/Excel data, exporting editable OriginPro .opju/.opj or journal TIFF/PDF (Nature/Science/Cell/ACS/IEEE), reusing .otpu/.oth templates, safely updating .opju, composing multi-panel figures across OPJUs, or offline previews on macOS/Linux/cloud agents. 触发词：科研绘图、论文出图、OriginPro、.opju、跨OPJU组图、拼版、模板复用、统计显著性、XPS/Raman/XRD/FTIR/EIS/生存曲线/火山图。
+description: OriginPro-native scientific plotting, template reuse, and cross-OPJU composition pipeline (v9.4). Use for plotting CSV/Excel data, exporting editable OriginPro .opju/.opj or journal TIFF/PDF (Nature/Science/Cell/ACS/IEEE), reusing .otpu/.oth templates, safely updating .opju, composing multi-panel figures across OPJUs, or offline previews on macOS/Linux/cloud agents. 触发词：科研绘图、论文出图、OriginPro、.opju、跨OPJU组图、拼版、模板复用、统计显著性、XPS/Raman/XRD/FTIR/EIS/生存曲线/火山图。
 ---
 
-# OriginSci v9.3
+# OriginSci v9.4
 
 - **Entry** (`<SKILL_DIR>` = directory of this file):
   - Windows native: `powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>/scripts/invoke_sciorigin.ps1" <subcmd>`
@@ -13,7 +13,7 @@ description: OriginPro-native scientific plotting, template reuse, and cross-OPJ
   - **Discover & Inspect**: `doctor` reports `user_files_dir` and `user_asset_counts`; `list-templates [-q <kw>]` finds `.otpu`/`.otp`/`.oth`/`.pal` without launching Origin, then `inspect <asset>`.
   - **Path A (Personal style across 44 modes)**: `extract-style <tpl_or_theme_or_opju...> -o custom_style.json [--paper-style-out paper_style.json]` extracts font/pt, frame, ticks, strokes, legend layout, and palette; reference `"style_preset": "./custom_style.json"` or `--paper-style ./paper_style.json`.
   - **Path B (1:1 structural reuse)**: `init-template render_template --from <tpl.otpu|theme.oth> [--data <table.csv>] -o task_config.json` (or `update_existing --from <old.opju>`) auto-scaffolds exact `bindings`.
-- **v9.3 3-Way Routing & Safe Batch Gate**:
+- **v9.4 3-Way Routing & Safe Batch Gate**:
   - **New figure w/ personal style**: `extract-style <ref> -o custom_style.json` -> `run` (fresh/untouched `output_dir` writes directly; pre-existing/GUI-edited files block with `ERR_TARGET_EXISTS_PROTECTED` -> use a fresh dir, `--stage` + `deploy`, or `--overwrite` for `_backups/`).
   - **Existing `.opju` triage**: `audit-opju [--strict] <dir_or_file.opju>` triages `native_clean` / `manual_preserve` / `surgical_update` / `safe_redraw` / `open_error`.
   - **Batch safety (3-figure gate)**: test 3 figures via `run <cfg.json> --stage --batch-id <id>` -> inspect `_qa_previews/*_diff_1to1.jpg` & `quality_audit.json` (`export.trim_pad_px: 24` on `tight_in_page`) -> `deploy <dir> --batch-id <id>` or `rollback`. L3 LabTalk/Python needs `--allow-origin-extension`; set `SCIORIGIN_PYTHON` on Windows to skip env discovery.
