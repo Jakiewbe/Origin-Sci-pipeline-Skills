@@ -844,7 +844,7 @@ def validate_plot_data_contract(
                 sreg = f"{pid}.{ly_id}[{sname}]"
 
                 mz = s.get("matrix_z")
-                if mz is not None or mark in ("contour_pseudocolor", "heatmap", "matrix_heatmap"):
+                if mz is not None or mark in ("contour_pseudocolor", "heatmap", "matrix_heatmap", "surface_4d", "waterfall_3d"):
                     if not isinstance(mz, (list, tuple)) or len(mz) == 0 or not isinstance(mz[0], (list, tuple)):
                         findings.append(
                             {
@@ -3859,6 +3859,16 @@ def audit_rendered_deliverables(
         for p in ordered_paths
     )
     is_matrix_fig = _is_full_bleed_matrix_fig(fig_d)
+    is_3d_surface_fig = bool(
+        isinstance(fig_d, Mapping)
+        and (
+            str(fig_d.get("mode") or "").strip().lower() == "surface_4d_colormap"
+            or any(
+                isinstance(pn, Mapping) and str(pn.get("coord") or "").strip().lower() == "3d_surface"
+                for pn in (fig_d.get("panels") or [])
+            )
+        )
+    )
 
     req_dpi_global: Optional[float] = None
     if exp_d.get("dpi") is not None:
@@ -4567,7 +4577,7 @@ def audit_rendered_deliverables(
         ]
 
         # (a) `ERR_VISUAL_PLOT_AREA_TOO_SMALL`
-        if not is_compose_layout and len(data_layers_by_num) >= 1:
+        if (not is_compose_layout) and (not is_3d_surface_fig) and len(data_layers_by_num) >= 1:
             if layer_rects_pct_by_num:
                 union_plot_ratio = _compute_pct_rects_union_ratio(list(layer_rects_pct_by_num.values()))
                 if union_plot_ratio < 0.14:
@@ -4591,33 +4601,34 @@ def audit_rendered_deliverables(
         # Collect visible `visual_objects` across data layers of `gname`
         graph_text_vos: List[Dict[str, Any]] = []
         graph_legend_vos: List[Dict[str, Any]] = []
-        for l_num_k, ly_v in data_layers_by_num.items():
-            for raw_vo in ly_v.get("visual_objects") or []:
-                if not isinstance(raw_vo, Mapping):
-                    continue
-                bb_raw = raw_vo.get("bbox_page_pct")
-                if not isinstance(bb_raw, (list, tuple)) or len(bb_raw) != 4:
-                    continue
-                bx0, by0, bx1, by1 = float(bb_raw[0]), float(bb_raw[1]), float(bb_raw[2]), float(bb_raw[3])
-                if not all(math.isfinite(v) for v in (bx0, by0, bx1, by1)) or bx1 <= bx0 or by1 <= by0:
-                    continue
-                vo_kind = str(raw_vo.get("kind") or "text").strip().lower()
-                vo_name = str(raw_vo.get("name") or vo_kind)
-                if vo_name.lower().startswith(("peakarr", "circ")):
-                    continue
-                vo_rec = {
-                    "name": vo_name,
-                    "kind": vo_kind,
-                    "layer_num": int(raw_vo.get("layer_num", l_num_k)),
-                    "bbox": (bx0, by0, bx1, by1),
-                    "box_frame": bool(raw_vo.get("box_frame", False)),
-                    "horizontal": bool(raw_vo.get("horizontal", False)),
-                    "is_interior": raw_vo.get("is_interior"),
-                }
-                if vo_kind != "colorscale":
-                    graph_text_vos.append(vo_rec)
-                if vo_kind == "legend":
-                    graph_legend_vos.append(vo_rec)
+        if not is_3d_surface_fig:
+            for l_num_k, ly_v in data_layers_by_num.items():
+                for raw_vo in ly_v.get("visual_objects") or []:
+                    if not isinstance(raw_vo, Mapping):
+                        continue
+                    bb_raw = raw_vo.get("bbox_page_pct")
+                    if not isinstance(bb_raw, (list, tuple)) or len(bb_raw) != 4:
+                        continue
+                    bx0, by0, bx1, by1 = float(bb_raw[0]), float(bb_raw[1]), float(bb_raw[2]), float(bb_raw[3])
+                    if not all(math.isfinite(v) for v in (bx0, by0, bx1, by1)) or bx1 <= bx0 or by1 <= by0:
+                        continue
+                    vo_kind = str(raw_vo.get("kind") or "text").strip().lower()
+                    vo_name = str(raw_vo.get("name") or vo_kind)
+                    if vo_name.lower().startswith(("peakarr", "circ")):
+                        continue
+                    vo_rec = {
+                        "name": vo_name,
+                        "kind": vo_kind,
+                        "layer_num": int(raw_vo.get("layer_num", l_num_k)),
+                        "bbox": (bx0, by0, bx1, by1),
+                        "box_frame": bool(raw_vo.get("box_frame", False)),
+                        "horizontal": bool(raw_vo.get("horizontal", False)),
+                        "is_interior": raw_vo.get("is_interior"),
+                    }
+                    if vo_kind != "colorscale":
+                        graph_text_vos.append(vo_rec)
+                    if vo_kind == "legend":
+                        graph_legend_vos.append(vo_rec)
 
         # (b) `ERR_VISUAL_TEXT_OVERFLOW`
         for tvo in graph_text_vos:

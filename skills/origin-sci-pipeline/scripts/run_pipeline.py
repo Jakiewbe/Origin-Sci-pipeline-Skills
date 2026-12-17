@@ -886,6 +886,7 @@ def _preload_grammar_config_data(
     cfg_base_dir: Optional[Path] = Path(work_cfg["_config_dir"]) if work_cfg.get("_config_dir") else None
     if cfg_base_dir is not None:
         _resolve_config_relative_paths_in_place(work_cfg, cfg_base_dir, findings)
+    chart_grammar.hydrate_cfg_from_data_file(work_cfg)
     data_blk = work_cfg.get("data")
     if isinstance(data_blk, dict) and data_blk.get("source") and not work_cfg.get("series"):
         src_p = _resolve_config_data_path(

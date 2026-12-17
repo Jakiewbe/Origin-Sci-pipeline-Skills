@@ -411,6 +411,76 @@
       },
       "required_fields": ["mode", "output_dir", "x", "y"],
       "optional_fields": ["u", "v", "x_end", "y_end", "arrow_scale", "compute_magnitude_bg", "matrix_x", "matrix_y", "matrix_z", "color_scheme", "z_label", "journal_spec", "locale"]
+    },
+    {
+      "mode": "surface_4d_colormap",
+      "category": "3D_and_4D_Scientific_Surfaces",
+      "summary": "Native OriginPro OpenGL 3D/4D colormap surface, bottom-projection surface, or 3D waterfall (X, Y, Z + optional 4th-dimension matrix_c colorbar) using glCMAPProject, glCMAP, or glWater3D.",
+      "origin_native_recipe": {
+        "surface_4d": "MatrixSheet [Z, C] + set mo0 -b3c mo1 + glCMAPProject/glCMAP + 256-entry RIFF .pal + p.zlevels + SPECTRUM1."
+      },
+      "required_fields": ["mode", "output_dir", "matrix_z"],
+      "optional_fields": ["sub_type", "matrix_x", "matrix_y", "matrix_c", "series", "x_label", "y_label", "z_label", "c_label", "color_scheme", "rotx", "roty", "rotz", "show_mesh", "journal_spec", "locale"]
+    },
+    {
+      "mode": "marginal_joint_lshape",
+      "category": "LShape_MultiLayer_Joint_Distribution",
+      "summary": "Three-layer L-shaped joint distribution: main 2D scatter/ellipses/parity panel + aligned top X marginal KDE + aligned right Y marginal KDE.",
+      "origin_native_recipe": {
+        "lshape_joint": "3 aligned layers on one GraphPage sharing exact X and Y limits with legend anchored in empty top-right quadrant."
+      },
+      "required_fields": ["mode", "output_dir", "series"],
+      "optional_fields": ["x_label", "y_label", "parity_line", "show_ellipse", "stats_text", "color_scheme", "journal_spec", "locale"]
+    },
+    {
+      "mode": "lshape_operando_triple",
+      "category": "LShape_Operando_and_EEM_Maps",
+      "summary": "Three-layer L-shaped operando/EEM/Hovmoller triple view: 2D pseudocolor contour map + top slice spectra sharing X + right synchronized profile sharing Y.",
+      "origin_native_recipe": {
+        "lshape_operando": "2D contour Layer 1 + top XY Layer 2 + right Y-synced Layer 3 + right-margin SPECTRUM1 colorbar."
+      },
+      "required_fields": ["mode", "output_dir", "matrix_z"],
+      "optional_fields": ["matrix_x", "matrix_y", "top_series", "right_series", "x_label", "y_label", "z_label", "right_x_label", "color_scheme", "journal_spec", "locale"]
+    },
+    {
+      "mode": "ridge_joyplot",
+      "category": "Evolutionary_Distributions",
+      "summary": "Stacked ridgeline / joyplot with opaque white occlusion between shifted density ridges, translucent gradient fills, and categorical Y labels.",
+      "origin_native_recipe": {
+        "ridge": "Back-to-front baseline-fill passes (type=9 opaque white mask + translucent color fill + dark ridge stroke)."
+      },
+      "required_fields": ["mode", "output_dir", "curves"],
+      "optional_fields": ["series", "groups", "overlap", "fill_alpha", "x_label", "color_scheme", "journal_spec", "locale"]
+    },
+    {
+      "mode": "bubble_4d_scatter",
+      "category": "MultiDimensional_Pareto_and_Enrichment",
+      "summary": "4D bubble scatter encoding X, Y (numeric or categorical), bubble size (sqrt-area), and continuous 4th-dimension colormap + SPECTRUM1 colorbar and optional Pareto frontier.",
+      "origin_native_recipe": {
+        "bubble_4d": "Size-descending native scatter plots with exact symbol_size and interpolated RGB fill + hidden 2x2 contour SPECTRUM1 colorbar."
+      },
+      "required_fields": ["mode", "output_dir", "x", "y"],
+      "optional_fields": ["size", "color_value", "labels", "size_label", "c_label", "pareto_frontier", "categories", "color_scheme", "journal_spec", "locale"]
+    },
+    {
+      "mode": "parity_residual_plot",
+      "category": "Model_Diagnostics_and_Residual_Fits",
+      "summary": "Two-layer stacked main model-fit/parity plot + tightly aligned bottom residual sub-panel with y=0 reference line and +/-1.96 sigma shaded band.",
+      "origin_native_recipe": {
+        "parity_residual": "2 stacked layers sharing identical left/width and X limits with hidden upper X tick labels."
+      },
+      "required_fields": ["mode", "output_dir"],
+      "optional_fields": ["x", "y", "y_fit", "y_residual", "series", "residual_kind", "residual_bands", "x_label", "y_label", "residual_label", "color_scheme", "journal_spec", "locale"]
+    },
+    {
+      "mode": "dumbbell_slope_plot",
+      "category": "Paired_Before_After_and_Rankings",
+      "summary": "Paired dumbbell comparison (before/after connecting stems + delta labels) or bidirectional signed lollipop ranking plot (SHAP/effect size).",
+      "origin_native_recipe": {
+        "dumbbell": "NaN-separated horizontal connector stems + solid endpoint scatters + categorical Y ticks + right-aligned XYL delta labels."
+      },
+      "required_fields": ["mode", "output_dir", "categories"],
+      "optional_fields": ["variant", "x_before", "x_after", "values", "before_label", "after_label", "show_delta", "x_label", "journal_spec", "locale"]
     }
   ]
 }

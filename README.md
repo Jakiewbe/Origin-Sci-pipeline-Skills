@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-9.4.0-1D4ED8?style=flat-square" alt="Version 9.4.0" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
-  <img src="https://img.shields.io/badge/modes-44%20canonical%20%C2%B7%2083%20CLI-334155?style=flat-square" alt="44 canonical modes / 83 CLI entries" />
+  <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
   <img src="https://img.shields.io/badge/agents-WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
   <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License" />
@@ -16,7 +16,7 @@
   <a href="#quickstart"><strong>快速开始</strong></a> &nbsp;·&nbsp;
   <a href="#agents"><strong>多 Agent 部署</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>核心能力</strong></a> &nbsp;·&nbsp;
-  <a href="#gallery"><strong>实机拼版（7 组 / 47 图）</strong></a> &nbsp;·&nbsp;
+  <a href="#gallery"><strong>实机拼版（11 组 / 83 图）</strong></a> &nbsp;·&nbsp;
   <a href="#compatibility"><strong>版本支持</strong></a> &nbsp;·&nbsp;
   <a href="#structure"><strong>目录结构</strong></a>
 </p>
@@ -45,15 +45,15 @@ OriginSci 从第一天起只有一条约束：把原始数据在一次无头 Ori
 <a id="hero"></a>
 
 <p align="center">
-  <img src="assets/gallery/composite_tnr_characterization.jpg" alt="OriginSci v9.3 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
+  <img src="assets/gallery/composite_tnr_characterization.jpg" alt="OriginSci v9.4 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>拼版 1 · 材料表征与谱学分峰</strong>（<code>mode: "compose_figure"</code> 原生 <code>LayoutPage</code> · 3×3 画框对齐紧凑网格 · <code>183.0 × 128.5 mm</code> · <code>margin = 1.2 mm, gap = 1.6 / 2.0 mm</code> · Times New Roman Bold <code>(a)–(i)</code>；<a href="#gallery">查看全部 7 组拼版</a>）</sub><br/>
+  <sub><strong>拼版 1 · 材料表征与谱学分峰</strong>（<code>mode: "compose_figure"</code> 原生 <code>LayoutPage</code> · 3×3 画框对齐紧凑网格 · <code>183.0 × 128.5 mm</code> · <code>margin = 1.2 mm, gap = 1.6 / 2.0 mm</code> · Times New Roman Bold <code>(a)–(i)</code>；<a href="#gallery">查看全部 11 组拼版</a>）</sub><br/>
   <sub><strong>第 1 行</strong>：(a) XPS C 1s 分峰 · (b) Raman D*/D/D''/G 分峰 · (c) XRD 物相演化瀑布图<br/><strong>第 2 行</strong>：(d) FTIR 红外瀑布图 · (e) BET 吸脱附 + BJH 孔径插图 · (f) Log10 粒径分布双 Y 轴<br/><strong>第 3 行</strong>：(g) EPR 一阶导数谱 · (h) TGA 多样品热重稳定性曲线 · (i) 电导率–压实密度双 Y 轴</sub>
 </p>
 
 <p align="center">
-  <img src="assets/workflow_banner.svg" alt="OriginSci v9.3 三路安全入口、确定性沙箱与四重像素门禁架构" width="100%" />
+  <img src="assets/workflow_banner.svg" alt="OriginSci v9.4 三路安全入口、确定性沙箱与四重像素门禁架构" width="100%" />
 </p>
 
 ---
@@ -174,7 +174,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 ## 核心能力（v9.4）
 
 <p align="center">
-  <img src="assets/compose_and_style.svg" alt="OriginSci v9.3 五层样式解析优先级与跨 OPJU 原生组图架构" width="100%" />
+  <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 五层样式解析优先级与跨 OPJU 原生组图架构" width="100%" />
 </p>
 
 1. **三路安全入口，路由从第一天就确定**：① 新数据从零画（`CSV / XLSX` + `extract-style`）——`0/6` 学科包懒加载，并复刻个人模板的绘图区占比 `plot_area_ratio`、四边距 `margins_pct` 与线框粗细比 `stroke_ratios`；② 存量工程分诊更新（`audit-opju` + `update_existing`）——五态原生体检后只做公式 / 锁保护的局部手术；③ 模板与跨工程组图（`render_template` / `compose_figure`）——复用 `.otpu` / `.oth` 并保留原生 `LayoutPage` 实时链接。批处理则走 `run --stage --batch-id` → `deploy` / `rollback` 的 3 图样板门禁。
@@ -193,9 +193,9 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="gallery"></a>
 
-## 实机出图样例（7 组原生拼版，共 47 幅子图）
+## 实机出图样例（11 组原生拼版，共 83 幅子图）
 
-全部独立学科合成样图均由无头 OriginPro 2024 渲染，按字体预设分为 **Times New Roman（加粗小写括号 `(a), (b), ...`）** 与 **Arial（加粗大写 `A, B, ...`）** 两组；6 组 `compose_figure` 拼版经原生 `LayoutPage` 按画框四边锚定对齐与等比紧裁槽位严格拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`），另含 1 组 `model_sensitivity` 2×2 共享图例原生审计拼版（点击任意图片可放大查看 `2200 px` 原图），全部通过视觉无冲突审计。
+全部独立学科合成样图均由无头 OriginPro 2024 渲染，按字体预设分为 **Times New Roman（加粗小写括号 `(a), (b), ...`）** 与 **Arial（加粗大写 `A, B, ...`）** 两组；10 组 `compose_figure` 拼版经原生 `LayoutPage` 按画框四边锚定对齐与等比紧裁槽位严格拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`），另含 1 组 `model_sensitivity` 2×2 共享图例原生审计拼版；其中拼版 8–11（共 36 幅子图，含 4D 曲面与 L 型联动等 7 个新增图型）由 OpenCode（`opencode-go/deepseek-v4.1-flash`）经 OriginSci MCP（`v0.2.0`）直调 `validate_plot_config` + `render_plot` 原生出图并拼版，全部通过视觉无冲突审计。
 
 | 拼版 | 预设与标注规范 | 排布与物理尺寸（mm） | 覆盖主题 |
 | :--- | :--- | :---: | :--- |
@@ -204,12 +204,16 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 | [拼版 3 · 统计、柱线与热图](#plate-3) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 128.1` | 多色系梯度柱、堆积柱、箱线抖动、回归 95% CI、双 Y 轴、相关热图、显著性、4PL IC<sub>50</sub> |
 | [拼版 4 · 催化、波谱与物理](#plate-4) | Times New Roman Bold · `(a)–(f)` | `2×3` · `183.0 × 89.4` | 催化自由能、<sup>1</sup>H NMR、三元组分相图、UV-Vis/PL 双 X 轴、二维矢量场、ROC |
 | [拼版 5 · 多候选模型分峰审计](#plate-5) | Times New Roman Bold · `(a)–(d)` | `2×2` · 原生共享图例 | `model_sensitivity` 4 候选模型并行拟合、`CEN_BOUND` / `AUDIT PASS` / `HIGH_NRMSE` 诊断 |
+| [拼版 8 · 开放 L 轴、4D DRT 与电化学](#plate-8) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 136.5` | 4D DRT 曲面、L 型原位 XRD、开放 L 轴 Bode、GITT 插图、双 Y 轴循环、Arrhenius 双 X 顶轴拟合、100% SEI 柱、EIS 哑铃、ORR 自由能台阶 |
+| [拼版 9 · 开放 L 轴、催化相图与谱学](#plate-9) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 139.7` | 三元催化剂相图、MLIP-DFT L 型 KDE、2D 催化 PES 等高线、SEIRAS 峰脊、合金凸包、固体 <sup>13</sup>C NMR、UV-Vis 双 X 轴、断轴 TAS、PCE 渐变柱 |
 | [拼版 6 · 生医、AI4S 与地学](#plate-6) | Arial Bold · A–F | `2×3` · `183.0 × 89.7` | Kaplan–Meier 生存+风险表、小提琴、火山图、消融森林图、雷达图、三道深度剖面 |
 | [拼版 7 · 物理与双预设对照](#plate-7) | Arial Bold · A–D | `2×2` · `183.0 × 124.1` | 断轴瞬态吸收、极坐标辐射图，及 Nyquist / 双 Y 轴与 TNR 同源预设对照 |
+| [拼版 10 · AI4S 开放 L 轴、流场与归因](#plate-10) | Arial Bold · A–I | `3×3` · `183.0 × 135.9` | PDE 矢量流场、4D Pareto 气泡、强扩展残差、多晶型混淆矩阵、PR 曲线、SHAP 棒棒糖、消融森林图、能力雷达、推理延迟堆叠柱 |
+| [拼版 11 · 生医与气候开放 L 轴合集](#plate-11) | Arial Bold · A–I | `3×3` · `183.0 × 130.9` | 三臂生存曲线+风险表、4PL IC<sub>50</sub>、单细胞小提琴、显著性柱点、基因火山图、Bland-Altman、三道 CTD 剖面、季风极坐标、SSP 温升置信带 |
 
 ### Times New Roman 预设合集（`style_publication_minimal` · 加粗小写括号 `(a), (b), ...`）
 
-> 拼版 1（表征与谱学 `(a)–(i)`）已在[文首主图](#hero)展示，以下为其余 4 组新罗马拼版。
+> 拼版 1（表征与谱学 `(a)–(i)`）已在[文首主图](#hero)展示，以下为其余 6 组新罗马拼版。
 
 <a id="plate-2"></a>
 
@@ -259,6 +263,30 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
   <sub><strong>第 1 行</strong>：(a) Model M1（严格约束窗口 · <code>CEN_BOUND</code>） · (b) Model M2（峰位锚定最优解 · <code>AUDIT PASS</code>）<br/><strong>第 2 行</strong>：(c) Model M3（偏移劈裂 · <code>CEN_BOUND</code>） · (d) Model M4（3 峰欠拟合 · <code>HIGH_NRMSE</code>）</sub>
 </p>
 
+<a id="plate-8"></a>
+
+#### 拼版 8 · 开放 L 轴、4D DRT 与电化学（OpenCode MCP 零重复版）
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 136.5 mm</code> · Times New Roman Bold <code>(a)–(i)</code>（含 6 张开放 L 轴）</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_tnr_electrochem_4d_lshape.jpg" alt="Times New Roman open L-axis, 4D DRT surface, L-shape operando XRD and electrochemistry 9-panel composite plate (a)-(i)" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>第 1 行</strong>：(a) 4D DRT 弛豫时间投影曲面（<code>surface_4d_colormap</code>） · (b) L 型原位 XRD-电压联图（<code>lshape_operando_triple</code>） · (c) 开放 L 轴 EIS Bode 双联（<code>bode_dual_panel</code>）<br/><strong>第 2 行</strong>：(d) 开放 L 轴 GITT 脉冲 + 局域放大（<code>curve_with_inset</code>） · (e) 开放顶框循环容量与 CE% 双 Y 轴（<code>dual_y_combo</code>） · (f) Arrhenius 双 X 顶轴拟合（<code>xy_fit_and_band</code>）<br/><strong>第 3 行</strong>：(g) 开放 L 轴 SEI 100% 归一化堆叠柱（<code>bar_stacked_100pct</code>） · (h) 开放 L 轴 EIS 分量哑铃图（<code>dumbbell_slope_plot</code>） · (i) 开放 L 轴 ORR 自由能台阶图（<code>free_energy_diagram</code>）</sub>
+</p>
+
+<a id="plate-9"></a>
+
+#### 拼版 9 · 开放 L 轴、催化相图、凸包与谱学（OpenCode MCP 零重复版）
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 139.7 mm</code> · Times New Roman Bold <code>(a)–(i)</code>（含 5 张开放 L 轴）</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_tnr_catalysis_mlip_4d.jpg" alt="Times New Roman ternary phase diagram, MLIP L-shape KDE, 2D PES contour and open L-axis spectroscopy 9-panel composite plate (a)-(i)" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>第 1 行</strong>：(a) 三元催化剂活性相图（<code>ternary_diagram</code>） · (b) MLIP–DFT L 型边缘 KDE 联合分布（<code>marginal_joint_lshape</code>） · (c) 2D 催化势能面 <code>magma</code> 等高线（<code>contour_pseudocolor_2d</code>）<br/><strong>第 2 行</strong>：(d) 开放 L 轴原位 SEIRAS CO* 峰脊演化（<code>ridge_joyplot</code>） · (e) 开放 L 轴二元合金凸包（<code>chart_grammar</code>） · (f) 开放 L 轴固体 <sup>13</sup>C MAS NMR（<code>nmr_spectrum</code>）<br/><strong>第 3 行</strong>：(g) UV-Vis/PL 双 X 光子能量轴（<code>dual_x_optical_spectrum</code>） · (h) 开放 L 轴超快 TAS 断轴动力学（<code>broken_axis_plot</code>） · (i) 开放 L 轴钙钛矿 PCE 渐变柱（<code>bar_grouped_gradient</code>）</sub>
+</p>
+
 ### Arial 预设合集（`style_arial_clean` · 加粗大写 `A, B, ...`）
 
 <a id="plate-6"></a>
@@ -285,13 +313,37 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
   <sub><strong>第 1 行</strong>：A. 超快瞬态吸收断轴动力学 · B. 原生 0–360° 极坐标辐射方向图<br/><strong>第 2 行</strong>：C. Nyquist 1:1 等比阻抗 + 高频插图（Arial 预设） · D. 双 Y 轴堆积柱与趋势线（Arial 预设）</sub>
 </p>
 
-<details>
-<summary><strong>展开：全部 44 种模式索引、6 个可选学科包与 9 种期刊栏宽规格</strong></summary>
+<a id="plate-10"></a>
 
-### 27 种通用图型语法模式（`chart_grammar`）
-- **基础与组合**：`chart_grammar`、`xy_fit_and_band`、`bar_grouped_gradient`、`bar_stacked`、`bar_stacked_100pct`、`dual_y_combo`、`curve_with_inset`、`broken_axis_plot`、`dual_x_optical_spectrum`
-- **统计与生信/机器学习**：`stat_distribution`、`stat_bar_dot_sig`、`stat_violin_raincloud`、`volcano_plot`、`dose_response_4pl`、`kaplan_meier_plot`、`roc_pr_curve`、`forest_ablation_plot`
-- **二维场与非笛卡尔**：`contour_pseudocolor_2d`、`matrix_heatmap`、`vector_quiver_field`、`ternary_diagram`、`polar_radar_plot`（含别名 `polar_plot` / `radar_plot`）、`multi_track_profile`
+#### 拼版 10 · AI4S 开放 L 轴、流场与多维归因（OpenCode MCP 零重复版）
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 135.9 mm</code> · Arial Bold <code>A–I</code>（含 6 张开放 L 轴）</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_ai4s_4d_lshape.jpg" alt="Arial 2D PDE quiver flow, open L-axis 4D Pareto bubble, confusion matrix and SHAP attribution 9-panel composite plate A-I" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>第 1 行</strong>：A. 2D PDE 涡量与流场矢量（<code>vector_quiver_field</code>） · B. 开放 L 轴 AI4S 4D Pareto 气泡（<code>bubble_4d_scatter</code>） · C. 开放 L 轴分布式强扩展残差（<code>parity_residual_plot</code>）<br/><strong>第 2 行</strong>：D. 多晶型 5×5 混淆矩阵（<code>matrix_heatmap</code>） · E. 开放 L 轴多模型 PR 曲线（<code>roc_pr_curve</code>） · F. 开放 L 轴双向 SHAP 棒棒糖（<code>dumbbell_slope_plot</code>）<br/><strong>第 3 行</strong>：G. 开放 L 轴模型消融森林图（<code>forest_ablation_plot</code>） · H. 六维模型能力蜘蛛雷达（<code>polar_radar_plot</code>） · I. 开放 L 轴推理耗时堆叠柱（<code>bar_stacked</code>）</sub>
+</p>
+
+<a id="plate-11"></a>
+
+#### 拼版 11 · 临床生存、免疫组学与地球气候开放 L 轴合集（OpenCode MCP 零重复版）
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 130.9 mm</code> · Arial Bold <code>A–I</code>（含 7 张开放 L 轴）</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_biomed_climate_4d.jpg" alt="Arial open L-axis Kaplan-Meier survival, 4PL IC50, single-cell violin, volcano, CTD multitrack and SSP warming bands 9-panel composite plate A-I" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>第 1 行</strong>：A. 开放 L 轴三臂生存曲线+风险表（<code>kaplan_meier_plot</code>） · B. 开放 L 轴 4PL IC<sub>50</sub> 曲线（<code>dose_response_4pl</code>） · C. 开放 L 轴单细胞小提琴（<code>stat_violin_raincloud</code>）<br/><strong>第 2 行</strong>：D. 开放 L 轴生物标志物柱点显著性（<code>stat_bar_dot_sig</code>） · E. 开放 L 轴差异基因火山图（<code>volcano_plot</code>） · F. 开放 L 轴 Bland-Altman 一致性（<code>chart_grammar</code>）<br/><strong>第 3 行</strong>：G. 海洋 CTD 三道深度剖面（<code>multi_track_profile</code>） · H. 季风风向极坐标辐射图（<code>polar_radar_plot</code>） · I. 开放 L 轴 SSP 温升不确定度带（<code>chart_grammar</code>）</sub>
+</p>
+
+<details>
+<summary><strong>展开：全部 51 种模式索引、6 个可选学科包与 9 种期刊栏宽规格</strong></summary>
+
+### 34 种通用图型语法模式（`chart_grammar`）
+- **基础与组合**：`chart_grammar`、`xy_fit_and_band`、`bar_grouped_gradient`、`bar_stacked`、`bar_stacked_100pct`、`dual_y_combo`、`curve_with_inset`、`broken_axis_plot`、`dual_x_optical_spectrum`、`parity_residual_plot`
+- **统计与生信/机器学习**：`stat_distribution`、`stat_bar_dot_sig`、`stat_violin_raincloud`、`volcano_plot`、`dose_response_4pl`、`kaplan_meier_plot`、`roc_pr_curve`、`forest_ablation_plot`、`dumbbell_slope_plot`
+- **多维 4D、L 型与非笛卡尔**：`surface_4d_colormap`、`marginal_joint_lshape`、`lshape_operando_triple`、`ridge_joyplot`、`bubble_4d_scatter`、`contour_pseudocolor_2d`、`matrix_heatmap`、`vector_quiver_field`、`ternary_diagram`、`polar_radar_plot`（含别名 `polar_plot` / `radar_plot`）、`multi_track_profile`
 - **谱学与物理化学**：`bode_dual_panel`、`electrochem_kinetics`（含子类型 `pulse_align` / `galvanostatic_dqdv` / `ragone`）、`free_energy_diagram`、`nmr_spectrum`
 
 ### 17 种原生工程与领域分析模式
@@ -317,7 +369,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 | `acs_single_3.25in` | ACS 单栏（3.25 in） | `82.6 × 61.9` | `8.5 / 7.5 / 7.0` | a, b, c |
 | `ieee_single_3.5in` | IEEE 单栏（3.50 in） | `88.9 × 66.7` | `8.5 / 7.5 / 7.0` | (a), (b), (c) |
 
-在 GitHub 独立仓库中可运行 `python .\examples\generate_synthetic_gallery.py --part all` 本地复现全部 46 张 `assets/gallery/demo_*.jpg` 与 6 张 `compose_figure` 组合板（另含独立 2×2 `demo_model_sensitivity.jpg`，共 7 组 47 幅展示子图）。
+在 GitHub 独立仓库中可运行 `python .\examples\generate_synthetic_gallery.py --part all` 本地复现拼版 1–7 展示图；运行 `python .\examples\gallery_part7_v95_new_modes.py --reuse-session` 与 `python .\examples\gallery_part6_v90_composites.py --reuse-session` 可本地复现拼版 8–11 的 36 幅子图及全部 11 组展示拼版（共 83 幅展示子图）。
 
 </details>
 
@@ -350,12 +402,12 @@ origin-sci-pipeline/
 ├── README.md
 ├── integrations/originsci_mcp/                     # 可选 MCP stdio 适配器（v0.2.0 · 10 工具：从零绘图 + 局部编辑，普通 CLI 零依赖）
 ├── assets/
-│   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.3 实体光影版）
-│   ├── hero_banner.svg                             # 顶部门头图纯矢量版本（v9.3）
+│   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.4 实体光影版）
+│   ├── hero_banner.svg                             # 顶部门头图纯矢量版本（v9.4）
 │   ├── logo.svg                                    # 套件矢量徽标
-│   ├── workflow_banner.svg                         # v9.3 三路安全入口、确定性沙箱与四重像素门禁架构图
+│   ├── workflow_banner.svg                         # v9.4 三路安全入口、确定性沙箱与四重像素门禁架构图
 │   ├── compose_and_style.svg                       # 五层样式解析与跨 OPJU 组图架构图
-│   └── gallery/                                    # OriginPro 2024 实机合成展示图（7 组拼版 + 单图）
+│   └── gallery/                                    # OriginPro 2024 实机合成展示图（11 组拼版 + 单图）
 └── skills/origin-sci-pipeline/                     # 独立技能树（31 个 Python 模块 · 4 层无环架构）
     ├── SKILL.md                                    # 跨 Agent 技能入口与防幻觉工作流
     ├── presets/                                    # 双预设、9 种期刊栏宽、图型目录与可选谱学预设
@@ -364,7 +416,7 @@ origin-sci-pipeline/
         ├── run_pipeline.py                         # [L3] CLI 编排入口（doctor/extract-style/audit-opju/validate/run/deploy/rollback）
         ├── native_workflows.py                     # [L3] 语法出图、render_template、update_existing 与 compose_figure 编排
         ├── domain_workflows.py                     # [L3] 14 种可选表征/谱学/电化学领域工作流编排
-        ├── chart_grammar.py                        # [L2] 27 种声明式图型编译器与 66 项语法路由键（含 39 条短/子类型别名）SSOT
+        ├── chart_grammar.py                        # [L2] 34 种声明式图型编译器与多维/L 型语法路由 SSOT
         ├── validator.py                            # [L2] data 契约、audit_rendered_deliverables 视觉/OPJU 交付审计、拼错键诊断
         ├── plotter.py                              # [L2] 无 Origin 高质量离线预览渲染器（mathtext 零缺字告警）
         ├── origin_extension.py                     # [L2] 受控 L3 扩展沙箱（SHA-256 锁定、17 项白名单、-I -S 隔离）

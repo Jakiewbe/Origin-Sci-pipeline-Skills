@@ -1351,9 +1351,15 @@ def _apply_native_grobj_on_layer(
                 y_log = (ytype is not None) and math.isfinite(ytype) and int(round(ytype)) == 2
                 valid_x = ls.has_valid_axis_span(xf, xt, is_log=x_log)
                 valid_y = ls.has_valid_axis_span(yf, yt, is_log=y_log)
+                x_brk_v = oc.lt_float_safe(op, "layer.x.breaks.enable")
+                y_brk_v = oc.lt_float_safe(op, "layer.y.breaks.enable")
+                has_axis_break = (
+                    (x_brk_v is not None and math.isfinite(x_brk_v) and int(round(x_brk_v)) >= 1)
+                    or (y_brk_v is not None and math.isfinite(y_brk_v) and int(round(y_brk_v)) >= 1)
+                )
                 gl.lt_exec(f"if (exist({obj_name}, 16)) {{ label -r {obj_name}; }};")
                 gl.lt_exec(f'label -{obj_name.lower()} "_";')
-                if valid_x and valid_y:
+                if valid_x and valid_y and not has_axis_break:
                     axis_xy_data = (
                         ls.frac_to_axis_data(float(x_lf), float(xf), float(xt), is_log=x_log),
                         ls.frac_to_axis_data(1.0 - float(y_lf), float(yf), float(yt), is_log=y_log),

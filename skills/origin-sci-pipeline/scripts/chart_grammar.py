@@ -84,6 +84,11 @@ SUPPORTED_LAYER_MARKS = (
     "ternary_scatter",
     "polar_line",
     "vector_quiver",
+    "surface_4d",
+    "waterfall_3d",
+    "ridge_joyplot",
+    "bubble_4d",
+    "dumbbell_slope",
     "pie",
     "pie_2d",
     "pie_3d",
@@ -111,6 +116,7 @@ SUPPORTED_PANEL_COORDS = (
     "polar",
     "radar",
     "pie",
+    "3d_surface",
 )
 
 VALID_LABEL_PLACEMENTS = (
@@ -155,6 +161,13 @@ SUPPORTED_GRAMMAR_MODES = (
     "polar_radar_plot",
     "multi_track_profile",
     "vector_quiver_field",
+    "surface_4d_colormap",
+    "marginal_joint_lshape",
+    "lshape_operando_triple",
+    "ridge_joyplot",
+    "bubble_4d_scatter",
+    "parity_residual_plot",
+    "dumbbell_slope_plot",
 )
 CHART_MODES = SUPPORTED_GRAMMAR_MODES
 
@@ -186,6 +199,11 @@ ORIGIN_PLOT_ID_BY_MARK: Dict[str, int] = {
     "ternary_scatter": 245,
     "polar_line": 192,
     "vector_quiver": 218,
+    "surface_4d": 103,
+    "waterfall_3d": 242,
+    "ridge_joyplot": 200,
+    "bubble_4d": 201,
+    "dumbbell_slope": 202,
     "pie": 225,
     "pie_2d": 196,
     "pie_3d": 225,
@@ -213,6 +231,11 @@ ORIGIN_TEMPLATE_BY_MARK: Dict[str, Optional[str]] = {
     "ternary_scatter": "Ternary",
     "polar_line": "Polar",
     "vector_quiver": "VECTXYXY",
+    "surface_4d": "glCMAPProject",
+    "waterfall_3d": "glWater3D",
+    "ridge_joyplot": None,
+    "bubble_4d": None,
+    "dumbbell_slope": None,
     "pie": "PIE",
     "pie_2d": "PIE",
     "pie_3d": "PIE",
@@ -1792,6 +1815,8 @@ def _compile_line_scatter_layer(
 
         s_lbl_kw = _extract_label_style_kwargs(s_item, block)
         s_meta_ls = dict(s_item.get("meta", {}))
+        if "skip_legend" in s_item:
+            s_meta_ls["skip_legend"] = bool(s_item["skip_legend"])
         if s_lbl_kw["_has_explicit_label_color"]:
             s_meta_ls["_explicit_label_color"] = True
         eff_ls_lcol = (
@@ -4511,7 +4536,7 @@ def _compile_matrix_heatmap_new(
     )
     z_axis = AxisSpec(
         which="z",
-        label=str(cfg.get("z_label", "Pearson r" if center_zero else "")),
+        label=str(cfg.get("z_label", cfg.get("c_label", "Value" if center_zero else ""))),
         limits=z_lims,
     )
     panel = PanelSpec(
@@ -7286,6 +7311,1144 @@ def _compile_vector_quiver_field(
     )
 
 
+def _compute_1d_kde_curve(
+    vals: Sequence[float],
+    grid: Sequence[float],
+    *,
+    bandwidth: Optional[float] = None,
+) -> List[float]:
+    """Evaluate a pure-numpy Gaussian KDE on `grid` using Silverman's rule of thumb."""
+    import numpy as _np
+
+    arr = _np.asarray([float(v) for v in vals if math.isfinite(float(v))], dtype=float)
+    g = _np.asarray([float(v) for v in grid], dtype=float)
+    if arr.size == 0 or g.size == 0:
+        return [0.0] * len(grid)
+    std_v = float(_np.std(arr, ddof=1)) if arr.size > 1 else 0.0
+    q75, q25 = (_np.percentile(arr, [75.0, 25.0]) if arr.size > 1 else (arr[0], arr[0]))
+    iqr_scale = float(q75 - q25) / 1.34
+    sigma = min(std_v, iqr_scale) if (std_v > 0.0 and iqr_scale > 0.0) else max(std_v, iqr_scale)
+    if bandwidth is not None and float(bandwidth) > 0.0:
+        bw = float(bandwidth)
+    else:
+        g_span = max(float(g[-1] - g[0]), 1e-6)
+        base_s = sigma if sigma > 1e-9 else 0.08 * g_span
+        bw = max(0.02 * g_span, 1.06 * base_s * (arr.size ** (-0.2)))
+    diff = (g[:, None] - arr[None, :]) / bw
+    dens = _np.mean(_np.exp(-0.5 * diff * diff) / (math.sqrt(2.0 * math.pi) * bw), axis=1)
+    peak = float(_np.max(dens)) if dens.size else 1.0
+    if peak > 0.0:
+        dens = dens / peak
+    return [round(float(v), 6) for v in dens]
+
+
+def _compute_confidence_ellipse(
+    xs: Sequence[float],
+    ys: Sequence[float],
+    *,
+    n_std: float = 1.96,
+    n_pts: int = 72,
+) -> Tuple[List[float], List[float]]:
+    """Compute a 2D covariance ellipse contour `(ex, ey)` without scipy."""
+    import numpy as _np
+
+    xa = _np.asarray(xs, dtype=float)
+    ya = _np.asarray(ys, dtype=float)
+    if xa.size < 3 or ya.size != xa.size:
+        return [], []
+    cov = _np.cov(xa, ya)
+    vals, vecs = _np.linalg.eigh(cov)
+    vals = _np.maximum(vals, 1e-12)
+    thetas = _np.linspace(0.0, 2.0 * math.pi, max(24, int(n_pts)))
+    circle = _np.vstack([_np.cos(thetas), _np.sin(thetas)])
+    radii = float(n_std) * _np.sqrt(vals)[:, None]
+    pts = vecs @ (radii * circle)
+    ex = pts[0, :] + float(_np.mean(xa))
+    ey = pts[1, :] + float(_np.mean(ya))
+    return [round(float(v), 6) for v in ex], [round(float(v), 6) for v in ey]
+
+
+def _compile_surface_4d_colormap(
+    cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Optional[Dict[str, Any]],
+) -> FigureSpec:
+    """Compile 3D/4D surface, projection surface, or 3D waterfall (`glCMAPProject` / `glCMAP` / `glWater3D`)."""
+    import numpy as _np
+
+    locale = str(cfg.get("locale", "en"))
+    sub_raw = str(cfg.get("sub_type") or cfg.get("surface_style") or cfg.get("subtype") or "surface_projection").strip().lower()
+    if sub_raw in ("waterfall_3d", "waterfall", "glwater3d", "water3d"):
+        sub_kind = "waterfall_3d"
+        mark_use = "waterfall_3d"
+        tpl_use = "glWater3D"
+    elif sub_raw in ("surface", "glcmap", "surface_only"):
+        sub_kind = "surface"
+        mark_use = "surface_4d"
+        tpl_use = "glCMAP"
+    else:
+        sub_kind = "surface_projection"
+        mark_use = "surface_4d"
+        tpl_use = "glCMAPProject"
+
+    mx = cfg.get("matrix_x") if cfg.get("matrix_x") is not None else cfg.get("x_grid")
+    my = cfg.get("matrix_y") if cfg.get("matrix_y") is not None else cfg.get("y_grid")
+    mz = cfg.get("matrix_z") if cfg.get("matrix_z") is not None else cfg.get("z_grid")
+    mc = cfg.get("matrix_c") if cfg.get("matrix_c") is not None else cfg.get("color_matrix")
+
+    raw_series = cfg.get("series") if isinstance(cfg.get("series"), list) else []
+    slice_labels: Optional[List[str]] = [str(v) for v in cfg["slice_labels"]] if cfg.get("slice_labels") else None
+    if mz is None and raw_series:
+        s0 = raw_series[0] if isinstance(raw_series[0], dict) else {}
+        if mx is None and s0.get("x") is not None:
+            mx = [float(v) for v in s0["x"]]
+        rows_z = []
+        y_auto = []
+        lbls_auto = []
+        for idx, sr in enumerate(raw_series):
+            if not isinstance(sr, dict) or sr.get("y") is None:
+                continue
+            rows_z.append([float(v) for v in sr["y"]])
+            y_val = sr.get("z_value", sr.get("y_value", float(idx + 1)))
+            y_auto.append(float(y_val))
+            lbls_auto.append(str(sr.get("name") or f"{y_val}"))
+        if rows_z:
+            mz = rows_z
+            if my is None:
+                my = y_auto
+            if slice_labels is None:
+                slice_labels = lbls_auto
+
+    if mz is None:
+        raise ValueError("surface_4d_colormap requires `matrix_z` (2D grid) or `series` list.")
+
+    z_arr = _np.asarray(mz, dtype=float)
+    if z_arr.ndim != 2 or z_arr.shape[0] < 2 or z_arr.shape[1] < 2:
+        raise ValueError(f"surface_4d_colormap requires 2D `matrix_z` (>=2x2), got shape={z_arr.shape}")
+    ny, nx = z_arr.shape
+    x_arr = [float(v) for v in mx] if (mx is not None and len(mx) == nx) else [float(i + 1) for i in range(nx)]
+    y_arr = [float(v) for v in my] if (my is not None and len(my) == ny) else [float(i + 1) for i in range(ny)]
+    c_arr: Optional[List[List[float]]] = None
+    if mc is not None:
+        mc_np = _np.asarray(mc, dtype=float)
+        if mc_np.shape != z_arr.shape:
+            raise ValueError(f"surface_4d_colormap: `matrix_c` shape {mc_np.shape} != `matrix_z` shape {z_arr.shape}")
+        c_arr = [[float(v) for v in row] for row in mc_np]
+
+    cmap_scheme, cmap_stops, is_diverging = _resolve_2d_continuous_colormap(
+        cfg, default_scheme="viridis"
+    )
+    c_label = str(cfg.get("c_label") or cfg.get("colorbar_label") or cfg.get("z_color_label") or cfg.get("z_label") or "Value")
+    surf_series = SeriesSpec(
+        name=str(cfg.get("field_name") or cfg.get("title") or "Surface_4D"),
+        matrix_x=x_arr,
+        matrix_y=y_arr,
+        matrix_z=[[float(v) for v in row] for row in z_arr],
+        color=cmap_stops[-1],
+        x_unit=cfg.get("x_unit"),
+        y_unit=cfg.get("y_unit"),
+        z_unit=cfg.get("z_unit"),
+        meta={
+            "matrix_c": c_arr,
+            "c_label": c_label,
+            "c_unit": cfg.get("c_unit"),
+            "c_limits": cfg.get("c_limits"),
+            "surface_style": sub_kind,
+            "rotx": cfg.get("rotx"),
+            "roty": cfg.get("roty"),
+            "rotz": cfg.get("rotz"),
+            "show_mesh": cfg.get("show_mesh", True),
+            "slice_labels": slice_labels or [f"{v:g}" for v in y_arr],
+            "color_scheme": cmap_scheme,
+            "center_zero": is_diverging,
+        },
+    )
+    surf_layer = LayerSpec(
+        layer_id="surface_4d_layer",
+        mark=mark_use,
+        y_axis="y1",
+        series=[surf_series],
+        color_scheme=cmap_scheme,
+        palette_colors=cmap_stops,
+        z_levels_count=int(cfg.get("z_levels_count", 32)),
+        origin_template=tpl_use,
+        origin_plot_type=(242 if mark_use == "waterfall_3d" else 103),
+    )
+    z_lims = (float(cfg["z_limits"][0]), float(cfg["z_limits"][1])) if cfg.get("z_limits") is not None else None
+    x_lims = (float(cfg["x_limits"][0]), float(cfg["x_limits"][1])) if cfg.get("x_limits") is not None else None
+    y_lims = (float(cfg["y_limits"][0]), float(cfg["y_limits"][1])) if cfg.get("y_limits") is not None else None
+    panel = PanelSpec(
+        panel_id="panel_3d",
+        coord="3d_surface",
+        x_axis=AxisSpec(which="x", label=str(cfg.get("x_label", "X")), unit=cfg.get("x_unit"), limits=x_lims),
+        y1_axis=AxisSpec(which="y1", label=str(cfg.get("y_label", "Y")), unit=cfg.get("y_unit"), limits=y_lims),
+        z_axis=AxisSpec(which="z", label=str(cfg.get("z_label", "Z")), unit=cfg.get("z_unit"), limits=z_lims),
+        layers=[surf_layer],
+        legend_style="none",
+        meta={"locale": locale, "surface_style": sub_kind, "c_label": c_label},
+    )
+    fig_meta = dict(cfg.get("meta") or {})
+    fig_meta["locale"] = locale
+    return FigureSpec(
+        title=str(cfg.get("title", "Surface_4D_Colormap")),
+        mode="surface_4d_colormap",
+        subtype=sub_kind,
+        style_preset=str(cfg.get("style_preset", ot.DEFAULT_STYLE_PRESET)),
+        journal_spec=cfg.get("journal_spec"),
+        theme=theme,
+        panels=[panel],
+        output_dir=cfg.get("output_dir"),
+        build_opju=bool(cfg.get("build_opju", True)),
+        summary_metrics={
+            "grid_shape": [int(ny), int(nx)],
+            "has_4d_color": bool(c_arr is not None),
+            "surface_style": sub_kind,
+        },
+        meta=fig_meta,
+    )
+
+
+def _compile_marginal_joint_lshape(
+    cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Optional[Dict[str, Any]],
+) -> FigureSpec:
+    """Compile L-shaped 3-panel joint distribution: main scatter/ellipses + top X KDE + right Y KDE."""
+    import numpy as _np
+
+    locale = str(cfg.get("locale", "en"))
+    raw_series = list(cfg.get("series") or [])
+    if not raw_series and cfg.get("x") is not None and cfg.get("y") is not None:
+        raw_series = [{"name": str(cfg.get("series_name") or "Data"), "x": cfg["x"], "y": cfg["y"]}]
+    if not raw_series:
+        raise ValueError("marginal_joint_lshape requires `series` (or `x`, `y`).")
+
+    colors = ot.resolve_series_colors(max(1, len(raw_series)), scheme=str(cfg.get("color_scheme", "okabe_ito")))
+    all_x: List[float] = []
+    all_y: List[float] = []
+    parsed_groups: List[Dict[str, Any]] = []
+    for i, raw_s in enumerate(raw_series):
+        if not isinstance(raw_s, dict):
+            continue
+        xv = _as_float_list(raw_s.get("x"), "x") or []
+        yv = _as_float_list(raw_s.get("y"), "y") or []
+        if not xv or len(xv) != len(yv):
+            continue
+        all_x.extend(xv)
+        all_y.extend(yv)
+        parsed_groups.append({
+            "name": str(raw_s.get("name") or f"Group {i+1}"),
+            "x": xv,
+            "y": yv,
+            "color": ot.normalize_hex(raw_s.get("color") or colors[i % len(colors)]),
+            "marker_style": str(raw_s.get("marker_style", "circle_solid")),
+            "marker_size_pt": float(raw_s.get("marker_size_pt", 5.5 if len(xv) >= 60 else 6.8)),
+            "show_ellipse": bool(raw_s.get("show_ellipse", cfg.get("show_ellipse", len(raw_series) > 1))),
+        })
+    if not parsed_groups:
+        raise ValueError("marginal_joint_lshape has no valid non-empty x/y series.")
+
+    if cfg.get("x_limits") is not None:
+        x_lim = (float(cfg["x_limits"][0]), float(cfg["x_limits"][1]))
+    else:
+        x_min, x_max = min(all_x), max(all_x)
+        x_sp = max(x_max - x_min, 1e-6)
+        x_lim = (x_min - 0.12 * x_sp, x_max + 0.12 * x_sp)
+    if cfg.get("y_limits") is not None:
+        y_lim = (float(cfg["y_limits"][0]), float(cfg["y_limits"][1]))
+    else:
+        y_min, y_max = min(all_y), max(all_y)
+        y_sp = max(y_max - y_min, 1e-6)
+        y_lim = (y_min - 0.12 * y_sp, y_max + 0.12 * y_sp)
+
+    if bool(cfg.get("parity_line", False)):
+        lo_p = min(x_lim[0], y_lim[0])
+        hi_p = max(x_lim[1], y_lim[1])
+        x_lim = (lo_p, hi_p)
+        y_lim = (lo_p, hi_p)
+
+    main_series: List[SeriesSpec] = []
+    top_series: List[SeriesSpec] = []
+    right_series: List[SeriesSpec] = []
+    gx = _np.linspace(x_lim[0], x_lim[1], 120).tolist()
+    gy = _np.linspace(y_lim[0], y_lim[1], 120).tolist()
+    bw_x = float(cfg["bandwidth_x"]) if cfg.get("bandwidth_x") else None
+    bw_y = float(cfg["bandwidth_y"]) if cfg.get("bandwidth_y") else None
+
+    for grp in parsed_groups:
+        main_series.append(
+            SeriesSpec(
+                name=grp["name"],
+                x=grp["x"],
+                y=grp["y"],
+                color=grp["color"],
+                line_style="none",
+                marker_style=grp["marker_style"],
+                marker_size_pt=grp["marker_size_pt"],
+                meta={"alpha_pct": int(cfg.get("alpha_pct", 28 if len(grp["x"]) >= 60 else 15))},
+            )
+        )
+        if grp["show_ellipse"] and len(grp["x"]) >= 6:
+            ex, ey = _compute_confidence_ellipse(grp["x"], grp["y"], n_std=float(cfg.get("ellipse_n_std", 1.96)))
+            if ex:
+                main_series.append(
+                    SeriesSpec(
+                        name=f"{grp['name']}_ellipse",
+                        x=ex,
+                        y=ey,
+                        color=grp["color"],
+                        line_style="dashed",
+                        line_width_pt=1.8,
+                        marker_style="none",
+                        meta={"skip_legend": True},
+                    )
+                )
+        dx = _compute_1d_kde_curve(grp["x"], gx, bandwidth=bw_x)
+        dy = _compute_1d_kde_curve(grp["y"], gy, bandwidth=bw_y)
+        top_series.append(
+            SeriesSpec(
+                name=grp["name"],
+                x=gx,
+                y=dx,
+                color=grp["color"],
+                line_style="solid",
+                line_width_pt=2.0,
+                marker_style="none",
+                fill_to_baseline=True,
+                fill_alpha=0.24,
+                meta={"skip_legend": True},
+            )
+        )
+        right_series.append(
+            SeriesSpec(
+                name=grp["name"],
+                x=dy,
+                y=gy,
+                color=grp["color"],
+                line_style="solid",
+                line_width_pt=2.0,
+                marker_style="none",
+                meta={"skip_legend": True},
+            )
+        )
+
+    if bool(cfg.get("parity_line", False)):
+        main_series.insert(
+            0,
+            SeriesSpec(
+                name="y = x",
+                x=[x_lim[0], x_lim[1]],
+                y=[x_lim[0], x_lim[1]],
+                color="#475569",
+                line_style="dashed",
+                line_width_pt=1.8,
+                marker_style="none",
+                meta={"skip_legend": bool(cfg.get("hide_parity_legend", False))},
+            ),
+        )
+
+    main_rect = tuple(float(v) for v in (cfg.get("main_rect_pct") or (18.5, 30.5, 52.0, 52.5)))
+    top_rect = tuple(float(v) for v in (cfg.get("top_rect_pct") or (main_rect[0], 8.5, main_rect[2], 19.5)))
+    right_rect = tuple(float(v) for v in (cfg.get("right_rect_pct") or (main_rect[0] + main_rect[2] + 2.5, main_rect[1], 19.5, main_rect[3])))
+
+    main_guides = _build_guides_from_cfg(cfg.get("guides", []), theme)
+    stats_note = str(cfg.get("stats_text") or "").strip()
+    if stats_note:
+        main_guides.append(
+            GuideSpec(
+                kind="text",
+                label=stats_note,
+                x=x_lim[0] + 0.05 * (x_lim[1] - x_lim[0]),
+                y=y_lim[1] - 0.08 * (y_lim[1] - y_lim[0]),
+                color="#111111",
+                meta={"font_size_pt": float(cfg.get("stats_font_pt", 13.0))},
+            )
+        )
+
+    bt = float(theme.get("figure_box_linewidth", 2.2))
+    panel_main = PanelSpec(
+        panel_id="panel_main",
+        row=1,
+        col=0,
+        x_axis=AxisSpec(which="x", label=str(cfg.get("x_label", "X")), unit=cfg.get("x_unit"), limits=x_lim),
+        y1_axis=AxisSpec(which="y1", label=str(cfg.get("y_label", "Y")), unit=cfg.get("y_unit"), limits=y_lim),
+        layers=[LayerSpec(layer_id="joint_main", mark="line_scatter", series=main_series, color_scheme=str(cfg.get("color_scheme", "okabe_ito")))],
+        guides=main_guides,
+        legend_style=str(cfg.get("legend_style", "corner_upper_right")),
+        box_linewidth_pt=bt,
+        meta={"lshape_role": "main", "explicit_rect_pct": list(main_rect), "locale": locale},
+    )
+    panel_top = PanelSpec(
+        panel_id="panel_top",
+        row=0,
+        col=0,
+        x_axis=AxisSpec(which="x", label="", limits=x_lim, tick_policy={"show_labels": False, "tick_in": True, "minor_ticks": False}),
+        y1_axis=AxisSpec(which="y1", label=str(cfg.get("top_y_label", "")), axis_kind="intensity_arbitrary", limits=(0.0, 1.15)),
+        layers=[LayerSpec(layer_id="marginal_x", mark="line_scatter", series=top_series, color_scheme=str(cfg.get("color_scheme", "okabe_ito")))],
+        legend_style="none",
+        box_linewidth_pt=bt,
+        meta={"lshape_role": "top", "explicit_rect_pct": list(top_rect), "locale": locale},
+    )
+    panel_right = PanelSpec(
+        panel_id="panel_right",
+        row=1,
+        col=1,
+        x_axis=AxisSpec(which="x", label=str(cfg.get("right_x_label", "")), axis_kind="intensity_arbitrary", limits=(0.0, 1.15), tick_policy={"show_labels": False, "tick_in": False, "minor_ticks": False}),
+        y1_axis=AxisSpec(which="y1", label="", limits=y_lim, tick_policy={"show_labels": False, "tick_in": True, "minor_ticks": False}),
+        layers=[LayerSpec(layer_id="marginal_y", mark="line_scatter", series=right_series, color_scheme=str(cfg.get("color_scheme", "okabe_ito")))],
+        legend_style="none",
+        box_linewidth_pt=bt,
+        meta={"lshape_role": "right", "explicit_rect_pct": list(right_rect), "locale": locale},
+    )
+    fig_meta = dict(cfg.get("meta") or {})
+    fig_meta["locale"] = locale
+    fig_meta["lshape_kind"] = "marginal_joint"
+    return FigureSpec(
+        title=str(cfg.get("title", "Marginal_Joint_LShape")),
+        mode="marginal_joint_lshape",
+        style_preset=str(cfg.get("style_preset", ot.DEFAULT_STYLE_PRESET)),
+        journal_spec=cfg.get("journal_spec"),
+        theme=theme,
+        nrows=2,
+        ncols=2,
+        width_ratios=[2.8, 1.0],
+        height_ratios=[1.0, 2.8],
+        panels=[panel_main, panel_top, panel_right],
+        output_dir=cfg.get("output_dir"),
+        build_opju=bool(cfg.get("build_opju", True)),
+        summary_metrics={"n_groups": len(parsed_groups), "total_points": len(all_x)},
+        meta=fig_meta,
+    )
+
+
+def _compile_lshape_operando_triple(
+    cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Optional[Dict[str, Any]],
+) -> FigureSpec:
+    """Compile L-shaped 3-panel operando/EEM triple figure: 2D contour main + top slices + right curve."""
+    import numpy as _np
+
+    locale = str(cfg.get("locale", "en"))
+    mx = cfg.get("matrix_x") if cfg.get("matrix_x") is not None else cfg.get("x_grid")
+    my = cfg.get("matrix_y") if cfg.get("matrix_y") is not None else cfg.get("y_grid")
+    mz = cfg.get("matrix_z") if cfg.get("matrix_z") is not None else cfg.get("z_grid")
+    if mz is None:
+        raise ValueError("lshape_operando_triple requires `matrix_z` 2D grid.")
+    z_np = _np.asarray(mz, dtype=float)
+    ny, nx = z_np.shape
+    x_arr = [float(v) for v in mx] if (mx is not None and len(mx) == nx) else [float(i + 1) for i in range(nx)]
+    y_arr = [float(v) for v in my] if (my is not None and len(my) == ny) else [float(i + 1) for i in range(ny)]
+    x_lim = (float(cfg["x_limits"][0]), float(cfg["x_limits"][1])) if cfg.get("x_limits") is not None else (min(x_arr), max(x_arr))
+    y_lim = (float(cfg["y_limits"][0]), float(cfg["y_limits"][1])) if cfg.get("y_limits") is not None else (min(y_arr), max(y_arr))
+
+    cmap_scheme, cmap_stops, is_diverging = _resolve_2d_continuous_colormap(
+        cfg, default_scheme=("diverging_blue_white_red" if bool(cfg.get("center_zero", False)) else "viridis")
+    )
+    mat_series = SeriesSpec(
+        name=str(cfg.get("field_name", "Operando_2D")),
+        matrix_x=x_arr,
+        matrix_y=y_arr,
+        matrix_z=[[float(v) for v in row] for row in z_np],
+        color=cmap_stops[-1],
+        x_unit=cfg.get("x_unit"),
+        y_unit=cfg.get("y_unit"),
+        z_unit=cfg.get("z_unit"),
+        meta={"color_scheme": cmap_scheme, "center_zero": is_diverging},
+    )
+    contour_layer = LayerSpec(
+        layer_id="operando_main",
+        mark="contour_pseudocolor",
+        series=[mat_series],
+        color_scheme=cmap_scheme,
+        palette_colors=cmap_stops,
+        z_levels_count=int(cfg.get("z_levels_count", 32)),
+        hide_contour_lines=bool(cfg.get("hide_contour_lines", True)),
+        origin_template="CONTOUR",
+        origin_plot_type=226,
+        style_overrides={"center_zero": is_diverging},
+    )
+
+    raw_top = list(cfg.get("top_series") or [])
+    if not raw_top:
+        # Auto-extract initial & final horizontal slices from matrix_z
+        raw_top = [
+            {"name": "Initial", "x": x_arr, "y": [float(v) for v in z_np[0]], "color": "#2B6CB0"},
+            {"name": "Final", "x": x_arr, "y": [float(v) for v in z_np[-1]], "color": "#D84B5C"},
+        ]
+    top_cols = ot.resolve_series_colors(max(1, len(raw_top)), scheme="paired_semantic")
+    top_series = []
+    for i, ts in enumerate(raw_top):
+        tx = [float(v) for v in (ts.get("x") or x_arr)]
+        ty = [float(v) for v in ts["y"]]
+        top_series.append(
+            SeriesSpec(
+                name=str(ts.get("name") or f"Slice {i+1}"),
+                x=tx,
+                y=ty,
+                color=ot.normalize_hex(ts.get("color") or top_cols[i % len(top_cols)]),
+                line_style=str(ts.get("line_style", "solid")),
+                line_width_pt=float(ts.get("line_width_pt", 2.0)),
+                marker_style="none",
+            )
+        )
+
+    raw_right = list(cfg.get("right_series") or [])
+    if not raw_right:
+        # Auto-extract row-wise mean profile along Y
+        mean_y = [float(v) for v in _np.mean(z_np, axis=1)]
+        raw_right = [{"name": str(cfg.get("right_x_label") or "Profile"), "x": mean_y, "y": y_arr, "color": "#111111"}]
+    right_cols = ot.resolve_series_colors(max(1, len(raw_right)), scheme="paired_semantic")
+    right_series = []
+    for i, rs in enumerate(raw_right):
+        rx = [float(v) for v in rs["x"]]
+        ry = [float(v) for v in (rs.get("y") or y_arr)]
+        right_series.append(
+            SeriesSpec(
+                name=str(rs.get("name") or f"State {i+1}"),
+                x=rx,
+                y=ry,
+                color=ot.normalize_hex(rs.get("color") or right_cols[i % len(right_cols)]),
+                line_style=str(rs.get("line_style", "solid")),
+                line_width_pt=float(rs.get("line_width_pt", 2.2)),
+                marker_style="none",
+                meta={"skip_legend": len(raw_right) <= 1},
+            )
+        )
+
+    main_rect = tuple(float(v) for v in (cfg.get("main_rect_pct") or (17.5, 30.5, 47.0, 52.5)))
+    top_rect = tuple(float(v) for v in (cfg.get("top_rect_pct") or (main_rect[0], 8.5, main_rect[2], 19.5)))
+    right_rect = tuple(float(v) for v in (cfg.get("right_rect_pct") or (main_rect[0] + main_rect[2] + 3.6, main_rect[1], 16.0, main_rect[3])))
+
+    bt = float(theme.get("figure_box_linewidth", 2.2))
+    z_lims_op = (float(cfg["z_limits"][0]), float(cfg["z_limits"][1])) if cfg.get("z_limits") is not None else None
+    panel_main = PanelSpec(
+        panel_id="panel_main",
+        row=1,
+        col=0,
+        x_axis=AxisSpec(which="x", label=str(cfg.get("x_label", "X")), unit=cfg.get("x_unit"), limits=x_lim),
+        y1_axis=AxisSpec(which="y1", label=str(cfg.get("y_label", "Y")), unit=cfg.get("y_unit"), limits=y_lim),
+        z_axis=AxisSpec(which="z", label=str(cfg.get("z_label", "Intensity (a.u.)")), unit=cfg.get("z_unit"), limits=z_lims_op),
+        layers=[contour_layer],
+        guides=_build_guides_from_cfg(cfg.get("guides", []), theme),
+        legend_style="none",
+        box_linewidth_pt=bt,
+        meta={"lshape_role": "main", "explicit_rect_pct": list(main_rect), "locale": locale},
+    )
+    panel_top = PanelSpec(
+        panel_id="panel_top",
+        row=0,
+        col=0,
+        x_axis=AxisSpec(which="x", label="", limits=x_lim, tick_policy={"show_labels": False, "tick_in": True, "minor_ticks": False}),
+        y1_axis=AxisSpec(
+            which="y1",
+            label=str(cfg.get("top_y_label", "Slice")),
+            axis_kind=("intensity_arbitrary" if not cfg.get("top_y_label") else "quantitative"),
+            limits=(tuple(float(v) for v in cfg["top_y_limits"]) if cfg.get("top_y_limits") is not None else None),
+        ),
+        layers=[LayerSpec(layer_id="operando_top", mark="line_scatter", series=top_series)],
+        legend_style="corner_upper_right",
+        box_linewidth_pt=bt,
+        meta={"lshape_role": "top", "explicit_rect_pct": list(top_rect), "locale": locale},
+    )
+    panel_right = PanelSpec(
+        panel_id="panel_right",
+        row=1,
+        col=1,
+        x_axis=AxisSpec(
+            which="x",
+            label=str(cfg.get("right_x_label", "Signal")),
+            limits=(tuple(float(v) for v in cfg["right_x_limits"]) if cfg.get("right_x_limits") is not None else None),
+        ),
+        y1_axis=AxisSpec(which="y1", label="", limits=y_lim, tick_policy={"show_labels": False, "tick_in": True, "minor_ticks": False}),
+        layers=[LayerSpec(layer_id="operando_right", mark="line_scatter", series=right_series)],
+        legend_style="none",
+        box_linewidth_pt=bt,
+        meta={"lshape_role": "right", "explicit_rect_pct": list(right_rect), "locale": locale},
+    )
+    fig_meta = dict(cfg.get("meta") or {})
+    fig_meta["locale"] = locale
+    fig_meta["lshape_kind"] = "operando_triple"
+    return FigureSpec(
+        title=str(cfg.get("title", "Operando_LShape_Triple")),
+        mode="lshape_operando_triple",
+        style_preset=str(cfg.get("style_preset", ot.DEFAULT_STYLE_PRESET)),
+        journal_spec=cfg.get("journal_spec"),
+        theme=theme,
+        nrows=2,
+        ncols=2,
+        width_ratios=[2.8, 1.0],
+        height_ratios=[1.0, 2.8],
+        panels=[panel_main, panel_top, panel_right],
+        output_dir=cfg.get("output_dir"),
+        build_opju=bool(cfg.get("build_opju", True)),
+        summary_metrics={"grid_shape": [int(ny), int(nx)], "n_top_slices": len(top_series)},
+        meta=fig_meta,
+    )
+
+
+def _compile_ridge_joyplot(
+    cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Optional[Dict[str, Any]],
+) -> FigureSpec:
+    """Compile stacked ridgeline / joyplot with translucent baseline occlusion and ordered gradient fills."""
+    import numpy as _np
+
+    locale = str(cfg.get("locale", "en"))
+    raw_items = list(cfg.get("curves") or cfg.get("series") or cfg.get("groups") or [])
+    if not raw_items:
+        raise ValueError("ridge_joyplot requires `curves` or `series` list.")
+
+    # Auto-convert raw sample value arrays into smooth KDE profiles if `x`/`y` absent
+    has_samples_only = all(isinstance(it, dict) and it.get("values") is not None and it.get("y") is None for it in raw_items)
+    profiles: List[Dict[str, Any]] = []
+    if has_samples_only:
+        all_samp = [float(v) for it in raw_items for v in (it.get("values") or [])]
+        x_lo = float(cfg["x_limits"][0]) if cfg.get("x_limits") is not None else min(all_samp) - 0.12 * max(max(all_samp) - min(all_samp), 1e-6)
+        x_hi = float(cfg["x_limits"][1]) if cfg.get("x_limits") is not None else max(all_samp) + 0.12 * max(max(all_samp) - min(all_samp), 1e-6)
+        x_grid = _np.linspace(x_lo, x_hi, 120).tolist()
+        for it in raw_items:
+            vals_it = [float(v) for v in (it.get("values") or [])]
+            dens = _compute_1d_kde_curve(vals_it, x_grid)
+            profiles.append({"name": str(it.get("name") or "Group"), "x": x_grid, "y": dens, "color": it.get("color")})
+    else:
+        for idx, it in enumerate(raw_items):
+            if not isinstance(it, dict) or it.get("x") is None or it.get("y") is None:
+                continue
+            profiles.append({
+                "name": str(it.get("name") or f"Level {idx+1}"),
+                "x": [float(v) for v in it["x"]],
+                "y": [float(v) for v in it["y"]],
+                "color": it.get("color"),
+            })
+    if not profiles:
+        raise ValueError("ridge_joyplot has no valid ridge profiles.")
+
+    n_r = len(profiles)
+    scheme = str(cfg.get("color_scheme") or "viridis")
+    pal = ot.resolve_series_colors(n_r, scheme=scheme)
+    overlap = max(0.0, min(0.75, float(cfg.get("overlap", 0.42))))
+    ridge_height = 1.0 + overlap
+    fill_alpha = max(0.20, min(0.95, float(cfg.get("fill_alpha", 0.80))))
+
+    series_out: List[SeriesSpec] = []
+    # Ordered bottom-to-top for labels (`y=1..n_r`), emitted back-to-front (top-down) so front ridges cleanly occlude back ones!
+    cats = [p["name"] for p in profiles]
+    for rev_i in range(n_r - 1, -1, -1):
+        pr = profiles[rev_i]
+        y_arr = _np.asarray(pr["y"], dtype=float)
+        y_min = float(_np.min(y_arr))
+        y_max = float(_np.max(y_arr))
+        y_span = max(y_max - y_min, 1e-9)
+        norm_y = ((y_arr - y_min) / y_span) * ridge_height
+        base_y = float(rev_i + 1)
+        shifted_y = [round(base_y + float(v), 6) for v in norm_y]
+        c_hex = ot.normalize_hex(pr.get("color") or pal[rev_i % len(pal)])
+        series_out.append(
+            SeriesSpec(
+                name=pr["name"],
+                x=pr["x"],
+                y=shifted_y,
+                color=c_hex,
+                line_style="solid",
+                line_width_pt=float(cfg.get("line_width_pt", 1.8)),
+                marker_style="none",
+                fill_to_baseline=True,
+                fill_alpha=fill_alpha,
+                meta={"baseline_y": base_y, "ridge_index": rev_i, "skip_legend": True},
+            )
+        )
+
+    ridge_layer = LayerSpec(
+        layer_id="ridge_joyplot_layer",
+        mark="ridge_joyplot",
+        series=series_out,
+        categories=cats,
+        color_scheme=scheme,
+        palette_colors=[ot.normalize_hex(s.color or "#3E86DE") for s in series_out],
+    )
+    x_lims = (float(cfg["x_limits"][0]), float(cfg["x_limits"][1])) if cfg.get("x_limits") is not None else None
+    y_lims = (0.4, float(n_r) + ridge_height + 0.35)
+    panel = PanelSpec(
+        panel_id="panel_a",
+        x_axis=AxisSpec(which="x", label=str(cfg.get("x_label", "X")), unit=cfg.get("x_unit"), limits=x_lims),
+        y1_axis=AxisSpec(which="y1", label=str(cfg.get("y_label", "")), axis_kind="categorical", categories=cats, limits=y_lims),
+        layers=[ridge_layer],
+        guides=_build_guides_from_cfg(cfg.get("guides", []), theme),
+        legend_style="none",
+        box_linewidth_pt=float(theme.get("figure_box_linewidth", 2.8)),
+        meta={"locale": locale, "ridge_overlap": overlap},
+    )
+    fig_meta = dict(cfg.get("meta") or {})
+    fig_meta["locale"] = locale
+    return FigureSpec(
+        title=str(cfg.get("title", "Ridgeline_Distribution")),
+        mode="ridge_joyplot",
+        style_preset=str(cfg.get("style_preset", ot.DEFAULT_STYLE_PRESET)),
+        journal_spec=cfg.get("journal_spec"),
+        theme=theme,
+        panels=[panel],
+        output_dir=cfg.get("output_dir"),
+        build_opju=bool(cfg.get("build_opju", True)),
+        summary_metrics={"n_ridges": n_r},
+        meta=fig_meta,
+    )
+
+
+def _compile_bubble_4d_scatter(
+    cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Optional[Dict[str, Any]],
+) -> FigureSpec:
+    """Compile 4D bubble plot (X, Y, Size 3rd-dim, Color 4th-dim colorbar) with optional Pareto frontier."""
+    locale = str(cfg.get("locale", "en"))
+    raw_series = list(cfg.get("series") or [])
+    s0_in = raw_series[0] if (raw_series and isinstance(raw_series[0], dict)) else cfg
+
+    raw_x = s0_in.get("x")
+    raw_y = s0_in.get("y")
+    raw_sz = s0_in.get("size") if s0_in.get("size") is not None else (s0_in.get("sizes") if s0_in.get("sizes") is not None else cfg.get("size"))
+    raw_c = s0_in.get("color_value") if s0_in.get("color_value") is not None else (s0_in.get("c") if s0_in.get("c") is not None else cfg.get("color_value", cfg.get("c")))
+    raw_lbls = s0_in.get("labels") if s0_in.get("labels") is not None else cfg.get("labels")
+    raw_lbl_offs = s0_in.get("label_offsets") if s0_in.get("label_offsets") is not None else cfg.get("label_offsets")
+
+    if raw_x is None or raw_y is None:
+        raise ValueError("bubble_4d_scatter requires `x` and `y` arrays.")
+    x_vals = _as_float_list(raw_x, "x") or []
+    n_pts = len(x_vals)
+    y_is_cat = any(isinstance(v, str) for v in raw_y) or bool(cfg.get("categories"))
+    y_cats: Optional[List[str]] = [str(v) for v in (cfg.get("categories") or raw_y)] if y_is_cat else None
+    y_vals = [float(i + 1) for i in range(n_pts)] if y_is_cat else (_as_float_list(raw_y, "y") or [])
+    if len(y_vals) != n_pts:
+        raise ValueError(f"bubble_4d_scatter: len(x)={n_pts} != len(y)={len(y_vals)}")
+
+    sz_vals = _as_float_list(raw_sz, "size") if raw_sz is not None else [1.0] * n_pts
+    c_vals = _as_float_list(raw_c, "color_value") if raw_c is not None else [float(i) for i in range(n_pts)]
+    if len(sz_vals) != n_pts or len(c_vals) != n_pts:
+        raise ValueError("bubble_4d_scatter: `size` and `color_value` must match len(x).")
+
+    cmap_scheme, cmap_stops, _ = _resolve_2d_continuous_colormap(cfg, default_scheme="viridis")
+    sz_range = cfg.get("size_range_pt") or [7.0, 25.0]
+    sz_lo_pt, sz_hi_pt = float(sz_range[0]), float(sz_range[1])
+
+    bub_series = SeriesSpec(
+        name=str(s0_in.get("name") or cfg.get("c_label") or "Bubbles"),
+        x=x_vals,
+        y=y_vals,
+        color=cmap_stops[-1],
+        line_style="none",
+        marker_style="circle_solid",
+        meta={
+            "sizes": sz_vals,
+            "color_values": c_vals,
+            "size_range_pt": [sz_lo_pt, sz_hi_pt],
+            "size_label": str(cfg.get("size_label", "Size")),
+            "c_label": str(cfg.get("c_label") or cfg.get("z_label") or "Color"),
+            "c_limits": cfg.get("c_limits") or cfg.get("z_limits"),
+            "point_labels": [str(v) for v in raw_lbls] if raw_lbls is not None else None,
+            "label_offsets": list(raw_lbl_offs) if isinstance(raw_lbl_offs, (list, tuple)) else None,
+            "alpha_pct": int(cfg.get("alpha_pct", 18)),
+            "color_scheme": cmap_scheme,
+        },
+    )
+    layers: List[LayerSpec] = [
+        LayerSpec(
+            layer_id="bubble_4d_layer",
+            mark="bubble_4d",
+            series=[bub_series],
+            categories=y_cats,
+            color_scheme=cmap_scheme,
+            palette_colors=cmap_stops,
+        )
+    ]
+
+    pareto = cfg.get("pareto_frontier") if isinstance(cfg.get("pareto_frontier"), dict) else None
+    if pareto and pareto.get("x") is not None and pareto.get("y") is not None:
+        layers.append(
+            LayerSpec(
+                layer_id="pareto_frontier",
+                mark="line_scatter",
+                series=[
+                    SeriesSpec(
+                        name=str(pareto.get("name") or "Pareto frontier"),
+                        x=[float(v) for v in pareto["x"]],
+                        y=[float(v) for v in pareto["y"]],
+                        color=ot.normalize_hex(pareto.get("color") or "#1E293B"),
+                        line_style=str(pareto.get("line_style", "dashed")),
+                        line_width_pt=float(pareto.get("line_width_pt", 2.0)),
+                        marker_style="none",
+                        meta={"skip_legend": False},
+                    )
+                ],
+            )
+        )
+
+    x_lims = (float(cfg["x_limits"][0]), float(cfg["x_limits"][1])) if cfg.get("x_limits") is not None else None
+    y_lims = (float(cfg["y_limits"][0]), float(cfg["y_limits"][1])) if cfg.get("y_limits") is not None else (
+        (0.4, float(len(y_cats)) + 0.6) if y_cats else None
+    )
+    z_label = str(cfg.get("c_label") or cfg.get("z_label") or "")
+    panel = PanelSpec(
+        panel_id="panel_a",
+        x_axis=AxisSpec(
+            which="x",
+            label=str(cfg.get("x_label", "X")),
+            unit=cfg.get("x_unit"),
+            scale=("log10" if cfg.get("log_x") else str(cfg.get("x_scale", "linear"))),
+            limits=x_lims,
+        ),
+        y1_axis=AxisSpec(
+            which="y1",
+            label=str(cfg.get("y_label", "Y")),
+            unit=cfg.get("y_unit"),
+            axis_kind=("categorical" if y_is_cat else "quantitative"),
+            categories=y_cats,
+            scale=("log10" if cfg.get("log_y") else str(cfg.get("y_scale", "linear"))),
+            limits=y_lims,
+        ),
+        z_axis=AxisSpec(which="z", label=z_label, unit=cfg.get("c_unit") or cfg.get("z_unit")),
+        layers=layers,
+        guides=_build_guides_from_cfg(cfg.get("guides", []), theme),
+        legend_style=str(cfg.get("legend_style") or ("corner_upper_right" if pareto else "none")),
+        box_linewidth_pt=float(theme.get("figure_box_linewidth", 2.8)),
+        meta={"locale": locale, "has_bubble_colorbar": True},
+    )
+    fig_meta = dict(cfg.get("meta") or {})
+    fig_meta["locale"] = locale
+    return FigureSpec(
+        title=str(cfg.get("title", "Bubble_4D_Scatter")),
+        mode="bubble_4d_scatter",
+        style_preset=str(cfg.get("style_preset", ot.DEFAULT_STYLE_PRESET)),
+        journal_spec=cfg.get("journal_spec"),
+        theme=theme,
+        panels=[panel],
+        output_dir=cfg.get("output_dir"),
+        build_opju=bool(cfg.get("build_opju", True)),
+        summary_metrics={"n_bubbles": n_pts, "has_pareto": bool(pareto)},
+        meta=fig_meta,
+    )
+
+
+def _compile_parity_residual_plot(
+    cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Optional[Dict[str, Any]],
+) -> FigureSpec:
+    """Compile stacked 2-panel main fit/parity + bottom shared-X residual panel with +/-2 sigma band."""
+    import numpy as _np
+
+    locale = str(cfg.get("locale", "en"))
+    top_series_in = list(cfg.get("series") or [])
+    x_main = _as_float_list(cfg.get("x"), "x")
+    y_main = _as_float_list(cfg.get("y"), "y")
+    y_fit = _as_float_list(cfg.get("y_fit"), "y_fit")
+    y_low = _as_float_list(cfg.get("y_low"), "y_low")
+    y_high = _as_float_list(cfg.get("y_high"), "y_high")
+
+    top_series: List[SeriesSpec] = []
+    if top_series_in:
+        pal_t = ot.resolve_series_colors(max(1, len(top_series_in)), scheme=str(cfg.get("color_scheme", "paired_semantic")))
+        for i, s in enumerate(top_series_in):
+            if not isinstance(s, dict):
+                continue
+            top_series.append(
+                SeriesSpec(
+                    name=str(s.get("name") or f"Series {i+1}"),
+                    x=_as_float_list(s.get("x"), "x"),
+                    y=_as_float_list(s.get("y"), "y"),
+                    y_err=_as_float_list(s.get("y_err"), "y_err"),
+                    y_low=_as_float_list(s.get("y_low"), "y_low"),
+                    y_high=_as_float_list(s.get("y_high"), "y_high"),
+                    color=ot.normalize_hex(s.get("color") or pal_t[i % len(pal_t)]),
+                    line_style=str(s.get("line_style", "solid")),
+                    line_width_pt=float(s.get("line_width_pt", 2.2)),
+                    marker_style=str(s.get("marker_style", "none")),
+                    marker_size_pt=float(s.get("marker_size_pt", 5.8)),
+                )
+            )
+    elif x_main is not None and y_main is not None:
+        top_series.append(
+            SeriesSpec(
+                name=str(cfg.get("obs_name", "Measured")),
+                x=x_main,
+                y=y_main,
+                color=ot.normalize_hex(cfg.get("obs_color", "#2B6CB0")),
+                line_style=("solid" if cfg.get("connect_obs", False) else "none"),
+                line_width_pt=1.8,
+                marker_style=str(cfg.get("marker_style", "circle_solid")),
+                marker_size_pt=float(cfg.get("marker_size_pt", 5.8)),
+            )
+        )
+        if y_fit is not None:
+            top_series.append(
+                SeriesSpec(
+                    name=str(cfg.get("fit_name", "Model Fit")),
+                    x=x_main,
+                    y=y_fit,
+                    y_low=y_low,
+                    y_high=y_high,
+                    color=ot.normalize_hex(cfg.get("fit_color", "#D84B5C")),
+                    line_style="solid",
+                    line_width_pt=2.2,
+                    marker_style="none",
+                )
+            )
+    else:
+        raise ValueError("parity_residual_plot requires `series` or `x` and `y`.")
+
+    res_x = _as_float_list(cfg.get("x_residual"), "x_residual") or x_main or (list(top_series[0].x) if top_series and top_series[0].x else [])
+    res_y = _as_float_list(cfg.get("y_residual"), "y_residual")
+    if res_y is None and y_main is not None and y_fit is not None and len(y_main) == len(y_fit):
+        res_y = [float(a - b) for a, b in zip(y_main, y_fit)]
+    elif res_y is None and len(top_series) >= 2 and top_series[0].y is not None and top_series[1].y is not None and len(top_series[0].y) == len(top_series[1].y):
+        res_y = [float(a - b) for a, b in zip(top_series[0].y, top_series[1].y)]
+    if res_y is None:
+        raise ValueError("parity_residual_plot requires `y_residual` (or both `y` and `y_fit`).")
+
+    all_xs = [float(v) for s in top_series for v in (s.x or [])] + [float(v) for v in res_x]
+    if cfg.get("x_limits") is not None:
+        x_lim = (float(cfg["x_limits"][0]), float(cfg["x_limits"][1]))
+    elif cfg.get("x_scale") == "log10":
+        pos = [v for v in all_xs if v > 0]
+        x_lim = (10.0 ** math.floor(math.log10(min(pos))), 10.0 ** math.ceil(math.log10(max(pos)))) if pos else (1.0, 100.0)
+    else:
+        x_lo, x_hi = min(all_xs), max(all_xs)
+        x_sp = max(x_hi - x_lo, 1e-6)
+        x_lim = (x_lo - 0.04 * x_sp, x_hi + 0.04 * x_sp)
+
+    res_kind = str(cfg.get("residual_kind", "scatter")).strip().lower()
+    res_col = ot.normalize_hex(cfg.get("residual_color", "#3E86DE"))
+    res_series = SeriesSpec(
+        name=str(cfg.get("residual_label", "Residual")),
+        x=res_x,
+        y=res_y,
+        color=res_col,
+        line_style=("solid" if res_kind == "line" else "none"),
+        line_width_pt=1.8,
+        marker_style=("circle_solid" if res_kind == "scatter" else "none"),
+        marker_size_pt=float(cfg.get("residual_marker_pt", 5.0)),
+        fill_to_baseline=(res_kind == "line" and bool(cfg.get("residual_fill", False))),
+        meta={"skip_legend": True},
+    )
+
+    res_arr = _np.asarray(res_y, dtype=float)
+    sigma_r = float(_np.std(res_arr, ddof=1)) if res_arr.size > 1 else 0.0
+    max_abs_r = max(float(_np.max(_np.abs(res_arr))), 2.2 * sigma_r, 1e-6)
+    res_lims = (
+        (float(cfg["residual_limits"][0]), float(cfg["residual_limits"][1]))
+        if cfg.get("residual_limits") is not None
+        else (-1.22 * max_abs_r, 1.22 * max_abs_r)
+    )
+    bot_guides = [GuideSpec(kind="hline", value=0.0, color="#334155", line_style="dashed", line_width_pt=1.2)]
+    band_half = (1.96 * sigma_r) if (bool(cfg.get("residual_bands", True)) and sigma_r > 0.0) else None
+
+    bt = float(theme.get("figure_box_linewidth", 2.4))
+    x_sc = "log10" if cfg.get("log_x") else str(cfg.get("x_scale", "linear"))
+    y_sc = "log10" if cfg.get("log_y") else str(cfg.get("y_scale", "linear"))
+    y_lims_top = (float(cfg["y_limits"][0]), float(cfg["y_limits"][1])) if cfg.get("y_limits") is not None else None
+    panel_top = PanelSpec(
+        panel_id="panel_top",
+        row=0,
+        col=0,
+        x_axis=AxisSpec(which="x", label="", scale=x_sc, limits=x_lim, tick_policy={"show_labels": False, "tick_in": True, "minor_ticks": (x_sc == "log10")}),
+        y1_axis=AxisSpec(which="y1", label=str(cfg.get("y_label", "Value")), unit=cfg.get("y_unit"), scale=y_sc, limits=y_lims_top),
+        layers=[LayerSpec(layer_id="main_fit", mark=("line_band" if y_low and y_high else "line_scatter"), series=top_series)],
+        guides=_build_guides_from_cfg(cfg.get("guides", []), theme),
+        legend_style=str(cfg.get("legend_style", "corner_upper_left")),
+        box_linewidth_pt=bt,
+        meta={"stacked_role": "top", "explicit_rect_pct": [19.5, 8.5, 72.5, 49.0], "locale": locale},
+    )
+    panel_bot = PanelSpec(
+        panel_id="panel_bottom",
+        row=1,
+        col=0,
+        x_axis=AxisSpec(which="x", label=str(cfg.get("x_label", "X")), unit=cfg.get("x_unit"), scale=x_sc, limits=x_lim),
+        y1_axis=AxisSpec(which="y1", label=str(cfg.get("residual_label", "Residual")), limits=res_lims),
+        layers=[LayerSpec(layer_id="residual_band", mark="line_scatter", series=[res_series])],
+        guides=bot_guides,
+        legend_style="none",
+        box_linewidth_pt=bt,
+        meta={"stacked_role": "bottom", "explicit_rect_pct": [19.5, 62.5, 72.5, 22.0], "band_half": band_half, "x_lim": list(x_lim), "locale": locale},
+    )
+    fig_meta = dict(cfg.get("meta") or {})
+    fig_meta["locale"] = locale
+    return FigureSpec(
+        title=str(cfg.get("title", "Parity_Residual_Plot")),
+        mode="parity_residual_plot",
+        style_preset=str(cfg.get("style_preset", ot.DEFAULT_STYLE_PRESET)),
+        journal_spec=cfg.get("journal_spec"),
+        theme=theme,
+        nrows=2,
+        ncols=1,
+        height_ratios=[2.2, 1.0],
+        panels=[panel_top, panel_bot],
+        output_dir=cfg.get("output_dir"),
+        build_opju=bool(cfg.get("build_opju", True)),
+        summary_metrics={"n_points": len(res_y), "rmse": round(float(_np.sqrt(_np.mean(res_arr * res_arr))), 5)},
+        meta=fig_meta,
+    )
+
+
+def _compile_dumbbell_slope_plot(
+    cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Optional[Dict[str, Any]],
+) -> FigureSpec:
+    """Compile paired dumbbell comparison or signed horizontal lollipop ranking plot."""
+    locale = str(cfg.get("locale", "en"))
+    variant = str(cfg.get("variant") or cfg.get("subtype") or "dumbbell").strip().lower()
+    if variant not in ("dumbbell", "lollipop"):
+        variant = "dumbbell"
+
+    cats = [str(c) for c in (cfg.get("categories") or [])]
+    if not cats and isinstance(cfg.get("items"), list):
+        cats = [str(it.get("label") or it.get("name") or f"Item {i+1}") for i, it in enumerate(cfg["items"]) if isinstance(it, dict)]
+
+    if variant == "lollipop":
+        raw_vals = cfg.get("values") if cfg.get("values") is not None else cfg.get("x")
+        if raw_vals is None and isinstance(cfg.get("items"), list):
+            raw_vals = [float(it.get("value", it.get("x", 0.0))) for it in cfg["items"] if isinstance(it, dict)]
+        vals = _as_float_list(raw_vals, "values") or []
+        if not vals:
+            raise ValueError("dumbbell_slope_plot (lollipop) requires `values` or `items`.")
+        if not cats:
+            cats = [f"Feature {i+1}" for i in range(len(vals))]
+        baseline = float(cfg.get("baseline", 0.0))
+        pos_col = ot.normalize_hex(cfg.get("positive_color", "#D84B5C"))
+        neg_col = ot.normalize_hex(cfg.get("negative_color", "#2B6CB0"))
+        y_pos = [float(i + 1) for i in range(len(vals))]
+        s_main = SeriesSpec(
+            name=str(cfg.get("series_name", "Contribution")),
+            x=vals,
+            y=y_pos,
+            color=pos_col,
+            line_style="none",
+            marker_style="circle_solid",
+            marker_size_pt=float(cfg.get("marker_size_pt", 8.5)),
+            show_value_labels=bool(cfg.get("show_value_labels", True)),
+            label_format=str(cfg.get("value_format", "{:+.2f}")),
+            meta={
+                "variant": "lollipop",
+                "baseline": baseline,
+                "positive_color": pos_col,
+                "negative_color": neg_col,
+                "delta_labels": [str(cfg.get("value_format", "{:+.2f}")).format(v) for v in vals] if bool(cfg.get("show_value_labels", True)) else [],
+                "skip_legend": True,
+            },
+        )
+        series_list = [s_main]
+        all_xs = list(vals) + [baseline]
+        guides = _build_guides_from_cfg(cfg.get("guides", []), theme)
+        guides.append(GuideSpec(kind="vline", value=baseline, color="#334155", line_style="dashed", line_width_pt=1.3))
+        leg_st = "none"
+    else:
+        raw_series = list(cfg.get("series") or [])
+        x_bef = _as_float_list(cfg.get("x_before") if cfg.get("x_before") is not None else cfg.get("before"), "x_before")
+        x_aft = _as_float_list(cfg.get("x_after") if cfg.get("x_after") is not None else cfg.get("after"), "x_after")
+        lbl_bef = str(cfg.get("before_label", "Before"))
+        lbl_aft = str(cfg.get("after_label", "After"))
+        col_bef = ot.normalize_hex(cfg.get("before_color", "#2B6CB0"))
+        col_aft = ot.normalize_hex(cfg.get("after_color", "#D84B5C"))
+        if (x_bef is None or x_aft is None) and len(raw_series) >= 2:
+            s0, s1 = raw_series[0], raw_series[1]
+            x_bef = _as_float_list(s0.get("values") or s0.get("x"), "before")
+            x_aft = _as_float_list(s1.get("values") or s1.get("x"), "after")
+            lbl_bef = str(s0.get("name") or lbl_bef)
+            lbl_aft = str(s1.get("name") or lbl_aft)
+            if s0.get("color"):
+                col_bef = ot.normalize_hex(s0["color"])
+            if s1.get("color"):
+                col_aft = ot.normalize_hex(s1["color"])
+        elif (x_bef is None or x_aft is None) and isinstance(cfg.get("items"), list):
+            x_bef = [float(it["before"]) for it in cfg["items"] if isinstance(it, dict)]
+            x_aft = [float(it["after"]) for it in cfg["items"] if isinstance(it, dict)]
+        if not x_bef or not x_aft or len(x_bef) != len(x_aft):
+            raise ValueError("dumbbell_slope_plot requires equal-length `x_before` and `x_after` (or 2 `series`).")
+        if not cats:
+            cats = [f"Metric {i+1}" for i in range(len(x_bef))]
+        y_pos = [float(i + 1) for i in range(len(x_bef))]
+        fmt_d = str(cfg.get("delta_format", "{:+.1f}"))
+        show_delta = bool(cfg.get("show_delta", True))
+        delta_lbls = [fmt_d.format(a - b) for b, a in zip(x_bef, x_aft)] if show_delta else []
+        mk_sz = float(cfg.get("marker_size_pt", 8.5))
+        series_list = [
+            SeriesSpec(
+                name=lbl_bef,
+                x=x_bef,
+                y=y_pos,
+                color=col_bef,
+                line_style="none",
+                marker_style="circle_solid",
+                marker_size_pt=mk_sz,
+                meta={
+                    "variant": "dumbbell",
+                    "role_end": "before",
+                    "x_after": x_aft,
+                    "delta_labels": delta_lbls,
+                },
+            ),
+            SeriesSpec(
+                name=lbl_aft,
+                x=x_aft,
+                y=y_pos,
+                color=col_aft,
+                line_style="none",
+                marker_style="circle_solid",
+                marker_size_pt=mk_sz,
+                meta={"variant": "dumbbell", "role_end": "after"},
+            ),
+        ]
+        all_xs = list(x_bef) + list(x_aft)
+        guides = _build_guides_from_cfg(cfg.get("guides", []), theme)
+        leg_st = str(cfg.get("legend_style", "interior_top"))
+
+    x_lo, x_hi = min(all_xs), max(all_xs)
+    x_sp = max(x_hi - x_lo, 1e-6)
+    has_lbls = bool(series_list[0].meta.get("delta_labels"))
+    has_neg_lol = variant == "lollipop" and any(v < float(cfg.get("baseline", 0.0)) for v in all_xs)
+    left_pad = 0.30 if (has_lbls and has_neg_lol) else 0.08
+    right_pad = 0.28 if has_lbls else 0.10
+    x_lims = (
+        (float(cfg["x_limits"][0]), float(cfg["x_limits"][1]))
+        if cfg.get("x_limits") is not None
+        else (x_lo - left_pad * x_sp, x_hi + right_pad * x_sp)
+    )
+    y_lims = (0.4, float(len(cats)) + (0.95 if leg_st == "interior_top" else 0.6))
+    layer = LayerSpec(
+        layer_id="dumbbell_slope_layer",
+        mark="dumbbell_slope",
+        series=series_list,
+        categories=cats,
+        show_value_labels=has_lbls,
+    )
+    panel = PanelSpec(
+        panel_id="panel_a",
+        x_axis=AxisSpec(which="x", label=str(cfg.get("x_label", "Value")), unit=cfg.get("x_unit"), limits=x_lims),
+        y1_axis=AxisSpec(which="y1", label=str(cfg.get("y_label", "")), axis_kind="categorical", categories=cats, limits=y_lims),
+        layers=[layer],
+        guides=guides,
+        legend_style=leg_st,
+        box_linewidth_pt=float(theme.get("figure_box_linewidth", 2.8)),
+        meta={"locale": locale, "variant": variant},
+    )
+    fig_meta = dict(cfg.get("meta") or {})
+    fig_meta["locale"] = locale
+    return FigureSpec(
+        title=str(cfg.get("title", "Dumbbell_Slope_Plot")),
+        mode="dumbbell_slope_plot",
+        subtype=variant,
+        style_preset=str(cfg.get("style_preset", ot.DEFAULT_STYLE_PRESET)),
+        journal_spec=cfg.get("journal_spec"),
+        theme=theme,
+        panels=[panel],
+        output_dir=cfg.get("output_dir"),
+        build_opju=bool(cfg.get("build_opju", True)),
+        summary_metrics={"n_items": len(cats), "variant": variant},
+        meta=fig_meta,
+    )
+
+
 GRAMMAR_MODE_ALIASES: Dict[str, Tuple[str, Optional[str]]] = {
     **{m: (m, None) for m in SUPPORTED_GRAMMAR_MODES},
     # Short mode aliases
@@ -7318,6 +8481,25 @@ GRAMMAR_MODE_ALIASES: Dict[str, Tuple[str, Optional[str]]] = {
     "stratigraphic_profile": ("multi_track_profile", None),
     "quiver": ("vector_quiver_field", None),
     "vector_field": ("vector_quiver_field", None),
+    "surface_4d": ("surface_4d_colormap", None),
+    "drt_4d": ("surface_4d_colormap", None),
+    "waterfall_3d": ("surface_4d_colormap", "waterfall_3d"),
+    "marginal_joint": ("marginal_joint_lshape", None),
+    "joint_lshape": ("marginal_joint_lshape", None),
+    "lshape_marginal": ("marginal_joint_lshape", None),
+    "operando_lshape": ("lshape_operando_triple", None),
+    "lshape_triple": ("lshape_operando_triple", None),
+    "eem_lshape": ("lshape_operando_triple", None),
+    "ridgeline": ("ridge_joyplot", None),
+    "joyplot": ("ridge_joyplot", None),
+    "bubble_4d": ("bubble_4d_scatter", None),
+    "pareto_bubble": ("bubble_4d_scatter", None),
+    "enrichment_bubble": ("bubble_4d_scatter", None),
+    "fit_residual": ("parity_residual_plot", None),
+    "residual_dual": ("parity_residual_plot", None),
+    "dumbbell": ("dumbbell_slope_plot", "dumbbell"),
+    "slope_plot": ("dumbbell_slope_plot", "dumbbell"),
+    "lollipop": ("dumbbell_slope_plot", "lollipop"),
     # Subtype & qualified mode:subtype aliases
     "pulse_align": ("electrochem_kinetics", "pulse_align"),
     "galvanostatic_dqdv": ("electrochem_kinetics", "galvanostatic_dqdv"),
@@ -7770,6 +8952,48 @@ def _reconcile_figure_spec_styles(
     return sorted(matched_sample_ids)
 
 
+_DATA_FILE_HYDRATE_KEYS: FrozenSet[str] = frozenset({
+    "matrix_x", "matrix_y", "matrix_z", "matrix_c",
+    "x_grid", "y_grid", "z_grid", "color_matrix", "slice_labels",
+    "top_series", "right_series", "series", "groups", "points",
+    "categories", "before", "after", "x_before", "x_after", "values", "deltas",
+    "x", "y", "y_obs", "y_pred", "residuals", "bands",
+    "left_series", "right_y_series", "left_y", "right_y", "inset", "insets", "panels", "layers",
+    "stacks", "models", "matrix", "row_labels", "col_labels", "x_labels", "y_labels",
+    "curves", "curves_left", "curves_right",
+    "size", "sizes", "color_value", "c", "labels", "label_offsets", "pareto_frontier", "items",
+    "y_fit", "y_lo", "y_hi", "y_low", "y_high", "y_err", "x_err", "z", "z_matrix", "guides",
+    "vectors", "u", "v", "genes", "log2fc", "fdr", "p_values", "pvalue", "pvalues",
+    "pathways", "steps", "step_labels", "integrals", "tracks", "horizons", "risk_times",
+    "x_breaks", "y_breaks", "component_labels", "side_panel",
+})
+
+
+def hydrate_cfg_from_data_file(work_cfg: Dict[str, Any]) -> None:
+    """Safely populate pure-data array keys from a `.json` `data_file` when absent in `work_cfg`."""
+    import json
+
+    raw_df = work_cfg.get("data_file")
+    if not isinstance(raw_df, str) or not raw_df.strip():
+        return
+    p = Path(raw_df.strip())
+    if p.suffix.lower() != ".json":
+        return
+    if not p.is_absolute():
+        base_hint = work_cfg.get("_config_dir") or work_cfg.get("_source_dir")
+        if base_hint:
+            p = Path(str(base_hint)) / p
+    p = p.resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"data_file JSON not found: {p}")
+    payload = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"data_file JSON root must be a dict: {p}")
+    for k, v in payload.items():
+        if str(k) in _DATA_FILE_HYDRATE_KEYS and work_cfg.get(str(k)) is None:
+            work_cfg[str(k)] = copy.deepcopy(v)
+
+
 def compile_config_to_figure_spec(
     cfg: Dict[str, Any],
     loaded_tables: Optional[Dict[str, Any]] = None,
@@ -7791,6 +9015,7 @@ def compile_config_to_figure_spec(
         )
     mode, implied_subtype = resolved_mode
     work_cfg = copy.deepcopy(cfg)
+    hydrate_cfg_from_data_file(work_cfg)
     work_cfg["mode"] = mode
     if implied_subtype is not None:
         if mode == "roc_pr_curve":
@@ -7899,6 +9124,20 @@ def compile_config_to_figure_spec(
         fig_spec = _compile_multi_track_profile(work_cfg, theme, loaded_tables)
     elif mode == "vector_quiver_field":
         fig_spec = _compile_vector_quiver_field(work_cfg, theme, loaded_tables)
+    elif mode == "surface_4d_colormap":
+        fig_spec = _compile_surface_4d_colormap(work_cfg, theme, loaded_tables)
+    elif mode == "marginal_joint_lshape":
+        fig_spec = _compile_marginal_joint_lshape(work_cfg, theme, loaded_tables)
+    elif mode == "lshape_operando_triple":
+        fig_spec = _compile_lshape_operando_triple(work_cfg, theme, loaded_tables)
+    elif mode == "ridge_joyplot":
+        fig_spec = _compile_ridge_joyplot(work_cfg, theme, loaded_tables)
+    elif mode == "bubble_4d_scatter":
+        fig_spec = _compile_bubble_4d_scatter(work_cfg, theme, loaded_tables)
+    elif mode == "parity_residual_plot":
+        fig_spec = _compile_parity_residual_plot(work_cfg, theme, loaded_tables)
+    elif mode == "dumbbell_slope_plot":
+        fig_spec = _compile_dumbbell_slope_plot(work_cfg, theme, loaded_tables)
 
     if fig_spec is None:
         raise ValueError(
@@ -8600,6 +9839,142 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "y": [-1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
         "u": [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0],
         "v": [-1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0],
+    },
+    "surface_4d_colormap": {
+        "mode": "surface_4d_colormap",
+        "sub_type": "surface_projection",
+        "style_preset": "style_publication_minimal",
+        "title": "DRT_4D_Relaxation_Surface",
+        "output_dir": "path/to/new_output_folder",
+        "x_label": "log10(tau / s)",
+        "y_label": "SOC (%)",
+        "z_label": "gamma(tau) (Ohm)",
+        "c_label": "eta (mV)",
+        "color_scheme": "viridis",
+        "locale": "en",
+        "matrix_x": [-3.0, -2.0, -1.0, 0.0, 1.0],
+        "matrix_y": [10.0, 30.0, 50.0, 70.0, 90.0],
+        "matrix_z": [
+            [0.08, 0.42, 0.25, 0.12, 0.04],
+            [0.10, 0.55, 0.36, 0.18, 0.05],
+            [0.12, 0.48, 0.62, 0.28, 0.07],
+            [0.09, 0.35, 0.85, 0.45, 0.11],
+            [0.07, 0.24, 1.05, 0.68, 0.16],
+        ],
+        "matrix_c": [
+            [26.0, 29.0, 32.0, 35.0, 38.0],
+            [34.0, 37.0, 40.0, 43.0, 46.0],
+            [42.0, 45.0, 48.0, 52.0, 55.0],
+            [51.0, 54.0, 58.0, 62.0, 65.0],
+            [60.0, 64.0, 68.0, 72.0, 76.0],
+        ],
+    },
+    "marginal_joint_lshape": {
+        "mode": "marginal_joint_lshape",
+        "style_preset": "style_publication_minimal",
+        "title": "MLIP_Energy_Parity_LShape",
+        "output_dir": "path/to/new_output_folder",
+        "x_label": "DFT Energy (meV/atom)",
+        "y_label": "MLIP Energy (meV/atom)",
+        "parity_line": True,
+        "show_ellipse": True,
+        "locale": "en",
+        "series": [
+            {
+                "name": "Train",
+                "x": [-4.2, -3.5, -2.8, -2.1, -1.4, -0.7, 0.1, 0.8],
+                "y": [-4.15, -3.48, -2.75, -2.12, -1.35, -0.68, 0.08, 0.82],
+                "color": "#2B6CB0",
+            },
+            {
+                "name": "Test",
+                "x": [-3.9, -3.0, -2.3, -1.6, -0.9, -0.2, 0.5],
+                "y": [-3.82, -2.92, -2.38, -1.52, -0.96, -0.15, 0.58],
+                "color": "#D84B5C",
+            },
+        ],
+    },
+    "lshape_operando_triple": {
+        "mode": "lshape_operando_triple",
+        "style_preset": "style_publication_minimal",
+        "title": "Operando_XRD_LShape",
+        "output_dir": "path/to/new_output_folder",
+        "x_label": "2Theta (deg.)",
+        "y_label": "Time (h)",
+        "z_label": "Intensity (a.u.)",
+        "right_x_label": "Voltage (V)",
+        "color_scheme": "viridis",
+        "locale": "en",
+        "matrix_x": [18.0, 18.5, 19.0, 19.5, 20.0],
+        "matrix_y": [0.0, 1.0, 2.0, 3.0, 4.0],
+        "matrix_z": [
+            [0.2, 0.9, 0.4, 0.1, 0.1],
+            [0.2, 0.7, 0.7, 0.2, 0.1],
+            [0.1, 0.4, 0.9, 0.5, 0.2],
+            [0.1, 0.2, 0.6, 0.9, 0.3],
+            [0.1, 0.1, 0.3, 1.0, 0.5],
+        ],
+        "right_series": [
+            {"name": "Voltage", "x": [3.2, 3.6, 3.9, 4.1, 4.3], "y": [0.0, 1.0, 2.0, 3.0, 4.0], "color": "#111111"}
+        ],
+    },
+    "ridge_joyplot": {
+        "mode": "ridge_joyplot",
+        "style_preset": "style_publication_minimal",
+        "title": "InSitu_Peak_Evolution_Ridgeline",
+        "output_dir": "path/to/new_output_folder",
+        "x_label": "Raman Shift (cm^-1)",
+        "color_scheme": "viridis",
+        "overlap": 0.42,
+        "locale": "en",
+        "curves": [
+            {"name": "3.2 V", "x": [1320, 1340, 1360, 1380, 1400], "y": [0.1, 0.6, 1.0, 0.4, 0.1]},
+            {"name": "3.8 V", "x": [1320, 1340, 1360, 1380, 1400], "y": [0.1, 0.4, 0.95, 0.65, 0.15]},
+            {"name": "4.3 V", "x": [1320, 1340, 1360, 1380, 1400], "y": [0.1, 0.2, 0.55, 1.0, 0.35]},
+        ],
+    },
+    "bubble_4d_scatter": {
+        "mode": "bubble_4d_scatter",
+        "style_preset": "style_publication_minimal",
+        "title": "Battery_Pareto_4D_Bubble",
+        "output_dir": "path/to/new_output_folder",
+        "x_label": "Specific Energy (Wh/kg)",
+        "y_label": "Specific Power (W/kg)",
+        "size_label": "Cycle Life",
+        "c_label": "Retention (%)",
+        "color_scheme": "viridis",
+        "locale": "en",
+        "x": [180, 240, 310, 360, 410],
+        "y": [420, 490, 540, 510, 460],
+        "size": [10, 15, 22, 18, 12],
+        "color_value": [86.0, 91.5, 95.2, 93.0, 88.4],
+    },
+    "parity_residual_plot": {
+        "mode": "parity_residual_plot",
+        "style_preset": "style_publication_minimal",
+        "title": "Tafel_Fit_and_Residual",
+        "output_dir": "path/to/new_output_folder",
+        "x_label": "log10(j / mA cm^-2)",
+        "y_label": "Overpotential (mV)",
+        "residual_label": "Residual (mV)",
+        "locale": "en",
+        "x": [-2.0, -1.5, -1.0, -0.5, 0.0],
+        "y": [42.0, 68.0, 99.0, 126.0, 157.0],
+        "y_fit": [40.5, 69.5, 98.5, 127.5, 156.5],
+    },
+    "dumbbell_slope_plot": {
+        "mode": "dumbbell_slope_plot",
+        "variant": "dumbbell",
+        "style_preset": "style_publication_minimal",
+        "title": "Impedance_Before_After_Aging",
+        "output_dir": "path/to/new_output_folder",
+        "x_label": "Impedance (Ohm cm^2)",
+        "categories": ["R_0", "R_SEI", "R_ct", "R_w"],
+        "before_label": "Fresh",
+        "after_label": "500 Cycles",
+        "x_before": [1.8, 3.2, 6.4, 4.1],
+        "x_after": [2.4, 5.8, 11.2, 5.3],
+        "locale": "en",
     },
 }
 

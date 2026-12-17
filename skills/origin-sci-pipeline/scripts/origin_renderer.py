@@ -362,6 +362,38 @@ def _infer_panel_xy_bounds(
                 if g.kind == "vline" and g.value is not None:
                     xs.append(float(g.value))
             continue
+        if ly.mark == "dumbbell_slope":
+            for s in ly.series:
+                if s.x:
+                    xs.extend([float(xv) for xv in s.x if isinstance(xv, (int, float))])
+                if s.meta.get("baseline") is not None:
+                    xs.append(float(s.meta["baseline"]))
+                k_items = len(s.y or s.x or ly.categories or [])
+                if k_items > 0:
+                    ys.extend([0.4, float(k_items) + 0.6])
+            continue
+        if ly.mark == "ridge_joyplot":
+            for s in ly.series:
+                if s.x:
+                    xs.extend([float(xv) for xv in s.x if isinstance(xv, (int, float))])
+                if s.y:
+                    ys.extend([float(yv) for yv in s.y if isinstance(yv, (int, float))])
+                if s.meta.get("baseline_y") is not None:
+                    ys.append(float(s.meta["baseline_y"]))
+            continue
+        if ly.mark == "bubble_4d":
+            for s in ly.series:
+                if s.x:
+                    xv_b = [float(xv) for xv in s.x if isinstance(xv, (int, float))]
+                    if xv_b:
+                        x_sp_b = max(max(xv_b) - min(xv_b), 1.0)
+                        xs.extend([min(xv_b) - 0.08 * x_sp_b, max(xv_b) + 0.08 * x_sp_b])
+                if s.y:
+                    yv_b = [float(yv) for yv in s.y if isinstance(yv, (int, float))]
+                    if yv_b:
+                        y_sp_b = max(max(yv_b) - min(yv_b), 1.0)
+                        ys.extend([min(yv_b) - 0.08 * y_sp_b, max(yv_b) + 0.08 * y_sp_b])
+            continue
         if ly.mark == "energy_step":
             n_m = len(ly.categories) if ly.categories else max((len(s.y or []) for s in ly.series), default=2)
             hw_e = float(ly.style_overrides.get("plateau_half_width", 0.28))
@@ -2575,6 +2607,363 @@ def _plot_layer_into_glayer(
                 leg_entries.append((vq_idx, s.name, vec_hex, "line"))
         return leg_entries
 
+    # 3h. Stacked Ridgeline / Joyplot (`ridge_joyplot` — Opaque white occlusion + translucent color fill)
+    if layer.mark == "ridge_joyplot" and layer.series:
+        r_cols: List[Tuple[str, str, List[float]]] = []
+        r_plan: List[Dict[str, Any]] = []
+        for idx, s in enumerate(layer.series):
+            xv = [float(v) for v in (s.x or [])]
+            yv = [float(v) for v in (s.y or [])]
+            if not xv or len(xv) != len(yv):
+                continue
+            by = float(s.meta.get("baseline_y", 0.0))
+            cx_i = len(r_cols)
+            r_cols.append(("X", f"R{idx+1}_X", xv))
+            r_cols.append(("Y", f"R{idx+1}_Y", yv))
+            r_cols.append(("Y", f"R{idx+1}_B", [by] * len(xv)))
+            r_plan.append({
+                "cx": cx_i,
+                "cy": cx_i + 1,
+                "cb": cx_i + 2,
+                "color": ot.normalize_hex(s.color or "#3E86DE"),
+                "alpha": float(s.fill_alpha if s.fill_alpha is not None else 0.80),
+                "lw": float(s.line_width_pt or 1.8),
+            })
+        if r_cols:
+            wks.cols = len(r_cols)
+            for ci, (ax_r, c_nm, c_vs) in enumerate(r_cols):
+                wks.from_list(ci, c_vs, lname=c_nm, axis=ax_r)
+            wks.cols_axis("".join(c[0] for c in r_cols))
+            ob.activate_layer(op, gp, layer_num_1based)
+            white_oc = ob._hex_to_origin_color(op, "#FFFFFF")
+            for rp_it in r_plan:
+                # Pass 1: Opaque white occlusion polygon hiding lower ridges behind this foreground ridge
+                pm_top = gl.add_plot(wks, coly=int(rp_it["cy"]), colx=int(rp_it["cx"]), type="l")
+                pm_idx = len(gl.plot_list())
+                pm_base = gl.add_plot(wks, coly=int(rp_it["cb"]), colx=int(rp_it["cx"]), type="l")
+                pmb_idx = len(gl.plot_list())
+                pm_top.color = white_oc
+                pm_base.color = white_oc
+                pm_top.set_fill_area(above=white_oc, type=9, below=white_oc)
+                pm_top.transparency = 0
+                pm_base.transparency = 100
+                gl.lt_exec(f"range rwt = !{pm_idx}; set rwt -w 1; range rwb = !{pmb_idx}; set rwb -w 1;")
+
+                # Pass 2: Translucent colored fill + crisp foreground ridge outline
+                c_oc = ob._hex_to_origin_color(op, str(rp_it["color"]))
+                pr_top = gl.add_plot(wks, coly=int(rp_it["cy"]), colx=int(rp_it["cx"]), type="l")
+                prt_idx = len(gl.plot_list())
+                pr_base = gl.add_plot(wks, coly=int(rp_it["cb"]), colx=int(rp_it["cx"]), type="l")
+                prb_idx = len(gl.plot_list())
+                pr_top.color = c_oc
+                pr_base.color = c_oc
+                pr_top.set_fill_area(above=c_oc, type=9, below=c_oc)
+                pr_top.transparency = int(round((1.0 - max(0.05, min(0.95, float(rp_it["alpha"])))) * 100.0))
+                pr_base.transparency = 100
+                w_u_r = max(350, int(round(float(rp_it["lw"]) * 500.0)))
+                ink_oc_r = ob._hex_to_origin_color(op, "#1E293B")
+                pr_outline = gl.add_plot(wks, coly=int(rp_it["cy"]), colx=int(rp_it["cx"]), type="l")
+                pro_idx = len(gl.plot_list())
+                pr_outline.color = ink_oc_r
+                gl.lt_exec(f"range rrtop = !{prt_idx}; set rrtop -w 0; range rrbot = !{prb_idx}; set rrbot -w 0; range rro = !{pro_idx}; set rro -w {w_u_r};")
+        gl.lt_exec("label -r Legend;")
+        return leg_entries
+
+    def _add_xyl_label_overlay(
+        tag_prefix: str,
+        lx_vals: List[float],
+        ly_vals: List[float],
+        lbl_texts: List[str],
+        *,
+        color_hex: str = "#111111",
+        base_pt_cap: float = 16.5,
+        x_offset_pts: int = 0,
+        y_offset_pts: int = 0,
+    ) -> None:
+        """Add an XYL scatter+label overlay and style its native DataPlot Label layer without invalid FormatStrings."""
+        if not (lx_vals and ly_vals and lbl_texts):
+            return
+        n_ov = min(len(lx_vals), len(ly_vals), len(lbl_texts))
+        if n_ov <= 0:
+            return
+        ov_sh = ob.unique_origin_short_name(f"{tag_prefix}L{layer_num_1based}", used_sheets, default=tag_prefix)
+        wks_ov = wb.add_sheet(ov_sh)
+        wks_ov.cols = 3
+        wks_ov.from_list(0, [float(v) for v in lx_vals[:n_ov]], lname="LX", axis="X")
+        wks_ov.from_list(1, [float(v) for v in ly_vals[:n_ov]], lname="LY", axis="Y")
+        try:
+            wks_ov.obj[2].DataFormat = 1
+        except Exception:
+            pass
+        wks_ov.from_list(2, [str(v) for v in lbl_texts[:n_ov]], lname="Label", axis="L")
+        wks_ov.cols_axis("XYL")
+        ob.activate_layer(op, gp, layer_num_1based)
+        pre_cnt_ov = len(gl.plot_list())
+        dr_ov = op.make_DataRange()
+        dr_ov.Add("X", wks_ov.obj, 0, 0, -1, 0)
+        dr_ov.Add("Y", wks_ov.obj, 0, 1, -1, 1)
+        dr_ov.Add("L", wks_ov.obj, 0, 2, -1, 2)
+        gl.add_plot(dr_ov, type=201)
+        post_plist = gl.plot_list()
+        if len(post_plist) > pre_cnt_ov:
+            post_plist[pre_cnt_ov].symbol_size = 0
+        if len(post_plist) >= pre_cnt_ov + 2:
+            raw_base_pt = float(spec.get("callout_pt") or spec.get("tick_pt") or base_pt_cap) * 0.90
+            ov_pt = min(float(base_pt_cap), raw_base_pt)
+            comp_ov_fs = ob._compute_compensated_layer_pt(op, gp, layer_num_1based, ov_pt)
+            tr_ov = post_plist[pre_cnt_ov + 1].obj.Theme
+            if tr_ov is not None:
+                tr_ov.SetIntValue(ot.hex_to_origin_rgb_int(color_hex), "Color")
+                if int(tnr_dword) != 0:
+                    tr_ov.SetIntValue(int(tnr_dword), "Face")
+                tr_ov.SetDoubleValue(float(comp_ov_fs), "Size")
+                tr_ov.SetIntValue(int(spec["bold_int"]), "Bold")
+                if x_offset_pts:
+                    tr_ov.SetIntValue(int(x_offset_pts), "XOffset")
+                if y_offset_pts:
+                    tr_ov.SetIntValue(int(y_offset_pts), "YOffset")
+                post_plist[pre_cnt_ov + 1].obj.Theme = tr_ov
+
+    # 3i. 4D Bubble Plot (`bubble_4d`: sorted size- & color-mapped scatter + optional SPECTRUM1 colorbar)
+    if layer.mark == "bubble_4d" and layer.series:
+        s0 = layer.series[0]
+        xv = [float(v) for v in (s0.x or [])]
+        yv = [float(v) for v in (s0.y or [])]
+        n_pts = min(len(xv), len(yv))
+        if n_pts == 0:
+            return leg_entries
+        x_sp_b = max(max(xv) - min(xv), 1e-6)
+        y_sp_b = max(max(yv) - min(yv), 1e-6)
+        sz_vals = [float(v) for v in (s0.meta.get("sizes") or [1.0] * n_pts)][:n_pts]
+        c_vals = [float(v) for v in (s0.meta.get("color_values") or [float(i) for i in range(n_pts)])][:n_pts]
+        pw_bub = float(spec.get("page_rect_w_in") or 10.4)
+        default_sz_rng = [10.0, 28.0] if pw_bub >= 8.0 else [7.0, 22.0]
+        sz_range = s0.meta.get("size_range_pt") or default_sz_rng
+        if list(sz_range) == [7.0, 25.0] and pw_bub >= 8.0:
+            sz_range = default_sz_rng
+        sz_lo_pt, sz_hi_pt = float(sz_range[0]), float(sz_range[1])
+
+        sz_min, sz_max = min(sz_vals), max(sz_vals)
+        sz_span = max(sz_max - sz_min, 1e-12)
+        c_lims_raw = s0.meta.get("c_limits")
+        if isinstance(c_lims_raw, (list, tuple)) and len(c_lims_raw) == 2:
+            c_min, c_max = float(min(c_lims_raw)), float(max(c_lims_raw))
+        else:
+            c_min, c_max = min(c_vals), max(c_vals)
+        c_span = max(c_max - c_min, 1e-12)
+
+        stops = list(layer.palette_colors or ot.get_scheme_color_stops(layer.color_scheme or "viridis"))
+        lut_256 = ot.interpolate_color_stops(stops, 256)
+
+        # Optional 100%-transparent 2x2 dummy contour to bind native `SPECTRUM1` colorbar over exact `[c_min..c_max]`
+        mb_cb = op.new_book("m", lname=f"{gp.name}_BubCB")
+        ms_cb = mb_cb[0]
+        ms_cb.from_np(np.array([[c_min, c_max], [c_min, c_max]], dtype=float))
+        ms_cb.xymap = (min(xv), max(xv), min(yv), max(yv))
+        ob.activate_layer(op, gp, layer_num_1based)
+        p_cb = gl.add_mplot(ms_cb, 0, type=105)
+        gl.lt_exec("if (exist(3DCOLOR, 16)) { label -r 3DCOLOR; }; layer.speed.mode=0;")
+        pal_cb_f = pal_tmp_dir / f"{gp.name}_L{layer_num_1based}_bub.pal"
+        _apply_2d_mplot_colormap_and_zlevels(p_cb, layer, pal_cb_f, c_min, c_max)
+        p_cb.transparency = 100
+        cb_p_idx = len(gl.plot_list())
+        gl.lt_exec(f"range rcb = !{cb_p_idx}; set rcb -l 0; set rcb -Z 0;")
+
+        # Plot bubbles largest-to-smallest so smaller bubbles always remain visible on top
+        order = sorted(range(n_pts), key=lambda i: -sz_vals[i])
+        b_cols: List[Tuple[str, str, List[float]]] = []
+        b_meta: List[Tuple[int, float, str]] = []
+        pt_lbls_raw = s0.meta.get("point_labels")
+        lbl_offs_raw = s0.meta.get("label_offsets")
+        lbl_xs: List[float] = []
+        lbl_ys: List[float] = []
+        lbl_txts: List[str] = []
+        for rank_i, idx in enumerate(order):
+            t_sz = (sz_vals[idx] - sz_min) / sz_span if sz_span > 1e-11 else 0.5
+            pt_sz = sz_lo_pt + math.sqrt(max(0.0, min(1.0, t_sz))) * (sz_hi_pt - sz_lo_pt)
+            t_c = max(0.0, min(1.0, (c_vals[idx] - c_min) / c_span))
+            hex_c = ot.normalize_hex(lut_256[min(255, int(round(t_c * 255)))])
+            c_idx_b = len(b_cols)
+            b_cols.append(("X", f"BX_{rank_i+1}", [xv[idx]]))
+            b_cols.append(("Y", f"BY_{rank_i+1}", [yv[idx]]))
+            b_meta.append((c_idx_b, pt_sz, hex_c))
+            if isinstance(pt_lbls_raw, (list, tuple)) and idx < len(pt_lbls_raw) and str(pt_lbls_raw[idx] or "").strip():
+                off_dx, off_dy = 0.045, 0.025
+                if (
+                    isinstance(lbl_offs_raw, (list, tuple))
+                    and idx < len(lbl_offs_raw)
+                    and isinstance(lbl_offs_raw[idx], (list, tuple))
+                    and len(lbl_offs_raw[idx]) >= 2
+                ):
+                    off_dx = float(lbl_offs_raw[idx][0])
+                    off_dy = float(lbl_offs_raw[idx][1])
+                lbl_xs.append(xv[idx] + off_dx * x_sp_b)
+                lbl_ys.append(yv[idx] + off_dy * y_sp_b)
+                lbl_txts.append(str(pt_lbls_raw[idx]))
+
+        wks.cols = max(2, len(b_cols))
+        for ci, (ax_r, c_nm, c_vs) in enumerate(b_cols):
+            wks.from_list(ci, c_vs, lname=c_nm, axis=ax_r)
+        wks.cols_axis("".join(c[0] for c in b_cols))
+
+        ob.activate_layer(op, gp, layer_num_1based)
+        alpha_t = int(s0.meta.get("alpha_pct", 18))
+        for c_idx_b, pt_sz, hex_c in b_meta:
+            pb_c = ob._hex_to_origin_color(op, hex_c)
+            p_b = gl.add_plot(wks, coly=c_idx_b + 1, colx=c_idx_b, type="s")
+            p_b.color = pb_c
+            p_b.symbol_kind = 2
+            p_b.symbol_interior = 0
+            p_b.symbol_size = round(float(pt_sz), 2)
+            p_b.transparency = alpha_t
+
+        if lbl_txts:
+            _add_xyl_label_overlay(
+                "BubLbl",
+                lbl_xs,
+                lbl_ys,
+                lbl_txts,
+                color_hex="#1E293B",
+                base_pt_cap=18.5,
+                x_offset_pts=0,
+                y_offset_pts=0,
+            )
+        gl.lt_exec("label -r Legend;")
+        return leg_entries
+
+    # 3j. Paired Dumbbell / Lollipop Comparison (`dumbbell_slope`)
+    if layer.mark == "dumbbell_slope" and layer.series:
+        s0 = layer.series[0]
+        variant = str(s0.meta.get("variant") or "dumbbell").strip().lower()
+        db_cols: List[Tuple[str, str, List[Any]]] = []
+        nan_v = float("nan")
+
+        if variant == "lollipop":
+            xv = [float(v) for v in (s0.x or [])]
+            yv = [float(v) for v in (s0.y or [float(i + 1) for i in range(len(xv))])]
+            base_v = float(s0.meta.get("baseline", 0.0))
+            pos_hex = ot.normalize_hex(s0.meta.get("positive_color") or "#D84B5C")
+            neg_hex = ot.normalize_hex(s0.meta.get("negative_color") or "#2B6CB0")
+            pos_sx, pos_sy, pos_px, pos_py = [], [], [], []
+            neg_sx, neg_sy, neg_px, neg_py = [], [], [], []
+            for xi, yi in zip(xv, yv):
+                if xi >= base_v:
+                    pos_sx.extend([base_v, xi, nan_v])
+                    pos_sy.extend([yi, yi, nan_v])
+                    pos_px.append(xi)
+                    pos_py.append(yi)
+                else:
+                    neg_sx.extend([base_v, xi, nan_v])
+                    neg_sy.extend([yi, yi, nan_v])
+                    neg_px.append(xi)
+                    neg_py.append(yi)
+            col_specs_db: List[Tuple[str, str, List[float], str, str]] = []
+            if pos_px:
+                col_specs_db.append(("l", pos_hex, pos_sx, pos_sy, "PosStem"))
+                col_specs_db.append(("s", pos_hex, pos_px, pos_py, "PosDot"))
+            if neg_px:
+                col_specs_db.append(("l", neg_hex, neg_sx, neg_sy, "NegStem"))
+                col_specs_db.append(("s", neg_hex, neg_px, neg_py, "NegDot"))
+            for k_it, (_, _, xs_k, ys_k, nm_k) in enumerate(col_specs_db):
+                db_cols.append(("X", f"{nm_k}_X", xs_k))
+                db_cols.append(("Y", f"{nm_k}_Y", ys_k))
+            wks.cols = max(2, len(db_cols))
+            for ci, (ax_r, c_nm, c_vs) in enumerate(db_cols):
+                wks.from_list(ci, c_vs, lname=c_nm, axis=ax_r)
+            wks.cols_axis("".join(c[0] for c in db_cols))
+            ob.activate_layer(op, gp, layer_num_1based)
+            w_stem = int(spec["curve_w_units"])
+            pw_db = float(spec.get("page_rect_w_in") or 10.4)
+            def_mk_db = max(11.0, float(spec.get("marker_size_pt") or 7.5) * 1.45) if pw_db >= 8.0 else 8.5
+            mk_sz_l = float(s0.marker_size_pt or def_mk_db)
+            if abs(mk_sz_l - 8.5) < 0.05 and pw_db >= 8.0:
+                mk_sz_l = def_mk_db
+            for k_it, (pt_k, hx_k, _, _, _) in enumerate(col_specs_db):
+                p_k = gl.add_plot(wks, coly=2 * k_it + 1, colx=2 * k_it, type=pt_k)
+                p_k.color = ob._hex_to_origin_color(op, hx_k)
+                if pt_k == "l":
+                    gl.lt_exec(f"range rdl = !{len(gl.plot_list())}; set rdl -w {w_stem};")
+                else:
+                    p_k.symbol_kind = 2
+                    p_k.symbol_interior = 0
+                    p_k.symbol_size = mk_sz_l
+            lbls_d = s0.meta.get("delta_labels") or []
+            if lbls_d and xv:
+                x_sp_l = max(max(xv + [base_v]) - min(xv + [base_v]), 1e-6)
+                lx_pos = [
+                    (max(xi, base_v) + 0.065 * x_sp_l) if xi >= base_v else (xi - 0.21 * x_sp_l)
+                    for xi in xv
+                ]
+                _add_xyl_label_overlay(
+                    "LolLbl",
+                    lx_pos,
+                    yv,
+                    [str(v) for v in lbls_d[:len(xv)]],
+                    color_hex="#111111",
+                    base_pt_cap=19.0,
+                )
+        else:
+            x_bef = [float(v) for v in (s0.x or [])]
+            x_aft = [float(v) for v in (s0.meta.get("x_after") or (layer.series[1].x if len(layer.series) > 1 and layer.series[1].x else x_bef))]
+            yv = [float(v) for v in (s0.y or [float(i + 1) for i in range(len(x_bef))])]
+            sx_conn, sy_conn = [], []
+            for xb_i, xa_i, yi in zip(x_bef, x_aft, yv):
+                sx_conn.extend([xb_i, xa_i, nan_v])
+                sy_conn.extend([yi, yi, nan_v])
+            db_cols = [
+                ("X", "Conn_X", sx_conn),
+                ("Y", "Conn_Y", sy_conn),
+                ("X", "Bef_X", x_bef),
+                ("Y", "Bef_Y", yv),
+                ("X", "Aft_X", x_aft),
+                ("Y", "Aft_Y", yv),
+            ]
+            wks.cols = 6
+            for ci, (ax_r, c_nm, c_vs) in enumerate(db_cols):
+                wks.from_list(ci, c_vs, lname=c_nm, axis=ax_r)
+            wks.cols_axis("XYXYXY")
+            ob.activate_layer(op, gp, layer_num_1based)
+            p_conn = gl.add_plot(wks, coly=1, colx=0, type="l")
+            p_conn.color = ob._hex_to_origin_color(op, "#64748B")
+            gl.lt_exec(f"range rdbc = !{len(gl.plot_list())}; set rdbc -w {int(spec['sub_w_units'])};")
+
+            c_bef = ot.normalize_hex(s0.color or "#2B6CB0")
+            c_aft = ot.normalize_hex(layer.series[1].color if len(layer.series) > 1 and layer.series[1].color else "#D84B5C")
+            pw_db2 = float(spec.get("page_rect_w_in") or 10.4)
+            def_mk_db2 = max(11.0, float(spec.get("marker_size_pt") or 7.5) * 1.45) if pw_db2 >= 8.0 else 8.5
+            mk_sz_db = float(s0.marker_size_pt or def_mk_db2)
+            if abs(mk_sz_db - 8.5) < 0.05 and pw_db2 >= 8.0:
+                mk_sz_db = def_mk_db2
+            p_b = gl.add_plot(wks, coly=3, colx=2, type="s")
+            p_b.color = ob._hex_to_origin_color(op, c_bef)
+            p_b.symbol_kind = 2
+            p_b.symbol_interior = 0
+            p_b.symbol_size = mk_sz_db
+            leg_entries.append((len(gl.plot_list()), s0.name, c_bef, "scatter"))
+
+            p_a = gl.add_plot(wks, coly=5, colx=4, type="s")
+            p_a.color = ob._hex_to_origin_color(op, c_aft)
+            p_a.symbol_kind = 2
+            p_a.symbol_interior = 0
+            p_a.symbol_size = mk_sz_db
+            if len(layer.series) > 1:
+                leg_entries.append((len(gl.plot_list()), layer.series[1].name, c_aft, "scatter"))
+
+            lbls_d = s0.meta.get("delta_labels") or []
+            if lbls_d and x_bef:
+                x_sp_d = max(max(x_bef + x_aft) - min(x_bef + x_aft), 1e-6)
+                lx_db = [max(xb_i, xa_i) + 0.065 * x_sp_d for xb_i, xa_i in zip(x_bef, x_aft)]
+                _add_xyl_label_overlay(
+                    "DbLbl",
+                    lx_db,
+                    yv,
+                    [str(v) for v in lbls_d[:len(x_bef)]],
+                    color_hex="#111111",
+                    base_pt_cap=19.0,
+                )
+        gl.lt_exec("label -r Legend;")
+        return leg_entries
+
     # 4. Line / Scatter / Step-Line / Shaded Band / Waterfall (`line_scatter`, `scatter`, `step_line`, `waterfall`, `deconv_envelope`)
     col_specs: List[Tuple[str, str, List[Any]]] = []
     series_col_map: List[Dict[str, Optional[int]]] = []
@@ -3556,6 +3945,100 @@ def _extract_panel_categories(panel: cg.PanelSpec) -> List[str]:
     return []
 
 
+def _compact_axis_formula(formula: str) -> Tuple[str, str, str]:
+    """Strip whitespace so LabTalk `layadd ... x1:=... x2:=...` never splits on spaces."""
+    raw_compact = re.sub(r"\s+", "", str(formula or "1239.84193/x").strip()) or "x"
+    expr_x1 = re.sub(r"\b[xX]\b", "X1", raw_compact)
+    expr_x2 = re.sub(r"\b[xX]\b", "X2", raw_compact)
+    return raw_compact, expr_x1, expr_x2
+
+
+def _attach_linked_top_x_axis(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    panel: cg.PanelSpec,
+    x_bounds: Tuple[float, float],
+    box_in: Tuple[float, float, float, float],
+    pw: float,
+    ph: float,
+    spec: Dict[str, Any],
+) -> bool:
+    """Attach a formula-linked secondary top X layer via Origin `layadd` without clobbering Layer 1."""
+    linked_top = getattr(panel.x_axis, "linked_top", None)
+    if not isinstance(linked_top, dict) or not linked_top:
+        return False
+
+    axis_frame = str(spec.get("axis_frame", "box")).strip().lower()
+    is_open_l = axis_frame in ("open_l", "l_frame", "open")
+    raw_formula = str(linked_top.get("formula") or "1239.84193/x").strip()
+    _compact, expr_x1, expr_x2 = _compact_axis_formula(raw_formula)
+
+    ob.activate_layer(op, gp, 1)
+    gl.lt_exec(f"layer.x.showAxes=1; layer.y.showAxes={1 if is_open_l else 3};")
+    prev_layers = int(gp.obj.Layers.Count)
+    gp.activate()
+    op.lt_exec(
+        f"layadd userdef:=1 bottom:=0 top:=1 left:=0 right:=0 linkto:=1 xaxis:=custom x1:={expr_x1} x2:={expr_x2};"
+    )
+    lay_tx_num = int(gp.obj.Layers.Count)
+    if lay_tx_num <= prev_layers:
+        if not is_open_l:
+            gl.lt_exec("layer.x.showAxes=3;")
+        ob.activate_layer(op, gp, 1)
+        return False
+
+    gl_tx = gp[lay_tx_num - 1]
+    ob.activate_layer(op, gp, lay_tx_num)
+    bt_tx = float(spec["box_lw_pt"])
+    ink_tx = ot.hex_to_origin_rgb_int(panel.y1_axis.color or "#111111")
+    fid_tx = ob.get_font_id(op)
+    bold_tx = int(spec["bold_int"])
+    tk_mask_tx = ot.resolve_origin_tick_bitmask(spec.get("tick_direction", "in"), show_minor=False)
+    comp_tk_tx = ot.compensate_origin_layer_pt(float(spec["tick_label_pt"]), box_in[2], box_in[3], pw, ph)
+    f_tx_clause = f"layer.x.label.font={fid_tx}; layer.x2.label.font={fid_tx}; " if fid_tx > 0 else ""
+    gl_tx.lt_exec(
+        f"layer.x.grid.show=0; layer.y.grid.show=0; "
+        f"layer.x.thickness={bt_tx}; layer.x2.thickness={bt_tx}; "
+        f"layer.x.color={ink_tx}; layer.x2.color={ink_tx}; "
+        f"layer.x.ticks={tk_mask_tx}; layer.x2.ticks={tk_mask_tx}; "
+        f"layer.x.showMinorTicks=0; layer.x2.showMinorTicks=0; "
+        f"layer.x.maxTicks=5; layer.x2.maxTicks=5; "
+        f"{f_tx_clause}"
+        f"layer.x.label.pt={comp_tk_tx}; layer.x2.label.pt={comp_tk_tx}; "
+        f"layer.x.label.bold={bold_tx}; layer.x2.label.bold={bold_tx}; "
+        f"layer.x.label.color={ink_tx}; layer.x2.label.color={ink_tx}; "
+        f"XB.show=0; XT.show=0; YL.show=0; YR.show=0; label -r Legend;"
+    )
+    try:
+        xf0_cur = x_bounds[1] if panel.x_axis.invert else x_bounds[0]
+        xf1_cur = x_bounds[0] if panel.x_axis.invert else x_bounds[1]
+        tx1 = _eval_axis_formula(raw_formula, xf0_cur)
+        tx2 = _eval_axis_formula(raw_formula, xf1_cur)
+        auto_tx_step = linked_top.get("major_step") or ob.compute_nice_linear_step(
+            min(tx1, tx2), max(tx1, tx2), max_ticks=5
+        )
+        if auto_tx_step and abs(float(auto_tx_step)) > 0:
+            tx_inc_val = -abs(float(auto_tx_step)) if tx1 > tx2 else abs(float(auto_tx_step))
+            gl_tx.lt_exec(f"layer.x.inc={tx_inc_val}; layer.x2.inc={tx_inc_val};")
+    except Exception:
+        pass
+    top_lbl = str(linked_top.get("label") or "").strip()
+    if top_lbl:
+        ob.style_origin_native_axis_title(
+            gl_tx,
+            "XT",
+            top_lbl,
+            fontsize=float(spec["axis_title_pt"]),
+            color_int=ink_tx,
+            op=op,
+            gp=gp,
+            layer_num_1based=lay_tx_num,
+        )
+    ob.activate_layer(op, gp, 1)
+    return True
+
+
 def _eval_axis_formula(formula: str, x_val: float) -> float:
     expr = re.sub(r"\b[xX]\b", f"({float(x_val):.12g})", str(formula or "x").replace("^", "**"))
     safe_ns = {
@@ -3970,7 +4453,7 @@ def _apply_single_axis_layer_style(
     y_type = 2 if y_is_log else 1
 
     has_stat = any(ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box", "bar_dot_error") for ly in panel.layers)
-    has_forest = any(ly.mark == "forest_ci" for ly in panel.layers)
+    has_forest = any(ly.mark in ("forest_ci", "dumbbell_slope") for ly in panel.layers)
     is_cat_x = ((x_ax.axis_kind == "categorical") or has_stat) and not has_2d_mat and not has_forest
     is_cat_y = (y_ax.axis_kind == "categorical" or has_forest) and not has_2d_mat
 
@@ -4183,7 +4666,7 @@ def _apply_single_axis_layer_style(
         y_cats = list(y_ax.categories or [])
         if not y_cats:
             for ly in panel.layers:
-                if ly.mark == "forest_ci" and ly.categories:
+                if ly.categories:
                     y_cats = [str(c) for c in ly.categories]
                     break
         if y_cats:
@@ -4207,7 +4690,8 @@ def _apply_single_axis_layer_style(
             fit_yc_pt = (avail_left_in * upi_yc) / max(max_yc_em * 1.16 + 0.35, 1.0)
             yc_fs = min(19.5 if len(y_cats) >= 9 else tk_pt_use, max(15.0 if tk_pt_use >= 15.0 else 5.5, fit_yc_pt))
             comp_yc_pt = yc_fs if use_fixed_layer_scale else ot.compensate_origin_layer_pt(yc_fs, lw_in, lh_in, pw_in, ph_in)
-            rng_cat_y = _alloc_cat_label_col(y_ax.label or "CategoryY", y_cats)
+            y_cats_fmt = [_format_origin_cat_tick_text(str(c)) for c in y_cats]
+            rng_cat_y = _alloc_cat_label_col(y_ax.label or "CategoryY", y_cats_fmt)
             eff_yc_inc = -1 if y_invert else 1
             f_yc_clause = f"layer.y.label.font={f_id}; " if f_id > 0 else ""
             ob.activate_layer(op, gp, layer_num_1based)
@@ -4813,8 +5297,10 @@ def _render_dual_y_panel_page(
         side_layers = y1_layers if side == "y1" else y2_layers
 
         if is_bottom_layer:
+            is_open_l_dual = str(spec.get("axis_frame", "box")).strip().lower() in ("open_l", "l_frame", "open")
+            x_show_dual = 1 if is_open_l_dual else 3
             x_clause = (
-                f"layer.x.type={2 if x_log else 1}; layer.x.showAxes=3; "
+                f"layer.x.type={2 if x_log else 1}; layer.x.showAxes={x_show_dual}; "
                 f"layer.x.thickness={bt}; layer.x2.thickness={bt}; "
                 f"layer.x.color={ink_int}; layer.x2.color={ink_int}; "
                 f"layer.x.label.color={ink_int}; "
@@ -4947,6 +5433,10 @@ def _render_dual_y_panel_page(
                     y2_bounds = (0.0, eff_tpct)
             else:
                 gl_target.set_ylim(float(y_lim_use[0]), float(y_lim_use[1]))
+                if not y_log:
+                    inc_dy = ob.compute_nice_linear_step(float(y_lim_use[0]), float(y_lim_use[1]), max_ticks=5)
+                    inc_cmd = f" layer.y.inc={inc_dy}; layer.y2.inc={inc_dy};" if inc_dy else ""
+                    gl_target.lt_exec(f"layer.y.maxTicks=6; layer.y2.maxTicks=6;{inc_cmd}")
 
         if is_bottom_layer:
             if is_cat_x and cats:
@@ -4981,11 +5471,11 @@ def _render_dual_y_panel_page(
 
         if side == "y1":
             ob.style_origin_native_axis_title(
-                gl_target, "YL", ax_spec.label, fontsize=ax_title_pt, color_int=c_y, op=op, gp=gp, layer_num_1based=lay_num
+                gl_target, "YL", cg.compose_axis_title_unit(ax_spec.label, ax_spec.unit), fontsize=ax_title_pt, color_int=c_y, op=op, gp=gp, layer_num_1based=lay_num
             )
         else:
             ob.style_origin_native_axis_title(
-                gl_target, "YR", ax_spec.label, fontsize=ax_title_pt, color_int=c_y, op=op, gp=gp, layer_num_1based=lay_num
+                gl_target, "YR", cg.compose_axis_title_unit(ax_spec.label, ax_spec.unit), fontsize=ax_title_pt, color_int=c_y, op=op, gp=gp, layer_num_1based=lay_num
             )
 
         ob.sanitize_layer_frames_and_grids(gl_target, remove_default_legend=True, op=op, gp=gp, layer_num_1based=lay_num)
@@ -5023,9 +5513,22 @@ def _render_dual_y_panel_page(
             ob.activate_layer(op, gp, 2)
             gl_top.lt_exec("label -r Legend;")
             comb_leg = list(bot_leg) + list(top_leg)
+            explicit_corner = panel.legend_style in (
+                "corner_upper_left",
+                "corner_upper_right",
+                "corner_lower_left",
+                "corner_lower_right",
+            )
             ob.configure_custom_legend(
-                gl_bot, comb_leg, fontsize=leg_fs, horizontal=True, pos_mode="interior_top",
-                layer_rect_pct=rect_pct, op=op, gp=gp, layer_num_1based=1
+                gl_bot,
+                comb_leg,
+                fontsize=leg_fs,
+                horizontal=(not explicit_corner),
+                pos_mode=(panel.legend_style if explicit_corner else "interior_top"),
+                layer_rect_pct=rect_pct,
+                op=op,
+                gp=gp,
+                layer_num_1based=1,
             )
     else:
         ob.activate_layer(op, gp, 1)
@@ -5217,7 +5720,7 @@ def _apply_2d_mplot_colormap_and_zlevels(
         zd = p_c.zlevels
         zd["minors"] = 16
         lvls_adj = list(maj_levels)
-        lvls_adj[0] = z_lo - 1e-5 * z_span
+        lvls_adj[0] = 0.0 if abs(z_lo) < 1e-12 else (z_lo - 1e-5 * z_span)
         lvls_adj[-1] = z_hi + 1e-5 * z_span
         zd["levels"] = lvls_adj
         p_c.zlevels = zd
@@ -5384,8 +5887,8 @@ def _render_contour_2d_page(
     white_txt_int = ot.hex_to_origin_rgb_int("#FFFFFF")
     layout_spec = getattr(fig_spec, "layout", None)
     s_font_2d = max(0.22, float(spec.get("axis_title_pt", 28.0)) / 28.0)
-    cbar_tick_fs = 20.0
-    cbar_title_fs = 25.0
+    cbar_tick_fs = round(20.0 * min(1.0, s_font_2d), 2)
+    cbar_title_fs = round(25.0 * min(1.0, s_font_2d), 2)
     c_box_in_fixed: Optional[Tuple[float, float, float, float]] = None
     s_box_in_fixed: Optional[Tuple[float, float, float, float]] = None
 
@@ -5694,8 +6197,10 @@ def _render_contour_2d_page(
             cell_fs = 12.5
         elif max(nx, ny) >= 7:
             cell_fs = 15.0
+        elif max(nx, ny) >= 5 and is_heatmap:
+            cell_fs = round(max(11.5, min(15.2, 16.2 * min(1.0, s_font_2d))), 2)
         else:
-            base_hm_target = max(20.0, min(22.0, float(contour_layer.value_label_size_pt or 20.5)))
+            base_hm_target = max(16.0, min(20.5, float(contour_layer.value_label_size_pt or 19.5) * min(1.0, s_font_2d)))
             cell_fs = min(base_hm_target, float(spec["callout_pt"])) if page_w < 5.5 else base_hm_target
         comp_cell_fs = ob._compute_compensated_layer_pt(op, gp, 1, cell_fs)
         v_fmt = mat_s.label_format or contour_layer.label_format or mat_s.value_format or "{:.2f}"
@@ -5916,7 +6421,7 @@ def _render_ternary_page(
 
     scale_min = min(pw / 10.4, ph / 7.8)
     side_in = round(4.75 * scale_min, 4)
-    left_in = round(0.5 * (pw - side_in), 4)
+    left_in = round(0.5 * (pw - side_in) - 0.85 * (pw / 10.4), 4)
     top_in = round(0.92 * (ph / 7.8), 4)
     gl.lt_exec(f"layer.unit=2; layer.left={left_in}; layer.top={top_in}; layer.width={side_in}; layer.height={side_in};")
 
@@ -6121,11 +6626,19 @@ def _render_ternary_page(
             fontsize=min(float(spec["legend_pt"]) * 1.05, 20.0 * (ph / 7.8)),
             horizontal=False,
             pos_mode="page_upper_right",
-            layer_rect_pct=(58.0, 10.0, 38.0, 22.0),
+            layer_rect_pct=(68.5, 6.0, 30.0, 24.0),
             op=op,
             gp=gp,
             layer_num_1based=1,
         )
+    _record_graph_render_meta(
+        gp.name,
+        {panel.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None}},
+        [
+            _norm_axis_target(1, "x", scale="linear", limits=(0.0, 1.0)),
+            _norm_axis_target(1, "y", scale="linear", limits=(0.0, 1.0)),
+        ],
+    )
     return gp
 
 
@@ -6266,7 +6779,7 @@ def _render_polar_radar_page(
 
         scale_min = min(pw / 10.4, ph / 7.8)
         side_in = round(5.25 * scale_min, 4)
-        left_in = round(0.5 * (pw - side_in), 4)
+        left_in = round(0.5 * (pw - side_in) - 0.75 * (pw / 10.4), 4)
         top_in = round(0.95 * (ph / 7.8), 4)
         ob.set_graph_page_inches(gp, pw, ph)
         ob.activate_layer(op, gp, 1)
@@ -6356,11 +6869,19 @@ def _render_polar_radar_page(
                 fontsize=min(float(spec["legend_pt"]), 21.0 * (ph / 7.8)),
                 horizontal=False,
                 pos_mode="page_upper_right",
-                layer_rect_pct=(66.0, 6.0, 32.0, 20.0),
+                layer_rect_pct=(69.0, 6.0, 29.5, 22.0),
                 op=op,
                 gp=gp,
                 layer_num_1based=1,
             )
+        _record_graph_render_meta(
+            gp.name,
+            {panel.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None}},
+            [
+                _norm_axis_target(1, "x", scale="linear", limits=(0.0, 360.0)),
+                _norm_axis_target(1, "y", scale="linear", limits=(float(r_lo), float(r_max))),
+            ],
+        )
         return gp
 
     # Cartesian Equal-Aspect Radar Web (`panel.coord == "radar"`)
@@ -6371,7 +6892,7 @@ def _render_polar_radar_page(
 
     scale_min = min(pw / 10.4, ph / 7.8)
     side_in = round(5.30 * scale_min, 4)
-    left_in = round(0.5 * (pw - side_in) - 0.20 * (pw / 10.4), 4)
+    left_in = round(0.5 * (pw - side_in) - 0.85 * (pw / 10.4), 4)
     top_in = round(1.22 * (ph / 7.8), 4)
     rect_rad_pct = ot.rect_in_to_page_pct(left_in, top_in, side_in, side_in, pw, ph)
 
@@ -6545,11 +7066,19 @@ def _render_polar_radar_page(
             fontsize=min(float(spec["legend_pt"]), 19.0 * (ph / 7.8)),
             horizontal=False,
             pos_mode="page_upper_right",
-            layer_rect_pct=(64.0, 3.5, 33.5, 24.0),
+            layer_rect_pct=(68.5, 4.0, 30.0, 24.0),
             op=op,
             gp=gp,
             layer_num_1based=1,
         )
+    _record_graph_render_meta(
+        gp.name,
+        {panel.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None}},
+        [
+            _norm_axis_target(1, "x", scale="linear", limits=(-1.35, 1.35)),
+            _norm_axis_target(1, "y", scale="linear", limits=(-1.35, 1.35)),
+        ],
+    )
     return gp
 
 
@@ -7182,7 +7711,8 @@ def _render_single_panel_page(
         return _render_contour_2d_page(op, dummy_fig, panel, None, page_lname, pal_tmp_dir)
 
     spec = ob.get_active_spec()
-    tpl = _resolve_clean_origin_template(panel.layers)
+    has_bub_cb = bool(panel.meta.get("has_bubble_colorbar"))
+    tpl = "Heat_Map_With_Labels" if has_bub_cb else _resolve_clean_origin_template(panel.layers)
     gp = oc.safe_new_graph(op, lname=page_lname, template=tpl)
 
     pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
@@ -7211,10 +7741,11 @@ def _render_single_panel_page(
         (
             max((len(str(c)) for c in (panel.y1_axis.categories or ly.categories or [])), default=0)
             for ly in panel.layers
-            if ly.mark == "forest_ci"
+            if ly.mark in ("forest_ci", "dumbbell_slope", "ridge_joyplot", "bubble_4d")
         ),
         default=0,
     )
+    has_bub_cb = bool(panel.meta.get("has_bubble_colorbar"))
     if has_at_risk and at_risk_tbl is not None:
         max_arm_ch_pre = max((len(str(r.get("name", ""))) for r in at_risk_tbl.get("rows", [])), default=8)
         sx_pg = pw / 10.40
@@ -7236,12 +7767,22 @@ def _render_single_panel_page(
             round(4.28 * sy_pg, 4),
         )
     elif forest_max_y_len >= 12 and pw >= 6.0:
-        left_f = min(3.15, max(2.55, 0.55 + 0.13 * forest_max_y_len))
-        w_f = max(5.40, 8.55 - left_f)
+        sx_pg_f = pw / 10.40
+        base_right_f = float(spec["box_rect_left_in"]) + float(spec["box_rect_w_in"])
+        left_f = min(3.15 * sx_pg_f, max(float(spec["box_rect_left_in"]), (0.55 + 0.13 * forest_max_y_len) * sx_pg_f))
+        right_cb_res = (1.35 * sx_pg_f) if has_bub_cb else 0.0
+        w_f = max(2.80 * sx_pg_f, base_right_f - left_f - right_cb_res)
         box_in = (
             round(left_f, 3),
             float(spec["box_rect_top_in"]),
             round(w_f, 3),
+            float(spec["box_rect_h_in"]),
+        )
+    elif has_bub_cb:
+        box_in = (
+            float(spec["box_rect_left_in"]),
+            float(spec["box_rect_top_in"]),
+            max(3.4, float(spec["box_rect_w_in"]) - 1.35 * (pw / 10.40)),
             float(spec["box_rect_h_in"]),
         )
     else:
@@ -7377,7 +7918,7 @@ def _render_single_panel_page(
         yf0, yf1 = (y_bounds[1], y_bounds[0]) if panel.y1_axis.invert else (y_bounds[0], y_bounds[1])
         gl.set_xlim(xf0, xf1)
         gl.set_ylim(yf0, yf1)
-        has_forest_sp = any(ly.mark == "forest_ci" for ly in panel.layers)
+        has_forest_sp = any(ly.mark in ("forest_ci", "dumbbell_slope") for ly in panel.layers)
         is_cat_x_sp = ((panel.x_axis.axis_kind == "categorical") or has_stat or any(ly.mark == "bar_dot_error" for ly in panel.layers)) and not has_forest_sp
         is_cat_y_sp = (panel.y1_axis.axis_kind == "categorical") or has_forest_sp
         lt_relock: List[str] = []
@@ -7407,61 +7948,7 @@ def _render_single_panel_page(
 
     # Nonlinear Formula-Linked Top X Axis (`panel.x_axis.linked_top`)
     if has_linked_top and isinstance(linked_top, dict):
-        ob.activate_layer(op, gp, 1)
-        gl.lt_exec("layer.x.showAxes=1; layer.y.showAxes=3;")
-        raw_formula = str(linked_top.get("formula") or "1239.84193/x").strip()
-        expr_x1 = re.sub(r"\b[xX]\b", "X1", raw_formula)
-        expr_x2 = re.sub(r"\b[xX]\b", "X2", raw_formula)
-        gp.activate()
-        op.lt_exec(
-            f"layadd userdef:=1 bottom:=0 top:=1 left:=0 right:=0 linkto:=1 xaxis:=custom x1:={expr_x1} x2:={expr_x2};"
-        )
-        lay_tx_num = int(gp.obj.Layers.Count)
-        gl_tx = gp[lay_tx_num - 1]
-        ob.activate_layer(op, gp, lay_tx_num)
-        bt_tx = float(spec["box_lw_pt"])
-        ink_tx = ot.hex_to_origin_rgb_int(panel.y1_axis.color or "#111111")
-        fid_tx = ob.get_font_id(op)
-        bold_tx = int(spec["bold_int"])
-        comp_tk_tx = ot.compensate_origin_layer_pt(float(spec["tick_label_pt"]), box_in[2], box_in[3], pw, ph)
-        f_tx_clause = f"layer.x.label.font={fid_tx}; layer.x2.label.font={fid_tx}; " if fid_tx > 0 else ""
-        gl_tx.lt_exec(
-            f"layer.x.grid.show=0; layer.y.grid.show=0; "
-            f"layer.x.thickness={bt_tx}; layer.x2.thickness={bt_tx}; "
-            f"layer.x.color={ink_tx}; layer.x2.color={ink_tx}; "
-            f"layer.x.ticks=1; layer.x2.ticks=1; "
-            f"layer.x.showMinorTicks=0; layer.x2.showMinorTicks=0; "
-            f"layer.x.maxTicks=5; layer.x2.maxTicks=5; "
-            f"{f_tx_clause}"
-            f"layer.x.label.pt={comp_tk_tx}; layer.x2.label.pt={comp_tk_tx}; "
-            f"layer.x.label.bold={bold_tx}; layer.x2.label.bold={bold_tx}; "
-            f"layer.x.label.color={ink_tx}; layer.x2.label.color={ink_tx}; "
-            f"XB.show=0; XT.show=0; YL.show=0; YR.show=0; label -r Legend;"
-        )
-        try:
-            xf0_cur = (x_bounds[1] if panel.x_axis.invert else x_bounds[0])
-            xf1_cur = (x_bounds[0] if panel.x_axis.invert else x_bounds[1])
-            tx1 = _eval_axis_formula(raw_formula, xf0_cur)
-            tx2 = _eval_axis_formula(raw_formula, xf1_cur)
-            auto_tx_step = linked_top.get("major_step") or ob.compute_nice_linear_step(min(tx1, tx2), max(tx1, tx2), max_ticks=5)
-            if auto_tx_step and abs(float(auto_tx_step)) > 0:
-                tx_inc_val = -abs(float(auto_tx_step)) if tx1 > tx2 else abs(float(auto_tx_step))
-                gl_tx.lt_exec(f"layer.x.inc={tx_inc_val}; layer.x2.inc={tx_inc_val};")
-        except Exception:
-            pass
-        top_lbl = str(linked_top.get("label") or "").strip()
-        if top_lbl:
-            ob.style_origin_native_axis_title(
-                gl_tx,
-                "XT",
-                top_lbl,
-                fontsize=float(spec["axis_title_pt"]),
-                color_int=ink_tx,
-                op=op,
-                gp=gp,
-                layer_num_1based=lay_tx_num,
-            )
-        ob.activate_layer(op, gp, 1)
+        _attach_linked_top_x_axis(op, gp, gl, panel, x_bounds, box_in, pw, ph, spec)
 
     if panel.insets:
         _render_insets_for_panel(op, gp, gl, 1, panel, wb, used_sheets, pal_tmp_dir, x_bounds, y_bounds)
@@ -7543,7 +8030,7 @@ def _render_single_panel_page(
                     if isinstance(xv_k, (int, float)) and isinstance(yv_k, (int, float)):
                         fx_k = ob._map_data_to_frac(float(xv_k), x_bounds[0], x_bounds[1], panel.x_axis.invert, False)
                         fy_k = ob._map_data_to_frac(float(yv_k), y_bounds[0], y_bounds[1], False, False)
-                        if fx_k < 0.46 and fy_k < 0.34:
+                        if fx_k < 0.36 and fy_k < 0.24:
                             ll_hits += 1
         if ll_hits == 0 and chosen_leg_corner != "corner_lower_left":
             _h_leg = max(rect_for_leg[3], 1e-6)
@@ -7552,7 +8039,11 @@ def _render_single_panel_page(
             pos_km = 2
         else:
             sx_pct = rect_for_leg[0] + rect_for_leg[2] - 2.2
-            leg_offset_pct = (len(all_leg) * 4.8 + 5.5) if chosen_leg_corner == "corner_upper_right" else 4.5
+            leg_offset_pct = (
+                (len(all_leg) * 4.8 + 5.5)
+                if chosen_leg_corner == "corner_upper_right"
+                else (11.5 if use_interior_top_leg else 4.5)
+            )
             sy0_pct = rect_for_leg[1] + leg_offset_pct
             pos_km = 1
         for k_li, k_txt in enumerate(km_sum_lines):
@@ -7560,6 +8051,52 @@ def _render_single_panel_page(
                 op, gp, gl, 1, f"KMSum_{k_li+1}", _format_origin_guide_text(str(k_txt)),
                 sx_pct, sy0_pct + k_li * line_dy_pct, fontsize=sum_fs, color_int=sum_ink, pos_scatter=pos_km, format_math=False,
             )
+
+    if has_bub_cb and panel.z_axis is not None:
+        ob.activate_layer(op, gp, 1)
+        y_cap_cmd = " layer.y.maxTicks=6;" if panel.y1_axis.axis_kind != "categorical" else ""
+        gl.lt_exec(f"layer.x.label.rotate=0; layer.x.maxTicks=6;{y_cap_cmd}")
+        bub_c_lo, bub_c_hi = 0.0, 1.0
+        for ly_b in panel.layers:
+            if ly_b.mark == "bubble_4d" and ly_b.series:
+                sb0 = ly_b.series[0]
+                c_raw_b = sb0.meta.get("c_limits")
+                c_v_b = [float(v) for v in (sb0.meta.get("color_values") or [])]
+                if isinstance(c_raw_b, (list, tuple)) and len(c_raw_b) == 2:
+                    bub_c_lo, bub_c_hi = float(min(c_raw_b)), float(max(c_raw_b))
+                elif c_v_b:
+                    bub_c_lo, bub_c_hi = min(c_v_b), max(c_v_b)
+                break
+        dec_bub = _clean_colorbar_decimals(bub_c_lo, bub_c_hi)
+        face_dw_b = int(ob.get_font_face_dword(op, str(spec.get("font_family") or "Times New Roman")))
+        f_id_b = ob.get_font_id(op)
+        bold_b = int(spec["bold_int"])
+        ink_b = ot.hex_to_origin_rgb_int("#111111")
+        z_raw_b = str(panel.z_axis.label or "").strip()
+        z_rich_b = ob.prepare_plot_label_rich_text(
+            cg.compose_axis_title_unit(z_raw_b, panel.z_axis.unit), format_math=True
+        ) if z_raw_b else ""
+        comp_cb_tk = ob._compute_compensated_layer_pt(op, gp, 1, float(spec["tick_label_pt"]) * 0.85)
+        comp_cb_tit = ob._compute_compensated_layer_pt(op, gp, 1, float(spec["axis_title_pt"]) * 0.85)
+        oc.style_native_colorscale(
+            op,
+            gp.name,
+            0,
+            left_pct_of_layer=103.5,
+            top_pct_of_layer=0.0,
+            height_pct_of_layer=100.0,
+            bar_thickness_pct=68.0,
+            tick_pt=comp_cb_tk,
+            title_pt=comp_cb_tit,
+            face_dword=face_dw_b,
+            font_id=f_id_b,
+            bold_int=bold_b,
+            ink_int=ink_b,
+            border_width=float(spec["inset_box_lw_pt"]),
+            title_rich=z_rich_b,
+            dec_places=dec_bub,
+            gl_fallback=gl,
+        )
 
     _sp_auto_pad = bool((use_interior_top_leg and not panel.equal_aspect) or has_stacked_100 or panel.equal_aspect)
     _sp_targets: List[Dict[str, Any]] = [
@@ -8318,12 +8855,23 @@ def _render_xy_fit_and_band_page(
     """
     spec = ob.get_active_spec()
     pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
-    box_in = (
-        float(spec["box_rect_left_in"]),
-        float(spec["box_rect_top_in"]),
-        float(spec["box_rect_w_in"]),
-        float(spec["box_rect_h_in"]),
-    )
+    sy_pg = ph / 7.80
+    linked_top = getattr(panel.x_axis, "linked_top", None)
+    has_linked_top = isinstance(linked_top, dict) and bool(linked_top)
+    if has_linked_top:
+        box_in = (
+            float(spec["box_rect_left_in"]),
+            round(1.52 * sy_pg, 4),
+            float(spec["box_rect_w_in"]),
+            round(4.28 * sy_pg, 4),
+        )
+    else:
+        box_in = (
+            float(spec["box_rect_left_in"]),
+            float(spec["box_rect_top_in"]),
+            float(spec["box_rect_w_in"]),
+            float(spec["box_rect_h_in"]),
+        )
     rect_use = ot.rect_in_to_page_pct(*box_in, pw, ph)
 
     gp = op.new_graph(lname=page_lname)
@@ -8557,6 +9105,9 @@ def _render_xy_fit_and_band_page(
     gl.set_ylim(yf0, yf1)
     gl.lt_exec(f"layer.x.from={xf0}; layer.x.to={xf1}; layer.y.from={yf0}; layer.y.to={yf1};")
 
+    if has_linked_top:
+        _attach_linked_top_x_axis(op, gp, gl, panel, x_bounds, box_in, pw, ph, spec)
+
     _xyf_targets: List[Dict[str, Any]] = [
         _norm_axis_target(
             1,
@@ -8704,13 +9255,16 @@ def _render_bode_dual_panel_page(
     top_x_show_lbl = 1 if top_x_mode == "show" else 0
     top_x_minor = 0 if top_x_mode == "hide" else 8
 
+    bode_is_open_l = str(spec.get("axis_frame", "box")).strip().lower() in ("open_l", "l_frame", "open")
+    bode_show_axes = 1 if bode_is_open_l else 3
+
     ob.activate_layer(op, gp, 1)
     gl_top.lt_exec(
         f"layer.unit=2; layer.left={li1}; layer.top={top1_in}; layer.width={wi1}; layer.height={sub_h1_in}; "
         f"{bode_fixed_clause}"
         f"layer.x.grid.show=0; layer.y.grid.show=0; "
         f"layer.x.type=2; layer.y.type={2 if y_is_log_top else 1}; "
-        f"layer.x.showAxes=3; layer.y.showAxes=3; "
+        f"layer.x.showAxes={bode_show_axes}; layer.y.showAxes={bode_show_axes}; "
         f"layer.x.thickness={bt}; layer.y.thickness={bt}; "
         f"layer.x2.thickness={bt}; layer.y2.thickness={bt}; "
         f"layer.x.color={ink_int}; layer.y.color={ink_int}; "
@@ -8799,7 +9353,7 @@ def _render_bode_dual_panel_page(
         f"{bode_fixed_clause}"
         f"layer.x.grid.show=0; layer.y.grid.show=0; "
         f"layer.x.type=2; layer.y.type={2 if y_is_log_bot else 1}; "
-        f"layer.x.showAxes=3; layer.y.showAxes=3; "
+        f"layer.x.showAxes={bode_show_axes}; layer.y.showAxes={bode_show_axes}; "
         f"layer.x.thickness={bt}; layer.y.thickness={bt}; "
         f"layer.x2.thickness={bt}; layer.y2.thickness={bt}; "
         f"layer.x.color={ink_int}; layer.y.color={ink_int}; "
@@ -8956,6 +9510,472 @@ def _render_bode_dual_panel_page(
     return gp
 
 
+def _clean_colorbar_decimals(lo: float, hi: float) -> int:
+    """Choose clean non-cluttered decimal precision for native Origin SPECTRUM1 colorbars."""
+    span = abs(float(hi) - float(lo))
+    if span <= 1e-12:
+        return 1
+    if span >= 5.0 and abs(lo - round(lo)) < 1e-3 and abs(hi - round(hi)) < 1e-3:
+        if span >= 10.0 or abs((span / 4.0) - round(span / 4.0)) < 1e-3 or abs((span / 5.0) - round(span / 5.0)) < 1e-3:
+            return 0
+    if span >= 2.0:
+        return 1
+    return 2
+
+
+def _render_surface_4d_page(
+    op: Any,
+    fig_spec: cg.FigureSpec,
+    panel: cg.PanelSpec,
+    page_lname: str,
+    pal_tmp_dir: Path,
+) -> Any:
+    """
+    Render native 3D/4D OpenGL Surface (`glCMAPProject` / `glCMAP`) or 3D Waterfall (`glWater3D`)
+    using the OriginPro 2024 verified LabTalk/SWIG pipeline.
+    """
+    spec = ob.get_active_spec()
+    pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
+    ly = panel.layers[0]
+    s0 = ly.series[0]
+    meta_s = dict(s0.meta or {})
+    sub_kind = str(meta_s.get("surface_style") or fig_spec.subtype or "surface_projection").strip().lower()
+    font_fam = str(spec.get("font_family") or "Times New Roman").strip()
+    face_dw = int(ob.get_font_face_dword(op, font_fam))
+    f_id = ob.get_font_id(op)
+    bold_i = int(spec["bold_int"])
+    ink_int = ot.hex_to_origin_rgb_int("#111111")
+    ax_3d = min(28.0, max(16.0, float(spec["axis_title_pt"]) * 0.95))
+    tk_3d = min(22.0, max(12.0, float(spec["tick_label_pt"]) * 0.88))
+    cb_tk_3d = min(20.0, max(12.0, float(spec["tick_label_pt"]) * 0.82))
+    cb_tit_3d = min(23.0, max(13.0, float(spec["axis_title_pt"]) * 0.82))
+
+    x_arr = np.asarray(s0.matrix_x or list(range(len((s0.matrix_z or [[]])[0]))), dtype=float)
+    y_arr = np.asarray(s0.matrix_y or list(range(len(s0.matrix_z or []))), dtype=float)
+    z_np = np.asarray(s0.matrix_z, dtype=float)
+    ny, nx = z_np.shape
+
+    x_title = ob.prepare_plot_label_rich_text(cg.compose_axis_title_unit(panel.x_axis.label, panel.x_axis.unit), format_math=True)
+    y_title = ob.prepare_plot_label_rich_text(cg.compose_axis_title_unit(panel.y1_axis.label, panel.y1_axis.unit), format_math=True)
+    z_raw_lbl = panel.z_axis.label if panel.z_axis is not None else "Z"
+    z_raw_u = panel.z_axis.unit if panel.z_axis is not None else None
+    z_title = ob.prepare_plot_label_rich_text(cg.compose_axis_title_unit(z_raw_lbl, z_raw_u), format_math=True)
+    c_lbl_raw = str(meta_s.get("c_label") or z_raw_lbl or "Value")
+    c_title = ob.prepare_plot_label_rich_text(cg.compose_axis_title_unit(c_lbl_raw, meta_s.get("c_unit")), format_math=True)
+
+    # Escape backslashes once for LabTalk double-quoted string literals
+    def _lt_q(val: str) -> str:
+        return str(val or "").replace('"', '\\"')
+
+    if sub_kind == "waterfall_3d" or ly.mark == "waterfall_3d":
+        gp = oc.safe_new_graph(op, lname=page_lname, template="glWater3D")
+        ob.set_graph_page_inches(gp, pw, ph)
+        gl = gp[0]
+        wb = op.new_book("w", lname=f"{page_lname}_Water3D")
+        ws = wb[0]
+        ws.cols = 1 + ny
+        ws.from_list(0, x_arr.tolist(), lname=panel.x_axis.label or "X", axis="X")
+        slice_lbls = list(meta_s.get("slice_labels") or [f"{yv:g}" for yv in y_arr])
+        for row_i in range(ny):
+            sl_nm = str(slice_lbls[row_i]) if row_i < len(slice_lbls) else f"{y_arr[row_i]:g}"
+            ws.from_list(1 + row_i, z_np[row_i].tolist(), lname=sl_nm, axis="Y")
+        ws.cols_axis("X" + "Y" * ny)
+
+        stops = list(ly.palette_colors or ot.get_scheme_color_stops(ly.color_scheme or "viridis"))
+        row_cols = ot.interpolate_color_stops(stops, max(2, ny))
+        ob.activate_layer(op, gp, 1)
+        for row_i in range(ny):
+            gl.add_plot(ws, coly=1 + row_i, colx=0, type="?")
+            hx = ot.normalize_hex(row_cols[row_i % len(row_cols)])
+            r_c, g_c, b_c = int(hx[1:3], 16), int(hx[3:5], 16), int(hx[5:7], 16)
+            gl.lt_exec(f"set plot{row_i + 1} -c color({r_c},{g_c},{b_c}); set plot{row_i + 1} -w 900;")
+        gl.rescale()
+        gl.lt_exec(
+            f'xb.text$="{_lt_q(x_title)}"; yl.text$="{_lt_q(z_title)}"; '
+            f'zf.text$="{_lt_q(y_title)}"; zb.text$="{_lt_q(y_title)}"; '
+            f'xb.font=font("{font_fam}"); yl.font=font("{font_fam}"); zf.font=font("{font_fam}"); zb.font=font("{font_fam}"); '
+            f"xb.fsize={ax_3d:.1f}; yl.fsize={ax_3d:.1f}; zf.fsize={ax_3d:.1f}; zb.fsize={ax_3d:.1f}; "
+            f"xb.bold={bold_i}; yl.bold={bold_i}; zf.bold={bold_i}; zb.bold={bold_i}; "
+            f'layer.x.label.font=font("{font_fam}"); layer.y.label.font=font("{font_fam}"); layer.z.label.font=font("{font_fam}"); '
+            f"layer.x.label.pt={tk_3d:.1f}; layer.y.label.pt={tk_3d:.1f}; layer.z.label.pt={tk_3d:.1f}; "
+            f"layer.x.label.bold={bold_i}; layer.y.label.bold={bold_i}; layer.z.label.bold={bold_i}; "
+            f"layer.x.maxTicks=5; layer.y.maxTicks=5; layer.z.maxTicks=6;"
+        )
+        _record_graph_render_meta(gp.name, {panel.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None}}, [])
+        return gp
+
+    tpl_3d = "glCMAP" if sub_kind == "surface" else "glCMAPProject"
+    gp = oc.safe_new_graph(op, lname=page_lname, template=tpl_3d)
+    ob.set_graph_page_inches(gp, pw, ph)
+    gl = gp[0]
+
+    mc_raw = meta_s.get("matrix_c")
+    has_4d_c = mc_raw is not None
+    c_np = np.asarray(mc_raw, dtype=float) if has_4d_c else z_np
+
+    mb = op.new_book("m", lname=f"{page_lname}_Mat4D")
+    ms = mb[0]
+    if has_4d_c:
+        ms.from_np(np.stack([z_np, c_np], axis=0))
+    else:
+        ms.from_np2d(z_np)
+    ms.lt_exec(f"mdim cols:={nx} rows:={ny} x1:={float(x_arr[0])} x2:={float(x_arr[-1])} y1:={float(y_arr[0])} y2:={float(y_arr[-1])};")
+
+    ob.activate_layer(op, gp, 1)
+    p1 = gl.add_plot(ms, colz=0, type="?")
+    if has_4d_c:
+        mo0 = ms.obj[0].DatasetName
+        mo1 = ms.obj[1].DatasetName
+        gl.lt_exec(f"set {mo0} -b3c {mo1};")
+
+    gl.rescale()
+    if panel.x_axis.limits is not None:
+        gl.set_xlim(float(panel.x_axis.limits[0]), float(panel.x_axis.limits[1]))
+    if panel.y1_axis.limits is not None:
+        gl.set_ylim(float(panel.y1_axis.limits[0]), float(panel.y1_axis.limits[1]))
+    if panel.z_axis is not None and panel.z_axis.limits is not None:
+        gl.set_zlim(float(panel.z_axis.limits[0]), float(panel.z_axis.limits[1]))
+
+    rotx = meta_s.get("rotx")
+    roty = meta_s.get("roty")
+    rotz = meta_s.get("rotz")
+    if rotx is not None:
+        gl.lt_exec(f"layer.gl.rotx={float(rotx)};")
+    if roty is not None:
+        gl.lt_exec(f"layer.gl.roty={float(roty)};")
+    if rotz is not None:
+        gl.lt_exec(f"layer.gl.rotz={float(rotz)};")
+
+    c_lims_raw = meta_s.get("c_limits")
+    if isinstance(c_lims_raw, (list, tuple)) and len(c_lims_raw) == 2:
+        c_lo, c_hi = float(min(c_lims_raw)), float(max(c_lims_raw))
+    else:
+        c_lo, c_hi = float(np.nanmin(c_np)), float(np.nanmax(c_np))
+    if abs(c_hi - c_lo) < 1e-12:
+        c_hi = c_lo + 1.0
+    pal_3d_f = pal_tmp_dir / f"{gp.name}_3d.pal"
+    _apply_2d_mplot_colormap_and_zlevels(p1, ly, pal_3d_f, c_lo, c_hi)
+
+    gl.lt_exec(f'xb.text$="{_lt_q(x_title)}"; yl.text$="{_lt_q(y_title)}";')
+    for znm in ("zb", "zf", "zl", "zr"):
+        gl.lt_exec(f'{znm}.text$="{_lt_q(z_title)}"; {znm}.font=font("{font_fam}"); {znm}.fsize={ax_3d:.1f}; {znm}.bold={bold_i};')
+    gl.lt_exec(
+        f'xb.font=font("{font_fam}"); yl.font=font("{font_fam}"); xb.fsize={ax_3d:.1f}; yl.fsize={ax_3d:.1f}; '
+        f"xb.bold={bold_i}; yl.bold={bold_i}; "
+        f'layer.x.label.font=font("{font_fam}"); layer.y.label.font=font("{font_fam}"); layer.z.label.font=font("{font_fam}"); '
+        f"layer.x.label.pt={tk_3d:.1f}; layer.y.label.pt={tk_3d:.1f}; layer.z.label.pt={tk_3d:.1f}; "
+        f"layer.x.label.bold={bold_i}; layer.y.label.bold={bold_i}; layer.z.label.bold={bold_i}; "
+        f"layer.x.maxTicks=5; layer.y.maxTicks=5; layer.z.maxTicks=6;"
+    )
+    if meta_s.get("show_mesh") is False:
+        gl.lt_exec("range rs3 = !1; set rs3 -m 0;")
+
+    dec_c = _clean_colorbar_decimals(c_lo, c_hi)
+    oc.style_native_colorscale(
+        op,
+        gp.name,
+        0,
+        left_pct_of_layer=91.0,
+        top_pct_of_layer=8.0,
+        height_pct_of_layer=72.0,
+        bar_thickness_pct=70.0,
+        tick_pt=cb_tk_3d,
+        title_pt=cb_tit_3d,
+        face_dword=face_dw,
+        font_id=f_id,
+        bold_int=bold_i,
+        ink_int=ink_int,
+        border_width=max(1.2, float(spec["inset_box_lw_pt"])),
+        title_rich=c_title,
+        dec_places=dec_c,
+        gl_fallback=gl,
+    )
+    _record_graph_render_meta(gp.name, {panel.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None}}, [])
+    return gp
+
+
+def _render_lshape_triple_page(
+    op: Any,
+    fig_spec: cg.FigureSpec,
+    page_lname: str,
+    pal_tmp_dir: Path,
+) -> Any:
+    """Render 3-layer L-shaped figure (`marginal_joint_lshape` or `lshape_operando_triple`) with aligned frames."""
+    spec = ob.get_active_spec()
+    pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
+    p_by_role = {str(p.meta.get("lshape_role") or ""): p for p in fig_spec.panels}
+    p_main = p_by_role.get("main") or fig_spec.panels[0]
+    p_top = p_by_role.get("top") or fig_spec.panels[1]
+    p_right = p_by_role.get("right") or fig_spec.panels[2]
+
+    has_2d_main = any(ly.mark in ("contour_pseudocolor", "matrix_heatmap") for ly in p_main.layers)
+    def_main = (17.5, 30.5, 47.0, 52.5) if has_2d_main else (18.5, 30.5, 52.0, 52.5)
+    r_main = tuple(float(v) for v in (p_main.meta.get("explicit_rect_pct") or def_main))
+    r_top = tuple(float(v) for v in (p_top.meta.get("explicit_rect_pct") or (r_main[0], 8.5, r_main[2], 19.5)))
+    def_rw = 16.0 if has_2d_main else 19.5
+    def_gap = 3.6 if has_2d_main else 2.5
+    r_right = tuple(float(v) for v in (p_right.meta.get("explicit_rect_pct") or (r_main[0] + r_main[2] + def_gap, r_main[1], def_rw, r_main[3])))
+
+    tpl_main = "Heat_Map_With_Labels" if has_2d_main else None
+    gp = oc.safe_new_graph(op, lname=page_lname, template=tpl_main)
+    ob.set_graph_page_inches(gp, pw, ph)
+    wb = op.new_book("w", lname=f"{page_lname}_LShape")
+    used_sheets: set[str] = set()
+
+    ax_pt = min(25.0, float(spec["axis_title_pt"]) * 0.90)
+    tk_pt = min(20.5, float(spec["tick_label_pt"]) * 0.88)
+    leg_pt = min(18.5, float(spec["legend_pt"]) * 0.85)
+    bold_i = int(spec["bold_int"])
+    f_id = ob.get_font_id(op)
+    ink_int = ot.hex_to_origin_rgb_int("#111111")
+
+    # Layer 1: Main panel (Cartesian scatter/ellipses OR 2D contour pseudocolor)
+    gl_main = gp[0]
+    ob.activate_layer(op, gp, 1)
+    main_leg: List[Tuple[Any, ...]] = []
+    pc_main = None
+    z_lo_m, z_hi_m = 0.0, 1.0
+    if has_2d_main:
+        c_ly = next(ly for ly in p_main.layers if ly.mark in ("contour_pseudocolor", "matrix_heatmap"))
+        mat_s = c_ly.series[0]
+        z_np = np.asarray(mat_s.matrix_z, dtype=float)
+        xa = [float(v) for v in (mat_s.matrix_x or list(range(1, z_np.shape[1] + 1)))]
+        ya = [float(v) for v in (mat_s.matrix_y or list(range(1, z_np.shape[0] + 1)))]
+        z_lo_m, z_hi_m = _resolve_contour_2d_z_range(z_np, p_main, c_ly)
+        z_clip = np.clip(z_np, z_lo_m, z_hi_m)
+        z_rnd, y_lo_m, y_hi_m = _prepare_contour_2d_render_matrix(
+            z_clip, has_y_lbls=False, hide_contour_lines=bool(c_ly.hide_contour_lines), y1=ya[0], y2=ya[-1]
+        )
+        mb = op.new_book("m", lname=f"{page_lname}_Mat")
+        ms = mb[0]
+        ms.from_np(z_rnd)
+        ms.xymap = (xa[0], xa[-1], y_lo_m, y_hi_m)
+        pcode = 105 if c_ly.hide_contour_lines else 226
+        pc_main = gl_main.add_mplot(ms, 0, type=pcode)
+        gl_main.lt_exec("if (exist(3DCOLOR, 16)) { label -r 3DCOLOR; }; layer.speed.mode=0;")
+        pal_f = pal_tmp_dir / f"{gp.name}_ls2d.pal"
+        _apply_2d_mplot_colormap_and_zlevels(pc_main, c_ly, pal_f, z_lo_m, z_hi_m)
+        try:
+            tr_hm_l = pc_main.obj.Theme
+            if tr_hm_l is not None and pcode == 105:
+                tr_hm_l.SetDoubleValue(0.0, "SeparatorWidth")
+                if tr_hm_l.DataPlot is not None:
+                    tr_hm_l.DataPlot.SetDoubleValue(0.0, "MeshLineWidth")
+                if getattr(tr_hm_l, "Label", None) is not None:
+                    tr_hm_l.Label.SetIntValue(0, "Enable")
+                pc_main.obj.Theme = tr_hm_l
+        except Exception:
+            pass
+    else:
+        for ly in p_main.layers:
+            main_leg.extend(_plot_layer_into_glayer(op, gp, gl_main, 1, ly, p_main, wb, used_sheets, pal_tmp_dir))
+
+    xb_m, yb_m = _apply_single_axis_layer_style(
+        op, gp, gl_main, 1, p_main, rect_pct=r_main, axis_title_pt=ax_pt, tick_label_pt=tk_pt,
+        use_fixed_layer_scale=True, wb=wb, used_sheets=used_sheets,
+    )
+    if has_2d_main and pc_main is not None:
+        pal_f = pal_tmp_dir / f"{gp.name}_ls2d.pal"
+        _apply_2d_mplot_colormap_and_zlevels(pc_main, p_main.layers[0], pal_f, z_lo_m, z_hi_m)
+        gl_main.lt_exec("range rcm = !1; set rcm -Z 0;")
+    if p_main.guides:
+        _render_guides_into_glayer(op, gp, gl_main, 1, p_main.guides, wb, used_sheets, xb_m, yb_m, rect_pct=r_main)
+        gl_main.set_xlim(xb_m[0], xb_m[1])
+        gl_main.set_ylim(yb_m[0], yb_m[1])
+    ls_inc_x = ob.compute_nice_linear_step(xb_m[0], xb_m[1], max_ticks=5) if p_main.x_axis.axis_kind != "categorical" else None
+    ls_inc_y = ob.compute_nice_linear_step(yb_m[0], yb_m[1], max_ticks=6) if p_main.y1_axis.axis_kind != "categorical" else None
+    ls_inc_cmd = ""
+    if ls_inc_x:
+        ls_inc_cmd += f" layer.x.inc={ls_inc_x};"
+    if ls_inc_y:
+        ls_inc_cmd += f" layer.y.inc={ls_inc_y};"
+    gl_main.lt_exec(f"layer.x.label.rotate=0; layer.x.maxTicks=5; layer.y.maxTicks=6;{ls_inc_cmd}")
+    ob.sanitize_layer_frames_and_grids(gl_main, remove_default_legend=True, op=op, gp=gp, layer_num_1based=1)
+
+    # Layer 2: Top marginal / slice panel sharing exact X rect and limits
+    gl_top = gp.add_layer(0)
+    top_leg: List[Tuple[Any, ...]] = []
+    for ly in p_top.layers:
+        top_leg.extend(_plot_layer_into_glayer(op, gp, gl_top, 2, ly, p_top, wb, used_sheets, pal_tmp_dir))
+    _apply_single_axis_layer_style(
+        op, gp, gl_top, 2, p_top, rect_pct=r_top, axis_title_pt=ax_pt, tick_label_pt=tk_pt,
+        x_label_mode="hide", use_fixed_layer_scale=True, wb=wb, used_sheets=used_sheets,
+    )
+    gl_top.set_xlim(xb_m[0], xb_m[1])
+    gl_top.lt_exec(f"layer.x.from={xb_m[0]}; layer.x.to={xb_m[1]}; layer.y.maxTicks=3;")
+    ob.sanitize_layer_frames_and_grids(gl_top, remove_default_legend=True, op=op, gp=gp, layer_num_1based=2)
+
+    # Layer 3: Right marginal / profile panel sharing exact Y rect and limits
+    gl_right = gp.add_layer(0)
+    for ly in p_right.layers:
+        _plot_layer_into_glayer(op, gp, gl_right, 3, ly, p_right, wb, used_sheets, pal_tmp_dir)
+    _apply_single_axis_layer_style(
+        op, gp, gl_right, 3, p_right, rect_pct=r_right, axis_title_pt=ax_pt, tick_label_pt=tk_pt,
+        hide_y_override=True, y_label_mode="hide", use_fixed_layer_scale=True, wb=wb, used_sheets=used_sheets,
+    )
+    gl_right.set_ylim(yb_m[0], yb_m[1])
+    gl_right.lt_exec(f"layer.y.from={yb_m[0]}; layer.y.to={yb_m[1]}; layer.x.maxTicks=3;")
+    ob.sanitize_layer_frames_and_grids(gl_right, remove_default_legend=True, op=op, gp=gp, layer_num_1based=3)
+
+    # Place legend neatly inside the top-right empty L-quadrant!
+    if main_leg or top_leg:
+        ur_box = (r_right[0], r_top[1], max(16.0, r_right[2]), max(14.0, r_top[3]))
+        if main_leg:
+            leg_entries_ls = [(f"1.{e[0]}", *e[1:]) for e in main_leg]
+            leg_gl, leg_lay_n = gl_main, 1
+        else:
+            leg_entries_ls = [(f"2.{e[0]}", *e[1:]) for e in top_leg]
+            leg_gl, leg_lay_n = gl_top, 2
+        ob.configure_custom_legend(
+            leg_gl,
+            leg_entries_ls,
+            fontsize=leg_pt,
+            horizontal=False,
+            pos_mode="corner_upper_left",
+            layer_rect_pct=ur_box,
+            use_explicit_rect=True,
+            op=op,
+            gp=gp,
+            layer_num_1based=leg_lay_n,
+        )
+
+    # For operando triple, style SPECTRUM1 strictly to the right of panel_right!
+    if has_2d_main and p_main.z_axis is not None:
+        face_dw_ls = int(ob.get_font_face_dword(op, str(spec.get("font_family") or "Times New Roman")))
+        cb_x_page = r_right[0] + r_right[2] + 1.8
+        cs_left_rel = ((cb_x_page - r_main[0]) / max(r_main[2], 1e-6)) * 100.0
+        z_rich_ls = ob.prepare_plot_label_rich_text(
+            cg.compose_axis_title_unit(p_main.z_axis.label, p_main.z_axis.unit), format_math=True
+        )
+        cs_dec_ls = _clean_colorbar_decimals(z_lo_m, z_hi_m)
+        oc.style_native_colorscale(
+            op,
+            gp.name,
+            0,
+            left_pct_of_layer=cs_left_rel,
+            top_pct_of_layer=0.0,
+            height_pct_of_layer=100.0,
+            bar_thickness_pct=88.0,
+            tick_pt=tk_pt * 0.85,
+            title_pt=ax_pt * 0.85,
+            face_dword=face_dw_ls,
+            font_id=f_id,
+            bold_int=bold_i,
+            ink_int=ink_int,
+            border_width=float(spec["inset_box_lw_pt"]),
+            title_rich=z_rich_ls,
+            dec_places=cs_dec_ls,
+            gl_fallback=gl_main,
+        )
+
+    _ls_panels = {
+        p_main.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None},
+        p_top.panel_id: {"primary": 2, "y2": None, "geometry_target_in": None},
+        p_right.panel_id: {"primary": 3, "y2": None, "geometry_target_in": None},
+    }
+    _ls_targets = [
+        _norm_axis_target(1, "x", scale=p_main.x_axis.scale, limits=p_main.x_axis.limits),
+        _norm_axis_target(1, "y", scale=p_main.y1_axis.scale, limits=p_main.y1_axis.limits),
+        _norm_axis_target(2, "x", scale=p_top.x_axis.scale, limits=p_main.x_axis.limits),
+        _norm_axis_target(3, "y", scale=p_right.y1_axis.scale, limits=p_main.y1_axis.limits),
+    ]
+    _record_graph_render_meta(gp.name, _ls_panels, _ls_targets)
+    return gp
+
+
+def _render_parity_residual_page(
+    op: Any,
+    fig_spec: cg.FigureSpec,
+    page_lname: str,
+    pal_tmp_dir: Path,
+) -> Any:
+    """Render 2-layer stacked fit/parity + bottom residual panel sharing identical X frame and limits."""
+    spec = ob.get_active_spec()
+    pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
+    p_top, p_bot = fig_spec.panels[0], fig_spec.panels[1]
+    r_top = tuple(float(v) for v in (p_top.meta.get("explicit_rect_pct") or (19.5, 8.5, 72.5, 49.0)))
+    r_bot = tuple(float(v) for v in (p_bot.meta.get("explicit_rect_pct") or (19.5, 62.5, 72.5, 22.0)))
+
+    gp = oc.safe_new_graph(op, lname=page_lname, template=None)
+    ob.set_graph_page_inches(gp, pw, ph)
+    wb = op.new_book("w", lname=f"{page_lname}_ParRes")
+    used_sheets: set[str] = set()
+
+    ax_pt = min(25.5, float(spec["axis_title_pt"]) * 0.94)
+    tk_pt = min(21.5, float(spec["tick_label_pt"]) * 0.94)
+
+    gl_top = gp[0]
+    top_leg: List[Tuple[Any, ...]] = []
+    for ly in p_top.layers:
+        top_leg.extend(_plot_layer_into_glayer(op, gp, gl_top, 1, ly, p_top, wb, used_sheets, pal_tmp_dir))
+    xb, yb_top = _apply_single_axis_layer_style(
+        op, gp, gl_top, 1, p_top, rect_pct=r_top, axis_title_pt=ax_pt, tick_label_pt=tk_pt,
+        x_label_mode="hide", use_fixed_layer_scale=True, wb=wb, used_sheets=used_sheets,
+    )
+    if p_top.guides:
+        _render_guides_into_glayer(op, gp, gl_top, 1, p_top.guides, wb, used_sheets, xb, yb_top, rect_pct=r_top)
+        gl_top.set_xlim(xb[0], xb[1])
+        gl_top.set_ylim(yb_top[0], yb_top[1])
+    if top_leg and p_top.legend_style != "none":
+        _configure_panel_main_legend(
+            op, gp, gl_top, p_top, top_leg, xb, yb_top, r_top,
+            use_interior_top=(p_top.legend_style == "interior_top"),
+            page_h_in=ph, base_legend_pt=min(20.0, float(spec["legend_pt"]) * 0.92),
+        )
+    gl_top.lt_exec("layer.y.maxTicks=5;")
+
+    gl_bot = gp.add_layer(0)
+    band_half = p_bot.meta.get("band_half")
+    if band_half is not None and float(band_half) > 0.0:
+        bh = float(band_half)
+        sh_b = ob.unique_origin_short_name("ResBand", used_sheets, default="ResBand")
+        wks_rb = wb.add_sheet(sh_b)
+        wks_rb.cols = 3
+        wks_rb.from_list(0, [xb[0], xb[1]], lname="BX", axis="X")
+        wks_rb.from_list(1, [bh, bh], lname="BUp", axis="Y")
+        wks_rb.from_list(2, [-bh, -bh], lname="BLo", axis="Y")
+        wks_rb.cols_axis("XYY")
+        ob.activate_layer(op, gp, 2)
+        band_oc = ob._hex_to_origin_color(op, "#DBEAFE")
+        p_bu = gl_bot.add_plot(wks_rb, coly=1, colx=0, type="l")
+        bu_idx = len(gl_bot.plot_list())
+        p_bl = gl_bot.add_plot(wks_rb, coly=2, colx=0, type="l")
+        bl_idx = len(gl_bot.plot_list())
+        p_bu.color = band_oc
+        p_bl.color = band_oc
+        p_bu.set_fill_area(above=band_oc, type=9, below=band_oc)
+        p_bu.transparency = 35
+        p_bl.transparency = 100
+        gl_bot.lt_exec(f"range rbu = !{bu_idx}; set rbu -w 1; range rbl = !{bl_idx}; set rbl -w 1;")
+
+    for ly in p_bot.layers:
+        _plot_layer_into_glayer(op, gp, gl_bot, 2, ly, p_bot, wb, used_sheets, pal_tmp_dir)
+    xb_b, yb_bot = _apply_single_axis_layer_style(
+        op, gp, gl_bot, 2, p_bot, rect_pct=r_bot, axis_title_pt=ax_pt, tick_label_pt=tk_pt,
+        use_fixed_layer_scale=True, wb=wb, used_sheets=used_sheets,
+    )
+    if p_bot.guides:
+        _render_guides_into_glayer(op, gp, gl_bot, 2, p_bot.guides, wb, used_sheets, xb, yb_bot, rect_pct=r_bot)
+        gl_bot.set_xlim(xb[0], xb[1])
+        gl_bot.set_ylim(yb_bot[0], yb_bot[1])
+    gl_bot.lt_exec("layer.x.maxTicks=6; layer.y.maxTicks=4; label -r Legend;")
+
+    _record_graph_render_meta(
+        gp.name,
+        {
+            p_top.panel_id: {"primary": 1, "y2": None, "geometry_target_in": None},
+            p_bot.panel_id: {"primary": 2, "y2": None, "geometry_target_in": None},
+        },
+        [
+            _norm_axis_target(1, "x", scale=p_top.x_axis.scale, limits=p_top.x_axis.limits),
+            _norm_axis_target(1, "y", scale=p_top.y1_axis.scale, limits=p_top.y1_axis.limits),
+            _norm_axis_target(2, "x", scale=p_bot.x_axis.scale, limits=p_bot.x_axis.limits),
+            _norm_axis_target(2, "y", scale=p_bot.y1_axis.scale, limits=p_bot.y1_axis.limits),
+        ],
+    )
+    return gp
+
+
 def render_figure_spec_origin(
     fig_spec: cg.FigureSpec | Dict[str, Any],
     out_dir: str | Path,
@@ -9053,6 +10073,22 @@ def render_figure_spec_origin(
             standalone_pages: List[Tuple[str, str, Any]] = []
 
             if (
+                spec.mode == "surface_4d_colormap"
+                or (len(spec.panels) == 1 and str(getattr(spec.panels[0], "coord", "") or "").lower() == "3d_surface")
+            ):
+                exp_kw["margin_mode"] = 2
+                gp_main = _render_surface_4d_page(op, spec, spec.panels[0], stem, pal_tmp_dir)
+                graph_names.append(gp_main.name)
+
+            elif spec.mode in ("marginal_joint_lshape", "lshape_operando_triple") and len(spec.panels) >= 3:
+                gp_main = _render_lshape_triple_page(op, spec, stem, pal_tmp_dir)
+                graph_names.append(gp_main.name)
+
+            elif spec.mode == "parity_residual_plot" and len(spec.panels) >= 2:
+                gp_main = _render_parity_residual_page(op, spec, stem, pal_tmp_dir)
+                graph_names.append(gp_main.name)
+
+            elif (
                 spec.mode == "contour_pseudocolor_2d"
                 and len(spec.panels) == 2
                 and any(

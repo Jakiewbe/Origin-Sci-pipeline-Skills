@@ -1772,7 +1772,14 @@ def render_figure_spec_offline_preview(
 
     with plt.rc_context(rc_override):
         fig = plt.figure(figsize=(fig_w_in, fig_h_in), facecolor="white", constrained_layout=True)
-        gs = fig.add_gridspec(nrows=nrows, ncols=ncols)
+        w_rats = getattr(fig_spec, "width_ratios", None)
+        h_rats = getattr(fig_spec, "height_ratios", None)
+        gs_kw: Dict[str, Any] = {}
+        if w_rats and len(w_rats) == ncols:
+            gs_kw["width_ratios"] = list(w_rats)
+        if h_rats and len(h_rats) == nrows:
+            gs_kw["height_ratios"] = list(h_rats)
+        gs = fig.add_gridspec(nrows=nrows, ncols=ncols, **gs_kw)
 
         for p_idx, panel in enumerate(panels):
             if auto_grid:
@@ -1783,7 +1790,12 @@ def render_figure_spec_offline_preview(
                 rs = max(1, int(getattr(panel, "row_span", 1)))
                 cs = max(1, int(getattr(panel, "col_span", 1)))
             coord = str(getattr(panel, "coord", "cartesian") or "cartesian").strip().lower()
-            subplot_kw = {"projection": "polar"} if coord in ("polar", "radar") else {}
+            if coord == "3d_surface":
+                subplot_kw: Dict[str, Any] = {"projection": "3d"}
+            elif coord in ("polar", "radar"):
+                subplot_kw = {"projection": "polar"}
+            else:
+                subplot_kw = {}
             x_spec_pre = getattr(panel, "x_axis", None)
             y1_spec_pre = getattr(panel, "y1_axis", None)
             x_breaks = list(getattr(x_spec_pre, "breaks", None) or []) if coord == "cartesian" else []
@@ -2004,6 +2016,105 @@ def render_figure_spec_offline_preview(
                         h = target_ax.quiver(xv, yv, u_arr, v_arr, color=c_hex, angles="xy", zorder=5)
                         legend_handles.append(h)
                         legend_labels.append(s.name)
+                    continue
+
+                if mark in ("surface_4d", "waterfall_3d") or coord == "3d_surface":
+                    s0 = ly_series[0] if ly_series else None
+                    mz = getattr(s0, "matrix_z", None) if s0 is not None else None
+                    if s0 is not None and mz is not None:
+                        z_arr = np.asarray(mz, dtype=float)
+                        mx = np.asarray(getattr(s0, "matrix_x", None) or np.arange(z_arr.shape[1]), dtype=float)
+                        my = np.asarray(getattr(s0, "matrix_y", None) or np.arange(z_arr.shape[0]), dtype=float)
+                        Xg, Yg = np.meshgrid(mx, my)
+                        mc_raw = (getattr(s0, "meta", None) or {}).get("matrix_c")
+                        c_arr = np.asarray(mc_raw, dtype=float) if mc_raw is not None else z_arr
+                        c_lo, c_hi = float(np.nanmin(c_arr)), float(np.nanmax(c_arr))
+                        norm_c = plt.Normalize(vmin=c_lo, vmax=(c_hi if c_hi > c_lo else c_lo + 1.0))
+                        cmap_mpl = plt.get_cmap("viridis")
+                        facecolors = cmap_mpl(norm_c(c_arr))
+                        target_ax.plot_surface(Xg, Yg, z_arr, facecolors=facecolors, linewidth=0.25, antialiased=True)
+                        sm = plt.cm.ScalarMappable(cmap=cmap_mpl, norm=norm_c)
+                        sm.set_array([])
+                        cb3 = fig.colorbar(sm, ax=target_ax, pad=0.08, shrink=0.72)
+                        c_lbl = (getattr(s0, "meta", None) or {}).get("c_label") or _fmt_axis_label(getattr(panel, "z_axis", None))
+                        if c_lbl:
+                            cb3.set_label(str(c_lbl))
+                        z_lbl3 = _fmt_axis_label(getattr(panel, "z_axis", None))
+                        if z_lbl3 and hasattr(target_ax, "set_zlabel"):
+                            target_ax.set_zlabel(z_lbl3)
+                    continue
+
+                if mark == "ridge_joyplot":
+                    for s_i, s in enumerate(ly_series):
+                        xv = np.asarray(getattr(s, "x", None) or [], dtype=float)
+                        yv = np.asarray(getattr(s, "y", None) or [], dtype=float)
+                        by = float((getattr(s, "meta", None) or {}).get("baseline_y", 0.0))
+                        if xv.size == 0 or yv.size != xv.size:
+                            continue
+                        c_hex = s.color or palette[s_i % len(palette)]
+                        alpha_r = float(getattr(s, "fill_alpha", None) or 0.80)
+                        target_ax.fill_between(xv, by, yv, color="white", alpha=1.0, zorder=2 + 2 * s_i)
+                        target_ax.fill_between(xv, by, yv, color=c_hex, alpha=alpha_r, zorder=2 + 2 * s_i + 1)
+                        target_ax.plot(xv, yv, color="#1E293B", linewidth=1.1, zorder=2 + 2 * s_i + 1)
+                    cats_rj = list(getattr(ly, "categories", None) or [])
+                    if cats_rj:
+                        target_ax.set_yticks([float(i + 1) for i in range(len(cats_rj))])
+                        target_ax.set_yticklabels([str(c) for c in cats_rj])
+                    continue
+
+                if mark == "bubble_4d":
+                    s0 = ly_series[0] if ly_series else None
+                    if s0 is not None:
+                        s_meta = getattr(s0, "meta", None) or {}
+                        xv = np.asarray(getattr(s0, "x", None) or [], dtype=float)
+                        yv = np.asarray(getattr(s0, "y", None) or [], dtype=float)
+                        sz_a = np.asarray(s_meta.get("sizes") or np.ones_like(xv), dtype=float)
+                        c_a = np.asarray(s_meta.get("color_values") or np.arange(len(xv)), dtype=float)
+                        if xv.size > 0 and yv.size == xv.size:
+                            s_min, s_max = float(np.min(sz_a)), float(np.max(sz_a))
+                            s_norm = (sz_a - s_min) / max(s_max - s_min, 1e-12)
+                            areas = (6.0 + 18.0 * np.sqrt(np.clip(s_norm, 0.0, 1.0))) ** 2
+                            sc = target_ax.scatter(xv, yv, s=areas, c=c_a, cmap="viridis", alpha=0.82, edgecolors="#1E293B", linewidths=0.7, zorder=5)
+                            cb_b = fig.colorbar(sc, ax=target_ax, pad=0.02, fraction=0.048)
+                            z_lbl_b = str(s_meta.get("c_label") or _fmt_axis_label(getattr(panel, "z_axis", None)) or "")
+                            if z_lbl_b:
+                                cb_b.set_label(z_lbl_b)
+                    cats_b = list(getattr(ly, "categories", None) or [])
+                    if cats_b:
+                        target_ax.set_yticks([float(i + 1) for i in range(len(cats_b))])
+                        target_ax.set_yticklabels([str(c) for c in cats_b])
+                    continue
+
+                if mark == "dumbbell_slope" and ly_series:
+                    s0 = ly_series[0]
+                    s_meta = getattr(s0, "meta", None) or {}
+                    var_d = str(s_meta.get("variant") or "dumbbell").lower()
+                    xv = np.asarray(getattr(s0, "x", None) or [], dtype=float)
+                    yv = np.asarray(getattr(s0, "y", None) or np.arange(1, len(xv) + 1), dtype=float)
+                    if var_d == "lollipop":
+                        bv = float(s_meta.get("baseline", 0.0))
+                        pos_c = s_meta.get("positive_color", "#D84B5C")
+                        neg_c = s_meta.get("negative_color", "#2B6CB0")
+                        for xi, yi in zip(xv, yv):
+                            col_i = pos_c if xi >= bv else neg_c
+                            target_ax.hlines(yi, bv, xi, color=col_i, linewidth=1.6, zorder=3)
+                            target_ax.scatter([xi], [yi], color=col_i, s=42, zorder=4)
+                    else:
+                        x_aft = np.asarray(s_meta.get("x_after") or (getattr(ly_series[1], "x", None) if len(ly_series) > 1 else xv), dtype=float)
+                        c_b = s0.color or "#2B6CB0"
+                        c_a = (ly_series[1].color if len(ly_series) > 1 else None) or "#D84B5C"
+                        target_ax.hlines(yv, xv, x_aft, color="#64748B", linewidth=1.5, zorder=3)
+                        hb = target_ax.scatter(xv, yv, color=c_b, s=44, label=s0.name, zorder=4)
+                        legend_handles.append(hb)
+                        legend_labels.append(s0.name)
+                        if len(ly_series) > 1:
+                            ha = target_ax.scatter(x_aft, yv, color=c_a, s=44, label=ly_series[1].name, zorder=4)
+                            legend_handles.append(ha)
+                            legend_labels.append(ly_series[1].name)
+                    cats_d = list(getattr(ly, "categories", None) or [])
+                    if cats_d:
+                        target_ax.set_yticks([float(i + 1) for i in range(len(cats_d))])
+                        target_ax.set_yticklabels([str(c) for c in cats_d])
                     continue
 
                 if mark == "forest_ci":
@@ -2339,6 +2450,12 @@ def render_figure_spec_offline_preview(
                     and (getattr(x_spec, "linked_top", None) is None)
                     and (fig_mode_str not in ("multi_track_profile", "bode_dual_panel"))
                 )
+                if coord == "3d_surface":
+                    if x_spec is not None:
+                        ax.set_xlabel(_fmt_axis_label(x_spec, use_shared_unit_composer=is_general_cart))
+                    if y1_spec is not None:
+                        ax.set_ylabel(_fmt_axis_label(y1_spec, use_shared_unit_composer=is_general_cart))
+                    continue
                 if x_spec is not None:
                     ax.set_xlabel(_fmt_axis_label(x_spec, use_shared_unit_composer=is_general_cart))
                     if str(getattr(x_spec, "scale", "linear")).startswith("log"):
