@@ -182,7 +182,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 3. **五层样式与版面求解**：[`origin_theme.py`](./skills/origin-sci-pipeline/scripts/origin_theme.py) 经 `resolve_style_bundle` 按 `UNIFIED_SPEC < preset < paper_style < journal_spec < style_overrides` 单次顺序覆盖并输出字段级 `_provenance`；[`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py) 提供物理数据感知图例选角（四角落均拥挤时自动升级 `interior_top`）、多面板 `layout` 求解与共享边整数 LU 量化。
 4. **顶刊声明式原生原语**：OriginPro 2024 实机验证两步原生标签、XPS 半透明面积填充指峰箭头、原生单层 3D 饼图与 EIS 等效电路矢量宏；跨工程组图前先把源 `.opju` 复制到临时隔离目录并以 `doc -a` 追加至独立 PE 文件夹，源文件全程零改写，合成后子图仍为实时链接（`oc_type_id == 18`）。
 5. **受控扩展与零 COM 四重像素审计**：每次正式导出后自动运行 `audit_rendered_deliverables` 并写入 `quality_audit.json`，基于快照包围盒到渲染像素的精确仿射变换，零额外 COM 开销硬阻断曲线穿图例（`ERR_VISUAL_LEGEND_COLLISION`）、文字重叠（`ERR_VISUAL_TEXT_OVERLAP`）、文字越框（`ERR_VISUAL_TEXT_OVERFLOW`）与画框缩水（`ERR_VISUAL_PLOT_AREA_TOO_SMALL`）；`export.trim_pad_px: 24` 支持 `tight_in_page` 精确留白。需要底层样式微调时可显式传 `--allow-origin-extension`，由 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) 强制校验文件 SHA-256、17 项受控 LabTalk 属性白名单或在 `python -I -S` 隔离进程中生成补丁。
-6. **已有 `.opju` 副本优先局部编辑工作区（D1–D4）与可选 MCP 适配器**：[`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) 在独立 `--workspace` 中维护版本修订、暂存执行、只读重开 diff 与可回退撤销，支持 2D 非分组曲线（D1）、单层图例（D2）、非联动坐标轴/标题（D3）及跨图/跨工作区选择性样式复制（D4，`--copy-from-ref`）；可选 [`integrations/originsci_mcp/`](integrations/originsci_mcp/README.md) 暴露 5 个受限 stdio MCP 工具供 Hermes 等客户端调用，普通 CLI 无需安装 `mcp`。
+6. **已有 `.opju` 副本优先局部编辑工作区（D1–D4）与可选 MCP 适配器**：[`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) 在独立 `--workspace` 中维护版本修订、暂存执行、只读重开 diff 与可回退撤销，支持 2D 非分组曲线（D1）、单层图例（D2）、非联动坐标轴/标题（D3）及跨图/跨工作区选择性样式复制（D4，`--copy-from-ref`）；可选 [`integrations/originsci_mcp/`](integrations/originsci_mcp/README.md)（`v0.2.0`）暴露 10 个受限 stdio MCP 工具（5 个从零/模板绘图 + 5 个 `.opju` 局部编辑，支持 `plot_job_id` 无缝衔接、只读无锁与 `current_refs` 连改），普通 CLI 无需安装 `mcp`。
 
 ### 单一事实来源（SSOT）
 
@@ -348,7 +348,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 origin-sci-pipeline/
 ├── plugin.json                                     # 插件清单 (v9.4.0)
 ├── README.md
-├── integrations/originsci_mcp/                     # 可选 MCP stdio 适配器（5 工具，隔离原工程，普通 CLI 零依赖）
+├── integrations/originsci_mcp/                     # 可选 MCP stdio 适配器（v0.2.0 · 10 工具：从零绘图 + 局部编辑，普通 CLI 零依赖）
 ├── assets/
 │   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.3 实体光影版）
 │   ├── hero_banner.svg                             # 顶部门头图纯矢量版本（v9.3）
@@ -411,7 +411,7 @@ python -B skills\origin-sci-pipeline\scripts\run_pipeline.py apply-edit --worksp
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspace "D:\Work\ws1" --expect-current r1 --request-id undo-001
 ```
 
-可选 MCP stdio 适配器 [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md) 暴露 `inspect_project`、`preview_graph`、`plan_edit`、`apply_edit`、`undo_edit` 五个受限工具，通过工作区根进程间互斥锁保证单原生会话串行（并发冲突返回 `ERR_MCP_BUSY`）并严格限制路径沙箱；普通 CLI 全程零 `mcp` 依赖。可复建样例见 `examples\build_edit_samples.py`（`--out-dir verified_demos\edit_samples`），专项回归测试见 `tests/originsci_edit/run_edit_tests.py`。
+可选 MCP stdio 适配器 [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md)（`v0.2.0`）暴露 10 个受限工具：**5 个从零/模板绘图工具**（`list_plot_catalog`、`inspect_data`、`scaffold_plot_config`、`validate_plot_config`、`render_plot`）与 **5 个 `.opju` 编辑工具**（`inspect_project`、`preview_graph`、`plan_edit`、`apply_edit`、`undo_edit`），支持 `render_plot` 输出经 `plot_job_id` 无缝转入 `inspect_project` 精修、只读/离线工具无锁并发、以及 `apply_edit`/`undo_edit` 内联返回 `current_refs` 连续链式改图；OriginPro 原生写入操作经工作区根进程间互斥锁串行保护并禁用 `origin_extension`/`writeback`/`delivery`；普通 CLI 全程零 `mcp` 依赖。可复建样例见 `examples\build_edit_samples.py`（`--out-dir verified_demos\edit_samples`），专项回归测试见 `tests/originsci_edit/run_edit_tests.py`。
 
 ---
 

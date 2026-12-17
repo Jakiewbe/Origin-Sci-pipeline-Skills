@@ -1794,6 +1794,23 @@ def _edit_plot_editable_properties(kind: str, editable: bool, line_style: Option
     return [p for p in _EDIT_KIND_PROPERTIES.get(kind, ()) if not (p == "line_style" and line_style is None)]
 
 
+def _edit_legend_match_plot_swatch(legend_raw: str, layer_num: int, plot_num: int) -> Optional[str]:
+    """Return the matched Origin legend swatch token (\\l(p) or \\l(L.p)) for a layer plot, if present."""
+    if not legend_raw or int(plot_num) <= 0:
+        return None
+    p = int(plot_num)
+    lnum = int(layer_num)
+    layer_alt = f"|{lnum}\\.{p}" if lnum > 0 else ""
+    pat = rf"\\l\(\s*(?:{p}{layer_alt})\s*(?:,[^)]*)?\)"
+    m = re.search(pat, str(legend_raw))
+    return m.group(0) if m else None
+
+
+def _edit_legend_has_plot_swatch(legend_raw: str, layer_num: int, plot_num: int) -> bool:
+    """Return True when legend_raw contains a live swatch token for the given layer/plot index."""
+    return _edit_legend_match_plot_swatch(legend_raw, layer_num, plot_num) is not None
+
+
 def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token: str = "") -> Dict[str, Any]:
     """Normalize a raw capture into the revision inventory (pages/layers/plots + scoped refs + digests)."""
     wbs = capture.get("workbooks") or {}
@@ -1925,7 +1942,7 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "theme_symbol_type": lv.get("theme_symbol_type"),
                     "theme_symbol_size_unit": lv.get("theme_symbol_size_unit"),
                     "solid_symbol_color_hex": lv.get("solid_symbol_color_hex"),
-                    "legend_swatch": (f"\\l({pnum})" in legend_raw),
+                    "legend_swatch": _edit_legend_has_plot_swatch(legend_raw, lnum, pnum),
                     "source_column": src_prot,
                 }
                 reasons = _edit_plot_gates(
@@ -4592,15 +4609,18 @@ def edit_plan_change(
             layer_entry = _edit_find_layer_entry(inv, int(target["page_index"]), int(target["layer_num"])) or {}
             legend = layer_entry.get("legend") if isinstance(layer_entry.get("legend"), dict) else {}
             legend_raw = str(legend.get("raw_text") or "")
-            for ch in norm_changes:
-                if f"\\l({int(target['plot_num'])})" in legend_raw:
+            swatch_tok = _edit_legend_match_plot_swatch(
+                legend_raw, int(target["layer_num"]), int(target["plot_num"])
+            )
+            if swatch_tok:
+                for _ch in norm_changes:
                     linked.append(
                         {
                             "type": "legend_line_swatch",
                             "layer_num": target["layer_num"],
                             "plot_num": target["plot_num"],
                             "note": (
-                                f"Legend line sample \\l({int(target['plot_num'])}) follows the plot style automatically; "
+                                f"Legend line sample {swatch_tok} follows the plot style automatically; "
                                 "legend text and position stay unchanged."
                             ),
                         }

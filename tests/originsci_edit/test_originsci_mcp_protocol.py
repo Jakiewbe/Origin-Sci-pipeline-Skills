@@ -7,6 +7,7 @@ requires ORIGINSCI_PYTHON (or the test interpreter) to import originpro for the 
 from __future__ import annotations
 
 import base64
+import copy
 import importlib.util
 import json
 import os
@@ -86,7 +87,21 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             self.assertIn("tools", (init.get("capabilities") or {}))
             tools = c.list_tools()
             names = sorted(t["name"] for t in tools)
-            self.assertEqual(names, ["apply_edit", "inspect_project", "plan_edit", "preview_graph", "undo_edit"])
+            self.assertEqual(
+                names,
+                [
+                    "apply_edit",
+                    "inspect_data",
+                    "inspect_project",
+                    "list_plot_catalog",
+                    "plan_edit",
+                    "preview_graph",
+                    "render_plot",
+                    "scaffold_plot_config",
+                    "undo_edit",
+                    "validate_plot_config",
+                ],
+            )
             by_name = {t["name"]: t for t in tools}
             self.assertEqual(
                 sorted((by_name["plan_edit"]["inputSchema"].get("required") or [])),
@@ -95,6 +110,9 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             pl_props = (by_name["plan_edit"]["inputSchema"].get("properties") or {})
             self.assertIn("changes", pl_props)
             self.assertIn("copy_from", pl_props)
+            ch_def = ((by_name["plan_edit"]["inputSchema"].get("$defs") or {}).get("ChangeItem") or {})
+            self.assertEqual(sorted(ch_def.get("required") or []), ["expected", "property", "value"])
+            self.assertIn("plot_job_id", (by_name["inspect_project"]["inputSchema"].get("properties") or {}))
             self.assertEqual(
                 sorted((by_name["apply_edit"]["inputSchema"].get("required") or [])),
                 ["plan_id", "request_id", "workspace_id"],
@@ -173,15 +191,27 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             os.lseek(fd, 0, 0)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             held = True
-            res = c.call_tool("preview_graph", {"workspace_id": "lockws", "revision": "r0", "page_ref": "r0-g1"})
-            self.assertTrue(res.get("isError"))
-            pay = text_payload(res)
+            # mutating native edit tool MUST respect .mcp_native_op.lock -> ERR_MCP_BUSY
+            res_busy = c.call_tool(
+                "apply_edit",
+                {"workspace_id": "lockws", "plan_id": "pl-0123456789abcdef", "request_id": "lock-req-1"},
+            )
+            self.assertTrue(res_busy.get("isError"))
+            pay = text_payload(res_busy)
             self.assertEqual(pay["error_code"], "ERR_MCP_BUSY", pay)
+            # read-only / offline tools MUST NOT be blocked by the native lock
+            res_pv = c.call_tool("preview_graph", {"workspace_id": "lockws", "revision": "r0", "page_ref": "r0-g1"})
+            self.assertNotEqual(text_payload(res_pv).get("error_code"), "ERR_MCP_BUSY")
+            res_cat = c.call_tool("list_plot_catalog", {"query": "chart_grammar"})
+            self.assertFalse(res_cat.get("isError"), res_cat)
             os.lseek(fd, 0, 0)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             held = False
-            # now lock is free: the same call proceeds to the CLI (which fails on the fake workspace, not busy)
-            res2 = c.call_tool("preview_graph", {"workspace_id": "lockws", "revision": "r0", "page_ref": "r0-g1"})
+            # now lock is free: apply_edit proceeds to CLI (fails on missing plan/workspace manifest, not busy)
+            res2 = c.call_tool(
+                "apply_edit",
+                {"workspace_id": "lockws", "plan_id": "pl-0123456789abcdef", "request_id": "lock-req-1"},
+            )
             self.assertTrue(res2.get("isError"))
             self.assertNotEqual(text_payload(res2).get("error_code"), "ERR_MCP_BUSY")
         finally:
@@ -441,6 +471,96 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             if mk.returncode == 0:
                 _sp.run(["cmd", "/c", "rmdir", str(junc_sw)], capture_output=True)
 
+    def test_08_from_scratch_plotting_tools_and_guardrails(self):
+        """Offline MCP stdio tests for catalog, data inspect, scaffold, validate, offline render & security bounds."""
+        csv_rel = "exp/sample_plot.csv"
+        csv_abs = self.input_root / "exp" / "sample_plot.csv"
+        csv_abs.parent.mkdir(parents=True, exist_ok=True)
+        csv_abs.write_text(
+            "Time_s,Voltage_mV,Sample\n0,1.2,A\n1,2.4,A\n2,3.1,A\n0,1.5,B\n1,2.8,B\n2,3.9,B\n",
+            encoding="utf-8",
+        )
+        outside_csv = self.tmp / "outside_secret.csv"
+        outside_csv.write_text("x,y\n1,2\n", encoding="utf-8")
+
+        c = self._start()
+        try:
+            c.initialize()
+            # 1. list_plot_catalog
+            cat = text_payload(c.call_tool("list_plot_catalog", {"query": "chart_grammar"}))
+            self.assertEqual(cat["status"], "ok")
+            self.assertIn("chart_grammar", cat["grammar_modes"])
+            self.assertIn("nature_single_89mm", cat["journal_specs"])
+            self.assertNotIn("user_files_dir", cat)
+
+            # 2. inspect_data + path guardrails
+            ins_d = text_payload(c.call_tool("inspect_data", {"data_path": csv_rel}))
+            self.assertEqual(ins_d["status"], "ok", ins_d)
+            self.assertEqual(ins_d["columns"], ["Time_s", "Voltage_mV", "Sample"])
+            self.assertEqual(ins_d["rows"], 6)
+            self.assertNotIn(str(self.input_root), json.dumps(ins_d, ensure_ascii=False))
+
+            for bad_dp in ("../outside_secret.csv", str(outside_csv), "C:/Windows/win.ini"):
+                bad_res = c.call_tool("inspect_data", {"data_path": bad_dp})
+                self.assertTrue(bad_res.get("isError"), bad_dp)
+                self.assertIn(text_payload(bad_res)["error_code"], ("ERR_PATH_OUTSIDE_ROOT", "ERR_SOURCE_NOT_FOUND"))
+
+            # 3. scaffold_plot_config
+            sc = text_payload(c.call_tool("scaffold_plot_config", {"mode": "chart_grammar", "data_path": csv_rel}))
+            self.assertEqual(sc["status"], "ok", sc)
+            cfg = sc["config"]
+            cfg["title"] = "Offline_Smoke_Fig"
+            cfg["data"]["x"] = "Time_s"
+            cfg["data"]["y"] = "Voltage_mV"
+            cfg["data"]["group"] = "Sample"
+
+            # 4. validate_plot_config (valid + forbidden keys + path escape)
+            val_ok = text_payload(c.call_tool("validate_plot_config", {"config": cfg, "journal_spec": "nature_single_89mm"}))
+            self.assertEqual(val_ok["status"], "valid", val_ok)
+            self.assertNotIn("config_file", val_ok)
+            self.assertNotIn("resolved_output_dir", val_ok)
+
+            for fk in ("origin_extension", "writeback", "delivery"):
+                bad_cfg = copy.deepcopy(cfg)
+                bad_cfg[fk] = {"enabled": True}
+                bad_r = c.call_tool("validate_plot_config", {"config": bad_cfg})
+                self.assertTrue(bad_r.get("isError"), fk)
+                self.assertEqual(text_payload(bad_r)["error_code"], "ERR_FORBIDDEN_CONFIG_KEY")
+
+            esc_cfg = copy.deepcopy(cfg)
+            esc_cfg["output_dir"] = str(self.tmp / "escape_out")
+            esc_r = c.call_tool("validate_plot_config", {"config": esc_cfg})
+            self.assertTrue(esc_r.get("isError"))
+            self.assertEqual(text_payload(esc_r)["error_code"], "ERR_PATH_OUTSIDE_ROOT")
+
+            # 5. render_plot (skip_origin=True offline smoke) + duplicate job_id rejection
+            rp_r = c.call_tool(
+                "render_plot",
+                {"config": cfg, "job_id": "offline-job-1", "skip_origin": True, "include_preview": True},
+                timeout=120,
+            )
+            self.assertFalse(rp_r.get("isError"), rp_r)
+            rp = text_payload(rp_r)
+            self.assertEqual(rp["status"], "success")
+            self.assertEqual(rp["plot_job_id"], "offline-job-1")
+            self.assertIsNone(rp["opju_rel"])
+            self.assertTrue(rp["image_included"])
+            self.assertTrue((self.ws_root / "_plots" / "offline-job-1" / "plot_manifest.json").is_file())
+            self.assertNotIn(str(self.ws_root), json.dumps(rp, ensure_ascii=False))
+            self.assertNotIn(str(self.input_root), json.dumps(rp, ensure_ascii=False))
+
+            # Duplicate job_id must fail copy-first with ERR_JOB_EXISTS
+            dup_r = c.call_tool("render_plot", {"config": cfg, "job_id": "offline-job-1", "skip_origin": True})
+            self.assertTrue(dup_r.get("isError"))
+            self.assertEqual(text_payload(dup_r)["error_code"], "ERR_JOB_EXISTS")
+
+            # inspect_project(plot_job_id=...) on offline job returns ERR_NO_OPJU_OUTPUT cleanly
+            no_opju = c.call_tool("inspect_project", {"plot_job_id": "offline-job-1"})
+            self.assertTrue(no_opju.get("isError"))
+            self.assertEqual(text_payload(no_opju)["error_code"], "ERR_NO_OPJU_OUTPUT")
+        finally:
+            c.close()
+
 
 @unittest.skipUnless(_cli_python() is not None, "CLI python with originpro is not available")
 class TestMcpNativeFlow(_McpBase):
@@ -521,6 +641,10 @@ class TestMcpNativeFlow(_McpBase):
             self.assertTrue(ap["preview_comparison"]["CycleA"]["region_audit"]["ok"])
             self.assertTrue(ap["preview_comparison"]["CycleB"]["byte_identical"])
             self.assertIn("r1", ap["previews"]["after"]["CycleA"]["preview_rel"])
+            self.assertEqual((ap.get("current_refs") or {}).get("revision"), "r1")
+            self.assertTrue(
+                any(o.get("line_color") == "#174A83" for o in (ap.get("current_refs") or {}).get("objects", []))
+            )
             # replay
             r_ap2 = c.call_tool("apply_edit", {"workspace_id": "mcpdemo", "plan_id": plan_id, "request_id": "mcp-req-1"}, timeout=120)
             self.assertTrue(text_payload(r_ap2)["idempotent_replay"])
@@ -529,6 +653,7 @@ class TestMcpNativeFlow(_McpBase):
             self.assertFalse(r_un.get("isError"), r_un)
             un = text_payload(r_un)
             self.assertEqual(un["revision"], "r0")
+            self.assertEqual((un.get("current_refs") or {}).get("revision"), "r0")
             r_un2 = c.call_tool("undo_edit", {"workspace_id": "mcpdemo", "expect_current_revision": "r1", "request_id": "mcp-undo-1"})
             un2 = text_payload(r_un2)
             self.assertTrue(un2["idempotent_replay"])
@@ -823,6 +948,89 @@ class TestMcpNativeFlow(_McpBase):
             un = c.call_tool("undo_edit", {"workspace_id": "d4target", "expect_current_revision": "r3", "request_id": "mcp-d4-undo"})
             self.assertFalse(un.get("isError"), un)
             self.assertEqual(text_payload(un)["revision"], "r2")
+        finally:
+            c.close()
+
+    def test_15_from_scratch_plot_to_edit_handoff_over_mcp_stdio(self):
+        """Native E2E: CSV -> inspect_data -> scaffold -> validate -> render_plot -> inspect_project(plot_job_id) -> edit."""
+        csv_rel = "native_plot_data.csv"
+        csv_abs = self.input_root / csv_rel
+        csv_abs.write_text(
+            "Time_s,Potential_V,Sample\n"
+            "0,1.0,Sample_A\n1,1.8,Sample_A\n2,2.5,Sample_A\n3,3.1,Sample_A\n"
+            "0,0.8,Sample_B\n1,1.4,Sample_B\n2,2.0,Sample_B\n3,2.6,Sample_B\n",
+            encoding="utf-8",
+        )
+        c = self._start()
+        try:
+            c.initialize()
+            ins_d = text_payload(c.call_tool("inspect_data", {"data_path": csv_rel}))
+            self.assertEqual(ins_d["status"], "ok")
+
+            cfg = text_payload(c.call_tool("scaffold_plot_config", {"mode": "chart_grammar", "data_path": csv_rel}))["config"]
+            cfg["title"] = "MCP_Native_Plot"
+            cfg["data"]["x"] = "Time_s"
+            cfg["data"]["y"] = "Potential_V"
+            cfg["data"]["group"] = "Sample"
+            cfg["data"]["x_unit"] = "s"
+            cfg["data"]["y_unit"] = "V"
+            cfg["data"]["mark"] = "line_scatter"
+
+            val = text_payload(c.call_tool("validate_plot_config", {"config": cfg, "journal_spec": "nature_single_89mm"}))
+            self.assertEqual(val["status"], "valid", val)
+
+            rp_r = c.call_tool(
+                "render_plot",
+                {"config": cfg, "job_id": "nat-plot-1", "journal_spec": "nature_single_89mm", "skip_origin": False, "include_preview": True},
+                timeout=300,
+            )
+            self.assertFalse(rp_r.get("isError"), rp_r)
+            rp = text_payload(rp_r)
+            self.assertEqual(rp["status"], "success")
+            self.assertEqual(rp["execution_mode"], "origin_native", rp)
+            self.assertTrue(rp["opju_rel"], rp)
+            self.assertTrue(rp["image_included"], rp)
+            img_blocks = [b for b in (rp_r.get("content") or []) if b.get("type") == "image"]
+            self.assertEqual(len(img_blocks), 1)
+
+            # Seamless handoff to interactive edit workspace via plot_job_id
+            ins_p = text_payload(
+                c.call_tool("inspect_project", {"plot_job_id": "nat-plot-1", "workspace_id": "natplotedit"}, timeout=180)
+            )
+            self.assertEqual(ins_p["status"], "success", ins_p)
+            editable_plots = [o for o in ins_p["objects"] if o.get("editable")]
+            self.assertGreaterEqual(len(editable_plots), 2, ins_p["objects"])
+            target_p2 = editable_plots[1]
+
+            pl = text_payload(
+                c.call_tool(
+                    "plan_edit",
+                    {
+                        "workspace_id": "natplotedit",
+                        "base_revision": "r0",
+                        "target_ref": target_p2["ref"],
+                        "changes": [
+                            {"property": "line_color", "expected": target_p2["line_color"], "value": "#174A83"},
+                            {"property": "line_style", "expected": target_p2["line_style"], "value": "dash"},
+                        ],
+                    },
+                )
+            )
+            self.assertEqual(pl["status"], "success", pl)
+            ap = text_payload(
+                c.call_tool(
+                    "apply_edit",
+                    {"workspace_id": "natplotedit", "plan_id": pl["plan_id"], "request_id": "nat-plot-edit-1"},
+                    timeout=300,
+                )
+            )
+            self.assertEqual(ap["status"], "success", ap)
+            self.assertEqual(ap["revision"], "r1")
+            self.assertTrue(ap["reopen_verified"])
+            self.assertEqual((ap.get("current_refs") or {}).get("revision"), "r1")
+            upd_p2 = next(o for o in ap["current_refs"]["objects"] if o["plot_num"] == target_p2["plot_num"])
+            self.assertEqual(upd_p2["line_color"], "#174A83")
+            self.assertEqual(upd_p2["line_style"], "dash")
         finally:
             c.close()
 

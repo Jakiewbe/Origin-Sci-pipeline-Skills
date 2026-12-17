@@ -3048,6 +3048,57 @@ class TestD2HardeningAndD3Axis(unittest.TestCase):
         self.assertFalse(aud_zero["axis_title_reconciled"], aud_zero)
         self.assertEqual(rec_zero, rec_r1)
 
+    def test_96_layer_qualified_legend_swatch_allows_legend_region(self):
+        leg_raw = "\\l(1.1) Sample\\-(A)\r\n\\l(1.2) Sample\\-(B)"
+        self.assertTrue(ono._edit_legend_has_plot_swatch(leg_raw, 1, 2))
+        self.assertFalse(ono._edit_legend_has_plot_swatch(leg_raw, 2, 2))
+        self.assertFalse(ono._edit_legend_has_plot_swatch(leg_raw, 1, 12))
+        self.assertTrue(ono._edit_legend_has_plot_swatch("\\l(1.2, M) Sample B", 1, 2))
+
+        ws_dir, _refs = fx.make_workspace(self.tmp / "ws_layer_sw", xlim=(0.0, 10.0), workspace_id="layersw")
+        man = ono.pio.edit_ws_read_revision_manifest(ws_dir, ono.pio.edit_ws_load(ws_dir), "r0")
+        inv = man["inventory"]
+        page = inv["pages"][0]
+        layer = page["layers"][0]
+        layer["legend"]["show"] = True
+        layer["legend"]["raw_text"] = leg_raw
+        layer["legend"]["lt_bbox_pct"] = [23.264, 15.346, 47.146, 30.375]
+        layer["legend"]["bbox_page_pct"] = [23.264, 14.624, 42.507, 26.654]
+        layer["legend"]["attach"] = 1
+        # Simulate inventory produced from layer-qualified swatch token (\l(1.1))
+        p1 = layer["plots"][0]
+        p1["legend_swatch"] = ono._edit_legend_has_plot_swatch(leg_raw, 1, 1)
+        self.assertTrue(p1["legend_swatch"])
+
+        regions, rerr = ono._edit_target_page_allowed_regions(
+            page,
+            layer,
+            p1,
+            [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
+        )
+        self.assertIsNone(rerr)
+        self.assertIsNotNone(regions)
+        self.assertEqual(len(regions), 2, regions)
+
+        # Also verify plan_edit_change linked_objects includes legend_line_swatch for \l(1.1)
+        man_p = ws_dir / "revisions" / "r0" / "manifest.json"
+        man_p.write_text(json.dumps(man, indent=2), encoding="utf-8")
+        ws_meta = ono.pio.edit_ws_load(ws_dir, verify_files=False)
+        ws_meta["revisions"]["r0"]["manifest_sha256"] = ono.tc.sha256_file(man_p)
+        ono.pio.edit_ws_atomic_write_json(ws_dir / "workspace.json", ws_meta)
+
+        pl = ono.edit_plan_change(
+            ws_dir,
+            "r0",
+            p1["ref"],
+            [{"property": "line_color", "expected": "#FF0000", "value": "#174A83"}],
+        )
+        self.assertEqual(pl["status"], "success", pl)
+        self.assertTrue(
+            any(lo.get("type") == "legend_line_swatch" and "\\l(1.1)" in str(lo.get("note")) for lo in pl.get("linked_objects") or []),
+            pl.get("linked_objects"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
