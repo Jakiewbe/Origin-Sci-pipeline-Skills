@@ -428,7 +428,7 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             self.assertTrue(both_r.get("isError"))
             self.assertEqual(text_payload(both_r)["error_code"], "ERR_CONFLICTING_CHANGES")
 
-            # Unknown key in copy_from -> ERR_UNKNOWN_FIELD
+            # Unknown key in copy_from -> ERR_UNKNOWN_FIELD (including explicit null value)
             unk_r = c.call_tool(
                 "plan_edit",
                 {
@@ -440,6 +440,18 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             )
             self.assertTrue(unk_r.get("isError"))
             self.assertEqual(text_payload(unk_r)["error_code"], "ERR_UNKNOWN_FIELD")
+
+            unk_null = c.call_tool(
+                "plan_edit",
+                {
+                    "workspace_id": "mcptgtws",
+                    "base_revision": "r0",
+                    "target_ref": tgt_p,
+                    "copy_from": {"source_ref": src_p, "bogus": None},
+                },
+            )
+            self.assertTrue(unk_null.get("isError"))
+            self.assertEqual(text_payload(unk_null)["error_code"], "ERR_UNKNOWN_FIELD")
 
             # Path traversal on source_workspace_id -> ERR_INVALID_ARGUMENT
             trav_r = c.call_tool(
@@ -505,7 +517,14 @@ class TestMcpProtocolAndGuardrails(_McpBase):
                 self.assertTrue(bad_res.get("isError"), bad_dp)
                 self.assertIn(text_payload(bad_res)["error_code"], ("ERR_PATH_OUTSIDE_ROOT", "ERR_SOURCE_NOT_FOUND"))
 
-            # 3. scaffold_plot_config
+            # inspect_data must reject .opju/.opj before CLI/COM
+            dummy_opju = self.input_root / "dummy.opju"
+            dummy_opju.write_bytes(b"FAKEOPJU")
+            opju_in_data = c.call_tool("inspect_data", {"data_path": "dummy.opju"})
+            self.assertTrue(opju_in_data.get("isError"))
+            self.assertEqual(text_payload(opju_in_data)["error_code"], "ERR_INVALID_ARGUMENT")
+
+            # 3. scaffold_plot_config (including series[0].file injection and built-in .json preset)
             sc = text_payload(c.call_tool("scaffold_plot_config", {"mode": "chart_grammar", "data_path": csv_rel}))
             self.assertEqual(sc["status"], "ok", sc)
             cfg = sc["config"]
@@ -514,7 +533,19 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             cfg["data"]["y"] = "Voltage_mV"
             cfg["data"]["group"] = "Sample"
 
-            # 4. validate_plot_config (valid + forbidden keys + path escape)
+            sc_wf = text_payload(c.call_tool("scaffold_plot_config", {"mode": "waterfall", "data_path": csv_rel}))
+            self.assertEqual(sc_wf["status"], "ok", sc_wf)
+            self.assertEqual(sc_wf["config"]["series"][0]["file"], csv_rel)
+
+            sc_ms = text_payload(c.call_tool("scaffold_plot_config", {"mode": "model_sensitivity"}))
+            self.assertEqual(sc_ms["status"], "ok", sc_ms)
+            self.assertEqual(sc_ms["config"]["preset_file"], "xps_deconvolution_presets.json")
+            sc_ms_cfg = sc_ms["config"]
+            sc_ms_cfg["input_file"] = csv_rel
+            val_ms = c.call_tool("validate_plot_config", {"config": sc_ms_cfg})
+            self.assertNotEqual(text_payload(val_ms).get("error_code"), "ERR_SOURCE_NOT_FOUND", val_ms)
+
+            # 4. validate_plot_config (valid + forbidden keys + path escapes across modes)
             val_ok = text_payload(c.call_tool("validate_plot_config", {"config": cfg, "journal_spec": "nature_single_89mm"}))
             self.assertEqual(val_ok["status"], "valid", val_ok)
             self.assertNotIn("config_file", val_ok)
@@ -532,6 +563,36 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             esc_r = c.call_tool("validate_plot_config", {"config": esc_cfg})
             self.assertTrue(esc_r.get("isError"))
             self.assertEqual(text_payload(esc_r)["error_code"], "ERR_PATH_OUTSIDE_ROOT")
+
+            # Blocking #1 regressions: compose_figure source_image, render_template top-level template/theme,
+            # contour_pseudocolor_2d path/curves[*].path, and 2-hop paper_style base_theme escapes
+            outside_img = self.tmp / "outside_img.png"
+            outside_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            outside_theme = self.tmp / "outside_theme.json"
+            outside_theme.write_text("{}", encoding="utf-8")
+            bad_ps = self.input_root / "bad_paper_style.json"
+            bad_ps.write_text(json.dumps({"paper_id": "p1", "base_theme": str(outside_theme)}), encoding="utf-8")
+
+            escape_cases = [
+                ("compose_source_image", {"mode": "compose_figure", "panels": [{"panel_id": "a", "kind": "image", "source_image": str(outside_img)}]}),
+                ("render_template_str", {"mode": "render_template", "template": "../outside.otpu", "theme": str(outside_theme)}),
+                ("contour_top_path", {"mode": "contour_pseudocolor_2d", "path": str(outside_csv)}),
+                ("contour_curves_path", {"mode": "contour_pseudocolor_2d", "curves": [{"path": "../outside_secret.csv"}]}),
+                ("paper_style_2hop_base_theme", {**copy.deepcopy(cfg), "paper_style": "bad_paper_style.json"}),
+            ]
+            for label_ec, bad_cfg in escape_cases:
+                r_ec = c.call_tool("validate_plot_config", {"config": bad_cfg})
+                self.assertTrue(r_ec.get("isError"), label_ec)
+                self.assertEqual(text_payload(r_ec)["error_code"], "ERR_PATH_OUTSIDE_ROOT", (label_ec, r_ec))
+
+            # S3 regression: CLI error details must scrub embedded host-absolute input/ws root paths
+            bad_col_cfg = copy.deepcopy(cfg)
+            bad_col_cfg["data"]["y"] = "NonExistentColumn"
+            r_err = c.call_tool("validate_plot_config", {"config": bad_col_cfg})
+            self.assertTrue(r_err.get("isError"))
+            err_dump = json.dumps(text_payload(r_err), ensure_ascii=False)
+            self.assertNotIn(str(self.ws_root), err_dump)
+            self.assertNotIn(str(self.input_root), err_dump)
 
             # 5. render_plot (skip_origin=True offline smoke) + duplicate job_id rejection
             rp_r = c.call_tool(
@@ -558,6 +619,20 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             no_opju = c.call_tool("inspect_project", {"plot_job_id": "offline-job-1"})
             self.assertTrue(no_opju.get("isError"))
             self.assertEqual(text_payload(no_opju)["error_code"], "ERR_NO_OPJU_OUTPUT")
+
+            # S2 regression: plot_manifest.json pointing to another job's .opju must be rejected
+            other_dir = self.ws_root / "_plots" / "other-job"
+            other_dir.mkdir(parents=True, exist_ok=True)
+            (other_dir / "foreign.opju").write_bytes(b"FAKEOPJU")
+            tamper_dir = self.ws_root / "_plots" / "tampered-job"
+            tamper_dir.mkdir(parents=True, exist_ok=True)
+            (tamper_dir / "plot_manifest.json").write_text(
+                json.dumps({"plot_job_id": "tampered-job", "opju_rel": "_plots/other-job/foreign.opju"}),
+                encoding="utf-8",
+            )
+            tamper_r = c.call_tool("inspect_project", {"plot_job_id": "tampered-job"})
+            self.assertTrue(tamper_r.get("isError"))
+            self.assertEqual(text_payload(tamper_r)["error_code"], "ERR_PATH_OUTSIDE_ROOT")
         finally:
             c.close()
 
@@ -1031,6 +1106,26 @@ class TestMcpNativeFlow(_McpBase):
             upd_p2 = next(o for o in ap["current_refs"]["objects"] if o["plot_num"] == target_p2["plot_num"])
             self.assertEqual(upd_p2["line_color"], "#174A83")
             self.assertEqual(upd_p2["line_style"], "dash")
+
+            # Blocking #3 regression: current_refs.axes[*].title_text must equal title_raw_text
+            # (incl. rich text / dynamic placeholder) and chain into plan_edit without ERR_EXPECTED_VALUE_MISMATCH
+            ins_ax_x = next(a for a in ins_p["axes"] if a["axis"] == "x")
+            cr_ax_x = next(a for a in ap["current_refs"]["axes"] if a["axis"] == "x")
+            self.assertEqual(cr_ax_x["title_text"], ins_ax_x["title_raw_text"])
+            pl_ax_chain = text_payload(
+                c.call_tool(
+                    "plan_edit",
+                    {
+                        "workspace_id": "natplotedit",
+                        "base_revision": "r1",
+                        "target_ref": cr_ax_x["ref"],
+                        "changes": [
+                            {"property": "title_text", "expected": cr_ax_x["title_text"], "value": "Time (s)"},
+                        ],
+                    },
+                )
+            )
+            self.assertEqual(pl_ax_chain["status"], "success", pl_ax_chain)
         finally:
             c.close()
 

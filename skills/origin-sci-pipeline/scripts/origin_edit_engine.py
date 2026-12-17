@@ -4612,20 +4612,18 @@ def edit_plan_change(
             swatch_tok = _edit_legend_match_plot_swatch(
                 legend_raw, int(target["layer_num"]), int(target["plot_num"])
             )
-            if swatch_tok:
-                for _ch in norm_changes:
-                    linked.append(
-                        {
-                            "type": "legend_line_swatch",
-                            "layer_num": target["layer_num"],
-                            "plot_num": target["plot_num"],
-                            "note": (
-                                f"Legend line sample {swatch_tok} follows the plot style automatically; "
-                                "legend text and position stay unchanged."
-                            ),
-                        }
-                    )
-                    break
+            if swatch_tok and norm_changes:
+                linked.append(
+                    {
+                        "type": "legend_line_swatch",
+                        "layer_num": target["layer_num"],
+                        "plot_num": target["plot_num"],
+                        "note": (
+                            f"Legend line sample {swatch_tok} follows the plot style automatically; "
+                            "legend text and position stay unchanged."
+                        ),
+                    }
+                )
             if (
                 target.get("kind") == "line_symbol"
                 and "line_color" in changed_props_set
@@ -5628,19 +5626,35 @@ def _edit_target_page_allowed_regions(
     else:
         return None, "target layer ylim or plot y_data_bounds missing/degenerate; cannot localize curve band"
     regions: List[List[float]] = [[max(0.0, band[0]), max(0.0, band[1]), min(100.0, band[2]), min(100.0, band[3])]]
-    legend = target_layer.get("legend") if isinstance(target_layer.get("legend"), dict) else {}
-    if bool(legend.get("show")) and bool(target_plot.get("legend_swatch")):
-        lbox, lerr = _edit_legend_pixel_box(legend)
+
+    def _append_legend_region(leg: Dict[str, Any]) -> None:
+        lbox, lerr = _edit_legend_pixel_box(leg)
         if lbox is not None and lerr is None:
             regions.append(lbox)
-        else:
-            bbox = legend.get("bbox_page_pct")
-            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-                try:
-                    lx0, ly0, lx1, ly1 = [float(v) for v in bbox]
-                    regions.append([max(0.0, lx0 - 3.0), max(0.0, ly0 - 3.0), min(100.0, lx1 + 3.0), min(100.0, ly1 + 3.0)])
-                except (TypeError, ValueError):
-                    pass
+            return
+        bbox = leg.get("bbox_page_pct")
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            try:
+                lx0, ly0, lx1, ly1 = [float(v) for v in bbox]
+                regions.append([max(0.0, lx0 - 3.0), max(0.0, ly0 - 3.0), min(100.0, lx1 + 3.0), min(100.0, ly1 + 3.0)])
+            except (TypeError, ValueError):
+                pass
+
+    legend = target_layer.get("legend") if isinstance(target_layer.get("legend"), dict) else {}
+    if bool(legend.get("show")) and bool(target_plot.get("legend_swatch")):
+        _append_legend_region(legend)
+    target_lnum = int(target_layer.get("layer_num") or 0)
+    target_pnum = int(target_plot.get("plot_num") or 0)
+    for other_layer in page.get("layers") or []:
+        if not isinstance(other_layer, dict):
+            continue
+        if int(other_layer.get("layer_num") or 0) == target_lnum:
+            continue
+        other_leg = other_layer.get("legend") if isinstance(other_layer.get("legend"), dict) else {}
+        if bool(other_leg.get("show")) and _edit_legend_has_plot_swatch(
+            str(other_leg.get("raw_text") or ""), target_lnum, target_pnum
+        ):
+            _append_legend_region(other_leg)
     return regions, None
 
 

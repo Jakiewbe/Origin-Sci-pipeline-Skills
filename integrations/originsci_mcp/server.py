@@ -48,12 +48,29 @@ SERVER_VERSION = "0.2.0"
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 RUN_PIPELINE = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts" / "run_pipeline.py"
+PRESET_DIR = REPO_ROOT / "skills" / "origin-sci-pipeline" / "presets"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _REV_RE = re.compile(r"^r[0-9]{1,6}$")
 _PLAN_RE = re.compile(r"^pl-[0-9a-f]{16}$")
 _MODE_RE = re.compile(r"^[A-Za-z0-9_:-]{1,64}$")
 _BUILTIN_PRESET_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_BUILTIN_STYLE_ALIASES: FrozenSet[str] = frozenset({
+    "style_publication_minimal",
+    "publication_minimal",
+    "minimal",
+    "times",
+    "tnr",
+    "style_arial_clean",
+    "arial_clean",
+    "style_arial",
+    "arial",
+    "style_academic_acs_nature",
+    "academic_acs_nature",
+    "acs_nature",
+    "style_acs_single_column",
+    "acs_single_column",
+})
 
 _MAX_CHANGES_BYTES = 65536
 _MAX_CONFIG_BYTES = 262144
@@ -73,6 +90,10 @@ _PATH_KEYS_DROP = {
 _FORBIDDEN_CONFIG_KEYS = frozenset({"origin_extension", "writeback", "delivery"})
 _CONFIG_SCALAR_PATH_KEYS = frozenset({
     "source_opju",
+    "source_image",
+    "image_path",
+    "path",
+    "base_theme",
     "input_file",
     "matrix_file",
     "file_path",
@@ -93,7 +114,7 @@ _CONFIG_SCALAR_PATH_KEYS = frozenset({
 })
 _CONFIG_LIST_PATH_KEYS = frozenset({"files", "replicates", "sources", "opju_files"})
 _ALLOWED_PROJECT_EXTS: FrozenSet[str] = frozenset({".opju", ".opj"})
-_ALLOWED_DATA_EXTS: FrozenSet[str] = frozenset({
+_ALLOWED_INSPECT_DATA_EXTS: FrozenSet[str] = frozenset({
     ".csv",
     ".tsv",
     ".txt",
@@ -107,11 +128,25 @@ _ALLOWED_DATA_EXTS: FrozenSet[str] = frozenset({
     ".spc",
     ".jdx",
     ".dx",
+    ".jcamp",
+    ".ndax",
+    ".nda",
+    ".asc",
+    ".rasx",
+    ".raw",
+    ".xrdml",
+    ".bin",
+    ".s1p",
+    ".s2p",
     ".json",
+    ".jsonl",
     ".otpu",
     ".otp",
     ".oth",
     ".pal",
+    ".opu",
+})
+_ALLOWED_CONFIG_ASSET_EXTS: FrozenSet[str] = _ALLOWED_INSPECT_DATA_EXTS | frozenset({
     ".opju",
     ".opj",
     ".tif",
@@ -121,6 +156,7 @@ _ALLOWED_DATA_EXTS: FrozenSet[str] = frozenset({
     ".jpeg",
     ".bmp",
     ".webp",
+    ".svg",
 })
 
 
@@ -520,6 +556,30 @@ def _relativize_str_path(val: str, *, ws_root: Path, input_roots: List[Path]) ->
     return p.name
 
 
+def _scrub_host_paths_in_text(val: str, *, ws_root: Path, input_roots: List[Path]) -> str:
+    """Redact any embedded host-absolute root paths inside arbitrary text strings."""
+    if not val:
+        return val
+    candidates: List[Tuple[str, str]] = []
+    ws_res = ws_root.resolve()
+    candidates.append((str(ws_res), "<workspace>"))
+    candidates.append((ws_res.as_posix(), "<workspace>"))
+    for idx, root in enumerate(input_roots):
+        rr = root.resolve()
+        tag = f"<input_root:{idx}>" if len(input_roots) > 1 else "<input_root>"
+        candidates.append((str(rr), tag))
+        candidates.append((rr.as_posix(), tag))
+    candidates.sort(key=lambda item: len(item[0]), reverse=True)
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    out = val
+    for raw_root, tag in candidates:
+        if not raw_root:
+            continue
+        pat = re.compile(re.escape(raw_root) + r"(?=[\\/]|$|[\s'\"`:;,)\]])", flags)
+        out = pat.sub(tag, out)
+    return out
+
+
 def _relativize_payload_paths(obj: Any, *, ws_root: Path, input_roots: List[Path]) -> Any:
     """Sanitize path keys and rewrite any host-absolute path strings under ws_root/input_roots to relative POSIX."""
     if isinstance(obj, dict):
@@ -540,9 +600,10 @@ def _relativize_payload_paths(obj: Any, *, ws_root: Path, input_roots: List[Path
         return out
     if isinstance(obj, list):
         return [_relativize_payload_paths(x, ws_root=ws_root, input_roots=input_roots) for x in obj]
-    if isinstance(obj, str) and (os.path.isabs(obj.strip()) or Path(obj.strip()).drive):
-        if len(obj) < 512 and "\n" not in obj:
+    if isinstance(obj, str):
+        if (os.path.isabs(obj.strip()) or Path(obj.strip()).drive) and len(obj) < 512 and "\n" not in obj:
             return _relativize_str_path(obj, ws_root=ws_root, input_roots=input_roots)
+        return _scrub_host_paths_in_text(obj, ws_root=ws_root, input_roots=input_roots)
     return obj
 
 
@@ -650,7 +711,8 @@ def _build_compact_current_refs(ws_dir: Path, rev: str) -> Optional[Dict[str, An
                     "layer": ly_num,
                     "axis": ax_name,
                     "limits": ax.get("limits"),
-                    "title_text": ax.get("title_plain_text"),
+                    "title_text": ax.get("title_raw_text"),
+                    "title_plain_text": ax.get("title_plain_text"),
                     "title_font_size_pt": ax.get("title_font_size_pt"),
                     "editable": bool(ax.get("editable")),
                 })
@@ -680,9 +742,79 @@ def _build_compact_current_refs(ws_dir: Path, rev: str) -> Optional[Dict[str, An
     }
 
 
+def _is_builtin_preset_name(sv: str) -> bool:
+    """Allow only bare identifiers matching a built-in alias or a bundled file inside PRESET_DIR."""
+    if not sv or not _BUILTIN_PRESET_ID_RE.fullmatch(sv) or ".." in sv:
+        return False
+    if sv in _BUILTIN_STYLE_ALIASES:
+        return True
+    try:
+        preset_root = PRESET_DIR.resolve()
+        for cand_name in (sv, f"{sv}.json"):
+            cand = PRESET_DIR / cand_name
+            if not _is_symlink_or_junction(cand) and cand.is_file():
+                real = cand.resolve(strict=True)
+                if _verify_real_under_root(real, preset_root):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_relative_to_base_inside_roots(raw: str, *, base_dir: Path, allowed_exts: FrozenSet[str], label: str) -> Path:
+    """Resolve a path relative to `base_dir` (or input roots) strictly confined within `_input_roots()`."""
+    s = str(raw or "").strip()
+    if not s:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be a non-empty relative path")
+    if "\x00" in s or os.path.isabs(s) or Path(s).drive or s.startswith(("/", "\\")):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} must be a relative path under authorized input roots")
+    norm = s.replace("\\", "/")
+    segs = norm.split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} path traversal segments are not allowed")
+    if Path(norm).suffix.lower() not in allowed_exts:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"unsupported file extension for {label}: {Path(norm).suffix}")
+    cand = base_dir / Path(*segs)
+    _assert_no_symlink_components(cand, label)
+    try:
+        real = cand.resolve(strict=True)
+        for root in _input_roots():
+            if _verify_real_under_root(real, root.resolve()) and real.is_file():
+                return real
+    except OSError:
+        pass
+    return _resolve_input_file(s, allowed_exts=allowed_exts, label=label)
+
+
+def _sanitize_paper_style_file(ps_rel: str, *, job_dir: Path) -> Path:
+    """Validate an authorized paper_style.json (closing 2-hop base_theme escapes) and stage a sanitized copy."""
+    ps_path = _resolve_input_file(ps_rel, allowed_exts=frozenset({".json"}), label="paper_style")
+    try:
+        ps_obj = json.loads(ps_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"paper_style is not valid JSON: {exc}") from exc
+    if not isinstance(ps_obj, dict):
+        raise McpToolError("ERR_INVALID_ARGUMENT", "paper_style must be a JSON object")
+    bt = ps_obj.get("base_theme")
+    if bt is not None:
+        if not isinstance(bt, str) or not bt.strip():
+            raise McpToolError("ERR_INVALID_ARGUMENT", "paper_style.base_theme must be a non-empty preset or relative path")
+        bt_s = bt.strip()
+        if not _is_builtin_preset_name(bt_s):
+            resolved_bt = _resolve_relative_to_base_inside_roots(
+                bt_s, base_dir=ps_path.parent, allowed_exts=frozenset({".json"}), label="paper_style.base_theme"
+            )
+            ps_obj = dict(ps_obj)
+            ps_obj["base_theme"] = str(resolved_bt)
+    staged = job_dir / f"paper_style_sanitized_{uuid.uuid4().hex[:8]}.json"
+    staged.write_text(json.dumps(ps_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+    return staged
+
+
 def _sanitize_plot_config_node(
     node: Any,
     *,
+    job_dir: Path,
     parent_key: str = "",
     grandparent_key: str = "",
 ) -> Any:
@@ -702,33 +834,53 @@ def _sanitize_plot_config_node(
                         raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "output_dir must not specify host or traversal paths")
                 continue  # Always overridden by server-controlled job_dir
 
-            if k in ("style_preset", "preset_file"):
+            if k in ("style_preset", "preset_file", "base_theme"):
                 if isinstance(val, str) and val.strip():
                     sv = val.strip()
-                    if _BUILTIN_PRESET_ID_RE.fullmatch(sv) and not sv.lower().endswith(".json"):
+                    if _is_builtin_preset_name(sv):
                         out[k] = sv
                     else:
-                        out[k] = str(_resolve_input_file(sv, allowed_exts=_ALLOWED_DATA_EXTS, label=k))
+                        out[k] = str(_resolve_input_file(sv, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=k))
+                elif val is None:
+                    out[k] = None
                 else:
-                    out[k] = val
+                    raise McpToolError("ERR_INVALID_ARGUMENT", f"config.{k} must be a preset name or relative path")
+                continue
+
+            if k == "paper_style":
+                if isinstance(val, dict):
+                    out[k] = _sanitize_plot_config_node(val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key)
+                elif isinstance(val, str) and val.strip():
+                    out[k] = str(_sanitize_paper_style_file(val.strip(), job_dir=job_dir))
+                elif val is None:
+                    out[k] = None
+                else:
+                    raise McpToolError("ERR_INVALID_ARGUMENT", "config.paper_style must be a relative .json path, dict, or null")
+                continue
+
+            if k in ("template", "theme"):
+                if isinstance(val, dict):
+                    out[k] = _sanitize_plot_config_node(val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key)
+                elif isinstance(val, str) and val.strip():
+                    out[k] = str(_resolve_input_file(val, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=k))
+                elif val is None:
+                    out[k] = None
+                else:
+                    raise McpToolError("ERR_INVALID_ARGUMENT", f"config.{k} must be a relative path string, object, or null")
                 continue
 
             if k in _CONFIG_SCALAR_PATH_KEYS:
                 if isinstance(val, str) and val.strip():
-                    out[k] = str(_resolve_input_file(val, allowed_exts=_ALLOWED_DATA_EXTS, label=k))
+                    out[k] = str(_resolve_input_file(val, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=k))
                 elif val is None:
                     out[k] = None
                 else:
                     raise McpToolError("ERR_INVALID_ARGUMENT", f"config.{k} must be a relative path string or null")
                 continue
 
-            is_data_source_key = k == "source" and (
-                parent_key in ("data", "table") or grandparent_key == "data"
-            )
-            is_asset_path_key = k == "path" and parent_key in ("template", "theme")
-            if is_data_source_key or is_asset_path_key:
+            if k == "source" and (parent_key in ("data", "table") or grandparent_key == "data"):
                 if isinstance(val, str) and val.strip():
-                    out[k] = str(_resolve_input_file(val, allowed_exts=_ALLOWED_DATA_EXTS, label=f"{parent_key}.{k}"))
+                    out[k] = str(_resolve_input_file(val, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=f"{parent_key}.{k}"))
                 elif val is None:
                     out[k] = None
                 else:
@@ -741,16 +893,21 @@ def _sanitize_plot_config_node(
                     for idx, item in enumerate(val):
                         if not isinstance(item, str) or not item.strip():
                             raise McpToolError("ERR_INVALID_ARGUMENT", f"{k}[{idx}] must be a non-empty relative path string")
-                        resolved_items.append(str(_resolve_input_file(item, allowed_exts=_ALLOWED_DATA_EXTS, label=f"{k}[{idx}]")))
+                        resolved_items.append(
+                            str(_resolve_input_file(item, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=f"{k}[{idx}]"))
+                        )
                     out[k] = resolved_items
                 else:
                     raise McpToolError("ERR_INVALID_ARGUMENT", f"config.{k} must be a list of relative paths")
                 continue
 
-            out[k] = _sanitize_plot_config_node(val, parent_key=k, grandparent_key=parent_key)
+            out[k] = _sanitize_plot_config_node(val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key)
         return out
     if isinstance(node, list):
-        return [_sanitize_plot_config_node(it, parent_key=parent_key, grandparent_key=grandparent_key) for it in node]
+        return [
+            _sanitize_plot_config_node(it, job_dir=job_dir, parent_key=parent_key, grandparent_key=grandparent_key)
+            for it in node
+        ]
     return node
 
 
@@ -763,7 +920,7 @@ def _sanitize_plot_config(cfg: Any, *, job_dir: Path) -> Dict[str, Any]:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"config is not JSON-serialisable: {exc}") from exc
     if raw_bytes > _MAX_CONFIG_BYTES:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"config exceeds maximum size ({_MAX_CONFIG_BYTES} bytes)")
-    sanitized = _sanitize_plot_config_node(cfg)
+    sanitized = _sanitize_plot_config_node(cfg, job_dir=job_dir)
     sanitized["output_dir"] = str(job_dir)
     return sanitized
 
@@ -956,7 +1113,12 @@ def inspect_data(data_path: str) -> CallToolResult:
     try:
         ws_root = _workspace_root()
         roots = _input_roots()
-        src = _resolve_input_file(dp, allowed_exts=_ALLOWED_DATA_EXTS, label="data_path")
+        if dp and Path(dp.replace("\\", "/")).suffix.lower() in _ALLOWED_PROJECT_EXTS:
+            raise McpToolError(
+                "ERR_INVALID_ARGUMENT",
+                "inspect_data does not accept .opju/.opj projects (they require OriginPro COM); use inspect_project instead",
+            )
+        src = _resolve_input_file(dp, allowed_exts=_ALLOWED_INSPECT_DATA_EXTS, label="data_path")
         payload = _run_cli(["inspect", str(src), "--skip-origin"])
         payload.setdefault("data_path", dp.replace("\\", "/"))
         return _tool_result(payload, tool="inspect_data", params=params, t0=t0, relativize_roots=(ws_root, roots))
@@ -986,7 +1148,7 @@ def scaffold_plot_config(mode: str = "chart_grammar", data_path: str = "", data_
             raise McpToolError("ERR_INVALID_ARGUMENT", "mode must be a valid OriginSci mode identifier")
         norm_dp: Optional[str] = None
         if dp:
-            _resolve_input_file(dp, allowed_exts=_ALLOWED_DATA_EXTS, label="data_path")
+            _resolve_input_file(dp, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label="data_path")
             norm_dp = dp.replace("\\", "/")
 
         cli_args = ["init-template", m]
@@ -1005,10 +1167,23 @@ def scaffold_plot_config(mode: str = "chart_grammar", data_path: str = "", data_
                     s0 = cfg["data"]["sheets"][0]
                     if isinstance(s0, dict) and isinstance(s0.get("table"), dict):
                         s0["table"]["source"] = norm_dp
+                else:
+                    # update_existing style: data.<key>.source
+                    for sub_v in cfg["data"].values():
+                        if isinstance(sub_v, dict) and "source" in sub_v:
+                            sub_v["source"] = norm_dp
+                            break
             elif "input_file" in cfg:
                 cfg["input_file"] = norm_dp
             elif "file_path" in cfg:
                 cfg["file_path"] = norm_dp
+            elif isinstance(cfg.get("series"), list) and cfg["series"] and isinstance(cfg["series"][0], dict) and "file" in cfg["series"][0]:
+                cfg["series"][0]["file"] = norm_dp
+            elif isinstance(cfg.get("curves"), list) and cfg["curves"] and isinstance(cfg["curves"][0], dict):
+                if "file" in cfg["curves"][0]:
+                    cfg["curves"][0]["file"] = norm_dp
+                elif "path" in cfg["curves"][0]:
+                    cfg["curves"][0]["path"] = norm_dp
 
         out = {"status": "ok", "mode": cfg.get("mode", m), "config": cfg}
         return _tool_result(out, tool="scaffold_plot_config", params=params, t0=t0, relativize_roots=(ws_root, roots))
@@ -1103,13 +1278,19 @@ def render_plot(
             job_dir.resolve().relative_to(plots_root.resolve())
         except ValueError as exc:
             raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"plot job {jid!r} escapes plots root") from exc
-        if job_dir.exists() and any(job_dir.iterdir()):
-            raise McpToolError("ERR_JOB_EXISTS", f"plot job {jid!r} already exists; use a new job_id or omit it")
 
-        job_dir.mkdir(parents=True, exist_ok=True)
-        sanitized_cfg = _sanitize_plot_config(config, job_dir=job_dir)
-        cfg_path = job_dir / "task_config.json"
-        cfg_path.write_text(json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        try:
+            job_dir.mkdir(parents=False, exist_ok=False)
+        except FileExistsError:
+            raise McpToolError("ERR_JOB_EXISTS", f"plot job {jid!r} already exists; use a new job_id or omit it") from None
+
+        try:
+            sanitized_cfg = _sanitize_plot_config(config, job_dir=job_dir)
+            cfg_path = job_dir / "task_config.json"
+            cfg_path.write_text(json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
 
         cli_args = ["run", str(cfg_path)]
         if js:
@@ -1222,6 +1403,11 @@ def inspect_project(project_path: str = "", workspace_id: str = "", plot_job_id:
                     raise McpToolError("ERR_NO_OPJU_OUTPUT", f"plot job {pjid!r} produced no .opju file (was skip_origin=True?)")
                 cand = (ws_root / opju_rel).resolve()
                 _assert_no_symlink_components(ws_root / opju_rel, "plot job opju")
+                if not _verify_real_under_root(cand, job_dir.resolve()):
+                    raise McpToolError(
+                        "ERR_PATH_OUTSIDE_ROOT",
+                        f"plot_manifest opju_rel escapes plot job directory {pjid!r}",
+                    )
                 src = _assert_under_input_roots(str(cand))
                 default_stem = pjid
             else:
@@ -1357,7 +1543,7 @@ def plan_edit(
         changes_raw = [c.model_dump() if isinstance(c, BaseModel) else c for c in changes]
     cf_raw: Any = None
     if copy_from is not None:
-        cf_raw = copy_from.model_dump(exclude_none=True) if isinstance(copy_from, BaseModel) else copy_from
+        cf_raw = copy_from.model_dump(exclude_unset=True) if isinstance(copy_from, BaseModel) else copy_from
 
     params = {
         "workspace_id": workspace_id,
