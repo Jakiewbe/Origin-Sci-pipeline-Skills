@@ -1,7 +1,6 @@
 <p align="center">
   <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
-
 <p align="center">
   <img src="https://img.shields.io/badge/version-9.4.0-1D4ED8?style=flat-square" alt="Version 9.4.0" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
@@ -16,9 +15,11 @@
   <a href="#quickstart"><strong>快速开始</strong></a> &nbsp;·&nbsp;
   <a href="#agents"><strong>多 Agent 部署</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>核心能力</strong></a> &nbsp;·&nbsp;
+  <a href="#discipline-styles"><strong>学科预设（13 图）</strong></a> &nbsp;·&nbsp;
   <a href="#gallery"><strong>实机拼版（11 组 / 83 图）</strong></a> &nbsp;·&nbsp;
   <a href="#compatibility"><strong>版本支持</strong></a> &nbsp;·&nbsp;
-  <a href="#structure"><strong>目录结构</strong></a>
+  <a href="#structure"><strong>目录结构</strong></a> &nbsp;·&nbsp;
+  <a href="#edit-workspace"><strong>局部编辑与 MCP</strong></a>
 </p>
 
 <p align="center">
@@ -89,8 +90,9 @@ OriginSci 从第一天起只有一条约束：把原始数据在一次无头 Ori
 启动脚本 [`invoke_sciorigin.ps1`](./skills/origin-sci-pipeline/scripts/invoke_sciorigin.ps1) 自动启用 UTF-8、校验 Python `>= 3.10`、锁定 `SCIORIGIN_PYTHON`，且**绝不静默降级为 `--skip-origin`**（缺失 `originpro` 时返回结构化 JSON `ERR_ORIGINPRO_MISSING` 并退出 `2`）：
 
 ```powershell
-# 1. 只读静态诊断本机 Origin 版本、COM 绑定与 9 项能力矩阵（不会启动 Origin64.exe）
+# 1. 只读静态诊断本机 Origin 版本、COM 绑定与 9 项能力矩阵（不会启动 Origin64.exe），并查看全部模式与学科预设
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 doctor
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 list-modes
 
 # 2. 只读检视输入表，或只读检视已有 .opju 的工作表与图页结构
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect ".\processed_curves.csv"
@@ -186,8 +188,145 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ### 单一事实来源（SSOT）
 
-- **模式与入口**：`27` 种规范语法模式 + `39` 条短 / 子类型别名 = `66` 项 `GRAMMAR_MODE_ALIASES` 语法路由键；连同 `17` 种原生与领域模式，共 `44` 种规范模式 / `83` 个 CLI `mode` 入口（如 `km`、`volcano`、`radar` 可直接用于 `init-template`、`validate` 与 `run`）。
+原始 v9.4.0 安装包提供 44 种模式。当前源码新增 7 种，请用 `list-modes` 核对本机支持的图型。
+
+- **模式与入口**：`34` 种规范语法模式 + `58` 条短 / 子类型别名 = `92` 项 `GRAMMAR_MODE_ALIASES` 语法路由键；连同 `17` 种原生与领域模式，共 `51` 种规范模式 / `109` 个 CLI `mode` 入口（如 `km`、`volcano`、`radar` 可直接用于 `init-template`、`validate` 与 `run`）。
 - **4 层无环深模块架构**：拆解出零学科表格底座 [`tabular_core.py`](./skills/origin-sci-pipeline/scripts/tabular_core.py)、版面与组图求解器 [`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py)、工程生命周期 [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py)、受控 L3 扩展沙箱 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py)，以及 [`native_workflows.py`](./skills/origin-sci-pipeline/scripts/native_workflows.py) / [`domain_workflows.py`](./skills/origin-sci-pipeline/scripts/domain_workflows.py) 工作流层；`doctor`、`validate`、`compose_figure`、`render_template`、`update_existing` 全链路 `0/6` 学科包加载。
+
+---
+
+<a id="discipline-styles"></a>
+
+## 按学科选预设
+
+在配置里填 `"style_preset": "style_electrochem"` 即可换用电化学配色、字体和线宽。图型由 `mode` 决定，例如双横轴光谱用 `dual_x_optical_spectrum`。运行 `list-modes` 可查看全部 `style_presets`。
+
+下图由 OriginPro 2024 用合成数据绘制。点开图片可放大查看。
+
+<table>
+<tr>
+<td width="50%" align="center">
+<strong>电化学 · 三种扫速的循环伏安曲线</strong><br/>
+<a href="./assets/gallery/disciplines/electrochem.png">
+<img src="./assets/gallery/disciplines/electrochem.png" alt="电化学 · 三种扫速的循环伏安曲线"/>
+</a><br/>
+<code>style_electrochem</code>
+</td>
+<td width="50%" align="center">
+<strong>光谱学 · 处理前后的归一化拉曼谱</strong><br/>
+<a href="./assets/gallery/disciplines/spectroscopy.png">
+<img src="./assets/gallery/disciplines/spectroscopy.png" alt="光谱学 · 处理前后的归一化拉曼谱"/>
+</a><br/>
+<code>style_spectroscopy</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>材料力学 · 合金应力与应变</strong><br/>
+<a href="./assets/gallery/disciplines/mechanics.png">
+<img src="./assets/gallery/disciplines/mechanics.png" alt="材料力学 · 合金应力与应变"/>
+</a><br/>
+<code>style_mechanics</code>
+</td>
+<td width="50%" align="center">
+<strong>光子学 · 波长与光子能量双横轴</strong><br/>
+<a href="./assets/gallery/disciplines/photonics.png">
+<img src="./assets/gallery/disciplines/photonics.png" alt="光子学 · 波长与光子能量双横轴"/>
+</a><br/>
+<code>style_photonics</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>生态学 · 叶面积指数的季节变化</strong><br/>
+<a href="./assets/gallery/disciplines/ecology.png">
+<img src="./assets/gallery/disciplines/ecology.png" alt="生态学 · 叶面积指数的季节变化"/>
+</a><br/>
+<code>style_ecology</code>
+</td>
+<td width="50%" align="center">
+<strong>药理学 · 四参数拟合与 IC₅₀</strong><br/>
+<a href="./assets/gallery/disciplines/pharmacology.png">
+<img src="./assets/gallery/disciplines/pharmacology.png" alt="药理学 · 四参数拟合与 IC₅₀"/>
+</a><br/>
+<code>style_pharmacology</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>地球科学 · 共用深度轴的三道测井曲线</strong><br/>
+<a href="./assets/gallery/disciplines/geoscience.png">
+<img src="./assets/gallery/disciplines/geoscience.png" alt="地球科学 · 共用深度轴的三道测井曲线"/>
+</a><br/>
+<code>style_geoscience</code>
+</td>
+<td width="50%" align="center">
+<strong>机器学习 · 预测值与残差</strong><br/>
+<a href="./assets/gallery/disciplines/machine_learning.png">
+<img src="./assets/gallery/disciplines/machine_learning.png" alt="机器学习 · 预测值与残差"/>
+</a><br/>
+<code>style_machine_learning</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>生物医学 · 分组分布与显著性</strong><br/>
+<a href="./assets/gallery/disciplines/biomedicine.png">
+<img src="./assets/gallery/disciplines/biomedicine.png" alt="生物医学 · 分组分布与显著性"/>
+</a><br/>
+<code>style_biomedicine</code>
+</td>
+<td width="50%" align="center">
+<strong>AI 分类 · ROC 曲线</strong><br/>
+<a href="./assets/gallery/disciplines/ai_classification.png">
+<img src="./assets/gallery/disciplines/ai_classification.png" alt="AI 分类 · ROC 曲线"/>
+</a><br/>
+<code>style_ai_classification</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>环境科学 · 污染物季节热图</strong><br/>
+<a href="./assets/gallery/disciplines/environment.png">
+<img src="./assets/gallery/disciplines/environment.png" alt="环境科学 · 污染物季节热图"/>
+</a><br/>
+<code>style_environment</code>
+</td>
+<td width="50%" align="center">
+<strong>化学工程 · 三元相图</strong><br/>
+<a href="./assets/gallery/disciplines/chemical_engineering.png">
+<img src="./assets/gallery/disciplines/chemical_engineering.png" alt="化学工程 · 三元相图"/>
+</a><br/>
+<code>style_chemical_engineering</code>
+</td>
+</tr>
+<tr>
+<td colspan="2" align="center">
+<strong>半导体 · 转移特性与输出特性</strong><br/>
+<a href="./assets/gallery/disciplines/semiconductor.png">
+<img src="./assets/gallery/disciplines/semiconductor.png" alt="半导体 · 转移特性与输出特性" width="78%"/>
+</a><br/>
+<code>style_semiconductor</code>
+</td>
+</tr>
+</table>
+
+ROC 图用合成评分对比两个分类器。半导体双图使用同一个长沟道 NMOS 模型，阈值电压为 0.5 V，两幅图共用漏极电流刻度。
+
+循环伏安曲线按扫描顺序连线，回扫段保留原始顺序。拉曼谱各自除以本条曲线的峰值。机器学习示例的残差为预测值减参考值，蓝色带表示零线两侧各 1.96 倍残差样本标准差。
+
+在仓库根目录用装有项目依赖的 Python 3.10+ 运行 [示例脚本](./examples/discipline_gallery.py)。每次指定一个新目录。第一条命令只生成并校验 13 份配置，第二条需要 Windows、OriginPro 和 `originpro`，会导出两份可编辑工程和 TIFF。
+
+```powershell
+python -B examples/discipline_gallery.py --out ./demo_configs
+python -B examples/discipline_gallery.py --out ./demo_native --only electrochem geoscience --render
+```
+
+去掉 `--only electrochem geoscience` 可生成全部 13 张图。渲染后，可用以下命令核对示例配置和 README 预览是否与导出结果一致。
+
+```powershell
+python -B examples/discipline_gallery.py --out ./demo_native --only electrochem geoscience --check-previews
+```
 
 ---
 
@@ -195,7 +334,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ## 实机出图样例（11 组原生拼版，共 83 幅子图）
 
-全部独立学科合成样图均由无头 OriginPro 2024 渲染，按字体预设分为 **Times New Roman（加粗小写括号 `(a), (b), ...`）** 与 **Arial（加粗大写 `A, B, ...`）** 两组；10 组 `compose_figure` 拼版经原生 `LayoutPage` 按画框四边锚定对齐与等比紧裁槽位严格拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`），另含 1 组 `model_sensitivity` 2×2 共享图例原生审计拼版；其中拼版 8–11（共 36 幅子图，含 4D 曲面与 L 型联动等 7 个新增图型）由 OpenCode（`opencode-go/deepseek-v4.1-flash`）经 OriginSci MCP（`v0.2.0`）直调 `validate_plot_config` + `render_plot` 原生出图并拼版，全部通过视觉无冲突审计。
+全部独立学科合成样图均由无头 OriginPro 2024 渲染，按字体预设分为 **Times New Roman（加粗小写括号 `(a), (b), ...`，拼版 1–5、8–9）** 与 **Arial（加粗大写 `A, B, ...`，拼版 6–7、10–11）** 两组，下表与正文均按字体分组排列；10 组 `compose_figure` 拼版经原生 `LayoutPage` 按画框四边锚定对齐与等比紧裁槽位严格拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`），另含 1 组 `model_sensitivity` 2×2 共享图例原生审计拼版；其中拼版 8–11（共 36 幅子图，含 4D 曲面与 L 型联动等 7 个新增图型）由 OpenCode（`opencode-go/deepseek-v4.1-flash`）经 OriginSci MCP（`v0.2.0`）直调 `validate_plot_config` + `render_plot` 原生出图并拼版，全部通过视觉无冲突审计。
 
 | 拼版 | 预设与标注规范 | 排布与物理尺寸（mm） | 覆盖主题 |
 | :--- | :--- | :---: | :--- |
@@ -407,10 +546,10 @@ origin-sci-pipeline/
 │   ├── logo.svg                                    # 套件矢量徽标
 │   ├── workflow_banner.svg                         # v9.4 三路安全入口、确定性沙箱与四重像素门禁架构图
 │   ├── compose_and_style.svg                       # 五层样式解析与跨 OPJU 组图架构图
-│   └── gallery/                                    # OriginPro 2024 实机合成展示图（11 组拼版 + 单图）
+│   └── gallery/                                    # OriginPro 2024 实机合成展示图（11 组拼版 + disciplines/ 13 张学科预设图）
 └── skills/origin-sci-pipeline/                     # 独立技能树（31 个 Python 模块 · 4 层无环架构）
     ├── SKILL.md                                    # 跨 Agent 技能入口与防幻觉工作流
-    ├── presets/                                    # 双预设、9 种期刊栏宽、图型目录与可选谱学预设
+    ├── presets/                                    # 通用样式、13 种学科样式、期刊栏宽与图型目录
     └── scripts/                                    # 4 层无环架构（L0 基础 -> L1 几何/I-O -> L2 引擎 -> L3 编排）
         ├── invoke_sciorigin.ps1                    # Python >=3.10 + originpro 启动脚本（UTF-8、-B 零字节码、零静默降级）
         ├── run_pipeline.py                         # [L3] CLI 编排入口（doctor/extract-style/audit-opju/validate/run/deploy/rollback）
@@ -435,9 +574,11 @@ origin-sci-pipeline/
         └── packs/                                  # [L0 注册表 + L1 6 个按需懒加载学科子包]
 ```
 
-GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含多宿主原子安装脚本 `install_skill.ps1`、桌面/云端独立打包脚本 `package_skill_zip.py`、合成画廊脚本 `examples/generate_synthetic_gallery.py` 与 `LICENSE`；套件矢量徽标见 [assets/logo.svg](assets/logo.svg)。
+GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含多宿主原子安装脚本 `install_skill.ps1`、桌面/云端独立打包脚本 `package_skill_zip.py`、13 学科预设画廊脚本 `examples/discipline_gallery.py`、合成拼版脚本 `examples/generate_synthetic_gallery.py` 与 `LICENSE`；套件矢量徽标见 [assets/logo.svg](assets/logo.svg)。
 
 ---
+
+<a id="edit-workspace"></a>
 
 ## 已有 .opju 局部编辑工作区（D1–D4）与可选 MCP 适配器
 

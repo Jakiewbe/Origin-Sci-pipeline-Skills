@@ -504,6 +504,8 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             self.assertIn("chart_grammar", cat["grammar_modes"])
             self.assertIn("nature_single_89mm", cat["journal_specs"])
             self.assertNotIn("user_files_dir", cat)
+            styles = text_payload(c.call_tool("list_plot_catalog", {"query": "ELECTROCHEM"}))
+            self.assertEqual(styles["style_presets"], ["style_electrochem"])
 
             # 2. inspect_data + path guardrails
             ins_d = text_payload(c.call_tool("inspect_data", {"data_path": csv_rel}))
@@ -529,6 +531,7 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             self.assertEqual(sc["status"], "ok", sc)
             cfg = sc["config"]
             cfg["title"] = "Offline_Smoke_Fig"
+            cfg["style_preset"] = "style_electrochem"
             cfg["data"]["x"] = "Time_s"
             cfg["data"]["y"] = "Voltage_mV"
             cfg["data"]["group"] = "Sample"

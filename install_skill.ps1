@@ -50,7 +50,13 @@ function Get-TreeFingerprint {
             Sort-Object FullName |
             ForEach-Object {
                 $rel = $_.FullName.Substring($baseLen).Replace('\', '/')
-                $fh  = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+                # Use the same SHA256 provider even when the host cannot autoload Get-FileHash.
+                $stream = [System.IO.File]::OpenRead($_.FullName)
+                try {
+                    $fh = ([System.BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+                } finally {
+                    $stream.Dispose()
+                }
                 [void]$sb.AppendLine("${rel}:${fh}")
             }
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())

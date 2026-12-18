@@ -3843,6 +3843,8 @@ def _compile_xy_fit_and_band(
 
         curve_fits_list: List[Dict[str, Any]] = []
         for idx, g_item in enumerate(groups_to_fit):
+            color_supplied = bool((raw_series_list and g_item.get("color")) or
+                                  (n_groups == 1 and cfg.get("color")))
             if g_item.get("color"):
                 g_color = ot.normalize_hex(str(g_item["color"]))
             elif n_groups == 1 and cfg.get("color"):
@@ -3916,6 +3918,7 @@ def _compile_xy_fit_and_band(
                     meta={
                         "series_group": grp_name,
                         "group_index": idx,
+                        "_keep_source_color": color_supplied,
                         "error_type": str(cfg.get("error_bar", "SD")) if g_item.get("y_err") else None,
                     },
                 )
@@ -4958,8 +4961,9 @@ def _compile_stat_violin_raincloud(
         vals = [float(v) for v in g_item["values"]]
         s_row = summary_by_name[g_name]
         c_hex = ot.normalize_hex(str(g_item["color"])) if g_item.get("color") else resolved_cols[idx % len(resolved_cols)]
-        # Add minor KDE upper tail clearance (0.25 * SD) so brackets sit cleanly above violin tips
-        kde_top = max(vals) + 0.25 * float(s_row["sd"])
+        # Origin's smoothed violin extends beyond the largest observation.
+        # Reserve a full sample SD before adding bracket caps and tier spacing.
+        kde_top = max(vals) + float(s_row["sd"])
         group_tops.append(kde_top)
 
         series_specs.append(
@@ -4990,6 +4994,7 @@ def _compile_stat_violin_raincloud(
             hide_ns=hide_ns,
             max_brackets=max_brackets,
             data_min=all_raw_min,
+            tier_step_frac=0.13,
         )
         stat_report["brackets"] = bracket_tiers
         guides.extend(
@@ -6132,7 +6137,7 @@ def _compile_roc_pr_curve(
                 y=yv,
                 color=c_hex,
                 role=norm_models[idx].get("role"),
-                line_style="solid",
+                line_style=str(norm_models[idx].get("line_style") or "solid"),
                 line_width_pt=base_lw,
                 marker_style="none",
                 meta={
@@ -7005,7 +7010,8 @@ def _compile_multi_track_profile(
                     marker_size_pt=float(s_it.get("marker_size_pt", float(theme.get("origin_native", {}).get("marker_size_pt", 6.5)) * 0.82)),
                     x_unit=tr.get("x_unit"),
                     y_unit=depth_unit,
-                    meta={"track_index": idx, "track_name": tr_nm, "depth_label": depth_label},
+                    meta={"track_index": idx, "track_name": tr_nm, "depth_label": depth_label,
+                          "_keep_source_color": bool(tr.get("color") or (tr.get("series") and s_it.get("color")))},
                 )
             )
         parsed_tracks.append((tr, tr_specs))
@@ -8816,6 +8822,9 @@ def _reconcile_figure_spec_styles(
 
         for s_idx, s in enumerate(ly.series):
             exp_fields = _lookup_explicit_series_fields(explicit_series_fields, s.name)
+            # A single fit or a nested track can have no name in the source config.
+            if s.meta.pop("_keep_source_color", False):
+                exp_fields = exp_fields | {"color"}
             if "color" in exp_fields:
                 explicit_color_idx.add(s_idx)
 
@@ -8880,6 +8889,8 @@ def _reconcile_figure_spec_styles(
             for s_idx, s in enumerate(ly.series):
                 if s_idx in explicit_color_idx or s_idx in matched_sample_color_idx:
                     continue
+                if s.meta.get("is_chance_line"):
+                    continue
                 if s.role in ("fit", "model", "ci_band", "envelope", "baseline") and len(ly.series) > 1:
                     continue
                 if ly.mark in ("pie", "pie_2d", "pie_3d") and not s.meta.get("_auto_slice_colors"):
@@ -8941,10 +8952,21 @@ def _reconcile_figure_spec_styles(
             _reconcile_layer(
                 ly,
                 is_zoom_inset=False,
-                pal_start_idx=(y1_series_seen if ly.y_axis == "y2" else 0),
+                pal_start_idx=(y1_series_seen if ly.y_axis == "y2" else
+                               pnl.meta["track_index"] if pnl.meta.get("multi_track") else 0),
             )
             if ly.y_axis != "y2":
                 y1_series_seen += len(ly.series)
+        if pnl.meta.get("curve_fits"):
+            # Fit records and drop lines were created before final palette resolution.
+            fit_colors = {s.meta["series_group"]: s.color for layer in pnl.layers for s in layer.series
+                          if s.role == "fit" and s.meta.get("series_group") and s.color}
+            for record in pnl.meta["curve_fits"]:
+                if record["name"] in fit_colors:
+                    record["color"] = fit_colors[record["name"]]
+            for guide in pnl.guides:
+                if guide.meta.get("guide_role") == "ic50_drop" and guide.meta["series"] in fit_colors:
+                    guide.color = fit_colors[guide.meta["series"]]
         for ins in pnl.insets:
             for ins_ly in ins.layers:
                 _reconcile_layer(ins_ly, is_zoom_inset=(ins.mode == "zoom"))

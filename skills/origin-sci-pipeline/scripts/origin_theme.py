@@ -24,7 +24,24 @@ PRESET_DIR = SCRIPT_DIR.parent / "presets"
 DEFAULT_STYLE_PRESET = "style_publication_minimal"
 LEGACY_ACS_STYLE_PRESET = "style_academic_acs_nature"
 
+DISCIPLINE_STYLES = (
+    "style_electrochem",
+    "style_spectroscopy",
+    "style_mechanics",
+    "style_photonics",
+    "style_ecology",
+    "style_pharmacology",
+    "style_geoscience",
+    "style_machine_learning",
+    "style_biomedicine",
+    "style_ai_classification",
+    "style_environment",
+    "style_chemical_engineering",
+    "style_semiconductor",
+)
+
 BUILTIN_STYLE_ALIASES: Dict[str, str] = {
+    **{name: name for name in DISCIPLINE_STYLES},
     "style_publication_minimal": "style_publication_minimal",
     "publication_minimal": "style_publication_minimal",
     "minimal": "style_publication_minimal",
@@ -2950,7 +2967,7 @@ def convert_unicode_scripts_to_origin(text: str) -> str:
 
 
 def format_origin_axis_title(label: str, bold: bool = True) -> str:
-    """
+    r"""
     Convert plain/LaTeX scientific axis titles into Origin native GraphObject rich text.
     Special conversions (in order):
       - '2theta' / '2\theta' -> '2\g(q)'  (number-prefixed: bypasses word-boundary)
@@ -3192,7 +3209,7 @@ def load_theme(
             merged[k].update(v)
         else:
             merged[k] = v
-    if not is_builtin and isinstance(loaded.get("series_palette"), list) and loaded["series_palette"]:
+    if (not is_builtin or target.stem in DISCIPLINE_STYLES) and loaded.get("series_palette") and isinstance(loaded["series_palette"], list):
         merged["_preset_palette"] = [normalize_hex(str(c)) for c in loaded["series_palette"]]
     return merged
 

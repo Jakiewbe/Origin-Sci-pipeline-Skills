@@ -2976,6 +2976,7 @@ def main() -> None:
                 "domain_pipeline_modes": domain_modes,
                 "subtype_aliases": list(GRAMMAR_ALIAS_MODES),
                 "journal_specs": js_valid,
+                "style_presets": sorted(set(origin_theme.BUILTIN_STYLE_ALIASES.values())),
             }
         elif args.cmd == "list-packs":
             out = {"domain_packs": _get_packs().list_domain_packs()}

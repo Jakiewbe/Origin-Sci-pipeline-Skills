@@ -1297,7 +1297,7 @@ server = StrictMCPServer(
 @server.tool(
     name="list_plot_catalog",
     description=(
-        "List supported OriginSci chart_grammar/domain modes, journal_specs, and optionally sanitized local "
+        "List supported OriginSci chart_grammar/domain modes, style_presets, journal_specs, and optionally sanitized local "
         "Origin User Files templates/themes/palettes. Case-insensitive filtering via `query`. Runs offline without Origin."
     ),
 )
@@ -1325,6 +1325,7 @@ def list_plot_catalog(query: str = "", include_templates: bool = False) -> CallT
             "grammar_modes": grammar,
             "domain_pipeline_modes": domain,
             "subtype_aliases": aliases,
+            "style_presets": [s for s in modes_pay.get("style_presets", []) if q_low in s.lower()],
             "journal_specs": jspecs,
             "cli_exit_code": modes_pay.get("cli_exit_code", 0),
         }
