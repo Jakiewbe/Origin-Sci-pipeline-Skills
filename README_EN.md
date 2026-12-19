@@ -1,0 +1,644 @@
+<p align="center">
+  <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — Headless OriginPro scientific plotting, template reuse, and cross-OPJU composition" width="100%" />
+</p>
+<p align="center">
+  <img src="https://img.shields.io/badge/version-9.4.1-1D4ED8?style=flat-square" alt="Version 9.4.1" />
+  <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
+  <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
+  <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
+  <img src="https://img.shields.io/badge/agents-WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
+  <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License" />
+</p>
+
+<p align="center">
+  <a href="README.md">简体中文</a> &nbsp;|&nbsp; <strong>English</strong>
+</p>
+
+<p align="center">
+  <a href="#principles"><strong>Core Guarantees</strong></a> &nbsp;·&nbsp;
+  <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
+  <a href="#agents"><strong>Multi-Agent Setup</strong></a> &nbsp;·&nbsp;
+  <a href="#capabilities"><strong>Capabilities</strong></a> &nbsp;·&nbsp;
+  <a href="#discipline-styles"><strong>Discipline Presets (13)</strong></a> &nbsp;·&nbsp;
+  <a href="#gallery"><strong>Live Plates (11 / 83 Figs)</strong></a> &nbsp;·&nbsp;
+  <a href="#compatibility"><strong>Compatibility</strong></a> &nbsp;·&nbsp;
+  <a href="#structure"><strong>Repository Layout</strong></a> &nbsp;·&nbsp;
+  <a href="#edit-workspace"><strong>Local Edits &amp; MCP</strong></a>
+</p>
+
+<p align="center">
+  Running analysis in Python or lab instruments is fast, yet preparing paper figures still pulls you back into Origin to tweak fonts, drag legends, and fix column widths one by one.<br/>
+  OriginSci drives a local headless OriginPro session to turn CSV/Excel tables, existing <code>.opju</code> projects, or <code>.otpu</code> templates into native editable projects, 300/600 DPI print figures, <code>Source_Data.xlsx</code>, and <code>quality_audit.json</code>.<br/>
+  Machines without Origin can generate offline previews and portable configs to reproduce the <code>.opju</code> back on Windows.
+</p>
+
+---
+
+<a id="principles"></a>
+
+## Core Guarantees
+
+When scripting or delegating Origin plots to an agent, four failure modes waste the most time: figures that cannot be edited later, exports that miss journal width or DPI rules, configs you cannot reproduce two weeks later, and batch runs that overwrite hand-tuned projects. OriginSci is built around four fixed boundaries:
+
+| Common Failure | How OriginSci Handles It | Hard Boundary |
+| :--- | :--- | :--- |
+| **Static or uneditable exports** | Every axis, title, legend, and color scale is created as a native Origin object, with no <code>_Typography_Overlay</code> fake text layer | Reopening the <code>.opju</code> preserves layout geometry; double-click to edit data or formulas directly |
+| **Re-exporting for width and DPI** | Exports 24-bit RGB lossless LZW 300/600 DPI <code>.tif / .pdf / .png</code> with <code>trim_pad_px</code> uniform margin cropping | Physical page width, DPI, compression, and color mode are verified automatically after export |
+| **Losing track of how a plot was made** | Emits <code>Source_Data.xlsx</code>, <code>*_repro_config.json</code>, and <code>_diff_1to1.jpg</code> alongside every run | Offline <code>--skip-origin</code> previews on macOS/Linux carry a config that rebuilds the <code>.opju</code> on Windows |
+| **Overwriting hand-edited projects** | Renders into a temporary staging directory first and checks <code>SHA-256</code> ownership before writing; runs post-render visual checks | Manually modified files are blocked from silent overwrite; legend collisions auto-heal or block; batch deploys can roll back from <code>_backups</code> |
+
+---
+
+<a id="hero"></a>
+
+<p align="center">
+  <img src="assets/gallery/composite_tnr_characterization.jpg" alt="OriginSci v9.4 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Plate 1 · Materials Characterization &amp; Spectroscopy</strong> (<code>mode: "compose_figure"</code> native <code>LayoutPage</code> · 3×3 frame-aligned grid · <code>183.0 × 128.5 mm</code> · <code>margin = 1.2 mm, gap = 1.6 / 2.0 mm</code> · Times New Roman Bold <code>(a)–(i)</code>; <a href="#gallery">view all 11 plates</a>)</sub><br/>
+  <sub><strong>Row 1</strong>: (a) XPS C 1s deconvolution · (b) Raman D*/D/D''/G deconvolution · (c) XRD phase-evolution waterfall<br/><strong>Row 2</strong>: (d) FTIR waterfall · (e) BET adsorption/desorption + BJH pore inset · (f) Log10 particle-size dual-Y<br/><strong>Row 3</strong>: (g) EPR first-derivative spectrum · (h) Multi-sample TGA curves · (i) Conductivity vs. compacted density dual-Y</sub>
+</p>
+
+<p align="center">
+  <img src="assets/workflow_banner.svg" alt="OriginSci v9.4 three entry paths, isolated staging, and automated visual QA pipeline" width="100%" />
+</p>
+
+---
+
+<a id="quickstart"></a>
+
+## Quickstart
+
+### Requirements & Install
+
+- **OS & OriginPro**: Windows 10/11 with desktop OriginPro. OriginPro `2024 / 10.1` is live-verified end-to-end; adapters cover `2018–2026+` and `9.0–2017`. On macOS, Linux, or cloud sandboxes, pass `--skip-origin` to produce 300 DPI offline previews, `_qa_previews`, `Source_Data.xlsx`, and a `*_repro_config.json` ready to rebuild `.opju` on Windows.
+- **Python (3.10–3.12)**: Install dependencies into the same Python 3.10+ interpreter discovered by `invoke_sciorigin.ps1` (or pinned via `SCIORIGIN_PYTHON`):
+  ```powershell
+  pip install originpro numpy scipy pandas openpyxl pillow matplotlib
+  ```
+
+<a id="agents"></a>
+
+### Multi-Agent Installation & Entrypoints
+
+After cloning, use `install_skill.ps1` (stages into a temp directory and verifies SHA-256 before swapping) or build a standalone archive with `package_skill_zip.py`:
+
+| Agent Host | Install / Packaging | Recommended Entrypoint |
+| :--- | :--- | :--- |
+| **Antigravity / Cursor / Codex / OpenCode / Gemini CLI** | `powershell -ExecutionPolicy Bypass -File .\install_skill.ps1 -Scope Both` (workspace `.agents/skills/` + global plugin) | `invoke_sciorigin.ps1` on Windows; `python3 <SKILL_DIR>/scripts/run_pipeline.py` elsewhere |
+| **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode` (or `-Scope Global` into `.claude/skills/`) | Same as above; run `validate` before `run` |
+| **WorkBuddy / CodeBuddy (Tencent)** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy` (or `-Target CodeBuddy`), or upload the generated `.zip` | Resolves script directory automatically via `${CODEBUDDY_SKILL_DIR}` |
+| **Trae (ByteDance)** | `.\install_skill.ps1 -Scope Workspace -Target Trae` (installs to `.trae/skills/`; use `-Target AllWorkspace` for all targets) | Native Origin output on Windows |
+| **Doubao Agent / Coze (Cloud / Desktop)** | Run `python .\package_skill_zip.py` to build `dist/origin-sci-pipeline-v9.4.1-skill.zip` and upload | Pass `--skip-origin` in Linux sandboxes, then rebuild `.opju` on Windows from `*_repro_config.json` |
+
+### Common Commands
+
+On Windows, run through [`invoke_sciorigin.ps1`](./skills/origin-sci-pipeline/scripts/invoke_sciorigin.ps1). It enables UTF-8, checks Python `>= 3.10`, locks `SCIORIGIN_PYTHON`, and never silently falls back to `--skip-origin` (missing `originpro` returns structured JSON `ERR_ORIGINPRO_MISSING` with exit code `2`).
+
+```powershell
+# 1. Inspect local Origin version and 9 interface checks without launching Origin64.exe; list all modes and presets
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 doctor
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 list-modes
+
+# 2. Read-only inspection of CSV/Excel columns (add --suggest for a starter config) or an existing .opju
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect ".\processed_curves.csv" --suggest
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect-opju "D:\Projects\Figure1.opju"
+
+# 3. Extract fonts, margins, plot area ratio, and stroke ratios from a lab template or existing project
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 extract-style ".\MyStyle.otpu" -o .\style_preset.json --paper-style-out .\paper_style.json
+
+# 4. Triage existing .opju files before touching them (native_clean / manual_preserve / surgical_update / safe_redraw / open_error)
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 audit-opju "D:\Projects" --strict
+
+# 5. Write a UTF-8 no-BOM template (use -o to avoid PowerShell 5.1 UTF-16 BOM redirection) and dry-run validate
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 init-template compose_figure -o .\compose_config.json
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 validate .\csv_task.json --journal-spec nature_single_89mm --paper-style .\paper_style.json
+
+# 6. Render (relative paths resolve against the config file's directory; --auto-heal 2 is on by default; add --skip-origin offline)
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 run .\csv_task.json --journal-spec nature_single_89mm --paper-style .\paper_style.json
+
+# 7. Batch safety gate: stage sample figures -> inspect 1:1 visual diffs -> deploy or roll back from backups
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 run .\batch_task.json --stage --batch-id r1
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 deploy .\out_batch --batch-id r1
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 rollback .\out_batch --batch-id r1
+```
+
+### Minimal Configuration Examples
+
+**Generic CSV plot (direct column mapping, zero discipline packs loaded):**
+
+```json
+{
+  "title": "Charge_Discharge_Profile",
+  "output_dir": "./out_csv",
+  "journal_spec": "nature_single_89mm",
+  "paper_style": "./paper_style.json",
+  "data": {
+    "source": "./processed_curves.csv",
+    "x": "capacity",
+    "y": "voltage",
+    "group": "sample_id",
+    "x_unit": "mAh/g",
+    "y_unit": "V",
+    "mark": "line_scatter"
+  },
+  "export": {
+    "formats": ["tif", "pdf"],
+    "dpi": 300,
+    "compression": "lzw",
+    "crop": "page"
+  }
+}
+```
+
+**Cross-OPJU native plate (`compose_figure`, keeping every panel double-click editable):**
+
+```json
+{
+  "mode": "compose_figure",
+  "title": "Figure1_Composite",
+  "output_dir": "./out_compose",
+  "journal_spec": "nature_double_183mm",
+  "canvas": { "width_mm": 183.0, "height_mm": 135.0, "margin_mm": 2.0, "gap_mm": 2.0 },
+  "layout": {
+    "type": "rows",
+    "rows": [{ "cols": 2 }, { "cols": 2, "col_ratios": [1.25, 0.75] }],
+    "row_ratios": [1.0, 1.0]
+  },
+  "panel_tags": { "enabled": true, "auto": true, "style": "paren_lower", "font": "Times New Roman", "bold": true },
+  "panels": [
+    { "panel_id": "a", "kind": "opju_graph", "source_opju": "./figA.opju", "graph_name": "Graph1", "row": 0 },
+    { "panel_id": "b", "kind": "opju_graph", "source_opju": "./figB.opju", "graph_index": 0, "row": 0 },
+    { "panel_id": "c", "kind": "inline_chart_grammar", "row": 1, "spec": { "mode": "xy_fit_and_band", "title": "PanelC", "x": [1, 2, 3, 4], "y": [2.1, 3.9, 6.2, 8.1] } },
+    { "panel_id": "d", "kind": "image", "source_image": "./micrograph.png", "row": 1 }
+  ]
+}
+```
+
+---
+
+<a id="capabilities"></a>
+
+## Capabilities (v9.4.1)
+
+<p align="center">
+  <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 five-layer style precedence and cross-OPJU LayoutPage composition flow" width="100%" />
+</p>
+
+### 1. Three Workflows & Overwrite Protection
+
+- **New figures from raw tables**: Reads `CSV / XLSX` without loading any of the 6 discipline packs. When matching a lab template, `extract-style` copies `plot_area_ratio`, `margins_pct`, and `stroke_ratios` into a portable JSON profile.
+- **Updating existing `.opju` files**: `audit-opju` classifies projects into `native_clean`, `manual_preserve`, `surgical_update`, `safe_redraw`, or `open_error`. `update_existing` replaces data inside a copy while protecting formula columns and locked operations.
+- **Template reuse & cross-OPJU composition**: `render_template` applies `.otpu` / `.oth` templates. `compose_figure` copies source `.opju` files into an isolated temp folder and appends them with `doc -a` onto a native `LayoutPage`. Source files remain untouched, and composed panels stay live-linked (`oc_type_id == 18`).
+- **Safe delivery & batch staging**: [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py) guards target directories with `SHA-256` hashes and OS file locks. Fresh or unmodified output folders write directly; hand-edited targets stop with `ERR_TARGET_EXISTS_PROTECTED`. For batch jobs, stage 3 sample figures via `run --stage --batch-id`, review `_diff_1to1.jpg`, promote with `deploy`, or restore via `rollback` from `_backups`.
+
+### 2. Style Precedence, Layout Solving & Paper-Wide Audit
+
+- **Five-layer style resolution**: [`origin_theme.py`](./skills/origin-sci-pipeline/scripts/origin_theme.py) merges styles in order (`UNIFIED_SPEC < preset < paper_style < journal_spec < style_overrides`) and records field-level `_provenance` so you can trace where every font size or color came from.
+- **Data-aware legend placement & native primitives**: [`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py) picks the cleanest corner based on plotted data and promotes crowded panels to `interior_top`. Multi-panel edges align on integer logical units. OriginPro 2024 live runs cover two-step native data labels, semi-transparent XPS area fills with peak callouts, single-layer 3D pies, and EIS equivalent-circuit vector macros.
+- **Paper-wide consistency audit (`audit-paper`)**: Register figures for a manuscript in `paper_manifest.json` and run without launching Origin or editing any project:
+  ```powershell
+  python -B skills/origin-sci-pipeline/scripts/run_pipeline.py audit-paper paper_manifest.json
+  ```
+  It checks journal column width, font family/sizes, line widths, shared-sample colors/line styles/markers, and config/data `SHA-256` hashes, reporting source drift, ambiguous names, and affected figure IDs in structured JSON. Config entries require declared data hashes; binary `.opju` entries require a hash-bound read-only page snapshot, and this audit does not replace native Origin reopen verification. Staged samples still follow `run --stage --batch-id` → `deploy` / `rollback` with manual-edit protection intact.
+
+### 3. Chart Recommendations, Visual Scorecard & Auto-Heal
+
+- **Starter config from table inspection**: `inspect table.csv --suggest` returns `chart_recommendation` for CSV, TSV, and the first sheet of Excel files. Save `starter_config` next to the data file and run `validate`. Column names and units stay verbatim from headers; log axes, horizontal bars, and panel splits are left for the author to confirm (`null` starter if X/Y columns cannot be inferred). MCP exposes this via `inspect_data(suggest=True)`.
+- **Same-session draft auto-heal (`--auto-heal 2`)**: `run task.json --auto-heal 2` renders a 120 DPI PNG draft inside one shared Origin COM session, tries up to 2 allowlisted layout/style patches when visual defects appear, and writes the final `.opju` and print deliverables once converged. The CLI flag overrides `auto_heal` in config (default `2`; `0` skips drafts). It applies to declarative grammar modes and aliases; extension scripts, `update_existing`, and templates are not replayed. Offline runs check Matplotlib previews only. MCP exposes `render_plot(auto_heal=2)`.
+- **Five-dimension scorecard & hard gates**: Every render runs `audit_rendered_deliverables` and writes `visual_report` into `quality_audit.json` (`layout`, `legend`, `typography`, `data_utilization`, `palette` subscores, text spatial summary, and top 3 actions). Each subscore starts at 100 (`-40` per visual error, `-15` per warning, floor `0`; total score is the average).
+  - **Blocking checks**: Transparent or framed legend covering data (`ERR_VISUAL_LEGEND_COLLISION`), text core overlap `> 20%` (`ERR_VISUAL_TEXT_OVERLAP`), text outside frame/page (`ERR_VISUAL_TEXT_OVERFLOW`), and shrunk plot area (`ERR_VISUAL_PLOT_AREA_TOO_SMALL`).
+  - **Warnings & manual advisories**: White-background contrast `< 1.8` or pairwise panel $\Delta E_{76} < 12$ triggers palette warnings; tick crowding is estimated from physical font width; data spanning `< 20%` of axis range or positive data spanning 3+ decades on a linear axis only advises manual review without altering scientific data or axis scales.
+  - **Monotonic rollback protection**: `auto_heal_history` logs every round and ranks candidates by `(visual errors, warnings, -score)`. Only strict improvements are accepted; ties or regressions roll back and move to the next candidate hint. Final deliverables are re-audited, and `export.trim_pad_px: 24` adds uniform padding under `tight_in_page`. Scores reflect checked visual evidence only and do not replace scientific review or final visual inspection.
+- **Controlled extensions & local edits**: Low-level LabTalk tweaks require `--allow-origin-extension`; [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) enforces file `SHA-256`, a 17-property allowlist, or isolated `python -I -S` patch generation. For targeted edits on existing `.opju` files, use [`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) or the optional MCP adapter (see [Local Edits & MCP](#edit-workspace)).
+
+### 4. Modes & Module Layout
+
+The original v9.4.0 archive shipped 44 modes; current source adds 7 more. Run `list-modes` to inspect what your installation supports.
+
+- **Mode inventory**: `34` canonical grammar modes + `58` shorthand/subtype aliases = `92` grammar route keys; combined with `17` native and domain workflows, there are `51` canonical modes and `109` CLI `mode` entries (`km`, `volcano`, `radar`, etc. work directly in `init-template`, `validate`, and `run`).
+- **4-layer acyclic modules**: Splits out zero-discipline table I/O [`tabular_core.py`](./skills/origin-sci-pipeline/scripts/tabular_core.py), [`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py), [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py), [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py), and [`native_workflows.py`](./skills/origin-sci-pipeline/scripts/native_workflows.py) / [`domain_workflows.py`](./skills/origin-sci-pipeline/scripts/domain_workflows.py). Running `doctor`, `validate`, `compose_figure`, `render_template`, or `update_existing` loads `0/6` discipline packs.
+
+---
+
+<a id="discipline-styles"></a>
+
+## Discipline Style Presets
+
+Set `"style_preset": "style_electrochem"` in your config to switch palettes, fonts, and line weights. Chart type stays controlled by `mode` (for example, `dual_x_optical_spectrum`). Run `list-modes` to list all `style_presets`.
+
+The previews below were rendered in OriginPro 2024 with synthetic data. Click any image to view full size.
+
+<table>
+<tr>
+<td width="50%" align="center">
+<strong>Electrochemistry · Cyclic Voltammetry at 3 Scan Rates</strong><br/>
+<a href="./assets/gallery/disciplines/electrochem.png">
+<img src="./assets/gallery/disciplines/electrochem.png" alt="Electrochemistry cyclic voltammetry preset"/>
+</a><br/>
+<code>style_electrochem</code>
+</td>
+<td width="50%" align="center">
+<strong>Spectroscopy · Normalized Raman (Before / After)</strong><br/>
+<a href="./assets/gallery/disciplines/spectroscopy.png">
+<img src="./assets/gallery/disciplines/spectroscopy.png" alt="Spectroscopy normalized Raman preset"/>
+</a><br/>
+<code>style_spectroscopy</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>Mechanics · Alloy Stress–Strain Curves</strong><br/>
+<a href="./assets/gallery/disciplines/mechanics.png">
+<img src="./assets/gallery/disciplines/mechanics.png" alt="Mechanics stress strain preset"/>
+</a><br/>
+<code>style_mechanics</code>
+</td>
+<td width="50%" align="center">
+<strong>Photonics · Dual-X Wavelength &amp; Photon Energy</strong><br/>
+<a href="./assets/gallery/disciplines/photonics.png">
+<img src="./assets/gallery/disciplines/photonics.png" alt="Photonics dual-X spectrum preset"/>
+</a><br/>
+<code>style_photonics</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>Ecology · Seasonal Leaf Area Index</strong><br/>
+<a href="./assets/gallery/disciplines/ecology.png">
+<img src="./assets/gallery/disciplines/ecology.png" alt="Ecology seasonal LAI preset"/>
+</a><br/>
+<code>style_ecology</code>
+</td>
+<td width="50%" align="center">
+<strong>Pharmacology · 4PL Dose–Response &amp; IC₅₀</strong><br/>
+<a href="./assets/gallery/disciplines/pharmacology.png">
+<img src="./assets/gallery/disciplines/pharmacology.png" alt="Pharmacology 4PL IC50 preset"/>
+</a><br/>
+<code>style_pharmacology</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>Geoscience · 3-Track Well Logs on Shared Depth</strong><br/>
+<a href="./assets/gallery/disciplines/geoscience.png">
+<img src="./assets/gallery/disciplines/geoscience.png" alt="Geoscience 3-track depth log preset"/>
+</a><br/>
+<code>style_geoscience</code>
+</td>
+<td width="50%" align="center">
+<strong>Machine Learning · Parity &amp; Residuals</strong><br/>
+<a href="./assets/gallery/disciplines/machine_learning.png">
+<img src="./assets/gallery/disciplines/machine_learning.png" alt="Machine learning parity and residual preset"/>
+</a><br/>
+<code>style_machine_learning</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>Biomedicine · Group Distributions &amp; Significance</strong><br/>
+<a href="./assets/gallery/disciplines/biomedicine.png">
+<img src="./assets/gallery/disciplines/biomedicine.png" alt="Biomedicine grouped distribution preset"/>
+</a><br/>
+<code>style_biomedicine</code>
+</td>
+<td width="50%" align="center">
+<strong>AI Classification · ROC Curves</strong><br/>
+<a href="./assets/gallery/disciplines/ai_classification.png">
+<img src="./assets/gallery/disciplines/ai_classification.png" alt="AI classification ROC preset"/>
+</a><br/>
+<code>style_ai_classification</code>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center">
+<strong>Environmental Science · Seasonal Pollutant Heatmap</strong><br/>
+<a href="./assets/gallery/disciplines/environment.png">
+<img src="./assets/gallery/disciplines/environment.png" alt="Environment seasonal heatmap preset"/>
+</a><br/>
+<code>style_environment</code>
+</td>
+<td width="50%" align="center">
+<strong>Chemical Engineering · Ternary Phase Diagram</strong><br/>
+<a href="./assets/gallery/disciplines/chemical_engineering.png">
+<img src="./assets/gallery/disciplines/chemical_engineering.png" alt="Chemical engineering ternary diagram preset"/>
+</a><br/>
+<code>style_chemical_engineering</code>
+</td>
+</tr>
+<tr>
+<td colspan="2" align="center">
+<strong>Semiconductor · Transfer &amp; Output Characteristics</strong><br/>
+<a href="./assets/gallery/disciplines/semiconductor.png">
+<img src="./assets/gallery/disciplines/semiconductor.png" alt="Semiconductor transfer and output preset" width="78%"/>
+</a><br/>
+<code>style_semiconductor</code>
+</td>
+</tr>
+</table>
+
+The ROC example compares two synthetic classifiers. The paired semiconductor plots use a single long-channel NMOS model ($V_{\mathrm{th}} = 0.5\text{ V}$) with a shared drain-current scale.
+
+Cyclic voltammetry curves connect points in scan order so the reverse sweep stays intact. Each Raman curve is normalized by its own peak intensity. Machine learning residuals show predicted minus reference values, with the blue band marking $\pm 1.96$ sample standard deviations around zero.
+
+Run [examples/discipline_gallery.py](./examples/discipline_gallery.py) from the repo root with Python 3.10+ using a fresh output directory each time. The first command generates and validates all 13 configs; the second requires Windows, OriginPro, and `originpro` to export two editable projects and TIFFs:
+
+```powershell
+python -B examples/discipline_gallery.py --out ./demo_configs
+python -B examples/discipline_gallery.py --out ./demo_native --only electrochem geoscience --render
+```
+
+Drop `--only electrochem geoscience` to render all 13 figures. Afterward, verify exported previews against the README assets:
+
+```powershell
+python -B examples/discipline_gallery.py --out ./demo_native --only electrochem geoscience --check-previews
+```
+
+---
+
+<a id="gallery"></a>
+
+## Live-Rendered Gallery (11 Native Plates, 83 Subfigures)
+
+All 11 synthetic plates were rendered in headless OriginPro 2024 and grouped into two font conventions: **Times New Roman (bold lowercase `(a), (b), ...`, Plates 1–5, 8–9)** and **Arial (bold uppercase `A, B, ...`, Plates 6–7, 10–11)**.
+
+Ten plates were assembled via `compose_figure` on native `LayoutPage` with frame-aligned slots (`margin = 1.2 mm`, `gap = 1.6 / 2.0 mm`), plus one `model_sensitivity` 2×2 shared-legend audit plate. Plates 8–11 (36 subfigures, including 7 newer modes such as 4D surfaces and L-shape linked views) were produced by OpenCode (`opencode-go/deepseek-v4.1-flash`) through OriginSci MCP (`v0.2.0`) via `validate_plot_config` and `render_plot`, passing all visual collision checks.
+
+| Plate | Font & Tag Style | Grid & Size (mm) | Topics |
+| :--- | :--- | :---: | :--- |
+| [Plate 1 · Characterization &amp; Spectroscopy](#hero) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 128.5` | XPS/Raman deconvolution, XRD/FTIR waterfalls, BET, particle size, EPR, TGA, conductivity (top of page) |
+| [Plate 2 · Electrochemistry &amp; Operando 2D](#plate-2) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 119.4` | Rate capability, pulse relaxation, Ragone, Bode, Nyquist, DRT, Q–V, dQ/dV, operando 2D + voltage |
+| [Plate 3 · Stats, Bars &amp; Heatmaps](#plate-3) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 128.1` | Gradient bars, stacked bars, box + jitter, 95% CI regression, dual-Y, correlation heatmap, ANOVA, 4PL IC<sub>50</sub> |
+| [Plate 4 · Catalysis, Optics &amp; Physics](#plate-4) | Times New Roman Bold · `(a)–(f)` | `2×3` · `183.0 × 89.4` | Free-energy steps, <sup>1</sup>H NMR, ternary phase diagram, UV-Vis/PL dual-X, 2D quiver field, ROC |
+| [Plate 5 · Multi-Model Deconvolution Audit](#plate-5) | Times New Roman Bold · `(a)–(d)` | `2×2` · shared legend | `model_sensitivity` 4-model parallel fit with `CEN_BOUND` / `AUDIT PASS` / `HIGH_NRMSE` flags |
+| [Plate 8 · Open-L, 4D DRT &amp; Electrochem](#plate-8) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 136.5` | 4D DRT surface, L-shape operando XRD, open-L Bode, GITT inset, dual-Y cycling, Arrhenius dual-X, 100% SEI bars, EIS dumbbell, ORR steps |
+| [Plate 9 · Open-L, Catalysis &amp; Spectroscopy](#plate-9) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 139.7` | Ternary catalyst phase, MLIP-DFT L-shape KDE, 2D PES contour, SEIRAS ridge, alloy convex hull, solid <sup>13</sup>C NMR, UV-Vis dual-X, broken-axis TAS, PCE bars |
+| [Plate 6 · Biomedicine, AI4S &amp; Geo](#plate-6) | Arial Bold · A–F | `2×3` · `183.0 × 89.7` | Kaplan–Meier + risk table, violin KDE, volcano, ablation forest, 6-axis radar, 3-track depth log |
+| [Plate 7 · Ultrafast Physics &amp; Font Comparison](#plate-7) | Arial Bold · A–D | `2×2` · `183.0 × 124.1` | Broken-axis TAS, polar radiation pattern, plus Arial counterparts of Nyquist and dual-Y bars |
+| [Plate 10 · AI4S Open-L, Flow &amp; Attribution](#plate-10) | Arial Bold · A–I | `3×3` · `183.0 × 135.9` | 2D PDE quiver, 4D Pareto bubble, strong-scaling residuals, confusion matrix, PR curves, SHAP lollipop, ablation forest, radar, latency stacked bars |
+| [Plate 11 · Biomed &amp; Climate Open-L Set](#plate-11) | Arial Bold · A–I | `3×3` · `183.0 × 130.9` | 3-arm KM + risk table, 4PL IC<sub>50</sub>, single-cell violin, bar-dot significance, volcano, Bland-Altman, CTD 3-track, monsoon polar, SSP warming bands |
+
+### Times New Roman Plates (`style_publication_minimal` · bold `(a), (b), ...`)
+
+> Plate 1 (`(a)–(i)`) is shown at the [top of this page](#hero); the remaining 6 Times New Roman plates follow below.
+
+<a id="plate-2"></a>
+
+#### Plate 2 · Electrochemical Kinetics &amp; Operando 2D Fields
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 119.4 mm</code> · Times New Roman Bold <code>(a)–(i)</code></sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_tnr_electrochem.jpg" alt="Times New Roman electrochemistry and operando 2D 9-panel composite plate (a)-(i)" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: (a) 0.1C–10C rate discharge · (b) 1C–50C pulse alignment &amp; polarization split · (c) Ragone log–log plot<br/><strong>Row 2</strong>: (d) Bode dual impedance (|Z| &amp; -Phase) · (e) 1:1 Nyquist + high-frequency inset · (f) 2D DRT map<br/><strong>Row 3</strong>: (g) Galvanostatic Q–V curves · (h) Differential capacity dQ/dV redox peaks · (i) Operando 2D map synced with voltage</sub>
+</p>
+
+<a id="plate-3"></a>
+
+#### Plate 3 · Statistics, Bar/Line Combos &amp; Heatmaps
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 128.1 mm</code> · Times New Roman Bold <code>(a)–(i)</code></sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_tnr_stats_bars.jpg" alt="Times New Roman statistical grammar, bar charts, regression and heatmap composite plate (a)-(i)" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: (a) Gradient bar chart + SD &amp; labels · (b) Stacked absolute bars · (c) 100% normalized stacked bars<br/><strong>Row 2</strong>: (d) Boxplot + symmetric jitter (Okabe-Ito) · (e) Linear regression + 95% CI · (f) Dual-Y stacked bars + trend<br/><strong>Row 3</strong>: (g) Pearson correlation heatmap · (h) ANOVA / Tukey bar-dot significance · (i) 4PL IC<sub>50</sub> dose–response</sub>
+</p>
+
+<a id="plate-4"></a>
+
+#### Plate 4 · Catalysis, Dual-X Optics, 2D Vector Field &amp; ROC
+<sub>Frame-aligned <code>2×3</code> grid · <code>183.0 × 89.4 mm</code> · Times New Roman Bold <code>(a)–(f)</code></sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_tnr_chem_optics_physics.jpg" alt="Times New Roman chemistry, optics, fluid physics and ROC composite plate (a)-(f)" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: (a) Catalytic free-energy steps · (b) <sup>1</sup>H NMR inverted chemical shift &amp; integrals · (c) Native ternary phase diagram<br/><strong>Row 2</strong>: (d) UV-Vis/PL wavelength–energy dual-X (<code>1239.84/x</code> eV) · (e) 2D vortex quiver + <code>viridis</code> · (f) Multi-model ROC</sub>
+</p>
+
+<a id="plate-5"></a>
+
+#### Plate 5 · Multi-Model Deconvolution Sensitivity Audit (`mode: "model_sensitivity"`)
+<sub>Native <code>2×2</code> shared single-row legend &amp; shared outer axes · Times New Roman Bold <code>(a)–(d)</code></sub>
+
+<p align="center">
+  <img src="assets/gallery/demo_model_sensitivity.jpg" alt="Times New Roman 2x2 multi-model XPS deconvolution sensitivity audit plate (a)-(d)" width="78%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: (a) Model M1 (tight bounds · <code>CEN_BOUND</code>) · (b) Model M2 (anchored optimum · <code>AUDIT PASS</code>)<br/><strong>Row 2</strong>: (c) Model M3 (shifted split · <code>CEN_BOUND</code>) · (d) Model M4 (3-peak underfit · <code>HIGH_NRMSE</code>)</sub>
+</p>
+
+<a id="plate-8"></a>
+
+#### Plate 8 · Open-L Axes, 4D DRT &amp; Electrochemistry (OpenCode MCP)
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 136.5 mm</code> · Times New Roman Bold <code>(a)–(i)</code> (6 open-L panels)</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_tnr_electrochem_4d_lshape.jpg" alt="Times New Roman open L-axis, 4D DRT surface, L-shape operando XRD and electrochemistry 9-panel composite plate (a)-(i)" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: (a) 4D DRT projected surface (<code>surface_4d_colormap</code>) · (b) L-shape operando XRD-voltage (<code>lshape_operando_triple</code>) · (c) Open-L EIS Bode (<code>bode_dual_panel</code>)<br/><strong>Row 2</strong>: (d) Open-L GITT pulse + zoom inset (<code>curve_with_inset</code>) · (e) Dual-Y cycling capacity &amp; CE% (<code>dual_y_combo</code>) · (f) Arrhenius dual-X fit (<code>xy_fit_and_band</code>)<br/><strong>Row 3</strong>: (g) Open-L 100% SEI stacked bars (<code>bar_stacked_100pct</code>) · (h) Open-L EIS dumbbell plot (<code>dumbbell_slope_plot</code>) · (i) Open-L ORR free-energy steps (<code>free_energy_diagram</code>)</sub>
+</p>
+
+<a id="plate-9"></a>
+
+#### Plate 9 · Open-L Axes, Catalysis Phase, Convex Hull &amp; Spectroscopy (OpenCode MCP)
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 139.7 mm</code> · Times New Roman Bold <code>(a)–(i)</code> (5 open-L panels)</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_tnr_catalysis_mlip_4d.jpg" alt="Times New Roman ternary phase diagram, MLIP L-shape KDE, 2D PES contour and open L-axis spectroscopy 9-panel composite plate (a)-(i)" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: (a) Ternary catalyst activity diagram (<code>ternary_diagram</code>) · (b) MLIP–DFT L-shape marginal KDE (<code>marginal_joint_lshape</code>) · (c) 2D PES <code>magma</code> contour (<code>contour_pseudocolor_2d</code>)<br/><strong>Row 2</strong>: (d) Open-L SEIRAS CO* ridge evolution (<code>ridge_joyplot</code>) · (e) Open-L binary alloy convex hull (<code>chart_grammar</code>) · (f) Open-L solid-state <sup>13</sup>C MAS NMR (<code>nmr_spectrum</code>)<br/><strong>Row 3</strong>: (g) UV-Vis/PL dual-X photon energy (<code>dual_x_optical_spectrum</code>) · (h) Open-L broken-axis ultrafast TAS (<code>broken_axis_plot</code>) · (i) Open-L perovskite PCE gradient bars (<code>bar_grouped_gradient</code>)</sub>
+</p>
+
+### Arial Plates (`style_arial_clean` · bold `A, B, ...`)
+
+<a id="plate-6"></a>
+
+#### Plate 6 · Clinical Survival, Biomedicine, ML &amp; Multi-Track Profiles
+<sub>Frame-aligned <code>2×3</code> grid · <code>183.0 × 89.7 mm</code> · Arial Bold <code>A–F</code></sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_biomed_ml.jpg" alt="Arial biomedical, omics, ML and earth science composite plate A-F" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: A. Kaplan–Meier survival + aligned risk table · B. Violin KDE + Okabe-Ito significance · C. Differential expression volcano<br/><strong>Row 2</strong>: D. Ablation forest plot (95% CI) · E. 6-axis model benchmark radar · F. 3-track water-column / well-log depth profile</sub>
+</p>
+
+<a id="plate-7"></a>
+
+#### Plate 7 · Ultrafast Optics, Polar Radiation &amp; TNR/Arial Pairing
+<sub>Frame-aligned <code>2×2</code> grid · <code>183.0 × 124.1 mm</code> · Arial Bold <code>A–D</code> (C and D reuse the same source data as Plate 2 (e) and Plate 3 (f))</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_physics_electrochem.jpg" alt="Arial ultrafast physics, polar optics and electrochemistry composite plate A-D" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: A. Broken-axis transient absorption kinetics · B. Native 0–360° polar radiation pattern<br/><strong>Row 2</strong>: C. 1:1 Nyquist + inset (Arial preset) · D. Dual-Y stacked bars + trend (Arial preset)</sub>
+</p>
+
+<a id="plate-10"></a>
+
+#### Plate 10 · AI4S Open-L Axes, Flow Fields &amp; Attribution (OpenCode MCP)
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 135.9 mm</code> · Arial Bold <code>A–I</code> (6 open-L panels)</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_ai4s_4d_lshape.jpg" alt="Arial 2D PDE quiver flow, open L-axis 4D Pareto bubble, confusion matrix and SHAP attribution 9-panel composite plate A-I" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: A. 2D PDE vorticity &amp; quiver field (<code>vector_quiver_field</code>) · B. Open-L 4D Pareto bubbles (<code>bubble_4d_scatter</code>) · C. Open-L strong-scaling residuals (<code>parity_residual_plot</code>)<br/><strong>Row 2</strong>: D. 5×5 polymorph confusion matrix (<code>matrix_heatmap</code>) · E. Open-L multi-model PR curves (<code>roc_pr_curve</code>) · F. Open-L bidirectional SHAP lollipop (<code>dumbbell_slope_plot</code>)<br/><strong>Row 3</strong>: G. Open-L ablation forest (<code>forest_ablation_plot</code>) · H. 6-axis capability radar (<code>polar_radar_plot</code>) · I. Open-L inference latency stacked bars (<code>bar_stacked</code>)</sub>
+</p>
+
+<a id="plate-11"></a>
+
+#### Plate 11 · Survival, Immunology &amp; Climate Open-L Set (OpenCode MCP)
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 130.9 mm</code> · Arial Bold <code>A–I</code> (7 open-L panels)</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_biomed_climate_4d.jpg" alt="Arial open L-axis Kaplan-Meier survival, 4PL IC50, single-cell violin, volcano, CTD multitrack and SSP warming bands 9-panel composite plate A-I" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: A. Open-L 3-arm survival + risk table (<code>kaplan_meier_plot</code>) · B. Open-L 4PL IC<sub>50</sub> (<code>dose_response_4pl</code>) · C. Open-L single-cell violin (<code>stat_violin_raincloud</code>)<br/><strong>Row 2</strong>: D. Open-L biomarker bar-dot significance (<code>stat_bar_dot_sig</code>) · E. Open-L gene volcano (<code>volcano_plot</code>) · F. Open-L Bland-Altman agreement (<code>chart_grammar</code>)<br/><strong>Row 3</strong>: G. Ocean CTD 3-track depth profile (<code>multi_track_profile</code>) · H. Monsoon wind polar pattern (<code>polar_radar_plot</code>) · I. Open-L SSP warming uncertainty bands (<code>chart_grammar</code>)</sub>
+</p>
+
+<details>
+<summary><strong>Expand: All 51 Modes, 6 Optional Discipline Packs &amp; 9 Journal Width Specs</strong></summary>
+
+### 34 Declarative Grammar Modes (`chart_grammar`)
+- **Core & Combos**: `chart_grammar`, `xy_fit_and_band`, `bar_grouped_gradient`, `bar_stacked`, `bar_stacked_100pct`, `dual_y_combo`, `curve_with_inset`, `broken_axis_plot`, `dual_x_optical_spectrum`, `parity_residual_plot`
+- **Statistics, Omics & ML**: `stat_distribution`, `stat_bar_dot_sig`, `stat_violin_raincloud`, `volcano_plot`, `dose_response_4pl`, `kaplan_meier_plot`, `roc_pr_curve`, `forest_ablation_plot`, `dumbbell_slope_plot`
+- **4D, L-Shape & Non-Cartesian**: `surface_4d_colormap`, `marginal_joint_lshape`, `lshape_operando_triple`, `ridge_joyplot`, `bubble_4d_scatter`, `contour_pseudocolor_2d`, `matrix_heatmap`, `vector_quiver_field`, `ternary_diagram`, `polar_radar_plot` (aliases `polar_plot` / `radar_plot`), `multi_track_profile`
+- **Spectroscopy & Physical Chemistry**: `bode_dual_panel`, `electrochem_kinetics` (subtypes `pulse_align` / `galvanostatic_dqdv` / `ragone`), `free_energy_diagram`, `nmr_spectrum`
+
+### 17 Native Project & Domain Workflows
+- **Zero-discipline native workflows (3)**: `render_template`, `update_existing`, `compose_figure`
+- **Optional instrument & electrochemistry pipelines (14)**: `raw_preview`, `deconvolve`, `batch_deconvolve`, `replot_deconv`, `model_sensitivity`, `waterfall`, `xy_trend`, `nyquist`, `neware_galvanostatic`, `bet_porosity`, `conductivity`, `particle_size`, `epr_spectrum`, `composite_figure`
+
+### 6 Lazy-Loaded Discipline Packs (`list-packs`)
+`materials_electrochem` · `biomed_omics` · `chem_catalysis` · `physics_optics_mech` · `geo_env` · `ml_ai4s`
+
+### 9 Journal Physical Specs ([`journal_specs.json`](./skills/origin-sci-pipeline/presets/journal_specs.json))
+
+> Note: Gallery plates pair **Times New Roman with bold `(a), (b), (c)`** and **Arial with bold `A, B, C`**; the table below lists the raw defaults defined in `journal_specs.json`.
+
+| `journal_spec` | Target Spec | Width × Height (mm) | Title / Tick / Legend (pt) | Default Tags |
+| :--- | :--- | :---: | :---: | :---: |
+| `presentation_4_3` | Default 4:3 slides | `264.2 × 198.1` | `28 / 24 / 22` | a, b, c |
+| `nature_single_89mm` | Nature single column | `89.0 × 66.8` | `8.0 / 7.0 / 6.5` | a, b, c |
+| `nature_double_183mm` | Nature double column | `183.0 × 122.0` | `8.5 / 7.5 / 7.0` | a, b, c |
+| `science_single_55mm` | Science single column | `55.0 × 44.0` | `7.5 / 6.5 / 6.0` | A, B, C |
+| `science_double_184mm` | Science double column | `184.0 × 124.0` | `8.5 / 7.5 / 7.0` | A, B, C |
+| `cell_single_85mm` | Cell single column | `85.0 × 64.0` | `8.0 / 7.0 / 6.5` | A, B, C |
+| `cell_double_174mm` | Cell double column | `174.0 × 118.0` | `8.5 / 7.5 / 7.0` | A, B, C |
+| `acs_single_3.25in` | ACS single column (3.25 in) | `82.6 × 61.9` | `8.5 / 7.5 / 7.0` | a, b, c |
+| `ieee_single_3.5in` | IEEE single column (3.50 in) | `88.9 × 66.7` | `8.5 / 7.5 / 7.0` | (a), (b), (c) |
+
+Reproduce Plates 1–7 locally with `python .\examples\generate_synthetic_gallery.py --part all`. Reproduce Plates 8–11 (36 subfigures) and all 11 composite plates (83 subfigures) with `python .\examples\gallery_part7_v95_new_modes.py --reuse-session` followed by `python .\examples\gallery_part6_v90_composites.py --reuse-session`.
+
+</details>
+
+---
+
+<a id="compatibility"></a>
+
+## OriginPro Version Support & Boundaries
+
+Version probing and fallback handling live in [`origin_compat.py`](./skills/origin-sci-pipeline/scripts/origin_compat.py). Run `doctor` to inspect all 9 capability checks on your machine.
+
+| OriginPro Version | Project Format | Tier | Verification | Notes |
+| :--- | :---: | :--- | :--- | :--- |
+| **2024 (`10.1`)** | `.opju` | `full_native` | `live_verified` | Full live verification (`compose_figure`, `render_template`, `update_existing`) |
+| **2023 (`10.0`), 2025–2026+ (`10.2+`)** | `.opju` only | `full_native` | `docs_inferred` | `.opj` save removed since 2023; `.opj` targets automatically save as `.opju` with notice |
+| **2021–2022b (`9.8–9.95`)** | `.opju` / `.opj` | `full_native` | `docs_inferred` | Native `originpro`, `.otpu` templates, and LZW TIFF |
+| **2018–2020b (`9.5–9.75`)** | `.opju` / `.opj` | `compat_native` | `unverified_legacy` | `OriginExt` COM adapter; templates fall back to `.otp` |
+| **9.0–2017 (`9.0–9.4`)** | `.opj` only | `legacy_opj` | `unverified_legacy` | Legacy `win32com` export to `.opj` |
+| **No Origin (`--skip-origin`)** | None | Offline mode | `live_verified` | Emits `Source_Data.xlsx`, 300 DPI PNG preview, `_qa_previews`, and `*_repro_config.json`; `compose_figure` and `origin_extension` require live Origin |
+
+---
+
+<a id="structure"></a>
+
+## Repository Layout
+
+```text
+origin-sci-pipeline/
+├── plugin.json                                     # Plugin manifest (v9.4.1)
+├── README.md                                       # Chinese documentation (default landing page)
+├── README_EN.md                                    # English documentation
+├── integrations/originsci_mcp/                     # Optional MCP stdio adapter (v0.2.0 · 10 tools: plotting + editing; CLI needs no mcp)
+├── assets/
+│   ├── hero_banner.jpg                             # Top hero banner (v9.4)
+│   ├── hero_banner.svg                             # Vector hero banner (v9.4)
+│   ├── logo.svg                                    # Vector logo
+│   ├── workflow_banner.svg                         # Three entry paths, staging sandbox, and visual QA flow
+│   ├── compose_and_style.svg                       # Five-layer style precedence and cross-OPJU composition flow
+│   └── gallery/                                    # OriginPro 2024 live synthetic plates (11 plates + disciplines/ 13 preset figures)
+└── skills/origin-sci-pipeline/                     # Standalone skill tree (31 Python modules · 4-layer acyclic DAG)
+    ├── SKILL.md                                    # Cross-agent skill instructions & 5-step SOP
+    ├── presets/                                    # Base styles, 13 discipline presets, journal specs & chart catalog
+    └── scripts/                                    # 4-layer DAG (L0 base -> L1 geometry/I-O -> L2 engines -> L3 workflows)
+        ├── invoke_sciorigin.ps1                    # Windows launcher (Python >=3.10 + originpro, UTF-8, -B, no silent fallback)
+        ├── run_pipeline.py                         # [L3] CLI entrypoint (doctor/inspect/extract-style/audit-opju/audit-paper/validate/run/deploy/rollback)
+        ├── native_workflows.py                     # [L3] Declarative plotting, render_template, update_existing, and compose_figure
+        ├── domain_workflows.py                     # [L3] 14 optional characterization/spectroscopy/electrochemistry workflows
+        ├── chart_grammar.py                        # [L2] 34 declarative chart compilers and mode/alias routing
+        ├── validator.py                            # [L2] Data contracts, audit_rendered_deliverables, visual_report, and audit-paper
+        ├── plotter.py                              # [L2] Offline Matplotlib preview renderer
+        ├── origin_extension.py                     # [L2] Controlled L3 extension sandbox (SHA-256 lock, 17-property allowlist, python -I -S)
+        ├── origin_builder.py                       # [L2] Origin session lifecycle (incl. shared session), print exports & native primitives
+        ├── origin_edit_engine.py                   # [L2] Copy-first .opju edit workspace engine (D1–D4 edits & style copy)
+        ├── origin_domain_builders.py               # [L2] 12 procedural characterization/electrochemistry builders
+        ├── origin_native_ops.py                    # [L2] render_template, update_existing, compose_figure & L3 extension application
+        ├── origin_renderer.py                      # [L2] Native Origin renderer for ChartSpec and panel legends/layouts
+        ├── layout_solver.py                        # [L1] Multi-panel plot-area solver, integer LU quantization & axis unit formatting
+        ├── origin_project_io.py                    # [L1] PE folder isolation, formula/lock-safe copy updates & read-only reopen snapshots
+        ├── parsers.py / fitting.py / stat_engine.py / electrochem_transforms.py   # [L1] Optional parsing, fitting, stats & transforms
+        ├── origin_compat.py                        # [L0] Zero-dependency 9-check doctor probe, version fallbacks & cached Origin C bridge
+        ├── origin_theme.py                         # [L0] L0–L4 style resolution, contrast/ΔE76 color checks & export contracts
+        ├── tabular_core.py                         # [L0] Zero-discipline table reader, header sniffer, strict booleans & SHA-256 helpers
+        ├── curve_models.py / excel_exporter.py     # [L0] 9 regression CI band models & Source_Data.xlsx writer
+        └── packs/                                  # [L0 registry + L1 6 lazy-loaded discipline packs]
+```
+
+The repo root also includes `install_skill.ps1`, `package_skill_zip.py`, `examples/discipline_gallery.py`, `examples/generate_synthetic_gallery.py`, `examples/paper_gallery.py`, and `LICENSE`. Vector badge artwork lives at [assets/logo.svg](assets/logo.svg).
+
+---
+
+<a id="edit-workspace"></a>
+
+## Copy-First .opju Edit Workspace (D1–D4) & Optional MCP Adapter
+
+When you already have an `.opju` file and only want to tweak curve colors, shift a legend, adjust axis limits, or copy styles across graphs, use the copy-first edit workspace. Importing into `--workspace` copies the source into revision `r0` (source stays read-only). Each `apply-edit` mutates a staged copy, reopens the saved file from disk, diffs every page/layer/binding/formula/lock, and renders localized before/after previews. `undo-edit` switches back to the verified parent revision.
+
+- **D1 Curves** (ungrouped, solid-color, unlocked 2D `line` / `scatter` / `line_symbol`): `line_color` (`#RRGGBB`; rejects `#000000` with `#010101` hint to avoid Origin index-0 remapping), `line_width_pt` (0.25–20 pt), `line_style` (`solid|dash|dot|dash_dot`), `symbol_color` (`#RRGGBB`), `symbol_size_pt` (1–48 pt).
+- **D2 Legends** (single live, non-rotated, left/top-aligned 2D legend without inline font overrides; suffix `-legend`): `position_preset` (`top_right|top_left|bottom_right|bottom_left`), `anchor_page_pct` (`[x_pct, y_pct]`), `font_size_pt` (4–72 pt).
+- **D3 Axes & Titles** (unlinked linear / `log10` 2D axes `XB`/`YL`; suffix `-axis-x` / `-axis-y`): `limits` (`[lo, hi]`), `title_text`, `title_font_size_pt` (4–72 pt).
+- **D4 Selective Style Copy** (`plan-edit --copy-from-ref` / MCP `plan_edit(..., copy_from=...)`): Copies compatible curve styles, legend font/position, or axis title font size across pages or inspected workspaces under the same root, explicitly excluding data, `limits`, and `title_text`. Unsupported targets fail cleanly with `ERR_PLOT_GROUPED`, `ERR_PLOT_COLOR_MAPPED`, `ERR_AXIS_LINKED`, or `ERR_COPY_PROPERTY_FORBIDDEN`.
+
+```powershell
+# 1. Inspect project into workspace r0 (read-only copy; lists pages, curves, legends, axes, editability & previews)
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py inspect-project "D:\Data\Figure.opju" --workspace "D:\Work\ws1"
+# 2. Export page preview (page ref comes from inspect-project)
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py preview-graph --workspace "D:\Work\ws1" --revision r0 --page w<8hex>-r0-g1
+# 3. Build a revision-bound edit plan (writes no project file; rejects unsupported targets or invalid fields)
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g1-l1-p2 --changes '[{\"property\":\"line_color\",\"expected\":\"#FF0000\",\"value\":\"#174A83\"}]'
+# 4. Or build a selective cross-graph/workspace style copy plan (excludes data, limits, and title_text)
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g2-l1-p1 --copy-from-ref w<8hex>-r0-g1-l1-p2
+# 5. Apply plan (staged copy -> native Origin edit -> reopen from disk -> diff & audit -> commit r1)
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py apply-edit --workspace "D:\Work\ws1" --plan-id pl-<16 hex> --request-id req-001
+# 6. Undo to verified parent revision while keeping history intact
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspace "D:\Work\ws1" --expect-current r1 --request-id undo-001
+```
+
+For MCP clients, an optional stdio adapter is documented in [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md) (`v0.2.0`). It exposes 10 constrained tools: **5 plotting tools** (`list_plot_catalog`, `inspect_data`, `scaffold_plot_config`, `validate_plot_config`, `render_plot`) and **5 `.opju` editing tools** (`inspect_project`, `preview_graph`, `plan_edit`, `apply_edit`, `undo_edit`).
+
+Outputs from `render_plot` hand off to `inspect_project` via `plot_job_id`; read-only and offline tools run lock-free, and `apply_edit` / `undo_edit` return updated `current_refs` for chained edits. Native Origin writes are serialized by an inter-process workspace lock with `origin_extension`, `writeback`, and `delivery` disabled. Standard CLI usage requires no `mcp` package. Sample builders live at `examples\build_edit_samples.py` (`--out-dir verified_demos\edit_samples`), and edit/protocol tests live at `tests/originsci_edit/run_edit_tests.py`.
+
+---
+
+## License
+
+Released under the MIT License.

@@ -11,7 +11,11 @@
 </p>
 
 <p align="center">
-  <a href="#principles"><strong>设计起点</strong></a> &nbsp;·&nbsp;
+  <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README_EN.md">English</a>
+</p>
+
+<p align="center">
+  <a href="#principles"><strong>设计底线</strong></a> &nbsp;·&nbsp;
   <a href="#quickstart"><strong>快速开始</strong></a> &nbsp;·&nbsp;
   <a href="#agents"><strong>多 Agent 部署</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>核心能力</strong></a> &nbsp;·&nbsp;
@@ -23,31 +27,25 @@
 </p>
 
 <p align="center">
-  输入 CSV / Excel、已有 <code>.opju</code> 或 <code>.otpu</code> 模板，在无头 OriginPro 中直出原生可编辑工程、300/600 DPI 印刷图、<code>Source_Data.xlsx</code> 与 <code>quality_audit.json</code>；无 Origin 环境可生成离线预览与可复现配置。
+  数据在仪器或 Python 里算完了，画论文图时还是得回 Origin 一张张改字号、挪图例、调栏宽。<br/>
+  OriginSci 直接在后台调用本机 OriginPro，读取 CSV / Excel、旧 <code>.opju</code> 或 <code>.otpu</code> 模板。<br/>
+  一次输出双击可改的原生工程、300/600 DPI 印刷图、<code>Source_Data.xlsx</code> 和 <code>quality_audit.json</code>。没装 Origin 也能先出离线预览，带回 Windows 直接复现 <code>.opju</code>。
 </p>
-
-### 论文整套图一致性审计
-
-将多张图登记到 <code>paper_manifest.json</code> 后，可在不启动 Origin、也不修改任何工程的情况下运行
-<code>python -B skills/origin-sci-pipeline/scripts/run_pipeline.py audit-paper paper_manifest.json</code>。
-审计会核对期刊栏宽、字体字号、线宽、共享样品的颜色/线型/标记、配置与数据 SHA-256，并把来源漂移、歧义名称和具体受影响图号写入结构化 JSON。
-配置来源需要声明数据哈希；二进制 <code>.opju</code> 还需要同哈希绑定的只读页面快照，审计结果不能替代 Origin 原生重开核验。
-通过 <code>run ... --stage --batch-id &lt;id&gt;</code> 生成样板后，再按既有 <code>deploy</code>/<code>rollback</code> 流程复用，手改目标会继续触发保护。
 
 ---
 
 <a id="principles"></a>
 
-## 设计起点：四个不可退让的交付事实
+## 设计底线
 
-OriginSci 从第一天起只有一条约束：把原始数据在一次无头 OriginPro 会话中，直接变成「原生可编辑工程 + 可印刷交付 + 可复现溯源 + 可机械审计的零冲突结果」。其余所有模块，都是围绕这四个交付事实反向推导出来的，而不是事后打补丁。
+平时让脚本或 AI 帮画论文图，最怕四件事：导出后双击改不动、图宽和分辨率不合投稿要求、过两周忘了怎么复现、批处理把之前手调好的工程覆盖掉。OriginSci 的功能都围绕这四条底线来写：
 
-| 交付事实 | 机制保证 | 不可妥协的边界 |
+| 常见痛点 | 怎么解决 | 守住的边界 |
 | :--- | :--- | :--- |
-| **100% 原生可编辑** | 全部坐标轴、标题、图例、色标尺均为 Origin 原生对象，双击即可改数据与公式 | 零 <code>_Typography_Overlay</code> 伪覆盖层；只读重开后几何零漂移 |
-| **可印刷交付** | 24-bit RGB LZW 300/600 DPI 的 <code>.tif / .pdf / .png</code>，<code>trim_pad_px</code> 匀边裁切 | 印刷页宽、DPI、压缩、色域逐项硬校验 |
-| **可复现溯源** | <code>Source_Data.xlsx</code> + <code>*_repro_config.json</code> + <code>_diff_1to1.jpg</code> | 离线 <code>--skip-origin</code> 预览可一键带回 Windows 复现 |
-| **零冲突审计** | 沙箱防覆盖事务 + 零 COM 四重像素门禁 + 五态原生体检 | 手改工程必拦截、视觉碰撞必阻断、回滚必无损 |
+| **导出后双击改不动** | 坐标轴、标题、图例和色标都用 Origin 原生对象，不盖 <code>_Typography_Overlay</code> 伪文字层。 | 重开 <code>.opju</code> 位置不跑偏，随时双击改数据和公式。 |
+| **投稿前反复改栏宽和 DPI** | 直接导出 24-bit RGB 无损 LZW 的 300/600 DPI <code>.tif / .pdf / .png</code>，支持 <code>trim_pad_px</code> 匀边裁切。 | 导出后自动核对页宽、DPI、压缩和色彩模式，不达标直接报错。 |
+| **过两周忘了原图怎么画的** | 每次出图同步落盘 <code>Source_Data.xlsx</code>、<code>*_repro_config.json</code> 和 <code>_diff_1to1.jpg</code>。 | 无 Origin 时加 <code>--skip-origin</code> 先画预览，带回 Windows 可复现 <code>.opju</code>。 |
+| **改坏手调好的旧工程** | 先在临时目录画完再写入目标路径，按 <code>SHA-256</code> 校验文件；出图后自动查图例遮挡和文字重叠。 | 手改过的旧文件直接拦停不覆盖；撞图例自动修或阻断；批量替换后可从 <code>_backups</code> 还原。 |
 
 ---
 
@@ -57,12 +55,12 @@ OriginSci 从第一天起只有一条约束：把原始数据在一次无头 Ori
   <img src="assets/gallery/composite_tnr_characterization.jpg" alt="OriginSci v9.4 Times New Roman 9-panel characterization composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>拼版 1 · 材料表征与谱学分峰</strong>（<code>mode: "compose_figure"</code> 原生 <code>LayoutPage</code> · 3×3 画框对齐紧凑网格 · <code>183.0 × 128.5 mm</code> · <code>margin = 1.2 mm, gap = 1.6 / 2.0 mm</code> · Times New Roman Bold <code>(a)–(i)</code>；<a href="#gallery">查看全部 11 组拼版</a>）</sub><br/>
+  <sub><strong>拼版 1 · 材料表征与谱学分峰</strong>（<code>mode: "compose_figure"</code> 原生 <code>LayoutPage</code> · 3×3 画框对齐网格 · <code>183.0 × 128.5 mm</code>）。<br/><code>margin = 1.2 mm, gap = 1.6 / 2.0 mm</code> · Times New Roman Bold <code>(a)–(i)</code> · <a href="#gallery">查看全部 11 组拼版</a>。</sub><br/>
   <sub><strong>第 1 行</strong>：(a) XPS C 1s 分峰 · (b) Raman D*/D/D''/G 分峰 · (c) XRD 物相演化瀑布图<br/><strong>第 2 行</strong>：(d) FTIR 红外瀑布图 · (e) BET 吸脱附 + BJH 孔径插图 · (f) Log10 粒径分布双 Y 轴<br/><strong>第 3 行</strong>：(g) EPR 一阶导数谱 · (h) TGA 多样品热重稳定性曲线 · (i) 电导率–压实密度双 Y 轴</sub>
 </p>
 
 <p align="center">
-  <img src="assets/workflow_banner.svg" alt="OriginSci v9.4 三路安全入口、确定性沙箱与四重像素门禁架构" width="100%" />
+  <img src="assets/workflow_banner.svg" alt="OriginSci v9.4 三种画图入口、临时沙箱与出图自动审图流程" width="100%" />
 </p>
 
 ---
@@ -73,8 +71,8 @@ OriginSci 从第一天起只有一条约束：把原始数据在一次无头 Ori
 
 ### 依赖与安装
 
-- **系统与 Origin**：Windows 10/11 + 桌面版 OriginPro（`2024 / 10.1` 已通过实机无头验证，`2018–2026+` 与 `9.0–2017` 提供版本适配；macOS / Linux / 云端沙箱显式传 `--skip-origin` 可输出 300 DPI 离线预览、`_qa_previews`、`Source_Data.xlsx` 与可带回 Windows 复现 `.opju` 的 `*_repro_config.json`）。
-- **Python（3.10–3.12）**：请安装至 Python `>= 3.10` 且与 `invoke_sciorigin.ps1` 自动发现（或 `SCIORIGIN_PYTHON` 锁定）一致的同一环境：
+- **系统与 Origin**：Windows 10/11 加桌面版 OriginPro。OriginPro `2024 / 10.1` 已做过本机实机验证，`2018–2026+` 与 `9.0–2017` 提供对应适配。macOS、Linux 或云端环境加 `--skip-origin` 可导出 300 DPI 离线预览、`_qa_previews` 和 `Source_Data.xlsx`。同时附带 `*_repro_config.json`，带回 Windows 可直接重建 `.opju`。
+- **Python（3.10–3.12）**：把依赖装进同一个 Python 3.10+ 环境。确保它和 `invoke_sciorigin.ps1` 自动发现（或 `SCIORIGIN_PYTHON` 指定）的解释器一致：
   ```powershell
   pip install originpro numpy scipy pandas openpyxl pillow matplotlib
   ```
@@ -83,43 +81,43 @@ OriginSci 从第一天起只有一条约束：把原始数据在一次无头 Ori
 
 ### 多 Agent 安装与运行方式
 
-克隆仓库后，可使用支持原子暂存替换与 SHA-256 校验的 `install_skill.ps1`，或独立打包脚本 `package_skill_zip.py`：
+克隆仓库后，可用 `install_skill.ps1` 装到对应 Agent 目录（先写临时目录并核对 SHA-256 再替换）。也能用 `package_skill_zip.py` 打成独立压缩包：
 
 | Agent 宿主 | 安装 / 接入方式 | 推荐运行入口 |
 | :--- | :--- | :--- |
-| **Antigravity / Cursor / Codex / OpenCode / Gemini CLI** | `powershell -ExecutionPolicy Bypass -File .\install_skill.ps1 -Scope Both`（工作区 `.agents/skills/` + 全局插件） | Windows 用 `invoke_sciorigin.ps1`；非 Windows 用 `python3 <SKILL_DIR>/scripts/run_pipeline.py` |
-| **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
-| **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
-| **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.4.1-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+| **Antigravity / Cursor / Codex / OpenCode / Gemini CLI** | `powershell -ExecutionPolicy Bypass -File .\install_skill.ps1 -Scope Both`（同步工作区 `.agents/skills/` 与全局插件） | Windows 用 `invoke_sciorigin.ps1`；非 Windows 用 `python3 <SKILL_DIR>/scripts/run_pipeline.py` |
+| **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，装至 `.claude/skills/`） | 同上，先 `validate` 再 `run` |
+| **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端直接上传 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
+| **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（装至 `.trae/skills/`；全部工作区目录一次装齐可传 `-Target AllWorkspace`） | Windows 本地 Origin 直出 |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成 `dist/origin-sci-pipeline-v9.4.1-skill.zip` 并拖拽上传 | 云端 Linux 加 `--skip-origin` 出离线预览和 `*_repro_config.json`，带回 Windows 生成 `.opju` |
 
-### 常用命令（三路入口 · 沙箱事务 · 五步防幻觉）
+### 常用命令
 
-启动脚本 [`invoke_sciorigin.ps1`](./skills/origin-sci-pipeline/scripts/invoke_sciorigin.ps1) 自动启用 UTF-8、校验 Python `>= 3.10`、锁定 `SCIORIGIN_PYTHON`，且**绝不静默降级为 `--skip-origin`**（缺失 `originpro` 时返回结构化 JSON `ERR_ORIGINPRO_MISSING` 并退出 `2`）：
+Windows 下优先走 [`invoke_sciorigin.ps1`](./skills/origin-sci-pipeline/scripts/invoke_sciorigin.ps1)。它会自动切 UTF-8、检查 Python `>= 3.10` 并锁定 `SCIORIGIN_PYTHON`。缺 `originpro` 时直接返回 `ERR_ORIGINPRO_MISSING`（退出码 `2`），不会悄悄退回离线模式。
 
 ```powershell
-# 1. 只读静态诊断本机 Origin 版本、COM 绑定与 9 项能力矩阵（不会启动 Origin64.exe），并查看全部模式与学科预设
+# 1. 不启动 Origin64.exe，直接检查本机 Origin 版本、COM 接口状态，并列出支持的模式与学科预设
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 doctor
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 list-modes
 
-# 2. 只读检视输入表，或只读检视已有 .opju 的工作表与图页结构
-powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect ".\processed_curves.csv"
+# 2. 只读查看 CSV/Excel 列信息（加 --suggest 可顺带生成配图建议），或查看旧 .opju 的工作表与图页
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect ".\processed_curves.csv" --suggest
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect-opju "D:\Projects\Figure1.opju"
 
-# 3. 从本机模板 / 旧工程提取个人风格（画布占比、四边距、线框比一并复刻）
+# 3. 从课题组旧模板或旧工程里提取字体、边距、绘图区占比和线框比
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 extract-style ".\MyStyle.otpu" -o .\style_preset.json --paper-style-out .\paper_style.json
 
-# 4. 存量 .opju 五态原生体检（native_clean / manual_preserve / surgical_update / safe_redraw / open_error）
+# 4. 扫描目录里的旧 .opju，自动分出哪些能局部更新、哪些该留给人工处理
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 audit-opju "D:\Projects" --strict
 
-# 5. 写入 UTF-8 无 BOM 任务配置模板（使用 -o 避免 PowerShell 5.1 的 UTF-16 BOM 陷阱）并干跑校验
+# 5. 生成 UTF-8 无 BOM 配置模板（用 -o 避开 PowerShell 5.1 重定向写出的 UTF-16 BOM）并提前校验
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 init-template compose_figure -o .\compose_config.json
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 validate .\csv_task.json --journal-spec nature_single_89mm --paper-style .\paper_style.json
 
-# 6. 正式执行出图（所有相对路径统一相对配置文件所在目录解析；无 Origin 时显式加 --skip-origin）
+# 6. 正式出图（相对路径按配置文件所在目录解析；默认开启 --auto-heal 2 自动修排版，无 Origin 时加 --skip-origin）
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 run .\csv_task.json --journal-spec nature_single_89mm --paper-style .\paper_style.json
 
-# 7. 批处理样板门禁：暂存渲染 -> 1:1 对照 -> 原子晋升 / 无损回滚
+# 7. 批量改图先放暂存区抽查：暂存渲染 -> 看 1:1 对照图 -> 确认后替换或从备份还原
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 run .\batch_task.json --stage --batch-id r1
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 deploy .\out_batch --batch-id r1
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 rollback .\out_batch --batch-id r1
@@ -127,7 +125,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ### 最小配置示例
 
-**普通 CSV 绘图（只读 `data` 契约，零学科包加载）：**
+**普通 CSV 画图（直接绑表头列名，不加载多余学科包）：**
 
 ```json
 {
@@ -153,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 }
 ```
 
-**跨 OPJU 原生组图（`compose_figure`，保留子图双击可编辑）：**
+**跨 OPJU 拼图（`compose_figure`，拼完后每个子图仍可双击修改）：**
 
 ```json
 {
@@ -181,35 +179,45 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## 配图建议与视觉检查
-
-`inspect table.csv --suggest` 对 CSV、TSV 和 Excel 首张表返回 `chart_recommendation`。把 `starter_config` 存在数据文件旁，再执行 `validate`。列名和单位沿用表头原文。对数轴、横向条形图和拆面板由作者确认。缺少可用的 X、Y 列时，草案为 `null`。MCP 使用 `inspect_data(suggest=True)`，路径相对于授权输入根目录。
-
-`run task.json --auto-heal 2` 在一次 Origin 会话里先导出 120 DPI PNG 草稿，最多再试两次排版补丁，最后按原请求保存工程和出版文件。配置项为 `auto_heal`，CLI 参数优先，默认 2，0 跳过草稿。适用于声明式语法及其别名。扩展脚本、存量工程和模板工作流不重放。离线模式只检查 Matplotlib 预览。MCP 使用 `render_plot(auto_heal=2)`。
-
-用 `visual_report` 查看五项分数、空间诊断及前三条建议。各项从 100 分起，每项视觉错误扣 40、警告扣 15，最低 0，总分取五项平均。文字内框重叠超过 20% 触发阻断。白底对比度低于 1.8 或相邻 ΔE76 小于 12 触发提醒。刻度拥挤按物理尺寸估算。数据跨度小于轴范围的 20% 或正值在线性轴上跨越三个数量级时，仅建议复核轴范围或尺度。
-
-`auto_heal_history` 记录每次试改。依次比较视觉阻断数、警告数、评分，只有严格改善才采用，持平或变差立即回退。最终文件重新审计。分数只反映已检查的视觉证据，需另看交付状态、科学审计及最终预览。
-
-## 核心能力（v9.4）
+## 核心能力（v9.4.1）
 
 <p align="center">
-  <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 五层样式解析优先级与跨 OPJU 原生组图架构" width="100%" />
+  <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 五层样式覆盖顺序与跨 OPJU 原生拼图流程" width="100%" />
 </p>
 
-1. **三路安全入口，路由从第一天就确定**：① 新数据从零画（`CSV / XLSX` + `extract-style`）——`0/6` 学科包懒加载，并复刻个人模板的绘图区占比 `plot_area_ratio`、四边距 `margins_pct` 与线框粗细比 `stroke_ratios`；② 存量工程分诊更新（`audit-opju` + `update_existing`）——五态原生体检后只做公式 / 锁保护的局部手术；③ 模板与跨工程组图（`render_template` / `compose_figure`）——复用 `.otpu` / `.oth` 并保留原生 `LayoutPage` 实时链接。批处理则走 `run --stage --batch-id` → `deploy` / `rollback` 的 3 图样板门禁。
-2. **确定性沙箱与零副作用防覆盖**：[`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py) 以 `deliverable_hashes` + OS 文件锁维护交付事务，新建或未手改的管线目录直出，遇到手改 / 存量交付物自动拦截为 `ERR_TARGET_EXISTS_PROTECTED`，绝不覆盖用户工程；`deploy` 原子晋升前先写暂存清单，`rollback` 从 `_backups` 无损还原且保护部署后手改。
-3. **五层样式与版面求解**：[`origin_theme.py`](./skills/origin-sci-pipeline/scripts/origin_theme.py) 经 `resolve_style_bundle` 按 `UNIFIED_SPEC < preset < paper_style < journal_spec < style_overrides` 单次顺序覆盖并输出字段级 `_provenance`；[`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py) 提供物理数据感知图例选角（四角落均拥挤时自动升级 `interior_top`）、多面板 `layout` 求解与共享边整数 LU 量化。
-4. **顶刊声明式原生原语**：OriginPro 2024 实机验证两步原生标签、XPS 半透明面积填充指峰箭头、原生单层 3D 饼图与 EIS 等效电路矢量宏；跨工程组图前先把源 `.opju` 复制到临时隔离目录并以 `doc -a` 追加至独立 PE 文件夹，源文件全程零改写，合成后子图仍为实时链接（`oc_type_id == 18`）。
-5. **受控扩展与零 COM 四重像素审计**：每次正式导出后自动运行 `audit_rendered_deliverables` 并写入 `quality_audit.json`，基于快照包围盒到渲染像素的精确仿射变换，零额外 COM 开销硬阻断曲线穿图例（`ERR_VISUAL_LEGEND_COLLISION`）、文字重叠（`ERR_VISUAL_TEXT_OVERLAP`）、文字越框（`ERR_VISUAL_TEXT_OVERFLOW`）与画框缩水（`ERR_VISUAL_PLOT_AREA_TOO_SMALL`）；`export.trim_pad_px: 24` 支持 `tight_in_page` 精确留白。需要底层样式微调时可显式传 `--allow-origin-extension`，由 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) 强制校验文件 SHA-256、17 项受控 LabTalk 属性白名单或在 `python -I -S` 隔离进程中生成补丁。
-6. **已有 `.opju` 副本优先局部编辑工作区（D1–D4）与可选 MCP 适配器**：[`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) 在独立 `--workspace` 中维护版本修订、暂存执行、只读重开 diff 与可回退撤销，支持 2D 非分组曲线（D1）、单层图例（D2）、非联动坐标轴/标题（D3）及跨图/跨工作区选择性样式复制（D4，`--copy-from-ref`）；可选 [`integrations/originsci_mcp/`](integrations/originsci_mcp/README.md)（`v0.2.0`）暴露 10 个受限 stdio MCP 工具（5 个从零/模板绘图 + 5 个 `.opju` 局部编辑，支持 `plot_job_id` 无缝衔接、只读无锁与 `current_refs` 连改），普通 CLI 无需安装 `mcp`。
+### 1. 三种常见画图方式与防误覆盖
 
-### 单一事实来源（SSOT）
+- **新数据从零画**：直接读 `CSV / XLSX`，普通表格不加载 6 个学科包。课题组有现成风格时，先跑 `extract-style` 导出 JSON。它会把旧模板的 `plot_area_ratio`、`margins_pct` 和 `stroke_ratios` 一并抄过来。
+- **旧工程先查再改**：先跑 `audit-opju` 扫描目录里的 `.opju`。脚本会按状态分成 `native_clean`、`manual_preserve`、`surgical_update`、`safe_redraw` 和 `open_error` 五类。确认可更新后，再用 `update_existing` 在副本里换数据，自动避开带公式和带锁的列。
+- **套模板与跨工程拼图**：`render_template` 复用 `.otpu` / `.oth`。`compose_figure` 会先把源 `.opju` 复制到临时目录，再用 `doc -a` 拼进原生 `LayoutPage`。源工程全程不改一个字节，合成后的子图依然是实时链接（`oc_type_id == 18`）。
+- **防覆盖与批量抽查**：[`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py) 用文件 `SHA-256` 和系统文件锁管交付目录。新目录或未被人工改过的目录直接输出；一旦检测到文件被手改过，立刻报 `ERR_TARGET_EXISTS_PROTECTED` 拦停。批量出图建议先用 `run --stage --batch-id` 抽跑 3 张样图。核对 `_diff_1to1.jpg` 没问题再 `deploy` 替换，不满意可用 `rollback` 从 `_backups` 还原。
 
-原始 v9.4.0 安装包提供 44 种模式。当前源码新增 7 种，请用 `list-modes` 核对本机支持的图型。
+### 2. 样式优先级、自动排版与整篇论文一致性审计
 
-- **模式与入口**：`34` 种规范语法模式 + `58` 条短 / 子类型别名 = `92` 项 `GRAMMAR_MODE_ALIASES` 语法路由键；连同 `17` 种原生与领域模式，共 `51` 种规范模式 / `109` 个 CLI `mode` 入口（如 `km`、`volcano`、`radar` 可直接用于 `init-template`、`validate` 与 `run`）。
-- **4 层无环深模块架构**：拆解出零学科表格底座 [`tabular_core.py`](./skills/origin-sci-pipeline/scripts/tabular_core.py)、版面与组图求解器 [`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py)、工程生命周期 [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py)、受控 L3 扩展沙箱 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py)，以及 [`native_workflows.py`](./skills/origin-sci-pipeline/scripts/native_workflows.py) / [`domain_workflows.py`](./skills/origin-sci-pipeline/scripts/domain_workflows.py) 工作流层；`doctor`、`validate`、`compose_figure`、`render_template`、`update_existing` 全链路 `0/6` 学科包加载。
+- **五层样式顺序覆盖**：[`origin_theme.py`](./skills/origin-sci-pipeline/scripts/origin_theme.py) 按 `UNIFIED_SPEC < preset < paper_style < journal_spec < style_overrides` 顺序合并样式，并在输出里记下每个字段来自哪一层（`_provenance`），排查字号或颜色来源不用翻代码。
+- **自动避让图例与原生原语**：[`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py) 按曲线实际分布给图例挑最空的角落，四个角都挤时自动切到顶部横排（`interior_top`）。多面板共享边按整数逻辑单位对齐，OriginPro 2024 已实测通过两步原生数据标签、XPS 半透明面积填充指峰、原生单层 3D 饼图和 EIS 等效电路矢量宏。
+- **整篇论文一致性审计（`audit-paper`）**：把整篇论文的多张图登记到 `paper_manifest.json` 后，不用启动 Origin、也不会修改任何工程，直接运行：
+  ```powershell
+  python -B skills/origin-sci-pipeline/scripts/run_pipeline.py audit-paper paper_manifest.json
+  ```
+  脚本会集中核对期刊栏宽、字体字号、线宽、共享样品的颜色/线型/标记，以及配置和数据文件的 `SHA-256`，把来源漂移、重名歧义和对应图号写成结构化 JSON。配置来源需声明数据哈希；二进制 `.opju` 需提供同哈希绑定的只读页面快照，这一步不能替代 Origin 原生重开核验。样板复现同样走 `run --stage --batch-id` → `deploy` / `rollback`，手改目标照常受保护。
+
+### 3. 配图建议、自动审图评分与同会话自愈
+
+- **先看表给配图草案**：`inspect table.csv --suggest` 会对 CSV、TSV 和 Excel 首张表返回 `chart_recommendation`。把其中的 `starter_config` 存在数据文件同目录就能直接跑 `validate`。列名和单位照搬表头原文，是否切对数轴、横向条形图或拆面板交给作者决定；缺有效 X、Y 列时草案返回 `null`。MCP 客户端对应调用 `inspect_data(suggest=True)`。
+- **同会话草稿自愈（`--auto-heal 2`）**：`run task.json --auto-heal 2` 会在同一次 Origin 会话里先导出 120 DPI PNG 草稿跑视觉检查，发现排版缺陷后最多自动试改 2 轮白名单补丁，收敛后再一次性保存 `.opju` 和最终印刷文件。配置文件里的 `auto_heal` 可被命令行参数覆盖，默认 `2`，填 `0` 跳过草稿。该机制仅作用于声明式语法及其别名，扩展脚本、存量工程更新和模板工作流不重放；离线模式只检查 Matplotlib 预览。MCP 客户端对应 `render_plot(auto_heal=2)`。
+- **五维评分卡与硬阻断**：每次导出后自动跑 `audit_rendered_deliverables`，结果写入 `quality_audit.json` 的 `visual_report`（含 `layout`、`legend`、`typography`、`data_utilization`、`palette` 五项分值、文字空间诊断和前三条修复建议）。各项满分 100，每个视觉错误扣 40、警告扣 15、最低 0，总分取均值。
+  - **硬阻断项**：透明或带框图例遮挡曲线（`ERR_VISUAL_LEGEND_COLLISION`）、文字内框重叠超过 20%（`ERR_VISUAL_TEXT_OVERLAP`）、文字越框（`ERR_VISUAL_TEXT_OVERFLOW`）、画框占比过小（`ERR_VISUAL_PLOT_AREA_TOO_SMALL`）。
+  - **提醒与人工复核项**：白底对比度低于 `1.8` 或同面板系列色距 $\Delta E_{76} < 12$ 时给配色提醒；刻度按物理尺寸估算会拥挤时给排版提醒；数据跨度不足轴范围 20%，或正值在线性轴上跨三个数量级时，只建议人工复核轴范围或尺度，绝不擅自改数据或轴刻度。
+  - **只进不退保护**：`auto_heal_history` 记录每轮试改，依次比较视觉阻断数、警告数和总分。只有严格变好才采纳，持平或变差立即回退，再尝试下一条可用建议。最终交付文件会重新审计；`export.trim_pad_px: 24` 用于给 `tight_in_page` 留出均匀白边。评分只反映已检查的视觉证据，交稿前仍需核对交付状态、科学审计和最终预览。
+- **受控底层微调与局部编辑**：需要直接改 Origin 底层属性时，加 `--allow-origin-extension` 由 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) 校验文件 SHA-256、限制 17 项 LabTalk 白名单或在 `python -I -S` 隔离进程中生成补丁。想在已有 `.opju` 上做局部样式精修，可用 [`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) 工作区或可选 MCP 适配器（详见[局部编辑与 MCP](#edit-workspace)）。
+
+### 4. 内置模式与模块分层
+
+原始 v9.4.0 安装包提供 44 种模式，当前源码新增 7 种，可运行 `list-modes` 核对本机支持的图型。
+
+- **模式入口**：`34` 种通用语法模式 + `58` 条简写别名 = `92` 个语法路由键；加上 `17` 种原生工作流与领域分析模式，共 `51` 种规范模式、 `109` 个 CLI `mode` 入口（如 `km`、`volcano`、`radar` 可直接传给 `init-template`、`validate` 和 `run`）。
+- **4 层无环代码结构**：底层拆出零学科表格底座 [`tabular_core.py`](./skills/origin-sci-pipeline/scripts/tabular_core.py)、排版求解器 [`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py)、工程读写层 [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py)、受控扩展层 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py)，以及 [`native_workflows.py`](./skills/origin-sci-pipeline/scripts/native_workflows.py) / [`domain_workflows.py`](./skills/origin-sci-pipeline/scripts/domain_workflows.py) 编排层。跑 `doctor`、`validate`、`compose_figure`、`render_template` 和 `update_existing` 时，6 个学科包完全不加载。
 
 ---
 
@@ -219,7 +227,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 在配置里填 `"style_preset": "style_electrochem"` 即可换用电化学配色、字体和线宽。图型由 `mode` 决定，例如双横轴光谱用 `dual_x_optical_spectrum`。运行 `list-modes` 可查看全部 `style_presets`。
 
-下图由 OriginPro 2024 用合成数据绘制。点开图片可放大查看。
+下图由 OriginPro 2024 用合成数据绘制，点开图片可放大查看。
 
 <table>
 <tr>
@@ -333,14 +341,14 @@ ROC 图用合成评分对比两个分类器。半导体双图使用同一个长�
 
 循环伏安曲线按扫描顺序连线，回扫段保留原始顺序。拉曼谱各自除以本条曲线的峰值。机器学习示例的残差为预测值减参考值，蓝色带表示零线两侧各 1.96 倍残差样本标准差。
 
-在仓库根目录用装有项目依赖的 Python 3.10+ 运行 [示例脚本](./examples/discipline_gallery.py)。每次指定一个新目录。第一条命令只生成并校验 13 份配置，第二条需要 Windows、OriginPro 和 `originpro`，会导出两份可编辑工程和 TIFF。
+在仓库根目录用装有项目依赖的 Python 3.10+ 运行 [示例脚本](./examples/discipline_gallery.py)，每次传一个新目录。第一条命令只生成并校验 13 份配置，第二条需要 Windows、OriginPro 和 `originpro`，会导出两份可编辑工程和 TIFF：
 
 ```powershell
 python -B examples/discipline_gallery.py --out ./demo_configs
 python -B examples/discipline_gallery.py --out ./demo_native --only electrochem geoscience --render
 ```
 
-去掉 `--only electrochem geoscience` 可生成全部 13 张图。渲染后，可用以下命令核对示例配置和 README 预览是否与导出结果一致。
+去掉 `--only electrochem geoscience` 可生成全部 13 张图。渲染完成后，用下面命令核对示例配置和 README 预览是否一致：
 
 ```powershell
 python -B examples/discipline_gallery.py --out ./demo_native --only electrochem geoscience --check-previews
@@ -352,7 +360,9 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 ## 实机出图样例（11 组原生拼版，共 83 幅子图）
 
-全部独立学科合成样图均由无头 OriginPro 2024 渲染，按字体预设分为 **Times New Roman（加粗小写括号 `(a), (b), ...`，拼版 1–5、8–9）** 与 **Arial（加粗大写 `A, B, ...`，拼版 6–7、10–11）** 两组，下表与正文均按字体分组排列；10 组 `compose_figure` 拼版经原生 `LayoutPage` 按画框四边锚定对齐与等比紧裁槽位严格拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`），另含 1 组 `model_sensitivity` 2×2 共享图例原生审计拼版；其中拼版 8–11（共 36 幅子图，含 4D 曲面与 L 型联动等 7 个新增图型）由 OpenCode（`opencode-go/deepseek-v4.1-flash`）经 OriginSci MCP（`v0.2.0`）直调 `validate_plot_config` + `render_plot` 原生出图并拼版，全部通过视觉无冲突审计。
+下面 11 组样图全部由无头 OriginPro 2024 用合成数据渲染。按字体分成两组：**Times New Roman（加粗小写 `(a), (b), ...`，拼版 1–5、8–9）** 和 **Arial（加粗大写 `A, B, ...`，拼版 6–7、10–11）**。
+
+其中 10 组由 `compose_figure` 在原生 `LayoutPage` 里按画框四边对齐拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`）。另有 1 组为 `model_sensitivity` 2×2 共享图例审计拼版。拼版 8–11 共 36 幅子图（含 4D 曲面与 L 型联动等 7 个新增图型），由 OpenCode（`opencode-go/deepseek-v4.1-flash`）通过 OriginSci MCP（`v0.2.0`）直接调 `validate_plot_config` 和 `render_plot` 生成。全部通过视觉检查。
 
 | 拼版 | 预设与标注规范 | 排布与物理尺寸（mm） | 覆盖主题 |
 | :--- | :--- | :---: | :--- |
@@ -393,7 +403,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
   <img src="assets/gallery/composite_tnr_stats_bars.jpg" alt="Times New Roman statistical grammar, bar charts, regression and heatmap composite plate (a)-(i)" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>第 1 行</strong>：(a) 单系列渐变柱状图 + SD 与数值标注 · (b) 绝对值堆积柱 · (c) 100% 归一化堆积柱<br/><strong>第 2 行</strong>：(d) 箱线图与对称抖动散点（Okabe-Ito） · (e) 线性回归与 95% 置信带 · (f) 双 Y 轴堆积柱与趋势线<br/><strong>第 3 行</strong>：(g) Pearson 相关性矩阵热力图 · (h) ANOVA / Tukey 柱点显著性 · (i) 药理 4PL IC<sub>50</sub> 剂量响应</sub>
+  <sub><strong>第 1 行</strong>：(a) 单系列渐变柱状图 + SD 与数值标注 · (b) 原始值堆积柱 · (c) 100% 归一化堆积柱<br/><strong>第 2 行</strong>：(d) 箱线图与对称抖动散点（Okabe-Ito） · (e) 线性回归与 95% 置信带 · (f) 双 Y 轴堆积柱与趋势线<br/><strong>第 3 行</strong>：(g) Pearson 相关性矩阵热力图 · (h) ANOVA / Tukey 柱点显著性 · (i) 药理 4PL IC<sub>50</sub> 剂量响应</sub>
 </p>
 
 <a id="plate-4"></a>
@@ -512,7 +522,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 ### 9 种顶刊物理版面规格（[`journal_specs.json`](./skills/origin-sci-pipeline/presets/journal_specs.json)）
 
-> 注：画廊与组图示例统一按字体成对规范渲染——**Times New Roman 配加粗小写括号 `(a), (b), (c)`**，**Arial 配加粗大写 `A, B, C`**；下表为 `journal_specs.json` 内置的期刊原始默认字号与预设标记。
+> 注：画廊与组图示例按字体成对规范渲染——**Times New Roman 配加粗小写括号 `(a), (b), (c)`**，**Arial 配加粗大写 `A, B, C`**；下表为 `journal_specs.json` 内置的期刊原始默认字号与预设标记。
 
 | `journal_spec` | 对应规范 | 宽 × 高（mm） | 标题 / 刻度 / 图例（pt） | 预设标注 |
 | :--- | :--- | :---: | :---: | :---: |
@@ -526,7 +536,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 | `acs_single_3.25in` | ACS 单栏（3.25 in） | `82.6 × 61.9` | `8.5 / 7.5 / 7.0` | a, b, c |
 | `ieee_single_3.5in` | IEEE 单栏（3.50 in） | `88.9 × 66.7` | `8.5 / 7.5 / 7.0` | (a), (b), (c) |
 
-在 GitHub 独立仓库中可运行 `python .\examples\generate_synthetic_gallery.py --part all` 本地复现拼版 1–7 展示图；运行 `python .\examples\gallery_part7_v95_new_modes.py --reuse-session` 与 `python .\examples\gallery_part6_v90_composites.py --reuse-session` 可本地复现拼版 8–11 的 36 幅子图及全部 11 组展示拼版（共 83 幅展示子图）。
+在仓库里运行 `python .\examples\generate_synthetic_gallery.py --part all` 可在本地复现拼版 1–7。运行 `python .\examples\gallery_part7_v95_new_modes.py --reuse-session` 可复现拼版 8–11 的 36 幅子图。再跑 `python .\examples\gallery_part6_v90_composites.py --reuse-session` 即可拼齐全部 11 组展示拼版（共 83 幅）。
 
 </details>
 
@@ -536,7 +546,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 ## OriginPro 版本支持与边界
 
-详细能力探测与回退链由 [`origin_compat.py`](./skills/origin-sci-pipeline/scripts/origin_compat.py) 自动执行（`doctor` 可输出完整 9 项能力矩阵）。
+版本探测和兼容回退由 [`origin_compat.py`](./skills/origin-sci-pipeline/scripts/origin_compat.py) 自动完成，运行 `doctor` 即可查看本机 9 项接口支持状态。
 
 | OriginPro 版本 | 工程保存格式 | 兼容档位 | 验证状态 | 说明 |
 | :--- | :---: | :--- | :--- | :--- |
@@ -556,25 +566,26 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 ```text
 origin-sci-pipeline/
 ├── plugin.json                                     # 插件清单 (v9.4.1)
-├── README.md
+├── README.md                                       # 中文文档（默认首页）
+├── README_EN.md                                    # English documentation
 ├── integrations/originsci_mcp/                     # 可选 MCP stdio 适配器（v0.2.0 · 10 工具：从零绘图 + 局部编辑，普通 CLI 零依赖）
 ├── assets/
 │   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.4 实体光影版）
 │   ├── hero_banner.svg                             # 顶部门头图纯矢量版本（v9.4）
 │   ├── logo.svg                                    # 套件矢量徽标
-│   ├── workflow_banner.svg                         # v9.4 三路安全入口、确定性沙箱与四重像素门禁架构图
-│   ├── compose_and_style.svg                       # 五层样式解析与跨 OPJU 组图架构图
+│   ├── workflow_banner.svg                         # 三种画图入口、临时沙箱与自动审图流程图
+│   ├── compose_and_style.svg                       # 五层样式覆盖顺序与跨 OPJU 拼图流程图
 │   └── gallery/                                    # OriginPro 2024 实机合成展示图（11 组拼版 + disciplines/ 13 张学科预设图）
 └── skills/origin-sci-pipeline/                     # 独立技能树（31 个 Python 模块 · 4 层无环架构）
-    ├── SKILL.md                                    # 跨 Agent 技能入口与防幻觉工作流
+    ├── SKILL.md                                    # 跨 Agent 技能入口与固定 5 步工作流
     ├── presets/                                    # 通用样式、13 种学科样式、期刊栏宽与图型目录
     └── scripts/                                    # 4 层无环架构（L0 基础 -> L1 几何/I-O -> L2 引擎 -> L3 编排）
-        ├── invoke_sciorigin.ps1                    # Python >=3.10 + originpro 启动脚本（UTF-8、-B 零字节码、零静默降级）
-        ├── run_pipeline.py                         # [L3] CLI 编排入口（doctor/extract-style/audit-opju/validate/run/deploy/rollback）
+        ├── invoke_sciorigin.ps1                    # Python >=3.10 + originpro 启动脚本（UTF-8、-B 零字节码、缺依赖不静默降级）
+        ├── run_pipeline.py                         # [L3] CLI 编排入口（doctor/inspect/extract-style/audit-opju/audit-paper/validate/run/deploy/rollback）
         ├── native_workflows.py                     # [L3] 语法出图、render_template、update_existing 与 compose_figure 编排
         ├── domain_workflows.py                     # [L3] 14 种可选表征/谱学/电化学领域工作流编排
-        ├── chart_grammar.py                        # [L2] 34 种声明式图型编译器与多维/L 型语法路由 SSOT
-        ├── validator.py                            # [L2] data 契约、audit_rendered_deliverables 视觉/OPJU 交付审计、拼错键诊断
+        ├── chart_grammar.py                        # [L2] 34 种声明式图型编译器与多维/L 型语法路由
+        ├── validator.py                            # [L2] data 契约、audit_rendered_deliverables 视觉/OPJU 审计、visual_report 与 audit-paper
         ├── plotter.py                              # [L2] 无 Origin 高质量离线预览渲染器（mathtext 零缺字告警）
         ├── origin_extension.py                     # [L2] 受控 L3 扩展沙箱（SHA-256 锁定、17 项白名单、-I -S 隔离）
         ├── origin_builder.py                       # [L2] Origin 会话状态（含共享会话）、出版级导出与原生绘图原语
@@ -583,16 +594,16 @@ origin-sci-pipeline/
         ├── origin_native_ops.py                    # [L2] render_template、update_existing、compose_figure 与 L3 扩展应用
         ├── origin_renderer.py                      # [L2] 声明式图型原生渲染引擎与面板图例/布局绑定
         ├── layout_solver.py                        # [L1] 多面板 plot_area 求解器、组图 LU 量化与轴标题单位拼接
-        ├── origin_project_io.py                    # [L1] PE 目录隔离导入、公式/锁保护副本更新与只读重开快照
+        ├── origin_project_io.py                    # [L1] PE 文件夹隔离导入、公式/锁保护副本更新与只读重开快照
         ├── parsers.py / fitting.py / stat_engine.py / electrochem_transforms.py   # [L1] 可选解析、分峰、统计与电化学变换
-        ├── origin_compat.py                        # [L0] 零依赖 9 项 doctor 能力矩阵、版本回退链与缓存 Origin C 桥
-        ├── origin_theme.py                         # [L0] 单次 L0–L4 五层样式解析、复现主题选址与独立 export 契约
-        ├── tabular_core.py                         # [L0] 零学科表格读取、有表头嗅探、严格布尔与 SHA-256 基础工具
+        ├── origin_compat.py                        # [L0] 零依赖 9 项 doctor 接口检测、版本回退链与缓存 Origin C 桥
+        ├── origin_theme.py                         # [L0] L0–L4 五层样式合并、复现主题选址、色距对比度与独立 export 契约
+        ├── tabular_core.py                         # [L0] 零学科表格读取、表头嗅探、严格布尔与 SHA-256 基础工具
         ├── curve_models.py / excel_exporter.py     # [L0] 9 类回归置信带模型与 Source_Data.xlsx 导出器
         └── packs/                                  # [L0 注册表 + L1 6 个按需懒加载学科子包]
 ```
 
-GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含多宿主原子安装脚本 `install_skill.ps1`、桌面/云端独立打包脚本 `package_skill_zip.py`、13 学科预设画廊脚本 `examples/discipline_gallery.py`、合成拼版脚本 `examples/generate_synthetic_gallery.py` 与 `LICENSE`；套件矢量徽标见 [assets/logo.svg](assets/logo.svg)。
+仓库根目录还附带 `install_skill.ps1`、`package_skill_zip.py` 和 `LICENSE`。画廊与审计示例见 `examples/discipline_gallery.py`、`examples/generate_synthetic_gallery.py` 和 `examples/paper_gallery.py`。套件矢量徽标见 [assets/logo.svg](assets/logo.svg)。
 
 ---
 
@@ -600,29 +611,31 @@ GitHub 仓库（`Origin-Sci-pipeline-Skills`）额外包含多宿主原子安装
 
 ## 已有 .opju 局部编辑工作区（D1–D4）与可选 MCP 适配器
 
-面向已有 `.opju` 的副本优先局部编辑工作区：导入 `--workspace` 复制为初始修订 `r0`（源工程全程只读），按修订作用域对象引用精准定位目标；每次 `apply-edit` 在暂存副本执行原生修改后重开磁盘工程，逐页比对结构、数据绑定、公式与锁，审计并生成前后局部高亮预览；支持一键回退 `undo-edit`。
+如果手头已经有画好的 `.opju`，只想改几条曲线颜色、挪一下图例或把某张图的风格抄到另一张图上，可以直接用局部编辑工作区。导入 `--workspace` 时会先复制为初始版本 `r0`，源工程全程只读。每次 `apply-edit` 在暂存副本里跑完修改后，会重开磁盘工程核对每一页的结构、数据绑定、公式与锁，再生成前后局部高亮预览。改错了用 `undo-edit` 直接切回上一版。
 
-- **D1 曲线样式**（2D 非分组、实色、未锁定列 `line` / `scatter` / `line_symbol`）：`line_color`（`#RRGGBB`，拒纯黑 `#000000` 并提示 `#010101` 避免 Origin 索引重映射）、`line_width_pt`（0.25–20 pt）、`line_style`（`solid|dash|dot|dash_dot`）、`symbol_color`（`#RRGGBB`）、`symbol_size_pt`（1–48 pt）。
-- **D2 图例编辑**（单层活动、未旋转且左/上对齐的无内联字体覆盖 2D 图例，引用后缀 `-legend`）：`position_preset`（`top_right|top_left|bottom_right|bottom_left`）、`anchor_page_pct`（`[x_pct, y_pct]`）、`font_size_pt`（4–72 pt）。
+- **D1 曲线样式**（2D 非分组、实色、未锁定列 `line` / `scatter` / `line_symbol`）：`line_color`（`#RRGGBB`，拒绝纯黑 `#000000` 并提示改用 `#010101`，避免 Origin 把索引 0 重映射）、`line_width_pt`（0.25–20 pt）、`line_style`（`solid|dash|dot|dash_dot`）、`symbol_color`（`#RRGGBB`）、`symbol_size_pt`（1–48 pt）。
+- **D2 图例编辑**（单层活动、未旋转、左/上对齐且无内联字体覆盖的 2D 图例，引用后缀 `-legend`）：`position_preset`（`top_right|top_left|bottom_right|bottom_left`）、`anchor_page_pct`（`[x_pct, y_pct]`）、`font_size_pt`（4–72 pt）。
 - **D3 坐标轴与标题**（非联动线性 / `log10` 2D 轴 `XB`/`YL`，引用后缀 `-axis-x` / `-axis-y`）：`limits`（`[lo, hi]`）、`title_text`、`title_font_size_pt`（4–72 pt）。
-- **D4 跨图 / 跨工程选择性样式复制**（`plan-edit --copy-from-ref` / MCP `plan_edit(..., copy_from=...)`）：支持同工程跨页或同工作区根下跨已检视工作区复制兼容曲线样式、图例字号/位置或轴标题字号，明确排除数据、`limits` 与 `title_text`（不兼容目标返回 `ERR_PLOT_GROUPED`、`ERR_PLOT_COLOR_MAPPED`、`ERR_AXIS_LINKED`、`ERR_COPY_PROPERTY_FORBIDDEN` 等结构化错误）。
+- **D4 跨图 / 跨工程样式复制**（`plan-edit --copy-from-ref` / MCP `plan_edit(..., copy_from=...)`）：把同工程跨页或同工作区根下另一张图的曲线样式、图例字号/位置或轴标题字号抄过来，明确不复制数据、`limits` 和 `title_text`。遇到分组图、色标映射或联动轴时，直接返回 `ERR_PLOT_GROUPED`、`ERR_PLOT_COLOR_MAPPED`、`ERR_AXIS_LINKED`、`ERR_COPY_PROPERTY_FORBIDDEN` 等错误码。
 
 ```powershell
-# 1. 检视工程（复制到工作区 r0，输出图页/曲线/图例/坐标轴/可编辑原因/预览）
+# 1. 导入工程到工作区 r0（只读复制，输出图页、曲线、图例、坐标轴及可编辑状态）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py inspect-project "D:\Data\Figure.opju" --workspace "D:\Work\ws1"
-# 2. 预览图页（工作区相对路径；ref 带工作区+源摘要前缀，来自 inspect-project）
+# 2. 导出单页预览（ref 来自上一步输出）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py preview-graph --workspace "D:\Work\ws1" --revision r0 --page w<8hex>-r0-g1
-# 3. 生成绑定版本的直接修改计划（不写工程；拒绝跨工作区引用、不支持目标与无效字段）
+# 3. 生成绑定版本的修改计划（不写工程，提前拦截不支持的对象和字段）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g1-l1-p2 --changes '[{\"property\":\"line_color\",\"expected\":\"#FF0000\",\"value\":\"#174A83\"}]'
-# 4. 或跨图/跨工作区选择性样式复制计划（排除数据、limits 与 title_text）
+# 4. 或生成跨图样式复制计划（不复制数据、limits 和 title_text）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g2-l1-p1 --copy-from-ref w<8hex>-r0-g1-l1-p2
-# 5. 执行（暂存副本 → Origin 原生修改 → 另存 → 释放 → 只读重开 → 结构 diff → 审计 → 预览区域校验 → 提交新版本 r1）
+# 5. 执行修改（暂存副本改完后重开磁盘工程做 diff 和视觉核对，通过才提交 r1）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py apply-edit --workspace "D:\Work\ws1" --plan-id pl-<16 hex> --request-id req-001
-# 6. 撤销（仅切回已校验父版本，保留全部历史版本）
+# 6. 撤销修改（切回已校验的父版本，历史修订全部保留）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspace "D:\Work\ws1" --expect-current r1 --request-id undo-001
 ```
 
-可选 MCP stdio 适配器 [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md)（`v0.2.0`）暴露 10 个受限工具：**5 个从零/模板绘图工具**（`list_plot_catalog`、`inspect_data`、`scaffold_plot_config`、`validate_plot_config`、`render_plot`）与 **5 个 `.opju` 编辑工具**（`inspect_project`、`preview_graph`、`plan_edit`、`apply_edit`、`undo_edit`），支持 `render_plot` 输出经 `plot_job_id` 无缝转入 `inspect_project` 精修、只读/离线工具无锁并发、以及 `apply_edit`/`undo_edit` 内联返回 `current_refs` 连续链式改图；OriginPro 原生写入操作经工作区根进程间互斥锁串行保护并禁用 `origin_extension`/`writeback`/`delivery`；普通 CLI 全程零 `mcp` 依赖。可复建样例见 `examples\build_edit_samples.py`（`--out-dir verified_demos\edit_samples`），专项回归测试见 `tests/originsci_edit/run_edit_tests.py`。
+需要对接 MCP 客户端时，可启用可选 stdio 适配器 [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md)（`v0.2.0`）。它暴露 10 个受限工具。绘图工具 5 个：`list_plot_catalog`、`inspect_data`、`scaffold_plot_config`、`validate_plot_config`、`render_plot`。`.opju` 编辑工具 5 个：`inspect_project`、`preview_graph`、`plan_edit`、`apply_edit`、`undo_edit`。
+
+`render_plot` 画完后可用 `plot_job_id` 直接交给 `inspect_project` 接着精修。只读和离线工具无锁并发，`apply_edit` 和 `undo_edit` 会直接返回更新后的 `current_refs` 方便连续改图。涉及 OriginPro 写入的操作用进程间互斥锁串行保护，并禁用 `origin_extension`、`writeback` 和 `delivery`。平时只用 CLI 不需要安装 `mcp`。样例生成脚本见 `examples\build_edit_samples.py`（`--out-dir verified_demos\edit_samples`）。回归测试见 `tests/originsci_edit/run_edit_tests.py`。
 
 ---
 
