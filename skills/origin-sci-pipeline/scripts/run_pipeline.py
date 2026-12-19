@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
+import io
 import json
 import os
 import re
+import shlex
 import shutil
+import subprocess
 import tempfile
+import time
+import queue
+import threading
+import contextlib
+import urllib.error
+import urllib.request
 from contextlib import nullcontext
 import sys
 from pathlib import Path
@@ -155,7 +165,7 @@ except (ModuleNotFoundError, ImportError) as _exc_dep:
             print(
                 f"usage: run_pipeline.py {_sub + ' ' if _sub else ''}[options]\n"
                 "SciOrigin Pipeline CLI (zero-dependency help).\n"
-                "Subcommands: doctor, check-origin, list-modes, list-packs, list-templates, scan, inspect, inspect-opju, audit-opju, extract-style, init-template, validate, run, deploy, rollback, inspect-project, preview-graph, plan-edit, apply-edit, undo-edit.\n"
+                "Subcommands: doctor, check-origin, list-modes, list-packs, list-templates, scan, inspect, inspect-opju, audit-opju, extract-style, init-template, validate, run, run-batch, deploy, rollback, inspect-project, preview-graph, plan-edit, apply-edit, undo-edit, mcp-worker.\n"
                 "Note: plotting/validation requires numpy, scipy, pandas, openpyxl, pillow, matplotlib (plus originpro on Windows)."
             )
             sys.exit(0)
@@ -208,6 +218,128 @@ def _get_parsers() -> Any:
     import parsers
 
     return parsers
+
+
+def _parse_captured_json_object(raw_text: str) -> Dict[str, Any]:
+    text = str(raw_text or "").strip()
+    if not text:
+        return {"status": "error", "error_code": "ERR_WORKER_EMPTY"}
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    # Fallback: locate the last top-level JSON object if any preamble text preceded it.
+    dec = json.JSONDecoder()
+    for idx in range(len(text) - 1, -1, -1):
+        if text[idx] != "{":
+            continue
+        try:
+            obj, end = dec.raw_decode(text, idx)
+            if isinstance(obj, dict) and not text[end:].strip():
+                return obj
+        except ValueError:
+            continue
+    raise ValueError("ERR_WORKER_PROTOCOL")
+
+
+def _run_mcp_worker() -> None:
+    """Serve bounded UTF-8 NDJSON CLI requests while retaining one shared Origin session."""
+    for _stream_nm in ("stdout", "stderr"):
+        _st_obj = getattr(sys, _stream_nm, None)
+        if _st_obj is not None and hasattr(_st_obj, "reconfigure"):
+            try:
+                _st_obj.reconfigure(encoding="utf-8", errors="strict")
+            except Exception:
+                pass
+    idle_raw = os.environ.get("ORIGINSCI_MCP_WORKER_IDLE_S", "120")
+    try:
+        idle_s = max(0.05, float(idle_raw))
+    except ValueError:
+        idle_s = 120.0
+    requests: "queue.Queue[Optional[str]]" = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            for line in sys.stdin:
+                requests.put(line)
+        finally:
+            requests.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    original_argv = list(sys.argv)
+    initial_cwd = os.getcwd()
+    edit_cmds = {"inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit"}
+    try:
+        with origin_builder.shared_origin_session(strict_isolation=True):
+            while True:
+                try:
+                    line = requests.get(timeout=idle_s)
+                except queue.Empty:
+                    break
+                if line is None:
+                    break
+                req: Any = None
+                try:
+                    req = json.loads(line)
+                    if not isinstance(req, dict) or req.get("op") == "shutdown":
+                        break
+                    req_id = req.get("id")
+                    raw_args = req.get("args")
+                    if not isinstance(raw_args, list) or not raw_args or not all(isinstance(x, str) for x in raw_args):
+                        raise ValueError("ERR_WORKER_PROTOCOL")
+                    os.chdir(initial_cwd)
+                    origin_builder.set_active_style(None)
+                    capture = io.StringIO()
+                    exit_code = 0
+                    with contextlib.redirect_stdout(capture):
+                        if raw_args[0] in edit_cmds:
+                            import origin_edit_engine as _oee_worker
+
+                            exit_code = int(_oee_worker.run_edit_cli(raw_args))
+                        else:
+                            sys.argv = [str(SCRIPT_DIR / "run_pipeline.py")] + list(raw_args)
+                            try:
+                                main()
+                            except SystemExit as se:
+                                exit_code = int(se.code) if isinstance(se.code, int) else (0 if se.code is None else 2)
+                    payload = _parse_captured_json_object(capture.getvalue())
+                    print(
+                        json.dumps({"id": req_id, "cli_exit_code": exit_code, "result": payload}, ensure_ascii=False),
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {
+                                "id": req.get("id") if isinstance(req, dict) else None,
+                                "cli_exit_code": 2,
+                                "result": {
+                                    "status": "error",
+                                    "error_code": "ERR_WORKER_PROTOCOL",
+                                    "detail": str(exc)[:240],
+                                },
+                            },
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+                finally:
+                    try:
+                        os.chdir(initial_cwd)
+                    except OSError:
+                        pass
+                    try:
+                        origin_builder.set_active_style(None)
+                    except Exception:
+                        pass
+    finally:
+        sys.argv = original_argv
+        try:
+            os.chdir(initial_cwd)
+        except OSError:
+            pass
 
 
 def _get_plotter() -> Any:
@@ -1831,7 +1963,176 @@ def _apply_visual_patch(cfg, hint):
     return trial, patch
 
 
-def _choose_visual_config(cfg, budget, draft):
+_VISUAL_PATCH_KEYS = (
+    "legend_style",
+    "style_overrides.typography.tick_label_pt",
+    "style_overrides.typography.legend_pt",
+    "style_overrides.typography.callout_pt",
+    "style_overrides.series_palette",
+    "layout.gap_mm",
+    "layout.margins_mm",
+    "export.crop",
+)
+
+
+def _visual_critic_receipt(status: str, elapsed_s: float, *, error_code: Optional[str] = None) -> Dict[str, Any]:
+    receipt: Dict[str, Any] = {
+        "status": status,
+        "elapsed_s": round(max(0.0, float(elapsed_s)), 3),
+    }
+    if error_code:
+        receipt["error_code"] = str(error_code)
+    return receipt
+
+
+def _redact_visual_critic_text(value: Any) -> str:
+    text = str(value or "")
+    secret = str(os.environ.get("ORIGINSCI_CRITIC_API_KEY") or "")
+    if secret:
+        text = text.replace(secret, "[REDACTED]")
+    text = re.sub(r"(?i)Bearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]", text)
+    return text
+
+
+def _materialize_critic_preview_jpeg(audit: Mapping[str, Any], dest_dir: Path, tag: str) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Compress the best raster from a draft audit into a <=960 px, <=180 KB JPEG."""
+    from PIL import Image
+
+    src_path: Optional[Path] = None
+    files_map = audit.get("files") if isinstance(audit, Mapping) else None
+    if isinstance(files_map, Mapping):
+        for fp in files_map:
+            p = Path(str(fp))
+            if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".tif", ".tiff") and p.is_file():
+                src_path = p
+                if p.suffix.lower() in (".jpg", ".jpeg") and "preview" in p.name.lower():
+                    break
+    if src_path is None:
+        return None, {}
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out_p = dest_dir / f"critic_{tag}.jpg"
+    with Image.open(io.BytesIO(src_path.read_bytes())) as im:
+        rgb = im.convert("RGB")
+        w, h = rgb.size
+        if max(w, h) > 960:
+            scale = 960.0 / float(max(w, h))
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+            rgb = rgb.resize((max(16, int(round(w * scale))), max(16, int(round(h * scale)))), resample)
+        quality = 80
+        while quality >= 40:
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            data = buf.getvalue()
+            if len(data) <= 180 * 1024 or quality == 40:
+                out_p.write_bytes(data)
+                return str(out_p), {"width_px": rgb.size[0], "height_px": rgb.size[1], "size_bytes": len(data)}
+            quality -= 15
+    return None, {}
+
+
+def _call_visual_critic(
+    spec: Optional[str],
+    *,
+    preview_jpg_path: Optional[str],
+    preview_metadata: Optional[Mapping[str, Any]] = None,
+    visual_report: Mapping[str, Any],
+    mode: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Call an explicitly opted-in local or OpenAI-compatible visual critic.
+
+    The adapter receives only a compact report and compressed preview JPEG. Credentials are
+    read from the process environment and are never included in receipts or errors.
+    """
+    raw = str(spec or os.environ.get("ORIGINSCI_VISUAL_CRITIC") or "").strip()
+    if not raw:
+        return {}, _visual_critic_receipt("skipped", 0.0, error_code="disabled")
+    t0 = time.perf_counter()
+    in_mcp = os.environ.get("ORIGINSCI_MCP_CALL") == "1" or os.environ.get("ORIGINSCI_MCP_WORKER_CHILD") == "1"
+    meta_clean = dict(preview_metadata or {})
+    if preview_jpg_path and not meta_clean and Path(preview_jpg_path).is_file():
+        meta_clean = {"size_bytes": Path(preview_jpg_path).stat().st_size}
+    context = {
+        "preview_jpg_path": str(preview_jpg_path or ""),
+        "preview_metadata": meta_clean,
+        "visual_report": dict(visual_report or {}),
+        "allowed_patch_keys": list(_VISUAL_PATCH_KEYS),
+        "mode": str(mode or ""),
+    }
+    try:
+        if raw.startswith("cmd:"):
+            if in_mcp:
+                return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="mcp_cmd_forbidden")
+            command = raw[4:].strip()
+            if not command:
+                raise ValueError("ERR_VISUAL_CRITIC_SPEC")
+            argv = shlex.split(command, posix=(os.name != "nt"))
+            if not argv:
+                raise ValueError("ERR_VISUAL_CRITIC_SPEC")
+            proc = subprocess.run(
+                argv,
+                input=(json.dumps(context, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=max(1.0, float(os.environ.get("ORIGINSCI_VISUAL_CRITIC_TIMEOUT_S", "30") or "30")),
+                shell=False,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="process_failed")
+            raw_out = proc.stdout.decode("utf-8", errors="strict").strip()
+        elif raw == "openai_compat":
+            base_url = str(os.environ.get("ORIGINSCI_CRITIC_BASE_URL") or "").strip()
+            model = str(os.environ.get("ORIGINSCI_CRITIC_MODEL") or "").strip()
+            api_key = str(os.environ.get("ORIGINSCI_CRITIC_API_KEY") or "").strip()
+            if not base_url or not model or not api_key:
+                return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="config_missing")
+            remote_context = {k: v for k, v in context.items() if k != "preview_jpg_path"}
+            content_parts: List[Dict[str, Any]] = [
+                {
+                    "type": "text",
+                    "text": (
+                        "Return strict JSON {\"verdict\":\"pass\"|\"revise\",\"summary\":\"...\",\"patch\":{...}} "
+                        "using only allowed_patch_keys. Context: "
+                        + json.dumps(remote_context, ensure_ascii=False)
+                    ),
+                }
+            ]
+            if preview_jpg_path and Path(preview_jpg_path).is_file():
+                b64 = base64.b64encode(Path(preview_jpg_path).read_bytes()).decode("ascii")
+                content_parts.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                )
+            body = json.dumps(
+                {"model": model, "messages": [{"role": "user", "content": content_parts}]},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                base_url.rstrip("/") + "/chat/completions",
+                data=body,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=max(1.0, float(os.environ.get("ORIGINSCI_VISUAL_CRITIC_TIMEOUT_S", "30") or "30"))) as resp:
+                if int(getattr(resp, "status", 200)) != 200:
+                    return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code=f"http_{int(resp.status)}")
+                outer = json.loads(resp.read().decode("utf-8"))
+            content = (((outer.get("choices") or [{}])[0].get("message") or {}).get("content") or "") if isinstance(outer, dict) else ""
+            raw_out = str(content).strip()
+        else:
+            return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="unsupported_spec")
+        result = json.loads(raw_out)
+        if not isinstance(result, dict) or result.get("verdict") not in ("pass", "revise") or not isinstance(result.get("summary", ""), str) or not isinstance(result.get("patch", {}), dict):
+            return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="invalid_json")
+        return result, _visual_critic_receipt("ok", time.perf_counter() - t0)
+    except subprocess.TimeoutExpired:
+        return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="timeout")
+    except (urllib.error.URLError, TimeoutError):
+        return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="network_error")
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OSError):
+        return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="invalid_response")
+
+
+def _choose_visual_config(cfg, budget, draft, *, visual_critic: Optional[str] = None):
     """Compare only visual evidence. A candidate with a broken render cannot win."""
     history = []
     if not budget:
@@ -1884,10 +2185,53 @@ def _choose_visual_config(cfg, budget, draft):
         entry["accepted"] = True
         rejected_attempts.clear()
         cfg, audit = trial, candidate
+    critic_spec = str(visual_critic or os.environ.get("ORIGINSCI_VISUAL_CRITIC") or "").strip()
+    if critic_spec and budget and len(history) < budget:
+        # Critic gets at most one turn inside the auto-heal budget after deterministic checks.
+        current_audit = audit
+        preview_path = current_audit.get("_critic_preview_jpg")
+        preview_meta = current_audit.get("_critic_preview_meta") or {}
+        if not preview_path:
+            for fp in current_audit.get("files") or {}:
+                if str(fp).lower().endswith((".jpg", ".jpeg", ".png")) and Path(str(fp)).is_file():
+                    preview_path = str(fp)
+                    break
+        advice, receipt = _call_visual_critic(
+            critic_spec,
+            preview_jpg_path=preview_path,
+            preview_metadata=preview_meta,
+            visual_report=current_audit.get("visual_report") or {},
+            mode=str(cfg.get("mode") or ""),
+        )
+        critic_entry: Dict[str, Any] = {"kind": "visual_critic", "receipt": receipt, "accepted": False}
+        if advice:
+            critic_entry["verdict"] = advice.get("verdict")
+            critic_entry["summary"] = _redact_visual_critic_text(advice.get("summary", ""))[:500]
+        if advice.get("verdict") == "revise":
+            trial, patch = _apply_visual_patch(cfg, advice.get("patch"))
+            if patch and trial != cfg:
+                critic_entry["patch"] = patch
+                try:
+                    candidate = draft(trial)
+                    before = metrics(current_audit)
+                    after = metrics(candidate)
+                    critic_entry["before"] = before
+                    critic_entry["after"] = after
+                    non_regressing = rank(after) <= rank(before)
+                    if (
+                        non_regressing
+                        and candidate.get("passed_file_integrity", True)
+                        and not any(f["code"].startswith("ERR_") for f in candidate.get("blocking_errors", []))
+                    ):
+                        cfg, audit = trial, candidate
+                        critic_entry["accepted"] = True
+                except Exception:
+                    critic_entry["rejected_reason"] = "draft_failed"
+        history.append(critic_entry)
     return cfg, history
 
 
-def _run_grammar_mode(cfg, out_dir, raw_out_dir, skip_origin, findings, *, origin_extension=None, auto_heal=2):
+def _run_grammar_mode(cfg, out_dir, raw_out_dir, skip_origin, findings, *, origin_extension=None, auto_heal=2, visual_critic=None):
     budget = 0 if origin_extension is not None else _heal_budget(auto_heal)
     if skip_origin and budget:
         try:
@@ -1897,21 +2241,41 @@ def _run_grammar_mode(cfg, out_dir, raw_out_dir, skip_origin, findings, *, origi
     # Read inputs once. Every draft and the final pass start from the same hydrated rows.
     hydrated, tables, summaries, notes = _preload_grammar_config_data(cfg, findings)
     session = origin_builder.shared_origin_session() if budget and not skip_origin else nullcontext()
+    critic_active = bool(str(visual_critic or os.environ.get("ORIGINSCI_VISUAL_CRITIC") or "").strip())
+    critic_tmp_ctx = tempfile.TemporaryDirectory(prefix="originsci_critic_") if (budget and critic_active) else nullcontext()
+    draft_counter = {"n": 0}
 
-    def draft(candidate):
-        with tempfile.TemporaryDirectory(prefix="originsci_qa_") as tmp:
-            return _render_grammar_pass(candidate, Path(tmp), raw_out_dir, skip_origin, [], draft=True,
-                                        loaded_tables=tables, summary_tables=summaries, audit_notes=[])
+    with session, critic_tmp_ctx as critic_dir:
+        def draft(candidate):
+            draft_counter["n"] += 1
+            with tempfile.TemporaryDirectory(prefix="originsci_qa_") as tmp:
+                aud = _render_grammar_pass(
+                    candidate, Path(tmp), raw_out_dir, skip_origin, [], draft=True,
+                    loaded_tables=tables, summary_tables=summaries, audit_notes=[],
+                )
+                if critic_dir is not None and isinstance(aud, dict):
+                    try:
+                        p_jpg, p_meta = _materialize_critic_preview_jpeg(aud, Path(critic_dir), str(draft_counter["n"]))
+                        if p_jpg:
+                            aud["_critic_preview_jpg"] = p_jpg
+                            aud["_critic_preview_meta"] = p_meta
+                    except Exception:
+                        pass
+                return aud
 
-    with session:
-        best, history = _choose_visual_config(hydrated, budget, draft)
+        best, history = _choose_visual_config(hydrated, budget, draft, visual_critic=visual_critic)
         repro = cfg
         for entry in history:
             if entry["accepted"]:
                 repro, _ = _apply_visual_patch(repro, entry["patch"])
-        result = _render_grammar_pass(best, out_dir, raw_out_dir, skip_origin, findings,
-                                      loaded_tables=tables, summary_tables=summaries, audit_notes=notes,
-                                      origin_extension=origin_extension, history=history, repro=repro)
+        critic_entries = [h for h in history if h.get("kind") == "visual_critic"]
+        critic_receipt = critic_entries[-1].get("receipt") if critic_entries else None
+        result = _render_grammar_pass(
+            best, out_dir, raw_out_dir, skip_origin, findings,
+            loaded_tables=tables, summary_tables=summaries, audit_notes=notes,
+            origin_extension=origin_extension, history=history, repro=repro,
+            visual_critic_receipt=critic_receipt,
+        )
     if budget and not skip_origin:
         result["origin_session_stats"] = origin_builder.get_shared_origin_session_stats()
     return result
@@ -1931,6 +2295,7 @@ def _render_grammar_pass(
     draft: bool = False,
     history: Optional[List[Dict[str, Any]]] = None,
     repro: Optional[Dict[str, Any]] = None,
+    visual_critic_receipt: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute declarative Chart Grammar modes end-to-end via OriginPro native rendering + Source Data export."""
     style_g, _, exp_spec, ps_norm = origin_theme.resolve_style_bundle(
@@ -2125,6 +2490,8 @@ def _render_grammar_pass(
         "export_spec": exp_spec,
     }
     payload["auto_heal_history"] = history or []
+    if visual_critic_receipt is not None:
+        payload["visual_critic_receipt"] = visual_critic_receipt
     if repro_config_path is not None:
         payload["repro_config"] = repro_config_path
     if offline_preview_audit is not None:
@@ -2446,6 +2813,113 @@ def _collect_protected_source_paths(
     return found
 
 
+def _resolve_batch_configs(configs: Optional[List[str]], manifest: Optional[str | Path]) -> Tuple[List[Path], Optional[Path]]:
+    if bool(configs) == bool(manifest):
+        raise ValueError("run-batch requires config paths or --manifest, but not both")
+    base_dir = Path.cwd()
+    manifest_path: Optional[Path] = None
+    if manifest:
+        manifest_path = Path(manifest).resolve()
+        obj = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        base_dir = manifest_path.parent
+        if isinstance(obj, list):
+            raw_items: List[Any] = obj
+        elif isinstance(obj, dict) and isinstance(obj.get("configs"), list):
+            raw_items = obj["configs"]
+        elif isinstance(obj, dict) and isinstance(obj.get("figures"), list):
+            raw_items = [item.get("source") for item in obj["figures"] if isinstance(item, dict)]
+        else:
+            raise ValueError("ERR_BATCH_MANIFEST: expected a list, {'configs': [...]}, or paper_manifest.json {'figures': [...]}")
+    else:
+        raw_items = list(configs or [])
+    paths: List[Path] = []
+    for item in raw_items:
+        if isinstance(item, dict):
+            item = item.get("config") or item.get("source") or item.get("path")
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("ERR_BATCH_MANIFEST: every config entry must be a non-empty path")
+        p = Path(item.strip())
+        resolved_p = (base_dir / p if not p.is_absolute() else p).resolve()
+        if resolved_p.suffix.lower() != ".json":
+            raise ValueError(f"ERR_BATCH_NON_CONFIG: run-batch expects .json task configs, got {resolved_p.name!r}")
+        paths.append(resolved_p)
+    if not paths:
+        raise ValueError("ERR_BATCH_EMPTY: no configs supplied")
+    return paths, manifest_path
+
+
+def cmd_run_batch(
+    configs: Optional[List[str]] = None,
+    *,
+    manifest: Optional[str | Path] = None,
+    skip_origin: bool = False,
+    journal_spec: Optional[str] = None,
+    paper_style: Optional[str] = None,
+    auto_heal: Optional[int] = None,
+    visual_critic: Optional[str] = None,
+    stage: bool = False,
+    batch_id: Optional[str] = None,
+    continue_on_error: bool = False,
+) -> Dict[str, Any]:
+    paths, manifest_path = _resolve_batch_configs(configs, manifest)
+    started = time.perf_counter()
+    items: List[Dict[str, Any]] = []
+    succeeded = failed = 0
+    session_ctx = origin_builder.shared_origin_session(strict_isolation=True) if not skip_origin else nullcontext()
+    with session_ctx:
+        for cfg_path in paths:
+            t0 = time.perf_counter()
+            origin_builder.set_active_style(None)
+            try:
+                result = cmd_run_config(
+                    cfg_path,
+                    skip_origin=skip_origin,
+                    journal_spec=journal_spec,
+                    paper_style=paper_style,
+                    auto_heal=auto_heal,
+                    visual_critic=visual_critic,
+                    stage=stage,
+                    batch_id=batch_id,
+                )
+                if not isinstance(result, dict):
+                    result = {"status": "error", "error_code": "ERR_BATCH_BAD_RESULT"}
+            except Exception as exc:
+                result = _format_cli_exception(exc, cmd="run-batch", config_path=cfg_path)
+            ok = str(result.get("status") or "").lower() == "success"
+            succeeded += int(ok)
+            failed += int(not ok)
+            item: Dict[str, Any] = {
+                "config": str(cfg_path),
+                "status": result.get("status", "error"),
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+                "execution_mode": result.get("execution_mode"),
+                "opju": result.get("opju"),
+                "figures": result.get("figures"),
+                "visual_report": result.get("visual_report"),
+                "visual_critic_receipt": result.get("visual_critic_receipt"),
+            }
+            if not ok:
+                item["error_code"] = result.get("error_code")
+                item["detail"] = result.get("detail") or result.get("message")
+            items.append(item)
+            if not ok and not continue_on_error:
+                break
+    stats = origin_builder.get_shared_origin_session_stats() if not skip_origin else {
+        "active": False, "healthy": True, "strict_isolation": False, "cold_starts": 0, "reuses": 0, "recoveries": 0,
+    }
+    return {
+        "status": "success" if failed == 0 and len(items) == len(paths) else "error",
+        "execution_mode": "origin_native" if not skip_origin else "offline_preview",
+        "total": len(paths),
+        "succeeded": succeeded,
+        "failed": failed + max(0, len(paths) - len(items)),
+        "items": items,
+        "elapsed_s": round(time.perf_counter() - started, 3),
+        "manifest": str(manifest_path) if manifest_path else None,
+        "origin_session_stats": stats,
+    }
+
+
 def cmd_run_config(
     config_path: str | Path,
     skip_origin: bool = False,
@@ -2454,6 +2928,7 @@ def cmd_run_config(
     *,
     allow_origin_extension: bool = False,
     auto_heal: Optional[int] = None,
+    visual_critic: Optional[str] = None,
     stage: bool = False,
     overwrite: bool = False,
     batch_id: Optional[str] = None,
@@ -2610,6 +3085,7 @@ def cmd_run_config(
                     run_res = _run_grammar_mode(
                         cfg, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan,
                         auto_heal=_heal_budget(cfg.get("auto_heal", 2) if auto_heal is None else auto_heal),
+                        visual_critic=visual_critic or cfg.get("visual_critic"),
                     )
                 # 2. Procedural domain characterization modes (including waterfall adaptive default_step = 1.24)
                 elif mode in domain_workflows.DOMAIN_TEMPLATES:
@@ -3189,6 +3665,7 @@ def main() -> None:
     p_run = sub.add_parser("run", help="Execute a JSON pipeline task specification")
     p_run.add_argument("config", help="Path to JSON task config file")
     p_run.add_argument("--auto-heal", type=int, metavar="N", help="Visual repair attempts (default 2, 0 disables drafts)")
+    p_run.add_argument("--visual-critic", dest="visual_critic", default=None, help="Opt-in local cmd: adapter or openai_compat visual critic")
     p_run.add_argument("--skip-origin", action="store_true", help="Offline fallback: skip OriginPro and export Source Data / offline preview")
     p_run.add_argument(
         "--journal-spec",
@@ -3229,6 +3706,18 @@ def main() -> None:
         default=None,
         help="Explicit batch identifier for --stage or --overwrite ledgers",
     )
+
+    p_batch = sub.add_parser("run-batch", help="Execute multiple JSON task configs in one shared Origin session")
+    p_batch.add_argument("configs", nargs="*", help="Config paths")
+    p_batch.add_argument("--manifest", default=None, help="Manifest JSON with configs[] or paper_manifest.json figures[]")
+    p_batch.add_argument("--auto-heal", type=int, metavar="N")
+    p_batch.add_argument("--visual-critic", dest="visual_critic", default=None)
+    p_batch.add_argument("--skip-origin", action="store_true")
+    p_batch.add_argument("--journal-spec", dest="journal_spec", default=None)
+    p_batch.add_argument("--paper-style", dest="paper_style", default=None)
+    p_batch.add_argument("--stage", dest="stage", action="store_true", default=False)
+    p_batch.add_argument("--batch-id", dest="batch_id", default=None)
+    p_batch.add_argument("--continue-on-error", dest="continue_on_error", action="store_true", default=False)
 
     p_dep = sub.add_parser("deploy", help="Atomically promote a verified staged batch (_staging/<batch_id>) into target output_dir with pre-deploy backup")
     p_dep.add_argument("target", help="Target output_dir (or _staging/<batch_id> directory)")
@@ -3395,6 +3884,19 @@ def main() -> None:
                 paper_style=args.paper_style,
                 allow_origin_extension=bool(args.allow_origin_extension),
             )
+        elif args.cmd == "run-batch":
+            out = cmd_run_batch(
+                args.configs,
+                manifest=args.manifest,
+                skip_origin=bool(args.skip_origin),
+                journal_spec=args.journal_spec,
+                paper_style=args.paper_style,
+                auto_heal=args.auto_heal,
+                visual_critic=args.visual_critic,
+                stage=bool(args.stage),
+                batch_id=args.batch_id,
+                continue_on_error=bool(args.continue_on_error),
+            )
         else:
             out = cmd_run_config(
                 args.config,
@@ -3406,6 +3908,7 @@ def main() -> None:
                 stage=bool(args.stage),
                 overwrite=bool(args.overwrite),
                 batch_id=args.batch_id,
+                visual_critic=getattr(args, "visual_critic", None),
             )
     except Exception as exc:
         if args.debug_traceback:
@@ -3418,11 +3921,14 @@ def main() -> None:
     print(json.dumps(out, ensure_ascii=False, indent=2))
     if args.cmd == "validate" and isinstance(out, dict) and out.get("status") != "valid":
         sys.exit(2)
-    if args.cmd in ("run", "deploy", "rollback", "audit-opju", "audit-paper") and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
+    if args.cmd in ("run", "run-batch", "deploy", "rollback", "audit-opju", "audit-paper") and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
         sys.exit(2)
     if args.cmd in ("inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit") and isinstance(out, dict) and out.get("status") != "success":
         sys.exit(2)
 
 
 if __name__ == "__main__":
-    main()
+    if _args_no_dbg and _args_no_dbg[0] == "mcp-worker":
+        _run_mcp_worker()
+    else:
+        main()

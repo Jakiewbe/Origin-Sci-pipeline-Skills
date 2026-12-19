@@ -5515,8 +5515,29 @@ def finalize_audit(
     visual_source = off_aud or rendered_audit or {}
     if visual_source.get("visual_report"):
         payload["visual_report"] = audit_obj["visual_report"] = visual_source["visual_report"]
+    else:
+        # Procedural domain workflows also pass through this canonical finalizer.
+        # Classify findings by severity so warnings/infos are never miscounted as blocking errors.
+        fb_errors: List[Dict[str, Any]] = []
+        fb_warnings: List[Dict[str, Any]] = []
+        for f_item in all_findings:
+            if not isinstance(f_item, Mapping):
+                continue
+            f_sev, f_code, _ = classify_finding(f_item)
+            rec = dict(f_item)
+            rec.setdefault("code", f_code)
+            if f_sev == "error":
+                fb_errors.append(rec)
+            elif f_sev == "warning":
+                fb_warnings.append(rec)
+        fallback_visual = _visual_scorecard(
+            {"blocking_errors": fb_errors, "warnings": fb_warnings}, []
+        )
+        payload["visual_report"] = audit_obj["visual_report"] = fallback_visual
     if "auto_heal_history" in payload:
         audit_obj["auto_heal_history"] = payload["auto_heal_history"]
+    if "visual_critic_receipt" in payload:
+        audit_obj["visual_critic_receipt"] = payload["visual_critic_receipt"]
     if rendered_audit is not None:
         audit_obj["rendered_audit"] = rendered_audit
     if isinstance(off_aud, dict):

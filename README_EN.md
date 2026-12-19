@@ -2,7 +2,7 @@
   <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — Headless OriginPro scientific plotting, template reuse, and cross-OPJU composition" width="100%" />
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.4.1-1D4ED8?style=flat-square" alt="Version 9.4.1" />
+  <img src="https://img.shields.io/badge/version-9.4.2-1D4ED8?style=flat-square" alt="Version 9.4.2" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
@@ -89,7 +89,7 @@ After cloning, use `install_skill.ps1` (stages into a temp directory and verifie
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode` (or `-Scope Global` into `.claude/skills/`) | Same as above; run `validate` before `run` |
 | **WorkBuddy / CodeBuddy (Tencent)** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy` (or `-Target CodeBuddy`), or upload the generated `.zip` | Resolves script directory automatically via `${CODEBUDDY_SKILL_DIR}` |
 | **Trae (ByteDance)** | `.\install_skill.ps1 -Scope Workspace -Target Trae` (installs to `.trae/skills/`; use `-Target AllWorkspace` for all targets) | Native Origin output on Windows |
-| **Doubao Agent / Coze (Cloud / Desktop)** | Run `python .\package_skill_zip.py` to build `dist/origin-sci-pipeline-v9.4.1-skill.zip` and upload | Pass `--skip-origin` in Linux sandboxes, then rebuild `.opju` on Windows from `*_repro_config.json` |
+| **Doubao Agent / Coze (Cloud / Desktop)** | Run `python .\package_skill_zip.py` to build `dist/origin-sci-pipeline-v9.4.2-skill.zip` and upload | Pass `--skip-origin` in Linux sandboxes, then rebuild `.opju` on Windows from `*_repro_config.json` |
 
 ### Common Commands
 
@@ -117,7 +117,8 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 # 6. Render (relative paths resolve against the config file's directory; --auto-heal 2 is on by default; add --skip-origin offline)
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 run .\csv_task.json --journal-spec nature_single_89mm --paper-style .\paper_style.json
 
-# 7. Batch safety gate: stage sample figures -> inspect 1:1 visual diffs -> deploy or roll back from backups
+# 7. Batch rendering in one shared Origin session, or stage sample figures -> review -> deploy / roll back
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 run-batch --manifest .\batch_manifest.json --continue-on-error
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 run .\batch_task.json --stage --batch-id r1
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 deploy .\out_batch --batch-id r1
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 rollback .\out_batch --batch-id r1
@@ -179,7 +180,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## Capabilities (v9.4.1)
+## Capabilities (v9.4.2)
 
 <p align="center">
   <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 five-layer style precedence and cross-OPJU LayoutPage composition flow" width="100%" />
@@ -210,6 +211,8 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
   - **Blocking checks**: Transparent or framed legend covering data (`ERR_VISUAL_LEGEND_COLLISION`), text core overlap `> 20%` (`ERR_VISUAL_TEXT_OVERLAP`), text outside frame/page (`ERR_VISUAL_TEXT_OVERFLOW`), and shrunk plot area (`ERR_VISUAL_PLOT_AREA_TOO_SMALL`).
   - **Warnings & manual advisories**: White-background contrast `< 1.8` or pairwise panel $\Delta E_{76} < 12$ triggers palette warnings; tick crowding is estimated from physical font width; data spanning `< 20%` of axis range or positive data spanning 3+ decades on a linear axis only advises manual review without altering scientific data or axis scales.
   - **Monotonic rollback protection**: `auto_heal_history` logs every round and ranks candidates by `(visual errors, warnings, -score)`. Only strict improvements are accepted; ties or regressions roll back and move to the next candidate hint. Final deliverables are re-audited, and `export.trim_pad_px: 24` adds uniform padding under `tight_in_page`. Scores reflect checked visual evidence only and do not replace scientific review or final visual inspection.
+- **Shared-session batch rendering (`run-batch`)**: `run-batch cfg1.json cfg2.json` or `run-batch --manifest batch.json` renders multiple figures inside one shared headless Origin COM session, avoiding repeated cold starts. Supports `--continue-on-error` and `--stage --batch-id`, returning per-figure `visual_report` summaries and session reuse stats.
+- **Opt-in external visual critic (`--visual-critic`)**: Disabled by default (zero network or subprocess calls). When explicitly enabled via `cmd:<adapter>` or `openai_compat` (endpoint, model, and API key read from environment variables only), sends only a compressed JPEG preview (`<=960 px`, `<=180 KB`) and `visual_report`. Returned patches pass through the same allowlist and non-regression rollback gate, with credentials redacted from logs and receipts.
 - **Controlled extensions & local edits**: Low-level LabTalk tweaks require `--allow-origin-extension`; [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) enforces file `SHA-256`, a 17-property allowlist, or isolated `python -I -S` patch generation. For targeted edits on existing `.opju` files, use [`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) or the optional MCP adapter (see [Local Edits & MCP](#edit-workspace)).
 
 ### 4. Modes & Module Layout
@@ -565,7 +568,7 @@ Version probing and fallback handling live in [`origin_compat.py`](./skills/orig
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # Plugin manifest (v9.4.1)
+├── plugin.json                                     # Plugin manifest (v9.4.2)
 ├── README.md                                       # Chinese documentation (default landing page)
 ├── README_EN.md                                    # English documentation
 ├── integrations/originsci_mcp/                     # Optional MCP stdio adapter (v0.2.0 · 10 tools: plotting + editing; CLI needs no mcp)
@@ -581,7 +584,7 @@ origin-sci-pipeline/
     ├── presets/                                    # Base styles, 13 discipline presets, journal specs & chart catalog
     └── scripts/                                    # 4-layer DAG (L0 base -> L1 geometry/I-O -> L2 engines -> L3 workflows)
         ├── invoke_sciorigin.ps1                    # Windows launcher (Python >=3.10 + originpro, UTF-8, -B, no silent fallback)
-        ├── run_pipeline.py                         # [L3] CLI entrypoint (doctor/inspect/extract-style/audit-opju/audit-paper/validate/run/deploy/rollback)
+        ├── run_pipeline.py                         # [L3] CLI entrypoint (doctor/inspect/extract-style/audit-opju/audit-paper/validate/run/run-batch/deploy/rollback)
         ├── native_workflows.py                     # [L3] Declarative plotting, render_template, update_existing, and compose_figure
         ├── domain_workflows.py                     # [L3] 14 optional characterization/spectroscopy/electrochemistry workflows
         ├── chart_grammar.py                        # [L2] 34 declarative chart compilers and mode/alias routing
@@ -635,7 +638,7 @@ python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspa
 
 For MCP clients, an optional stdio adapter is documented in [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md) (`v0.2.0`). It exposes 10 constrained tools: **5 plotting tools** (`list_plot_catalog`, `inspect_data`, `scaffold_plot_config`, `validate_plot_config`, `render_plot`) and **5 `.opju` editing tools** (`inspect_project`, `preview_graph`, `plan_edit`, `apply_edit`, `undo_edit`).
 
-Outputs from `render_plot` hand off to `inspect_project` via `plot_job_id`; read-only and offline tools run lock-free, and `apply_edit` / `undo_edit` return updated `current_refs` for chained edits. Native Origin writes are serialized by an inter-process workspace lock with `origin_extension`, `writeback`, and `delivery` disabled. Standard CLI usage requires no `mcp` package. Sample builders live at `examples\build_edit_samples.py` (`--out-dir verified_demos\edit_samples`), and edit/protocol tests live at `tests/originsci_edit/run_edit_tests.py`.
+Outputs from `render_plot` hand off to `inspect_project` via `plot_job_id`; read-only and offline tools run lock-free, and `apply_edit` / `undo_edit` return updated `current_refs` for chained edits. Native Origin writes are serialized by an inter-process workspace lock with `origin_extension`, `writeback`, `delivery`, and `visual_critic` disabled. Set `ORIGINSCI_MCP_PERSISTENT_WORKER=1` to reuse one shared headless Origin worker with idle auto-shutdown (off by default). Standard CLI usage requires no `mcp` package. Sample builders live at `examples\build_edit_samples.py` (`--out-dir verified_demos\edit_samples`), and edit/protocol tests live at `tests/originsci_edit/run_edit_tests.py`.
 
 ---
 

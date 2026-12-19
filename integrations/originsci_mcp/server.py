@@ -22,6 +22,7 @@ Environment:
 from __future__ import annotations
 
 import contextlib
+import atexit
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -91,6 +93,7 @@ _FORBIDDEN_CONFIG_KEYS = frozenset({
     "origin_extension",
     "writeback",
     "delivery",
+    "visual_critic",
     "_source_dir",
     "_source_path",
     "_config_dir",
@@ -428,6 +431,98 @@ def _cli_python() -> str:
     return p
 
 
+class _PersistentCliWorker:
+    """One bounded NDJSON CLI worker. The worker owns the shared Origin session."""
+
+    def __init__(self) -> None:
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._lock = threading.Lock()
+
+    def _close_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.write(b'{"op":"shutdown"}\n')
+                proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=15.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _ensure_locked(self) -> subprocess.Popen[bytes]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._close_locked()
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        env["ORIGINSCI_MCP_CALL"] = "1"
+        env["ORIGINSCI_MCP_WORKER_CHILD"] = "1"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        self._proc = subprocess.Popen(
+            [_cli_python(), "-B", str(RUN_PIPELINE), "mcp-worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=str(REPO_ROOT),
+            env=env,
+        )
+        return self._proc
+
+    def request(self, args: List[str], *, timeout_s: float = 900.0) -> Dict[str, Any]:
+        import queue
+
+        with self._lock:
+            proc = self._ensure_locked()
+            request_id = uuid.uuid4().hex
+            try:
+                if proc.stdin is None or proc.stdout is None:
+                    raise OSError("worker pipes unavailable")
+                proc.stdin.write((json.dumps({"id": request_id, "args": args}, ensure_ascii=False) + "\n").encode("utf-8"))
+                proc.stdin.flush()
+                result_q: "queue.Queue[bytes]" = queue.Queue(maxsize=1)
+
+                def _read() -> None:
+                    try:
+                        result_q.put(proc.stdout.readline(), block=False)
+                    except Exception:
+                        result_q.put(b"", block=False)
+
+                threading.Thread(target=_read, daemon=True).start()
+                try:
+                    raw = result_q.get(timeout=timeout_s)
+                except queue.Empty:
+                    raise TimeoutError("persistent worker timed out")
+                if not raw:
+                    raise RuntimeError("persistent worker exited")
+                obj = json.loads(raw.decode("utf-8"))
+                if not isinstance(obj, dict) or obj.get("id") != request_id or not isinstance(obj.get("result"), dict):
+                    raise ValueError("persistent worker protocol error")
+                out = dict(obj["result"])
+                if "cli_exit_code" in obj and "cli_exit_code" not in out:
+                    out["cli_exit_code"] = obj["cli_exit_code"]
+                return out
+            except Exception as exc:
+                self._close_locked()
+                return {"status": "error", "error_code": "ERR_MCP_WORKER", "detail": str(exc)[:240]}
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+
+_PERSISTENT_WORKER = _PersistentCliWorker()
+atexit.register(_PERSISTENT_WORKER.close)
+
+
 @contextlib.contextmanager
 def _native_lock(ws_root: Path) -> Iterator[None]:
     """Inter-process single-flight lock shared by OriginPro COM-native / mutating tool invocations."""
@@ -483,7 +578,15 @@ def _native_lock(ws_root: Path) -> Iterator[None]:
             pass
 
 
-def _run_cli(args: List[str], *, timeout_s: float = 900.0) -> Dict[str, Any]:
+def _run_cli(args: List[str], *, timeout_s: float = 900.0, use_persistent_worker: bool = False) -> Dict[str, Any]:
+    if (
+        use_persistent_worker
+        and os.environ.get("ORIGINSCI_MCP_PERSISTENT_WORKER", "0") == "1"
+        and os.environ.get("ORIGINSCI_MCP_WORKER_CHILD") != "1"
+        and args
+        and args[0] in {"run", "inspect-project", "apply-edit", "undo-edit"}
+    ):
+        return _PERSISTENT_WORKER.request([str(a) for a in args], timeout_s=timeout_s)
     cmd = [_cli_python(), "-B", str(RUN_PIPELINE)] + [str(a) for a in args]
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
@@ -1568,7 +1671,7 @@ def render_plot(
             payload = _run_cli(cli_args)
         else:
             with _native_lock(ws_root):
-                payload = _run_cli(cli_args)
+                payload = _run_cli(cli_args, use_persistent_worker=True)
 
         status = str(payload.get("status") or "error")
         opju_abs = _resolve_opju_from_run_payload(job_dir, payload)
@@ -1699,7 +1802,7 @@ def inspect_project(project_path: str = "", workspace_id: str = "", plot_job_id:
                 payload = _run_cli(["inspect-project", str(src), "--workspace", str(ws_dir), "--workspace-id", wid])
             else:
                 with _native_lock(ws_root):
-                    payload = _run_cli(["inspect-project", str(src), "--workspace", str(ws_dir), "--workspace-id", wid])
+                    payload = _run_cli(["inspect-project", str(src), "--workspace", str(ws_dir), "--workspace-id", wid], use_persistent_worker=True)
         else:
             wid = _validate_id(wid_in, "workspace_id")
             ws_dir = _workspace_dir(wid, ws_root)
@@ -1719,7 +1822,7 @@ def inspect_project(project_path: str = "", workspace_id: str = "", plot_job_id:
                 payload = _run_cli(["inspect-project", str(verified_src), "--workspace", str(ws_dir), "--workspace-id", wid])
             else:
                 with _native_lock(ws_root):
-                    payload = _run_cli(["inspect-project", str(verified_src), "--workspace", str(ws_dir), "--workspace-id", wid])
+                    payload = _run_cli(["inspect-project", str(verified_src), "--workspace", str(ws_dir), "--workspace-id", wid], use_persistent_worker=True)
 
         params["workspace_id"] = wid
         return _tool_result(payload, tool="inspect_project", params=params, t0=t0, relativize_roots=_safe_relativize_roots())
@@ -1946,7 +2049,8 @@ def apply_edit(workspace_id: str, plan_id: str, request_id: str) -> CallToolResu
             raise McpToolError("ERR_WORKSPACE_MISSING", f"workspace {wid!r} does not exist")
         with _native_lock(ws_root):
             payload = _run_cli(
-                ["apply-edit", "--workspace", str(ws_dir), "--plan-id", pid, "--request-id", rid]
+                ["apply-edit", "--workspace", str(ws_dir), "--plan-id", pid, "--request-id", rid],
+                use_persistent_worker=True,
             )
         if payload.get("status") == "success":
             cur_rev = str(payload.get("current_revision") or payload.get("revision") or "").strip()
@@ -1986,7 +2090,8 @@ def undo_edit(workspace_id: str, expect_current_revision: str, request_id: str) 
             raise McpToolError("ERR_WORKSPACE_MISSING", f"workspace {wid!r} does not exist")
         with _native_lock(ws_root):
             payload = _run_cli(
-                ["undo-edit", "--workspace", str(ws_dir), "--expect-current", rev, "--request-id", rid]
+                ["undo-edit", "--workspace", str(ws_dir), "--expect-current", rev, "--request-id", rid],
+                use_persistent_worker=True,
             )
         if payload.get("status") == "success":
             cur_rev = str(payload.get("current_revision") or payload.get("revision") or "").strip()

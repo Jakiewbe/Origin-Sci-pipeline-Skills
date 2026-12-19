@@ -53,11 +53,13 @@ Environment variables for the server process:
 | `ORIGINSCI_MCP_WORKSPACE_ROOT` | Directory that owns all `_plots/` render jobs and edit workspaces (`revisions/`, `plans/`, `requests/`, `_mcp_logs/calls.jsonl`). |
 | `ORIGINSCI_PYTHON` | Scientific interpreter with `originpro` (falls back to `SCIORIGIN_PYTHON`, then the adapter interpreter). |
 | `ORIGINSCI_MCP_LOCK_WAIT_S` | Optional wait in seconds for the single native-operation lock (default `0` -> immediate `ERR_MCP_BUSY`). |
+| `ORIGINSCI_MCP_PERSISTENT_WORKER` | Set to `1` to reuse one shared headless OriginPro COM worker across consecutive native calls (default `0`, short-lived subprocess per call). |
+| `ORIGINSCI_MCP_WORKER_IDLE_S` | Idle timeout in seconds before the persistent worker calls `op.exit()` and shuts down cleanly (default `120`). |
 
 ## Security limits
 
 - Only structured fields are accepted; unknown/extra arguments are rejected with `ERR_UNKNOWN_FIELD`.
-- Plotting configs disallow `origin_extension`, `writeback`, and `delivery` (`ERR_FORBIDDEN_CONFIG_KEY`), force all outputs
+- Plotting configs disallow `origin_extension`, `writeback`, `delivery`, and `visual_critic` (`ERR_FORBIDDEN_CONFIG_KEY`), force all outputs
   into a fresh `ws_root/_plots/<job_id>/` directory (`ERR_JOB_EXISTS` on collisions), and validate every input file path.
 - Input paths must be relative, without `..`, drive letters, leading slashes or symlinked/junction components, and must
   resolve under an authorized input root; workspaces are created only under `ORIGINSCI_MCP_WORKSPACE_ROOT`.
