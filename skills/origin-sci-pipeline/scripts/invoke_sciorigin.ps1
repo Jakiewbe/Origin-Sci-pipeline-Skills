@@ -83,7 +83,7 @@ function Test-SciOriginPython {
     }
 }
 
-$KnownSubCmds = @("run", "validate", "doctor", "check-origin", "list-modes", "list-packs", "list-templates", "extract-style", "init-template", "scan", "inspect", "inspect-opju", "audit-opju", "deploy", "rollback", "inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit")
+$KnownSubCmds = @("run", "validate", "doctor", "check-origin", "list-modes", "list-packs", "list-templates", "extract-style", "init-template", "scan", "inspect", "inspect-opju", "audit-opju", "audit-paper", "deploy", "rollback", "inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit")
 $SubCmd = ""
 $SubCmdIdx = -1
 for ($i = 0; $i -lt $PipelineArgs.Count; $i++) {

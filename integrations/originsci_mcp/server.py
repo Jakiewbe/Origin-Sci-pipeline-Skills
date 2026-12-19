@@ -1357,13 +1357,13 @@ def list_plot_catalog(query: str = "", include_templates: bool = False) -> CallT
     name="inspect_data",
     description=(
         "Inspect a CSV, TSV, Excel, XY text, or instrument data file under an authorized input root (`data_path` "
-        "relative path) without launching Origin. Returns columns, row counts, data types, sample rows, and units."
+        "relative path) without launching Origin. Set suggest=True for chart_recommendation and a portable starter_config."
     ),
 )
-def inspect_data(data_path: str) -> CallToolResult:
+def inspect_data(data_path: str, suggest: bool = False) -> CallToolResult:
     t0 = time.time()
     dp = str(data_path or "").strip()
-    params = {"data_path": dp}
+    params = {"data_path": dp, "suggest": suggest}
     try:
         ws_root = _workspace_root()
         roots = _input_roots()
@@ -1373,7 +1373,15 @@ def inspect_data(data_path: str) -> CallToolResult:
                 "inspect_data does not accept .opju/.opj projects (they require OriginPro COM); use inspect_project instead",
             )
         src = _resolve_input_file(dp, allowed_exts=_ALLOWED_INSPECT_DATA_EXTS, label="data_path")
-        payload = _run_cli(["inspect", str(src), "--skip-origin"])
+        payload = _run_cli(["inspect", str(src), "--skip-origin", *(["--suggest"] if suggest else [])])
+        if suggest:
+            starter = (payload.get("chart_recommendation") or {}).get("starter_config") or {}
+            for panel in starter.get("panels", []):
+                if "data" in panel:
+                    panel["data"]["source"] = dp.replace("\\", "/")
+                for layer in panel.get("layers", []):
+                    if "input_file" in layer:
+                        layer["input_file"] = dp.replace("\\", "/")
         payload.setdefault("data_path", dp.replace("\\", "/"))
         return _tool_result(payload, tool="inspect_data", params=params, t0=t0, relativize_roots=(ws_root, roots))
     except McpToolError as exc:
@@ -1491,7 +1499,7 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
         "Execute a validated OriginSci plotting `config` in a fresh isolated job directory under workspace `_plots/` "
         "(copy-first, never overwrites existing jobs or source files). Renders native OriginPro .opju and publication "
         "TIFF/PDF (or offline preview if `skip_origin=True`), runs quality_audit, and attaches the rendered QA preview "
-        "image when `include_preview=True`. Returns `plot_job_id`, `opju_rel`, `figures`, and `quality_audit`."
+        "image when `include_preview=True`. Set auto_heal=0 to skip drafts. Returns visual_report and auto_heal_history with the plot job."
     ),
 )
 def render_plot(
@@ -1500,6 +1508,7 @@ def render_plot(
     journal_spec: str = "",
     skip_origin: bool = False,
     include_preview: bool = True,
+    auto_heal: int = 2,
 ) -> CallToolResult:
     t0 = time.time()
     js = str(journal_spec or "").strip()
@@ -1508,6 +1517,7 @@ def render_plot(
         "job_id": jid_in,
         "journal_spec": js,
         "skip_origin": bool(skip_origin),
+        "auto_heal": auto_heal,
         "include_preview": bool(include_preview),
         "mode": config.get("mode") if isinstance(config, dict) else None,
     }
@@ -1517,6 +1527,8 @@ def render_plot(
         plots_root = _plots_root(ws_root)
         if js:
             js = _validate_id(js, "journal_spec")
+        if type(auto_heal) is not int or auto_heal < 0:
+            raise McpToolError("ERR_INVALID_ARGUMENT", "auto_heal must be a non-negative integer")
         if jid_in:
             jid = _validate_id(jid_in, "job_id")
         else:
@@ -1546,7 +1558,7 @@ def render_plot(
             shutil.rmtree(job_dir, ignore_errors=True)
             raise
 
-        cli_args = ["run", str(cfg_path)]
+        cli_args = ["run", str(cfg_path), "--auto-heal", str(auto_heal)]
         if js:
             cli_args.extend(["--journal-spec", js])
         if skip_origin:

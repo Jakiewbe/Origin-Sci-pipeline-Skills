@@ -17,6 +17,172 @@ import origin_theme as ot
 import tabular_core as tc
 
 
+def read_paper_json(path: Path) -> Dict[str, Any]:
+    """Reject duplicate IDs before json.loads can silently discard the first record."""
+    def unique(pairs):
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                raise ValueError(f"Duplicate key {name!r} in {path.name}")
+            result[name] = value
+        return result
+
+    obj = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
+    if not isinstance(obj, dict):
+        raise ValueError(f"Expected a JSON object in {path.name}")
+    return obj
+
+
+def paper_style_fields(theme, runtime, export, width_mm=None):
+    """Nominal dimensions, not a measurement of a saved project or a cropped export."""
+    fields = {key: runtime[key] for key in (
+        "font_family", "axis_title_pt", "tick_label_pt", "legend_pt", "curve_lw_pt")}
+    fields["width_mm"] = (export.get("target_width_mm") or width_mm or theme.get("width_mm")
+                          or runtime["page_rect_w_in"] * 25.4)
+    return fields
+
+
+def audit_paper_manifest(path: Path, compile_source) -> Dict[str, Any]:
+    """Compare read-only evidence with the paper's reference, never with the first figure."""
+    doc = read_paper_json(path)
+    root = path.parent
+    figures = doc["figures"]
+    registry = doc["sample_registry"]
+    if not isinstance(figures, list) or not figures or not isinstance(registry, dict) or not registry:
+        raise ValueError("Require nonempty figures[] and sample_registry{}")
+    ids = [f["figure_id"] for f in figures]
+    if any(not isinstance(x, str) or not x.strip() for x in ids) or len(set(ids)) != len(ids):
+        raise ValueError("figure_id must be nonempty and unique")
+    ps = doc["paper_style"]
+    if isinstance(ps, str):
+        read_paper_json(root / ps)
+    reference = {"paper_style": ps, "journal_spec": doc["journal_spec"]}
+    if doc.get("style_preset"):
+        reference["style_preset"] = doc["style_preset"]
+    theme, runtime, export, paper = ot.resolve_style_bundle(reference, base_dir=root)
+    expected = paper_style_fields(theme, runtime, export)
+    samples = ot.load_paper_style({"paper_id": paper["paper_id"], "samples": registry})["samples"]
+    index = {}
+    issues = []
+    reports = []
+
+    def issue(fid, code, field, want, got, **context):
+        issues.append(dict(figure_id=fid, code=code, field=field, expected=want, actual=got, **context))
+
+    def compare(fid, field, want, got, **context):
+        if isinstance(want, (int, float)):
+            if type(got) in (int, float) and math.isclose(want, got, abs_tol=0.01 if field == "width_mm" else 1e-6):
+                return
+        elif want == got:
+            return
+        issue(fid, "STYLE_MISMATCH", field, want, got, **context)
+
+    def names_for(value):
+        return {value.strip().casefold(), ot.clean_semantic_sample_name(value, True).strip().casefold()} - {""}
+
+    for sid, sample in samples.items():
+        if not all(sample.get(k) for k in ("color", "line_style", "marker_style")):
+            raise ValueError(f"{sid}: require color, line_style and marker_style")
+        for token in [sid, sample["canonical_name"], *sample["aliases"]]:
+            for key in names_for(token):
+                index.setdefault(key, set()).add(sid)
+    for name, matches in sorted(index.items()):
+        if len(matches) > 1:
+            issue(None, "AMBIGUOUS_SAMPLE", name, "unique sample_id", sorted(matches))
+    for sid, spec in paper["samples"].items():
+        if sid in samples:
+            for field in ("canonical_name", "color", "line_style", "marker_style"):
+                if spec.get(field):
+                    compare(None, field, samples[sid][field], spec[field], sample_id=sid)
+
+    def identify(fid, name):
+        matches = set().union(*(index.get(k, set()) for k in names_for(name)))
+        if len(matches) != 1:
+            issue(fid, "AMBIGUOUS_SAMPLE" if matches else "UNKNOWN_SAMPLE", "name",
+                  "unique sample_id", name, candidates=sorted(matches))
+            return None
+        return next(iter(matches))
+
+    def check_hash(fid, source, digest):
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-fA-F]{64}", digest):
+            raise ValueError(f"Invalid SHA-256 for {source.name}")
+        actual = tc.sha256_file(source)
+        if actual != digest.lower():
+            issue(fid, "SOURCE_DRIFT", "sha256", digest, actual, source=str(source))
+        return actual
+
+    for entry in figures:
+        fid = entry["figure_id"]
+        report = {"figure_id": fid, "page": entry.get("page"), "samples": []}
+        reports.append(report)
+        try:
+            for key in ("page", "kind", "source", "style_preset"):
+                if not isinstance(entry.get(key), str) or not entry[key].strip():
+                    raise ValueError(f"Missing {key}")
+            src = (root / entry["source"]).resolve()
+            actual = check_hash(fid, src, entry["source_sha256"])
+            report["source_sha256"] = actual
+            tracked = set()
+            for name, digest in entry.get("data_sha256", {}).items():
+                data_path = (root / name).resolve()
+                check_hash(fid, data_path, digest)
+                tracked.add(data_path)
+            if src.suffix.lower() == ".opju":
+                report["evidence"] = "declared_snapshot"
+                if not entry.get("snapshot"):
+                    issue(fid, "NEEDS_SNAPSHOT", "snapshot", "hash-bound page snapshot", None)
+                    continue
+                evidence = read_paper_json(root / entry["snapshot"])
+                if evidence["source_sha256"] != actual or evidence["page"] != entry["page"]:
+                    issue(fid, "STALE_SNAPSHOT", "snapshot", [actual, entry["page"]],
+                          [evidence["source_sha256"], evidence["page"]])
+                    continue
+            elif src.suffix.lower() == ".json":
+                report["evidence"] = "compiled_config"
+                evidence = compile_source(src, tracked)
+            else:
+                raise ValueError("Use a .json config with data.source, or .opju with snapshot")
+            for field in ("kind", "page", "style_preset"):
+                compare(fid, field, entry[field], evidence.get(field))
+            compare(fid, "journal_spec", doc["journal_spec"], evidence.get("journal_spec"))
+            report["style"] = evidence["style"]
+            for key, value in expected.items():
+                compare(fid, key, value, evidence["style"].get(key))
+            if not evidence["series"]:
+                raise ValueError("No auditable sample series")
+            seen = set()
+            for item in evidence["series"]:
+                name = item.get("raw_name", item["name"])
+                sid = identify(fid, name)
+                if sid is None:
+                    continue
+                sample = samples[sid]
+                loc = item.get("layer", entry["page"])
+                context = dict(sample_id=sid, layer=loc)
+                if (loc, sid) in seen:
+                    issue(fid, "AMBIGUOUS_SAMPLE", "series", "one occurrence per layer", name, **context)
+                seen.add((loc, sid))
+                report["samples"].append(dict(item, sample_id=sid))
+                compare(fid, "canonical_name", sample["canonical_name"], item["name"], **context)
+                compare(fid, "color", sample["color"], item.get("color"), **context)
+                if item.get("mark") not in ("bar_grouped_gradient", "bar_stacked", "bar_stacked_100pct"):
+                    for key in ("line_style", "marker_style"):
+                        compare(fid, key, sample[key], item.get(key), **context)
+                    compare(fid, "line_width_pt", sample["line_width_pt"] or expected["curve_lw_pt"],
+                            item.get("line_width_pt"), **context)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            issue(fid, "INVALID_SOURCE", "source", "readable and supported", str(exc))
+
+    affected = [fid for fid in ids if any(i["figure_id"] == fid for i in issues)]
+    summary = [f"{len(ids)} figures, {len(issues)} findings"]
+    for i in issues:
+        summary.append(f"{i['figure_id'] or 'registry'} {i['code']} {i.get('sample_id', '')} "
+                       f"{i['field']}: {i['actual']} (expected {i['expected']})")
+    return dict(status="review" if issues else "success", execution_mode="offline_audit",
+                paper_id=paper["paper_id"], expected_style=expected, figures=reports,
+                findings=issues, affected_figures=affected, summary="\n".join(summary))
+
+
 def classify_finding(finding: Any) -> Tuple[str, str, str]:
     """
     Canonical finding schema classifier unifying legacy (`level: 'ERROR_X'|'WARN_X'|'INFO_X'`)
@@ -3269,6 +3435,241 @@ def audit_compose_layout(
     }
 
 
+def audit_series_palette(fig_spec: Any) -> List[Dict[str, Any]]:
+    """Inspect compiled series so discipline defaults and explicit overrides use the same test."""
+    result = []
+    for panel in (_obj_to_plain_dict(fig_spec) or {}).get("panels", []):
+        seen: List[tuple[str, tuple[float, float, float]]] = []
+        for layer in panel.get("layers", []):
+            for series in layer.get("series", []):
+                if series.get("matrix_z") is not None or (series.get("meta") or {}).get("skip_legend"):
+                    continue
+                color = series.get("color")
+                if not color:
+                    continue
+                name = str(series.get("name") or color)
+                try:
+                    contrast, lab = ot.visual_color_metrics(color)
+                except (TypeError, ValueError):
+                    continue
+                region = str(panel.get("panel_id") or "panel")
+                if contrast < 1.8:
+                    result.append(dict(level="warning", code="WARN_PALETTE_LOW_CONTRAST", region=region,
+                                       detail=f"{region}: {name} ({color}) has {contrast:.2f}:1 contrast on white."))
+                match = next(
+                    ((prev_name, math.dist(prev_lab, lab)) for prev_name, prev_lab in seen
+                     if prev_name != name and math.dist(prev_lab, lab) < 12),
+                    None,
+                )
+                if match is not None:
+                    prev_name, delta_e = match
+                    result.append(dict(level="warning", code="WARN_PALETTE_LOW_SEPARATION", region=region,
+                                       detail=f"{region}: {prev_name} and {name} have ΔE76={delta_e:.1f}."))
+                seen.append((name, lab))
+    return result
+
+
+def _visual_axis_transform(axis, values):
+    """Return normalized positions without joining gaps or guessing unknown readbacks."""
+    import numpy as np
+
+    limits = _norm_limits_pair(axis.get("limits") or [axis.get("from"), axis.get("to")])
+    if not limits or limits[0] == limits[1] or axis.get("breaks") or axis.get("scale") is None:
+        return None
+    lo, hi = sorted(limits)
+    scale = _norm_axis_scale_tok(axis["scale"])
+    if scale == "log10" and lo > 0:
+        lo, hi = math.log10(lo), math.log10(hi)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            values = np.log10(values)
+    elif scale != "linear":
+        return None
+    z = (values - lo) / (hi - lo)
+    return 1 - z if axis.get("invert") or limits[0] > limits[1] else z
+
+
+def _curve_hits_box(x, y, connect, box):
+    """Slab intersection with the frame-clipped text box, including sparse line segments."""
+    import numpy as np
+
+    left, top, right, bottom = box
+    if right <= left or bottom <= top:
+        return False
+    if np.any((x >= left) & (x <= right) & (y >= top) & (y <= bottom)):
+        return True
+    if not connect or len(x) < 2:
+        return False
+    valid = np.isfinite(x) & np.isfinite(y)
+    mask = valid[:-1] & valid[1:]
+    enter, leave = 0., 1.
+    for arr, lo, hi in ((x, left, right), (y, top, bottom)):
+        a, b = arr[:-1][mask], arr[1:][mask]
+        delta = b - a
+        fixed = delta == 0
+        inside = (lo <= a) & (a <= hi)
+        t0 = np.divide(lo-a, delta, out=np.zeros_like(delta), where=~fixed)
+        t1 = np.divide(hi-a, delta, out=np.zeros_like(delta), where=~fixed)
+        enter = np.maximum(enter, np.where(fixed, np.where(inside, 0., 2.), np.minimum(t0, t1)))
+        leave = np.minimum(leave, np.where(fixed, 1., np.maximum(t0, t1)))
+    return bool(np.any(enter <= leave))
+
+
+def _audit_axis_space(axis, key, span_pt, bounds, region, warn):
+    import numpy as np
+
+    limits = _norm_limits_pair(axis.get("limits") or [axis.get("from"), axis.get("to")])
+    policy = axis.get("tick_policy") or {}
+    labels = [str(v) for v in (axis.get("categories") or axis.get("tick_labels") or [])]
+    step = axis.get("major_step")
+    count = axis.get("tick_count") or len(labels)
+    if not count and limits and step and step > 0 and axis.get("scale") == "linear":
+        count = int(min(1e9, abs(limits[1] - limits[0]) / step + 1.001))
+        labels = [f"{v:g}" for v in (*limits, step)]
+    pt = float(axis.get("tick_label_pt") or 10)
+    angle = math.radians(float(axis.get("rotation") or policy.get("rotation") or 0))
+    width = pt * max((sum(1 if ord(c) > 255 else .52 for c in label) for label in labels), default=2)
+    a, b = abs(math.cos(angle)), abs(math.sin(angle))
+    # Parallel rotated labels can overlap in projection while remaining separated vertically.
+    extent = min(width / max(.001, a), pt * 1.1 / max(.001, b)) if key == "x" else pt * 1.12
+    long_decimal = any(re.search(r"\.\d{7,}", v) for v in labels)
+    if policy.get("show_labels") is not False and (long_decimal or (count > 1 and span_pt > 0 and extent * (count-1) > span_pt * 1.05)):
+        warn("WARN_VISUAL_TICK_CROWDING", f"{region}.{key}: {count} ticks at {pt:g} pt across {span_pt:.0f} pt"
+             + (" with excessive decimals." if long_decimal else " risk overlap."), axis=key)
+    if not bounds or axis.get("categories") or axis.get("breaks"):
+        return
+    low, high = min(v[0] for v in bounds), max(v[1] for v in bounds)
+    if high <= low:
+        return
+    z = _visual_axis_transform(axis, np.array([low, high], dtype=float))
+    hint = None
+    path = axis.get("_config_path")
+    if low > 0 and high / low >= 1000 and axis.get("scale") == "linear":
+        reason = "positive data span at least three decades on a linear axis"
+        if path and not axis.get("_manual_limits"):
+            hint = {"op": "add", "path": path + "/scale", "value": "log10"}
+    elif z is not None and np.isfinite(z).all() and abs(z[1]-z[0]) < .2:
+        reason = f"data occupy only {abs(z[1]-z[0]):.1%} of the visible range"
+    else:
+        return
+    if path and axis.get("_manual_limits"):
+        hint = {"op": "remove", "path": path + "/limits"}
+    warn("WARN_DATA_COMPRESSED", f"{region}.{key}: {reason}.", axis=key, config_patch_hint=hint)
+
+
+def _audit_layer_geometry(layer, rect, objects, region, panel, page, tick_pt, error, warn, panel_index=None):
+    import numpy as np
+
+    if not layer.get("is_2d_cartesian", True) or panel.get("coord", "cartesian") != "cartesian":
+        return set()
+    axes = layer.get("axes") or {}
+    plots = [p for p in layer.get("plots", []) if not p.get("is_error_bar") and p.get("data_kind") not in ("matrix", "generated")]
+    series = [{**s, "connect": ly.get("mark") != "scatter" and s.get("line_style") != "none"}
+              for ly in panel.get("layers", []) if ly.get("mark", "line") in
+              ("line", "line_scatter", "scatter", "line_symbol") for s in ly.get("series", [])]
+    if not plots and "plots" not in layer:
+        plots = series
+    checked = set()
+    transforms = {}
+    for i, key in enumerate(("x", "y")):
+        spec = panel.get("x_axis" if i == 0 else "y1_axis") or {}
+        axis = {"tick_label_pt": tick_pt, **spec, **(axes.get(key) or {})}
+        if panel_index is not None and spec:
+            axis["_config_path"] = f"/panels/{panel_index}/" + ("x_axis" if i == 0 else "y1_axis")
+            axis["_manual_limits"] = bool(spec.get("limits"))
+        if axes.get(key) and "from" in axes[key]:
+            axis["limits"] = None
+        if not axes and layer.get(key+"lim"):
+            axis.update(limits=layer[key+"lim"], scale=layer.get(key+"_scale"), invert=layer.get(key+"_invert"))
+        transforms[key] = axis
+        bounds = []
+        for p in plots:
+            pair = _norm_limits_pair(p.get(key+"_data_bounds"))
+            if pair is None and p.get(key) is not None:
+                vals = [v for v in p[key] if isinstance(v, (int, float)) and math.isfinite(v)]
+                if vals:
+                    pair = min(vals), max(vals)
+            if pair:
+                bounds.append(pair)
+        _audit_axis_space(axis, key, page[i] * 72 * rect[i+2] / 100, bounds, region, warn)
+    left, top, w, h = rect
+    for idx, plot in enumerate(plots):
+        if not objects:
+            break
+        data = plot
+        if "connect" in data and data["connect"] is None:
+            # Unknown Origin plot type: only project a matching declared XY series.
+            if len(plots) != len(series):
+                continue
+            data = {**data, "connect": series[idx]["connect"]}
+        elif "x" not in data and len(plots) == len(series) and not plot.get("plot_type_code"):
+            data = series[idx]
+        if data.get("x") is None or data.get("y") is None:
+            continue
+        try:
+            xv, yv = (np.asarray(data[k], dtype=float) for k in ("x", "y"))
+        except (ValueError, TypeError):
+            continue
+        if xv.ndim != 1 or xv.shape != yv.shape or not xv.size:
+            continue
+        x = _visual_axis_transform(transforms["x"], xv)
+        y = _visual_axis_transform(transforms["y"], yv)
+        if x is None or y is None:
+            continue
+        x, y = left + w*x, top + h*(1-y)
+        name = (series[idx].get("name") if len(series) == len(plots) else None) or plot.get("name") or f"plot {idx+1}"
+        for obj in objects:
+            if id(obj) in checked or obj["kind"] in ("axis_title", "title", "panel_tag"):
+                continue
+            l, t, r, b = obj["bbox"]
+            box = max(l, left), max(t, top), min(r, left+w), min(b, top+h)
+            if _curve_hits_box(x, y, data.get("connect", data.get("mark") != "scatter"), box):
+                legend = obj["kind"] == "legend"
+                (error if legend else warn)(
+                    "ERR_VISUAL_LEGEND_COLLISION" if legend else "WARN_VISUAL_LABEL_DATA_COLLISION",
+                    f"{region}: {obj['kind']} '{obj['name']}' covers '{name}' at page x={l:.0f}–{r:.0f}%, y={t:.0f}–{b:.0f}%.",
+                    object_name=obj["name"], series=name, layer_num=obj["layer_num"])
+                checked.add(id(obj))
+    return checked
+
+
+def _visual_dimension(code):
+    if code.startswith("WARN_PALETTE_"):
+        return "palette"
+    if code == "WARN_DATA_COMPRESSED":
+        return "data_utilization"
+    if "LEGEND" in code:
+        return "legend"
+    if any(token in code for token in ("TEXT", "TICK", "LABEL")):
+        return "typography"
+    return "layout"
+
+
+def visual_defects(audit):
+    return [f for key in ("blocking_errors", "warnings") for f in audit.get(key, [])
+            if str(f.get("code", "")).startswith(("ERR_VISUAL_", "WARN_VISUAL_", "WARN_PALETTE_"))
+            or f.get("code") in ("WARN_DATA_COMPRESSED", "ERR_RENDER_LAYOUT_DRIFT")]
+
+
+def _visual_scorecard(audit, hints):
+    issues = visual_defects(audit)
+    subs = dict.fromkeys(("layout", "legend", "typography", "data_utilization", "palette"), 100)
+    actions, sentences = [], []
+    for issue in sorted(issues, key=lambda item: (not item["code"].startswith("ERR_"),
+                                                 item["code"] in ("WARN_DATA_COMPRESSED", "WARN_VISUAL_ASPECT"))):
+        code = issue["code"]
+        key = _visual_dimension(code)
+        subs[key] = max(0, subs[key] - (40 if code.startswith("ERR_") else 15))
+        hint = next((h for h in hints if h["code"] == code), None)
+        if hint and len(actions) < 3 and hint not in actions:
+            actions.append(hint)
+            sentences.append(f"{issue['detail'][:160].rstrip('.')} — {hint['action']}")
+    fail = any(f["code"].startswith("ERR_") for f in issues)
+    return {"score": sum(subs.values()) // 5, "subscores": subs,
+            "verdict": "fail" if fail else "needs_attention" if issues else "pass",
+            "summary": " ".join(sentences) or "No visual defects detected in the available evidence.",
+            "top_actions": actions}
+
+
 _AESTHETIC_LAYOUT_TARGETS = ("grammar_layout", "grammar_no_layout", "compose")
 
 
@@ -3278,6 +3679,7 @@ def _build_aesthetics_hints(
     *,
     export_spec: Optional[Mapping[str, Any]] = None,
     layout_target: str = "grammar_layout",
+    palette: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Map visual/export audit findings to machine-valid JSON patch objects and concise actions."""
     exp_d = dict(export_spec) if isinstance(export_spec, Mapping) else {}
@@ -3327,7 +3729,22 @@ def _build_aesthetics_hints(
         clip_patch = {"export": {"crop": "page"}, "canvas": {"margin_mm": {"left": 6.0, "right": 4.0, "top": 4.0, "bottom": 6.0}}}
         drift_patch = {"canvas": {"gap_mm": 3.0}}
 
+    palette_hint = ("Use the discipline palette and remove low-contrast series overrides.",
+                    {"style_overrides": {"series_palette": list(palette or ot.resolve_series_colors(4))}})
+    if layout_target == "grammar_no_layout":
+        clip_patch = {"export": {"crop": "page"}}
+        ws_patch = {"export": {"crop": "tight_in_page"}}
     hint_map: Dict[str, tuple[str, Optional[Dict[str, Any]]]] = {
+        "WARN_PALETTE_LOW_CONTRAST": palette_hint,
+        "WARN_PALETTE_LOW_SEPARATION": palette_hint,
+        "WARN_VISUAL_LABEL_DATA_COLLISION": (
+            "Offset the annotation from the curve or reduce callout size.",
+            {"style_overrides": {"typography": {"callout_pt": 10.0}}}),
+        "WARN_VISUAL_TICK_CROWDING": (
+            "Rotate categories 45°, use horizontal bars or format numeric ticks in scientific notation.",
+            {"style_overrides": {"typography": {"tick_label_pt": 9.0}}}),
+        "WARN_DATA_COMPRESSED": (
+            "Review manual limits or use log10 for strictly positive multi-decade data.", None),
         "WARN_VISUAL_WHITESPACE": (
             "Reduce outer layout margins or decrease figure height_mm closer to 0.65-0.80 * width_mm to eliminate asymmetric whitespace.",
             ws_patch,
@@ -3381,7 +3798,7 @@ def _build_aesthetics_hints(
             drift_patch,
         ),
         "ERR_VISUAL_LEGEND_COLLISION": (
-            "Move legend out of data ink using legend_style='interior_top' (automatic top ylim headroom) or pick the cleanest corner / framed legend box.",
+            "Move the legend to interior_top or an empty corner.",
             {"legend_style": "interior_top"},
         ),
         "ERR_VISUAL_TEXT_OVERFLOW": (
@@ -3390,7 +3807,7 @@ def _build_aesthetics_hints(
         ),
         "ERR_VISUAL_TEXT_OVERLAP": (
             "Separate overlapping text labels/titles by adjusting callout positions, using repulsive peak_callout guides, or increasing layout gap_mm.",
-            drift_patch,
+            drift_patch or {"style_overrides": {"typography": {"callout_pt": 10.0}}},
         ),
         "ERR_VISUAL_PLOT_AREA_TOO_SMALL": (
             "Reduce excessive outer margins or legend band height so data layers occupy at least 14% of the page canvas.",
@@ -3405,6 +3822,8 @@ def _build_aesthetics_hints(
             continue
         seen_codes.add(code)
         action, patch_hint = hint_map[code]
+        if code == "WARN_DATA_COMPRESSED":
+            patch_hint = item.get("config_patch_hint")  # Manual RFC 6902 proposal, never merged by auto-heal.
         hints.append(
             {
                 "code": code,
@@ -3826,7 +4245,16 @@ def audit_rendered_deliverables(
 
     is_compose_layout = bool(snap_d.get("primary_layout") or snap_d.get("layouts"))
 
-    if not ordered_paths and not graph_entries and not is_compose_layout and not blocking_errors:
+    warnings.extend(audit_series_palette(fig_d))
+    if fig_d and not graph_entries and not is_compose_layout:
+        # Declared scale, data extent and page size are still useful for raster-only callers.
+        page = tuple(float(fig_d.get(k) or 0) / 25.4 for k in ("width_mm", "height_mm"))
+        pt = (fig_d.get("theme") or {}).get("tick_label_size") or 10
+        for idx, panel in enumerate(fig_d.get("panels") or []):
+            _audit_layer_geometry({}, (0, 0, 100, 100), [], panel.get("panel_id") or f"Panel {idx+1}",
+                                  panel, page, pt, _add_err, _add_warn, idx)
+
+    if not ordered_paths and not graph_entries and not is_compose_layout and not blocking_errors and not warnings:
         empty_res: Dict[str, Any] = {
             "schema_version": 1,
             "status": "skipped",
@@ -3839,6 +4267,8 @@ def audit_rendered_deliverables(
             "files": {},
             "graphs": {},
         }
+        empty_res["visual_report"] = {**_visual_scorecard(empty_res, []), "verdict": "needs_attention",
+                                      "summary": "No rendered evidence available."}
         if offline_mode:
             empty_res["offline_mode"] = True
         return empty_res
@@ -4667,7 +5097,7 @@ def audit_rendered_deliverables(
                     object_name=tvo["name"],
                 )
 
-        # (c) `ERR_VISUAL_TEXT_OVERLAP` (18% inner core shrink -> 9% inset on each side; threshold > 0.42)
+        # (c) `ERR_VISUAL_TEXT_OVERLAP` (18% inner core shrink -> 9% inset on each side; threshold > 0.20)
         shrunk_cores: List[tuple[Dict[str, Any], float, float, float, float, float]] = []
         for tvo in graph_text_vos:
             bx0, by0, bx1, by1 = tvo["bbox"]
@@ -4690,19 +5120,36 @@ def audit_rendered_deliverables(
                 if ix_c <= 0.0 or iy_c <= 0.0:
                     continue
                 ov_ratio = (ix_c * iy_c) / max(min(area_a, area_b), 1e-6)
-                if ov_ratio > 0.42:
+                if ov_ratio > 0.20:
                     _add_err(
                         "ERR_VISUAL_TEXT_OVERLAP",
-                        f"Visible text objects '{vo_a['name']}' (L{vo_a['layer_num']}) and '{vo_b['name']}' (L{vo_b['layer_num']}) overlap on '{gname}' (core_overlap={ov_ratio:.2f} > 0.42).",
+                        f"Visible text objects '{vo_a['name']}' (L{vo_a['layer_num']}) and '{vo_b['name']}' (L{vo_b['layer_num']}) overlap on '{gname}' (core_overlap={ov_ratio:.2f} > 0.20).",
                         graph=gname,
                         object_a=vo_a["name"],
                         object_b=vo_b["name"],
                     )
 
-        # (d) `ERR_VISUAL_LEGEND_COLLISION` (transparent Legend on primary_raster when `not offline_mode`)
+        # Page-space geometry remains available even when an opaque legend hides all ink.
+        hits = set()
+        panels = (fig_d or {}).get("panels") or []
+        theme = (fig_d or {}).get("theme") or {}
+        tick_pt = (theme.get("origin_native") or {}).get("tick_label_pt") or theme.get("tick_label_size") or 10
+        for num, rect in layer_rects_pct_by_num.items():
+            ly = data_layers_by_num[num]
+            pid = ly.get("panel_id") or next((k for k, v in panel_layers.items() if v.get("primary") == num), None)
+            panel = next((p for p in panels if p.get("panel_id") == pid), {}) if pid else {}
+            if not panel and len(panels) == 1 and num == 1:
+                panel = panels[0]
+            objects = [o for o in graph_text_vos if o["layer_num"] == num or
+                       layer_rects_pct_by_num.get(o["layer_num"]) == rect]
+            panel_index = next((i for i, p in enumerate(panels) if p is panel), None)
+            hits.update(_audit_layer_geometry(ly, rect, objects, f"{gname}.L{num}", panel,
+                                              (pw_in, ph_in), tick_pt, _add_err, _add_warn, panel_index))
+
+        # Supplemental raster evidence is reliable only through a transparent background.
         if (not offline_mode) and graph_legend_vos and matched_rasters:
             for lvo in graph_legend_vos:
-                if lvo["box_frame"]:
+                if id(lvo) in hits or lvo["box_frame"]:
                     continue
                 l_ln = lvo["layer_num"]
                 ly_leg_d = data_layers_by_num.get(l_ln) or {}
@@ -4779,7 +5226,8 @@ def audit_rendered_deliverables(
     else:
         hint_layout_target = "grammar_no_layout"
     aesthetics_hints = _build_aesthetics_hints(
-        blocking_errors, warnings, export_spec=exp_d, layout_target=hint_layout_target
+        blocking_errors, warnings, export_spec=exp_d, layout_target=hint_layout_target,
+        palette=((fig_d or {}).get("theme") or {}).get("_qa_palette"),
     )
     result_out: Dict[str, Any] = {
         "schema_version": 1,
@@ -4793,6 +5241,7 @@ def audit_rendered_deliverables(
         "files": files_meta,
         "graphs": graphs_meta,
     }
+    result_out["visual_report"] = _visual_scorecard(result_out, aesthetics_hints)
     if offline_mode:
         result_out["offline_mode"] = True
     if is_compose_layout:
@@ -4821,6 +5270,8 @@ def skipped_rendered_audit(
         out["skip_reason"] = str(reason)
     if isinstance(offline_preview, dict):
         out["offline_preview"] = offline_preview
+        if "visual_report" in offline_preview:
+            out["visual_report"] = offline_preview["visual_report"]
         if isinstance(offline_preview.get("aesthetics_hints"), list):
             out["aesthetics_hints"] = list(offline_preview["aesthetics_hints"])
     return out
@@ -5061,6 +5512,11 @@ def finalize_audit(
         "findings": all_findings,
         "deliverable_hashes": deliverable_hashes,
     }
+    visual_source = off_aud or rendered_audit or {}
+    if visual_source.get("visual_report"):
+        payload["visual_report"] = audit_obj["visual_report"] = visual_source["visual_report"]
+    if "auto_heal_history" in payload:
+        audit_obj["auto_heal_history"] = payload["auto_heal_history"]
     if rendered_audit is not None:
         audit_obj["rendered_audit"] = rendered_audit
     if isinstance(off_aud, dict):

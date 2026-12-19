@@ -514,6 +514,14 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             self.assertEqual(ins_d["rows"], 6)
             self.assertNotIn(str(self.input_root), json.dumps(ins_d, ensure_ascii=False))
 
+            self.assertNotIn("chart_recommendation", ins_d)
+            suggested = text_payload(c.call_tool("inspect_data", {"data_path": csv_rel, "suggest": True}))
+            starter = suggested["chart_recommendation"]["starter_config"]
+            self.assertNotIn(str(self.input_root), json.dumps(starter, ensure_ascii=False))
+            self.assertIn(csv_rel, json.dumps(starter))
+            validated = text_payload(c.call_tool("validate_plot_config", {"config": starter}))
+            self.assertEqual(validated["status"], "valid", validated)
+
             for bad_dp in ("../outside_secret.csv", str(outside_csv), "C:/Windows/win.ini"):
                 bad_res = c.call_tool("inspect_data", {"data_path": bad_dp})
                 self.assertTrue(bad_res.get("isError"), bad_dp)
@@ -679,12 +687,14 @@ class TestMcpProtocolAndGuardrails(_McpBase):
             # 5. render_plot (skip_origin=True offline smoke) + duplicate job_id rejection
             rp_r = c.call_tool(
                 "render_plot",
-                {"config": cfg, "job_id": "offline-job-1", "skip_origin": True, "include_preview": True},
+                {"config": cfg, "job_id": "offline-job-1", "skip_origin": True, "include_preview": True, "auto_heal": 0},
                 timeout=120,
             )
             self.assertFalse(rp_r.get("isError"), rp_r)
             rp = text_payload(rp_r)
             self.assertEqual(rp["status"], "success")
+            self.assertEqual(rp["auto_heal_history"], [])
+            self.assertEqual(rp["quality_audit"]["visual_report"], rp["visual_report"])
             self.assertEqual(rp["plot_job_id"], "offline-job-1")
             self.assertIsNone(rp["opju_rel"])
             self.assertTrue(rp["image_included"])

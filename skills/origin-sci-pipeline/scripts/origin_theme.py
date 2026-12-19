@@ -462,6 +462,22 @@ def relative_luminance(hex_color: str) -> float:
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
 
 
+def visual_color_metrics(color: str) -> Tuple[float, Tuple[float, float, float]]:
+    """White contrast ratio and CIELAB (sRGB, D65), independent of styling heuristics."""
+    def linear(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    def f(t: float) -> float:
+        return t ** (1 / 3) if t > (6 / 29) ** 3 else t * 841 / 108 + 4 / 29
+
+    r, g, b = (linear(c / 255) for c in parse_hex_rgb(color))
+    x = f((0.4124564*r + 0.3575761*g + 0.1804375*b) / 0.95047)
+    lum = 0.2126729*r + 0.7151522*g + 0.0721750*b
+    y = f(lum)
+    z = f((0.0193339*r + 0.1191920*g + 0.9503041*b) / 1.08883)
+    return 1.05 / (lum + 0.05), (116*y - 16, 500*(x-y), 200*(y-z))
+
+
 def origin_rgb_int(r: int, g: int, b: int) -> int:
     """
     Encode (r, g, b) to Origin LabTalk 24-bit ocolor integer:
@@ -3315,6 +3331,7 @@ def resolve_style_bundle(
         style_base_dir = eff_base_dir
 
     theme = load_theme(style_name, base_dir=style_base_dir)
+    preset_palette = theme.get("series_palette") or resolve_series_colors(6)
     if paper_style_norm is not None:
         theme = apply_paper_style_to_theme(theme, paper_style_norm)
 
@@ -3351,6 +3368,7 @@ def resolve_style_bundle(
                     f"{2 * int(export_spec['trim_pad_px'])} px (2 * trim_pad_px), got {eff_bundle_px} px "
                     f"({float(eff_bundle_w_mm):.3g} mm @ {export_spec['dpi']} DPI)."
                 )
+    theme["_qa_palette"] = [c for c in preset_palette if visual_color_metrics(c)[0] >= 1.8]
     return theme, runtime_spec, export_spec, paper_style_norm
 
 

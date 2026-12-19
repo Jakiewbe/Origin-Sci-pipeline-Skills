@@ -2,7 +2,7 @@
   <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.4.0-1D4ED8?style=flat-square" alt="Version 9.4.0" />
+  <img src="https://img.shields.io/badge/version-9.4.1-1D4ED8?style=flat-square" alt="Version 9.4.1" />
   <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
   <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
@@ -25,6 +25,14 @@
 <p align="center">
   输入 CSV / Excel、已有 <code>.opju</code> 或 <code>.otpu</code> 模板，在无头 OriginPro 中直出原生可编辑工程、300/600 DPI 印刷图、<code>Source_Data.xlsx</code> 与 <code>quality_audit.json</code>；无 Origin 环境可生成离线预览与可复现配置。
 </p>
+
+### 论文整套图一致性审计
+
+将多张图登记到 <code>paper_manifest.json</code> 后，可在不启动 Origin、也不修改任何工程的情况下运行
+<code>python -B skills/origin-sci-pipeline/scripts/run_pipeline.py audit-paper paper_manifest.json</code>。
+审计会核对期刊栏宽、字体字号、线宽、共享样品的颜色/线型/标记、配置与数据 SHA-256，并把来源漂移、歧义名称和具体受影响图号写入结构化 JSON。
+配置来源需要声明数据哈希；二进制 <code>.opju</code> 还需要同哈希绑定的只读页面快照，审计结果不能替代 Origin 原生重开核验。
+通过 <code>run ... --stage --batch-id &lt;id&gt;</code> 生成样板后，再按既有 <code>deploy</code>/<code>rollback</code> 流程复用，手改目标会继续触发保护。
 
 ---
 
@@ -83,7 +91,7 @@ OriginSci 从第一天起只有一条约束：把原始数据在一次无头 Ori
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，安装至 `.claude/skills/`） | 同上，按 5 步 SOP 先 `validate` 后 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端上传 `package_skill_zip.py` 生成的 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（安装至 `.trae/skills/`；一次铺齐全部工作区目录可传 `-Target AllWorkspace`） | Windows 本地 Origin 原生直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.4.0-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成干净独立的 `dist/origin-sci-pipeline-v9.4.1-skill.zip` 并拖拽上传 | 云端 Linux 沙箱显式加 `--skip-origin` 生成离线预览与 `*_repro_config.json`，带回 Windows 一键渲染 `.opju` |
 
 ### 常用命令（三路入口 · 沙箱事务 · 五步防幻觉）
 
@@ -172,6 +180,16 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 ---
 
 <a id="capabilities"></a>
+
+## 配图建议与视觉检查
+
+`inspect table.csv --suggest` 对 CSV、TSV 和 Excel 首张表返回 `chart_recommendation`。把 `starter_config` 存在数据文件旁，再执行 `validate`。列名和单位沿用表头原文。对数轴、横向条形图和拆面板由作者确认。缺少可用的 X、Y 列时，草案为 `null`。MCP 使用 `inspect_data(suggest=True)`，路径相对于授权输入根目录。
+
+`run task.json --auto-heal 2` 在一次 Origin 会话里先导出 120 DPI PNG 草稿，最多再试两次排版补丁，最后按原请求保存工程和出版文件。配置项为 `auto_heal`，CLI 参数优先，默认 2，0 跳过草稿。适用于声明式语法及其别名。扩展脚本、存量工程和模板工作流不重放。离线模式只检查 Matplotlib 预览。MCP 使用 `render_plot(auto_heal=2)`。
+
+用 `visual_report` 查看五项分数、空间诊断及前三条建议。各项从 100 分起，每项视觉错误扣 40、警告扣 15，最低 0，总分取五项平均。文字内框重叠超过 20% 触发阻断。白底对比度低于 1.8 或相邻 ΔE76 小于 12 触发提醒。刻度拥挤按物理尺寸估算。数据跨度小于轴范围的 20% 或正值在线性轴上跨越三个数量级时，仅建议复核轴范围或尺度。
+
+`auto_heal_history` 记录每次试改。依次比较视觉阻断数、警告数、评分，只有严格改善才采用，持平或变差立即回退。最终文件重新审计。分数只反映已检查的视觉证据，需另看交付状态、科学审计及最终预览。
 
 ## 核心能力（v9.4）
 
@@ -537,7 +555,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # 插件清单 (v9.4.0)
+├── plugin.json                                     # 插件清单 (v9.4.1)
 ├── README.md
 ├── integrations/originsci_mcp/                     # 可选 MCP stdio 适配器（v0.2.0 · 10 工具：从零绘图 + 局部编辑，普通 CLI 零依赖）
 ├── assets/

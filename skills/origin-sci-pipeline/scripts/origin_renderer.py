@@ -10197,7 +10197,7 @@ def render_figure_spec_origin(
                     gp_live = op.find_graph(gname_s)
                     if gp_live is None:
                         continue
-                    g_bind = ob.snapshot_graph_bindings(op, gp_live)
+                    g_bind = ob.snapshot_graph_bindings(op, gp_live, visual_qa=True)
                     meta_g = _GRAPH_RENDER_META.get(gname_s) or {}
                     snap_entries.append(
                         {

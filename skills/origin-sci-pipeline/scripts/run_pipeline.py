@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shutil
+import tempfile
+from contextlib import nullcontext
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -24,7 +26,7 @@ if __name__ == "__main__":
         os.environ.get("ORIGINSCI_MCP_CALL") == "1"
         or os.environ.get("PYTHONUTF8") == "1"
         or os.environ.get("PYTHONIOENCODING", "").lower().startswith("utf")
-        or any(a in ("inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit") for a in _raw_argv[:2])
+        or any(a in ("audit-paper", "inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit") for a in _raw_argv[:2])
     )
     if _want_utf8:
         for _stream_nm in ("stdout", "stderr"):
@@ -240,7 +242,7 @@ def cmd_scan(args: argparse.Namespace) -> Dict[str, Any]:
     return _get_parsers().scan_directory(args.target)
 
 
-def _inspect_tabular_fallback(target_p: Path) -> Dict[str, Any]:
+def _inspect_tabular_fallback(target_p: Path, *, suggest: bool = False) -> Dict[str, Any]:
     """Inspect categorical/grouped CSV/TSV/Excel tables when spectrum XY inspection is not applicable."""
     import pandas as pd
 
@@ -284,9 +286,65 @@ def _inspect_tabular_fallback(target_p: Path) -> Dict[str, Any]:
         "column_summary": columns_info,
         "sample_rows": sample_rows,
     }
+    if suggest:
+        out["chart_recommendation"] = _recommend_table_chart(target_p, df, columns_info)
     if sheet_names is not None:
         out["sheets"] = sheet_names
     return out
+
+
+def _recommend_table_chart(path, df, columns):
+    """Map header names directly to the existing file-bound grammar, without guessing units."""
+    numeric = [c for c in columns if c["kind"] == "numeric"]
+    cats = [c for c in columns if c["kind"] == "categorical" and c["non_null"]]
+    headers = " ".join(c["name"] for c in columns).lower()
+    preset = "style_publication_minimal"
+    if re.search(r"voltage|capacity|mah|电压|容量|current|potential|impedance|电流", headers):
+        preset = "style_electrochem"
+    elif re.search(r"wavelength|raman|binding energy|cm[-⁻]1|cm⁻¹|wavenumber|波长|波数", headers):
+        preset = "style_spectroscopy"
+    elif re.search(r"stress|strain|mpa|gpa|应力|应变", headers):
+        preset = "style_mechanics"
+    group = next((c for c in cats if re.fullmatch(r"sample(_id)?|group|series|condition|样品|组别", c["name"], re.I)
+                  and 1 < c["unique_count"] < c["non_null"]), None) if len(numeric) == 2 else None
+    category = cats[0] if not group and cats and (columns[0] in cats or len(numeric) == 1) else None
+    x = category or (numeric[0] if numeric else None)
+    ys = [c for c in numeric if c is not x]
+    if not ys:
+        return {"mode": None, "style_preset": preset, "starter_config": None,
+                "advice": ["Choose an X column and at least one numeric Y column."]}
+    x_name = x["name"]
+    long_names = bool(category and max(df[tc.resolve_column(df, x_name)].dropna().astype(str).str.len(), default=0) > 14)
+    log_axes = []
+    if not category and x["min"] > 0 and x["max"] / x["min"] >= 1000:
+        log_axes.append("x")
+    minimum = min(c["min"] for c in ys)
+    if minimum > 0 and max(c["max"] for c in ys) / minimum >= 1000:
+        log_axes.append("y1")
+    advice = []
+    count = group["unique_count"] if group else len(ys)
+    if count > 6:
+        advice.append("Split into panels or use waterfall for related curves.")
+    if long_names:
+        advice.append("Use horizontal bars for long category names.")
+    if log_axes:
+        advice.append("Consider log10 on " + ", ".join(log_axes) + " after checking units.")
+    layer = {"mark": "bar_grouped_gradient" if category else "line_scatter",
+             "input_file": "./" + path.name, "x_col": x_name,
+             "series": [{"name": c["name"], "y_col": c["name"]} for c in ys]}
+    if category:
+        layer["clean_sample_prefix"] = False
+    panel = {"panel_id": "a", "x_axis": {"label": x_name},
+             "y1_axis": {"label": ", ".join(c["name"] for c in ys)}, "layers": [layer]}
+    if group:
+        panel.pop("layers")
+        panel["data"] = {"source": layer["input_file"], "x": x_name, "y": ys[0]["name"],
+                         "group": group["name"], "mark": "line_scatter"}
+    starter = {"mode": "chart_grammar", "title": path.stem, "style_preset": preset,
+               "output_dir": "./out_figure", "panels": [panel]}
+    return {"mode": starter["mode"], "mark": layer["mark"], "style_preset": preset,
+            "series_count": count, "log10": bool(log_axes), "log10_axes": log_axes,
+            "facet": count > 6, "horizontal_bar": long_names, "advice": advice, "starter_config": starter}
 
 
 def cmd_inspect(args: argparse.Namespace) -> Dict[str, Any]:
@@ -325,6 +383,8 @@ def cmd_inspect(args: argparse.Namespace) -> Dict[str, Any]:
             "path_b_structural_config_cmd": f'init-template update_existing --from "{resolved_opju.name}" --data <your_new_data.csv> -o task_config.json',
         }
         return proj_out
+    if getattr(args, "suggest", False) and ext_low in (".csv", ".tsv", ".xlsx", ".xls", ".xlsm"):
+        return _inspect_tabular_fallback(target_p, suggest=True)
     # Confirmed-header generic multi-column/categorical CSV/TSV: zero-discipline tabular report (no parsers/packs).
     if tc.sniff_generic_header_table(target_p) is not None:
         return _inspect_tabular_fallback(target_p)
@@ -1643,6 +1703,7 @@ def _run_grammar_semantic_audits(
         "audit_statistical_rigor",
         "audit_survival_and_roc",
         "audit_figure_axes",
+        "audit_series_palette",
         "audit_figure_layout",
     ):
         stat_audit_fn = getattr(validator, audit_attr, None)
@@ -1704,7 +1765,159 @@ def _compile_grammar_spec_with_data_hint(
         raise
 
 
-def _run_grammar_mode(
+def _heal_budget(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("auto_heal must be a non-negative integer")
+    return value
+
+
+def _apply_visual_patch(cfg, hint):
+    """Construct a fresh patch from permitted leaves. Never merge arbitrary nested objects."""
+    if not isinstance(hint, dict):
+        return cfg, {}
+    patch = {}
+    if hint.get("legend_style") == "interior_top" and cfg.get("legend_style") != "none":
+        patch["legend_style"] = "interior_top"
+    style = hint.get("style_overrides") or {}
+    if isinstance(style, dict):
+        typo = style.get("typography")
+        if isinstance(typo, dict):
+            for k in ("tick_label_pt", "legend_pt", "callout_pt"):
+                v = typo.get(k)
+                if type(v) in (float, int) and 6 <= v <= 32:
+                    patch.setdefault("style_overrides", {}).setdefault("typography", {})[k] = v
+        colors = style.get("series_palette")
+        if (not cfg.get("paper_style") and isinstance(colors, list) and colors
+                and all(isinstance(c, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", c) for c in colors)):
+            patch.setdefault("style_overrides", {})["series_palette"] = list(colors)
+    layout = hint.get("layout")
+    if isinstance(layout, dict) and cfg.get("layout"):
+        for k in ("gap_mm", "margins_mm"):
+            v = layout.get(k)
+            if k == "gap_mm" and type(v) in (int, float) and 0 <= v <= 20:
+                patch.setdefault("layout", {})[k] = v
+            elif k == "margins_mm" and isinstance(v, dict):
+                for edge in ("top", "bottom", "left", "right"):
+                    if type(v.get(edge)) in (int, float) and 0 <= v[edge] <= 30:
+                        patch.setdefault("layout", {}).setdefault(k, {})[edge] = v[edge]
+    export = hint.get("export")
+    export_key = "export_spec" if isinstance(cfg.get("export_spec"), dict) else "export"
+    if isinstance(export, dict) and export.get("crop") in ("page", "tight_in_page"):
+        current = cfg.get(export_key) or {}
+        if (export["crop"] == "page" and current.get("trim_pad_px", cfg.get("trim_pad_px")) is None
+                or export["crop"] == "tight_in_page" and not (current.get("crop") or cfg.get("journal_spec"))):
+            patch[export_key] = {"crop": export["crop"]}
+
+    def merge(dst, src):
+        for key, val in src.items():
+            if isinstance(val, dict) and isinstance(dst.get(key), dict):
+                merge(dst[key], val)
+            else:
+                dst[key] = copy.deepcopy(val)
+
+    if not patch:
+        return cfg, {}
+    trial = copy.deepcopy(cfg)
+    merge(trial, patch)
+    if "legend_style" in patch:
+        for panel in trial.get("panels") or []:
+            if panel.get("legend_style") and panel["legend_style"] != "none":
+                panel["legend_style"] = patch["legend_style"]
+    palette = patch.get("style_overrides", {}).get("series_palette")
+    if palette:
+        for index, (_, item) in enumerate(chart_grammar._iter_cfg_series_dicts(trial)):
+            if item.get("color"):
+                item["color"] = palette[index % len(palette)]
+    return trial, patch
+
+
+def _choose_visual_config(cfg, budget, draft):
+    """Compare only visual evidence. A candidate with a broken render cannot win."""
+    history = []
+    if not budget:
+        return cfg, history
+
+    def metrics(audit):
+        codes = [f["code"] for f in validator.visual_defects(audit)]
+        errors = sum(c.startswith("ERR_") for c in codes)
+        return {"errors": errors, "warnings": len(codes)-errors, "score": audit["visual_report"]["score"],
+                "codes": codes}
+
+    def rank(m):
+        return m["errors"], m["warnings"], -m["score"]
+
+    audit = draft(cfg)
+    rejected_attempts: set[tuple[str, str]] = set()
+    for iteration in range(1, budget + 1):
+        before = metrics(audit)
+        if not before["codes"] or any(f["code"] not in before["codes"] for f in audit["blocking_errors"]):
+            break
+        chosen_key = None
+        for hint in audit.get("aesthetics_hints", []):
+            if hint["code"] not in before["codes"]:
+                continue
+            if hint["code"] == "WARN_DATA_COMPRESSED":
+                continue
+            trial, patch = _apply_visual_patch(cfg, hint.get("config_patch_hint"))
+            if not patch or trial == cfg:
+                continue
+            attempt_key = (hint["code"], json.dumps(patch, sort_keys=True))
+            if attempt_key in rejected_attempts:
+                continue
+            chosen_key = attempt_key
+            break
+        else:
+            break
+        entry = {"round": iteration, "trigger": hint["code"], "patch": patch, "before": before, "accepted": False}
+        history.append(entry)
+        try:
+            candidate = draft(trial)
+        except ValueError as exc:
+            entry["rejected_reason"] = str(exc)[:240]
+            rejected_attempts.add(chosen_key)
+            continue
+        after = entry["after"] = metrics(candidate)
+        if (rank(after) >= rank(before) or not candidate.get("passed_file_integrity", True)
+                or any(f["code"] not in after["codes"] for f in candidate["blocking_errors"])):
+            rejected_attempts.add(chosen_key)
+            continue
+        entry["accepted"] = True
+        rejected_attempts.clear()
+        cfg, audit = trial, candidate
+    return cfg, history
+
+
+def _run_grammar_mode(cfg, out_dir, raw_out_dir, skip_origin, findings, *, origin_extension=None, auto_heal=2):
+    budget = 0 if origin_extension is not None else _heal_budget(auto_heal)
+    if skip_origin and budget:
+        try:
+            _get_plotter()
+        except ImportError:
+            budget = 0  # Final pass records the existing matplotlib-unavailable warning.
+    # Read inputs once. Every draft and the final pass start from the same hydrated rows.
+    hydrated, tables, summaries, notes = _preload_grammar_config_data(cfg, findings)
+    session = origin_builder.shared_origin_session() if budget and not skip_origin else nullcontext()
+
+    def draft(candidate):
+        with tempfile.TemporaryDirectory(prefix="originsci_qa_") as tmp:
+            return _render_grammar_pass(candidate, Path(tmp), raw_out_dir, skip_origin, [], draft=True,
+                                        loaded_tables=tables, summary_tables=summaries, audit_notes=[])
+
+    with session:
+        best, history = _choose_visual_config(hydrated, budget, draft)
+        repro = cfg
+        for entry in history:
+            if entry["accepted"]:
+                repro, _ = _apply_visual_patch(repro, entry["patch"])
+        result = _render_grammar_pass(best, out_dir, raw_out_dir, skip_origin, findings,
+                                      loaded_tables=tables, summary_tables=summaries, audit_notes=notes,
+                                      origin_extension=origin_extension, history=history, repro=repro)
+    if budget and not skip_origin:
+        result["origin_session_stats"] = origin_builder.get_shared_origin_session_stats()
+    return result
+
+
+def _render_grammar_pass(
     cfg: Dict[str, Any],
     out_dir: Path,
     raw_out_dir: Path,
@@ -1712,6 +1925,12 @@ def _run_grammar_mode(
     findings: List[Dict[str, str]],
     *,
     origin_extension: Optional[Dict[str, Any]] = None,
+    loaded_tables: Dict[str, Any],
+    summary_tables: Dict[str, Any],
+    audit_notes: List[str],
+    draft: bool = False,
+    history: Optional[List[Dict[str, Any]]] = None,
+    repro: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute declarative Chart Grammar modes end-to-end via OriginPro native rendering + Source Data export."""
     style_g, _, exp_spec, ps_norm = origin_theme.resolve_style_bundle(
@@ -1720,7 +1939,7 @@ def _run_grammar_mode(
     js_name = style_g.get("journal_spec") or cfg.get("journal_spec") or (ps_norm.get("journal_spec") if ps_norm else None)
     origin_builder.set_active_style(style_g)
 
-    work_cfg, loaded_tables, summary_tables, audit_notes = _preload_grammar_config_data(cfg, findings)
+    work_cfg = copy.deepcopy(cfg)
     if ps_norm is not None:
         work_cfg["paper_style"] = ps_norm
     if js_name and not work_cfg.get("journal_spec"):
@@ -1747,6 +1966,23 @@ def _run_grammar_mode(
         if fig_spec.layout is not None
         else None
     )
+    if draft:
+        draft_exp = origin_builder.draft_export_options(exp_spec)
+        fig_spec.build_opju = False
+        fig_spec.meta.update(export_spec=draft_exp, export_pdf=False)
+        snapshot = {}
+        if skip_origin:
+            files = _get_plotter().render_figure_spec_offline_preview(
+                fig_spec, out_dir, export_spec=draft_exp, layout_plan=layout_plan_obj,
+                style=style_g, qa_snapshot=snapshot, draft=True)
+        else:
+            result = origin_renderer.render_figure_spec_origin(fig_spec, out_dir=out_dir)
+            snapshot = result["opju_snapshot"]
+            files = result["all_exported_files"]
+        return validator.audit_rendered_deliverables(
+            files, fig_spec=fig_spec, export_spec=draft_exp, opju_snapshot=snapshot,
+            layout_plan=layout_plan_obj, offline_mode=skip_origin)
+
     _run_grammar_semantic_audits(
         work_cfg, fig_spec, layout_plan_obj, findings, audit_notes=audit_notes, swallow_exceptions=True
     )
@@ -1830,7 +2066,7 @@ def _run_grammar_mode(
         opju_path = None
         do_origin_flag = False
         exec_mode_str = "offline_preview"
-        repro_cfg = _build_portable_repro_config(cfg, out_dir)
+        repro_cfg = _build_portable_repro_config(repro or cfg, out_dir)
         repro_p = out_dir / f"{stem}_repro_config.json"
         repro_p.write_text(json.dumps(repro_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         repro_config_path = str(repro_p)
@@ -1838,13 +2074,14 @@ def _run_grammar_mode(
 
         try:
             pl_mod = _get_plotter()
+            preview_snapshot = {}
             preview_figs = pl_mod.render_figure_spec_offline_preview(
                 fig_spec,
                 out_dir,
                 stem=stem,
                 export_spec=exp_spec,
                 layout_plan=layout_plan_obj,
-                style=style_g,
+                style=style_g, qa_snapshot=preview_snapshot,
             )
             figures_payload = preview_figs
             preview_files = [p for p in preview_figs.values() if p]
@@ -1859,6 +2096,7 @@ def _run_grammar_mode(
                     preview_files,
                     fig_spec=fig_spec,
                     export_spec=offline_exp,
+                    opju_snapshot=preview_snapshot,
                     layout_plan=layout_plan_obj,
                     offline_mode=True,
                 )
@@ -1886,6 +2124,7 @@ def _run_grammar_mode(
         "metrics": fig_spec.summary_metrics,
         "export_spec": exp_spec,
     }
+    payload["auto_heal_history"] = history or []
     if repro_config_path is not None:
         payload["repro_config"] = repro_config_path
     if offline_preview_audit is not None:
@@ -1929,6 +2168,8 @@ def _load_preflight_config(
     cfg = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
     if not isinstance(cfg, dict):
         raise ValueError(f"ERR_CONFIG_ROOT_TYPE: Root JSON value must be an object, got {type(cfg).__name__}.")
+    if "auto_heal" in cfg:
+        _heal_budget(cfg["auto_heal"])
     cfg["_config_dir"] = str(cfg_p.parent)
     if paper_style is not None:
         if isinstance(paper_style, dict):
@@ -2212,10 +2453,13 @@ def cmd_run_config(
     paper_style: Optional[str | Path | Dict[str, Any]] = None,
     *,
     allow_origin_extension: bool = False,
+    auto_heal: Optional[int] = None,
     stage: bool = False,
     overwrite: bool = False,
     batch_id: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if auto_heal is not None:
+        _heal_budget(auto_heal)
     cfg_p = Path(config_path).resolve()
     cfg, mode, target_out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
 
@@ -2364,7 +2608,8 @@ def cmd_run_config(
                 # 1. Declarative Chart Grammar modes & subtype/shorthand aliases (27 canonical + 39 aliases)
                 if chart_grammar.resolve_grammar_mode_alias(mode) is not None:
                     run_res = _run_grammar_mode(
-                        cfg, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan
+                        cfg, out_dir, raw_out_dir, skip_origin=skip_origin, findings=findings, origin_extension=ext_plan,
+                        auto_heal=_heal_budget(cfg.get("auto_heal", 2) if auto_heal is None else auto_heal),
                     )
                 # 2. Procedural domain characterization modes (including waterfall adaptive default_step = 1.24)
                 elif mode in domain_workflows.DOMAIN_TEMPLATES:
@@ -2566,6 +2811,62 @@ def _format_cli_exception(
     return out
 
 
+def _compile_paper_source(source: Path, tracked: set[Path]) -> Dict[str, Any]:
+    """Use the same style cascade and tabular parser as run, without rendering or staging."""
+    validator.read_paper_json(source)
+    cfg, mode, _ = _load_preflight_config(source)
+    if mode not in ("chart_grammar", "bar_grouped_gradient", "dual_y_combo"):
+        raise ValueError(f"Unsupported paper audit mode {mode}")
+    if cfg.get("origin_extension") or cfg.get("writeback"):
+        raise ValueError("Paper audit accepts declarative configs only")
+    data = cfg.get("data") or {}
+    # Every external table reference must be hash-bound by the manifest.  This
+    # keeps nested/multi-layer configs from silently auditing a different file.
+    data_keys = {"source", "data_file", "file", "input_file"}
+    declared = []
+    def collect_paths(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in data_keys and isinstance(item, str) and item.strip():
+                    declared.append(item)
+                collect_paths(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect_paths(item)
+    collect_paths(cfg)
+    for declared_path in declared:
+        if (source.parent / declared_path).resolve() not in tracked:
+            raise ValueError(f"Declare {declared_path} in data_sha256")
+    if isinstance(cfg.get("paper_style"), str):
+        validator.read_paper_json(source.parent / cfg["paper_style"])
+    theme, runtime, export, paper = origin_theme.resolve_style_bundle(cfg, base_dir=source.parent)
+    work, tables, _, _ = _preload_grammar_config_data(cfg, [])
+    if paper:
+        work["paper_style"] = paper
+    raw_names = [item.get("name") for _, item in chart_grammar._iter_cfg_series_dicts(work)]
+    spec = _compile_grammar_spec_with_data_hint(work, loaded_tables=tables, resolved_theme=theme)
+    series = []
+    for panel in spec.panels:
+        for layer in panel.layers:
+            if layer.mark not in ("line_scatter", "bar_grouped_gradient", "bar_stacked", "bar_stacked_100pct"):
+                raise ValueError(f"Unsupported layer {layer.mark}")
+            for s in layer.series:
+                series.append(dict(layer=f"{panel.panel_id}/{layer.layer_id}", mark=layer.mark,
+                                   name=s.name, color=s.color, line_style=s.line_style,
+                                   marker_style=s.marker_style, line_width_pt=s.line_width_pt))
+    if len(raw_names) != len(series) or not all(raw_names):
+        raise ValueError("Require named series with unambiguous source bindings")
+    for name, item in zip(raw_names, series):
+        item["raw_name"] = name
+    return dict(page=spec.title, kind=spec.mode, style_preset=spec.style_preset,
+                journal_spec=spec.journal_spec, series=series,
+                style=validator.paper_style_fields(theme, runtime, export, spec.width_mm))
+
+
+def cmd_audit_paper(manifest: str | Path) -> Dict[str, Any]:
+    return validator.audit_paper_manifest(Path(manifest).resolve(), _compile_paper_source)
+
+
 def cmd_validate_config(
     config_path: str | Path,
     *,
@@ -2706,6 +3007,11 @@ def cmd_validate_config(
                 "paper_id": ps_norm["paper_id"] if ps_norm else None,
                 "export_spec": exp_spec,
             }
+            palette_warnings = [f for f in findings if f.get("code", "").startswith("WARN_PALETTE_")]
+            if palette_warnings:
+                summary["aesthetics_hints"] = validator._build_aesthetics_hints(
+                    [], palette_warnings, palette=style_g.get("_qa_palette"), layout_target="grammar_no_layout"
+                )
             if mode != effective_mode:
                 summary["requested_mode"] = mode
         elif mode in domain_workflows.DOMAIN_TEMPLATES:
@@ -2784,11 +3090,14 @@ def main() -> None:
     p_insp.add_argument("target", help="File/directory path or Origin User Files template/theme name to inspect")
     p_insp.add_argument("--graph", dest="graph", default=None, help="Target graph name or 0-based index when inspecting .opju/.opj style")
     p_insp.add_argument("--with-style", dest="with_style", action="store_true", default=False, help="Include extracted visual style profile when inspecting .opju/.opj")
+    p_insp.add_argument("--suggest", action="store_true", help="Suggest a chart and portable starter config for a table")
     p_insp.add_argument("--skip-origin", dest="skip_origin", action="store_true", default=False, help="Offline inspection for .oth/.pal/.otpu without launching OriginPro")
 
     p_insp_opju = sub.add_parser("inspect-opju", help="Read-only copy-first inspection of an existing Origin .opju/.opj project")
     p_insp_opju.add_argument("target", help="Path to .opju or .opj project file")
 
+    p_paper = sub.add_parser("audit-paper", help="Read-only paper manifest and sample style audit")
+    p_paper.add_argument("target", help="Path to paper_manifest.json")
     p_aud_opju = sub.add_parser(
         "audit-opju",
         help="Read-only native health & pre-redraw triage audit across a .opju/.opj file or figure directory tree",
@@ -2879,6 +3188,7 @@ def main() -> None:
 
     p_run = sub.add_parser("run", help="Execute a JSON pipeline task specification")
     p_run.add_argument("config", help="Path to JSON task config file")
+    p_run.add_argument("--auto-heal", type=int, metavar="N", help="Visual repair attempts (default 2, 0 disables drafts)")
     p_run.add_argument("--skip-origin", action="store_true", help="Offline fallback: skip OriginPro and export Source Data / offline preview")
     p_run.add_argument(
         "--journal-spec",
@@ -2944,6 +3254,8 @@ def main() -> None:
                 expected_exts=(".opju", ".opj"),
             ) or Path(args.target)
             out = origin_builder.inspect_opju_origin(resolved_opju_cli)
+        elif args.cmd == "audit-paper":
+            out = cmd_audit_paper(args.target)
         elif args.cmd == "audit-opju":
             out = origin_builder.audit_opju_origin(
                 args.target,
@@ -3089,6 +3401,7 @@ def main() -> None:
                 skip_origin=args.skip_origin,
                 journal_spec=args.journal_spec,
                 paper_style=args.paper_style,
+                auto_heal=args.auto_heal,
                 allow_origin_extension=bool(args.allow_origin_extension),
                 stage=bool(args.stage),
                 overwrite=bool(args.overwrite),
@@ -3105,7 +3418,7 @@ def main() -> None:
     print(json.dumps(out, ensure_ascii=False, indent=2))
     if args.cmd == "validate" and isinstance(out, dict) and out.get("status") != "valid":
         sys.exit(2)
-    if args.cmd in ("run", "deploy", "rollback", "audit-opju") and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
+    if args.cmd in ("run", "deploy", "rollback", "audit-opju", "audit-paper") and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
         sys.exit(2)
     if args.cmd in ("inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit") and isinstance(out, dict) and out.get("status") != "success":
         sys.exit(2)

@@ -3517,6 +3517,14 @@ def _save_qa_preview_jpeg_locksafe(
     return resolved_qa
 
 
+def draft_export_options(export_spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep page geometry/crop, but never save a project or publication files in QA passes."""
+    return ot.resolve_export_spec({
+        "formats": ["png"], "dpi": 120, "make_qa_preview": False, "build_opju": False,
+        "crop": export_spec["crop"], "target_width_mm": export_spec.get("target_width_mm"),
+    })
+
+
 def export_origin_publication_figures(
     op: Any,
     gp: Any,

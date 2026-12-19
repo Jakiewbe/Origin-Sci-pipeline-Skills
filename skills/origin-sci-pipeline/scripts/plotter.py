@@ -1630,6 +1630,8 @@ def render_figure_spec_offline_preview(
     export_spec: Optional[Dict[str, Any]] = None,
     layout_plan: Optional[Any] = None,
     style: Optional[Dict[str, Any]] = None,
+    qa_snapshot: Optional[Dict[str, Any]] = None,
+    draft: bool = False,
 ) -> Dict[str, str]:
     """
     Render a clean publication-styled offline Matplotlib preview directly from a compiled `FigureSpec`
@@ -1770,6 +1772,11 @@ def render_figure_spec_offline_preview(
     png_path = out_root / f"{safe_stem}_offline_preview.png"
     qa_path = qa_dir / f"{safe_stem}_preview.jpg"
 
+    typography = so_dict.get("typography") or {}
+    if typography.get("tick_label_pt"):
+        rc_override["xtick.labelsize"] = rc_override["ytick.labelsize"] = float(typography["tick_label_pt"])
+    if typography.get("legend_pt"):
+        rc_override["legend.fontsize"] = float(typography["legend_pt"])
     with plt.rc_context(rc_override):
         fig = plt.figure(figsize=(fig_w_in, fig_h_in), facecolor="white", constrained_layout=True)
         w_rats = getattr(fig_spec, "width_ratios", None)
@@ -1781,6 +1788,7 @@ def render_figure_spec_offline_preview(
             gs_kw["height_ratios"] = list(h_rats)
         gs = fig.add_gridspec(nrows=nrows, ncols=ncols, **gs_kw)
 
+        qa_axes = []
         for p_idx, panel in enumerate(panels):
             if auto_grid:
                 r0, c0, rs, cs = p_idx // ncols, p_idx % ncols, 1, 1
@@ -1861,6 +1869,7 @@ def render_figure_spec_offline_preview(
             legend_labels: List[str] = []
             x_cat_labels: Optional[List[str]] = None
             has_bar_layer = False
+            qa_plots = []
 
             # Dedicated ternary simplex frame setup
             if coord == "ternary":
@@ -2378,6 +2387,9 @@ def render_figure_spec_offline_preview(
                             markerfacecolor=("white" if is_open else c_hex),
                             label=s.name,
                         )
+                    if qa_snapshot is not None and target_ax is ax and mark not in ("step_line", "km_step", "energy_step"):
+                        qa_plots.append({"name": s.name, "x": xv, "y": yv,
+                                         "connect": mark != "scatter" and ls != "None"})
                     if str(getattr(s, "role", "") or "").lower() not in ("band", "ci", "helper"):
                         legend_handles.append(h)
                         legend_labels.append(s.name)
@@ -2735,9 +2747,11 @@ def render_figure_spec_offline_preview(
                     ha="left",
                 )
 
+            if ax.name == "rectilinear" and not getattr(panel, "y2_axis", None):
+                qa_axes.append((ax, panel, qa_plots))
             if len(legend_labels) >= 2 and str(getattr(panel, "legend_style", "") or "").lower() != "none":
                 clean_leg_labels = [_clean_mpl_text(lb) for lb in legend_labels]
-                if has_bar_layer:
+                if has_bar_layer or panel.meta.get("lshape_role"):
                     ax.legend(
                         legend_handles,
                         clean_leg_labels,
@@ -2756,12 +2770,51 @@ def render_figure_spec_offline_preview(
                         facecolor="white",
                         framealpha=0.88,
                         edgecolor="none",
-                        loc="best",
+                        loc={"corner_upper_left": "upper left", "corner_upper_right": "upper right",
+                             "corner_lower_left": "lower left", "corner_lower_right": "lower right",
+                             "interior_top": "upper center"}.get(panel.legend_style, "best"),
+                        ncol=min(len(legend_labels), 3) if panel.legend_style == "interior_top" else 1,
                     )
 
+                    if panel.legend_style == "interior_top" and not panel.y1_axis.limits and ax.get_yscale() == "linear":
+                        low, high = ax.get_ylim()
+                        ax.set_ylim(low, high + (high-low) * .25)
+
+        if draft:
+            preview_dpi = 120
+        if qa_snapshot is not None and qa_axes:
+            fig.set_dpi(preview_dpi)
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            layers = []
+            for num, (axis, pnl, plots) in enumerate(qa_axes, 1):
+                pos = axis.get_position()
+                objects = []
+                for artist in [axis.get_legend(), *axis.texts]:
+                    if artist is None or not artist.get_visible():
+                        continue
+                    is_leg = artist is axis.get_legend()
+                    bb = artist.get_window_extent(renderer).transformed(fig.transFigure.inverted())
+                    objects.append({"name": "Legend" if is_leg else artist.get_text(), "kind": "legend" if is_leg else "text",
+                                    "box_frame": is_leg and artist.get_frame_on(),
+                                    "bbox_page_pct": [100*bb.x0, 100*(1-bb.y1), 100*bb.x1, 100*(1-bb.y0)]})
+                axes = {}
+                for key, dim in (("x", axis.xaxis), ("y", axis.yaxis)):
+                    a, b = dim.get_view_interval()
+                    labels = [t for t in dim.get_ticklabels() if t.get_visible() and min(a,b) <= t.get_position()[0 if key == "x" else 1] <= max(a,b)]
+                    axes[key] = {"from": float(a), "to": float(b), "invert": bool(a>b), "scale": dim.get_scale(),
+                                 "tick_labels": [t.get_text() for t in labels],
+                                 "tick_label_pt": labels[0].get_fontsize() if labels else 9.,
+                                 "rotation": labels[0].get_rotation() if labels else 0.}
+                layers.append({"panel_id": pnl.panel_id, "layer_num": num, "axes": axes, "visual_objects": objects, "plots": plots,
+                               "rect_page_pct": [100*pos.x0, 100*(1-pos.y1), 100*pos.width, 100*pos.height]})
+            qa_snapshot["graphs"] = [{"graph_name": "Preview", "role": "preview", "page_width_in": fig.get_figwidth(),
+                                      "page_height_in": fig.get_figheight(), "layers": layers}]
         fig.savefig(png_path, dpi=preview_dpi, facecolor="white")
         plt.close(fig)
 
+    if draft:
+        return {"png": str(png_path)}
     with Image.open(png_path) as im_p:
         im_rgb = im_p.convert("RGB")
         im_prev = im_rgb.copy()

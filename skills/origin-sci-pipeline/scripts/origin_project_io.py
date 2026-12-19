@@ -976,7 +976,7 @@ def _compute_rects_union_area(rects: Sequence[Sequence[float]]) -> float:
     return area
 
 
-def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
+def snapshot_graph_bindings(op: Any, gp: Any, *, visual_qa: bool = False) -> Dict[str, Any]:
     """
     Capture rich graph page state: PE folder, native page units & dimensions, per-layer physical
     inch rect (`rect_verified`), `rect_page_pct`, `is_2d_cartesian`, `visual_objects` (`bbox_page_pct`),
@@ -1049,6 +1049,12 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
             "y": _read_single_axis_snapshot(gl, "y"),
             "y2": _read_single_axis_snapshot(gl, "y2"),
         }
+        if visual_qa and is_2d_cart:
+            for key in ("x", "y"):
+                for field, prop in (("major_step", "inc"), ("rotation", "label.rotate"), ("tick_label_pt", "label.pt")):
+                    value = oc.lt_float_safe(op, f"layer.{key}.{prop}")
+                    if value is not None and math.isfinite(value) and (field == "rotation" or value > 0):
+                        axes_map[key][field] = value * scale_k if field == "tick_label_pt" else value
         ax_x = axes_map["x"]
         ax_y = axes_map["y"]
         xf_s, xt_s = ax_x.get("from"), ax_x.get("to")
@@ -1527,15 +1533,23 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
 
         plots_out: List[Dict[str, Any]] = []
         plist = gl.plot_list()
-        for p_idx, dp in enumerate(plist):
-            try:
-                p_name = str(dp.obj.GetName() or "")
-            except Exception:
-                p_name = ""
-            try:
-                ds_name = str(dp.obj.GetDatasetName() or p_name)
-            except Exception:
-                ds_name = p_name
+        # OriginExt can expose Count but no iterable DataPlots on a freshly rendered page.
+        # Recover bindings by indexed Origin C ranges, without indexing the failing COM collection.
+        n_plots = len(plist)
+        if visual_qa:
+            n_plots = max(n_plots, int(gl.obj.DataPlots.Count))
+        for p_idx in range(n_plots):
+            p_name = ds_name = ""
+            if len(plist) == n_plots:
+                dp = plist[p_idx]
+                try:
+                    p_name = str(dp.obj.GetName() or "")
+                except Exception:
+                    p_name = ""
+                try:
+                    ds_name = str(dp.obj.GetDatasetName() or p_name)
+                except Exception:
+                    ds_name = p_name
             try:
                 p_type_code = int(gl.get_int(f"plot{p_idx + 1}.type"))
             except Exception:
@@ -1557,6 +1571,7 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
                 p_type_code,
             )
 
+            qa_geometry = {}
             if mat_info["is_matrix"]:
                 data_kind = "matrix"
                 is_err_plot = False
@@ -1611,7 +1626,11 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
                 else:
                     x_vals = []
 
+                # Retain gaps and exact row alignment only in the transient render audit.
                 n_pair = min(len(x_vals), len(y_vals)) if (x_vals and y_vals) else 0
+                if visual_qa and n_pair and not is_err_plot and is_2d_cart and p_type_code in (0, 200, 201, 202):
+                    qa_geometry = {"x": x_vals[:n_pair], "y": y_vals[:n_pair],
+                                   "connect": None if not p_type_code else p_type_code != 201}
                 fin_x: List[float] = []
                 fin_y: List[float] = []
                 for k in range(n_pair):
@@ -1681,6 +1700,7 @@ def snapshot_graph_bindings(op: Any, gp: Any) -> Dict[str, Any]:
                     "plot_num": p_idx + 1,
                     "name": p_name,
                     "dataset_name": ds_name,
+                    **qa_geometry,
                     "plot_type_code": p_type_code,
                     "is_error_bar": is_err_plot,
                     "data_kind": data_kind,
