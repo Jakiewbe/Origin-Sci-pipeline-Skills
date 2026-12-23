@@ -2339,10 +2339,21 @@ def render_figure_spec_offline_preview(
                             linewidth=0.0,
                         )
 
+                    raw_stride = getattr(s, "marker_every", None)
+                    if raw_stride is None:
+                        raw_stride = getattr(ly, "marker_every", None)
+                    stride = (
+                        int(raw_stride)
+                        if isinstance(raw_stride, int) and not isinstance(raw_stride, bool) and raw_stride > 1
+                        else None
+                    )
+
                     if mark == "scatter":
+                        xv_s = xv[::stride] if stride else xv
+                        yv_s = yv[::stride] if stride else yv
                         h = target_ax.scatter(
-                            xv,
-                            yv,
+                            xv_s,
+                            yv_s,
                             s=ms * ms * 0.9,
                             facecolors=("white" if is_open else c_hex),
                             edgecolors=c_hex,
@@ -2351,42 +2362,48 @@ def render_figure_spec_offline_preview(
                             zorder=4,
                         )
                         if getattr(s, "y_err", None) is not None:
+                            ye_arr = np.asarray(s.y_err, dtype=float)
+                            ye_s = ye_arr[::stride] if stride else ye_arr
                             target_ax.errorbar(
-                                xv, yv, yerr=np.asarray(s.y_err, dtype=float), fmt="none", ecolor=c_hex, elinewidth=0.9, capsize=2.5, zorder=3
+                                xv_s, yv_s, yerr=ye_s, fmt="none", ecolor=c_hex, elinewidth=0.9, capsize=2.5, zorder=3
                             )
                     elif mark in ("step_line", "km_step", "energy_step"):
                         (h,) = target_ax.step(xv, yv, where="post", color=c_hex, linestyle=ls, linewidth=lw, label=s.name)
                     elif getattr(s, "y_err", None) is not None:
                         use_mk = mk_s or ("o" if len(xv) <= 25 or ls == "None" else None)
-                        h = target_ax.errorbar(
-                            xv,
-                            yv,
-                            yerr=np.asarray(s.y_err, dtype=float),
-                            color=c_hex,
-                            linestyle=ls,
-                            linewidth=lw,
-                            marker=use_mk,
-                            markersize=ms,
-                            markerfacecolor=("white" if is_open else c_hex),
-                            capsize=2.5,
-                            elinewidth=0.9,
-                            label=s.name,
-                        )
+                        eb_kw: Dict[str, Any] = {
+                            "yerr": np.asarray(s.y_err, dtype=float),
+                            "color": c_hex,
+                            "linestyle": ls,
+                            "linewidth": lw,
+                            "marker": use_mk,
+                            "markersize": ms,
+                            "markerfacecolor": ("white" if is_open else c_hex),
+                            "capsize": 2.5,
+                            "elinewidth": 0.9,
+                            "label": s.name,
+                        }
+                        if stride is not None:
+                            eb_kw["errorevery"] = stride
+                            if use_mk is not None:
+                                eb_kw["markevery"] = stride
+                        h = target_ax.errorbar(xv, yv, **eb_kw)
                     else:
                         use_mk = mk_s
                         if use_mk is None and (ls == "None" or (mark == "line_scatter" and len(xv) <= 20)):
                             use_mk = "o"
-                        (h,) = target_ax.plot(
-                            xv,
-                            yv,
-                            color=c_hex,
-                            linestyle=ls,
-                            linewidth=lw,
-                            marker=use_mk,
-                            markersize=ms,
-                            markerfacecolor=("white" if is_open else c_hex),
-                            label=s.name,
-                        )
+                        pl_kw: Dict[str, Any] = {
+                            "color": c_hex,
+                            "linestyle": ls,
+                            "linewidth": lw,
+                            "marker": use_mk,
+                            "markersize": ms,
+                            "markerfacecolor": ("white" if is_open else c_hex),
+                            "label": s.name,
+                        }
+                        if stride is not None and use_mk is not None:
+                            pl_kw["markevery"] = stride
+                        (h,) = target_ax.plot(xv, yv, **pl_kw)
                     if qa_snapshot is not None and target_ax is ax and mark not in ("step_line", "km_step", "energy_step"):
                         qa_plots.append({"name": s.name, "x": xv, "y": yv,
                                          "connect": mark != "scatter" and ls != "None"})
@@ -2453,9 +2470,33 @@ def render_figure_spec_offline_preview(
                 y2_spec = getattr(panel, "y2_axis", None)
                 x_inv = bool(getattr(x_spec, "invert", False)) if x_spec is not None else False
                 y_inv = bool(getattr(y1_spec, "invert", False)) if y1_spec is not None else False
+                x_tp = getattr(x_spec, "tick_policy", None) if x_spec is not None else None
+                raw_x_rot = x_tp.get("rotation") if isinstance(x_tp, dict) else None
+                try:
+                    x_rot = float(raw_x_rot) if raw_x_rot is not None else 0.0
+                    if not math.isfinite(x_rot):
+                        x_rot = 0.0
+                except (TypeError, ValueError):
+                    x_rot = 0.0
                 if x_cat_labels is not None:
                     ax.set_xticks(np.arange(len(x_cat_labels)))
-                    ax.set_xticklabels([_clean_mpl_text(c) for c in x_cat_labels])
+                    if abs(x_rot) >= 1.0:
+                        x_ha = "right" if 0.0 < x_rot < 90.0 else ("left" if -90.0 < x_rot < 0.0 else "center")
+                        ax.set_xticklabels(
+                            [_clean_mpl_text(c) for c in x_cat_labels],
+                            rotation=x_rot,
+                            ha=x_ha,
+                            rotation_mode="anchor",
+                        )
+                    else:
+                        ax.set_xticklabels([_clean_mpl_text(c) for c in x_cat_labels])
+                elif abs(x_rot) >= 1.0:
+                    ax.tick_params(axis="x", labelrotation=x_rot)
+                    x_ha = "right" if 0.0 < x_rot < 90.0 else ("left" if -90.0 < x_rot < 0.0 else "center")
+                    for _tl in ax.get_xticklabels():
+                        _tl.set_rotation(x_rot)
+                        _tl.set_ha(x_ha)
+                        _tl.set_rotation_mode("anchor")
                 fig_mode_str = str(getattr(fig_spec, "mode", "") or "").strip().lower()
                 is_general_cart = (
                     (y2_spec is None)
