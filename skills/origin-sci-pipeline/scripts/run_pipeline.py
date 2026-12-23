@@ -4427,8 +4427,14 @@ def _preserve_failed_qa_previews(
                 raw_stem = raw_stem[: -len(_qa_suf)]
                 break
         dst = qa_dst_dir / f"{raw_stem}_failed_preview{src_real.suffix}"
+        if dst.exists() or dst.is_symlink():
+            for _dup_idx in range(2, 1000):
+                cand_dst = qa_dst_dir / f"{raw_stem}_failed_preview_{_dup_idx}{src_real.suffix}"
+                if not cand_dst.exists() and not cand_dst.is_symlink():
+                    dst = cand_dst
+                    break
         try:
-            if dst.is_symlink():
+            if dst.exists() or dst.is_symlink():
                 continue
             shutil.copy2(str(src_real), str(dst))
             preserved.append(str(dst.resolve()))

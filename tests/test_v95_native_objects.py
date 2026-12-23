@@ -820,6 +820,77 @@ class TestV95NativeObjectsLive(unittest.TestCase):
         self.assertEqual(right_edge_dark, 0, f"Colorbar title clipped at right edge ({right_edge_dark} dark px)")
         ob.set_active_style()
 
+    def test_14_live_marker_every_display_only_preserves_all_opju_error_data(self) -> None:
+        """`marker_every` must thin Origin display via `set rm -sk <N>` without dropping any `.opju` error cells."""
+        out_m = self.tmp_dir / "marker_every_live"
+        out_m.mkdir(parents=True, exist_ok=True)
+        n_pts = 150
+        xs = [float(i + 1) for i in range(n_pts)]
+        ys = [200.0 - 0.35 * i for i in range(n_pts)]
+        es = [2.25 + 0.01 * i for i in range(n_pts)]
+
+        panel = cg.PanelSpec(
+            panel_id="a",
+            x_axis=cg.AxisSpec(which="x", label="Cycle Number"),
+            y1_axis=cg.AxisSpec(which="y1", label="Capacity", unit="mAh/g"),
+            layers=[
+                cg.LayerSpec(
+                    mark="line_scatter",
+                    marker_every=8,
+                    series=[
+                        cg.SeriesSpec(
+                            name="PureLineErr",
+                            x=xs,
+                            y=ys,
+                            y_err=es,
+                            marker_style="none",
+                            marker_every=8,
+                        ),
+                        cg.SeriesSpec(
+                            name="SparseMarkerErr",
+                            x=xs,
+                            y=[v - 20.0 for v in ys],
+                            y_err=es,
+                            marker_style="circle_solid",
+                            marker_every=8,
+                        ),
+                    ],
+                )
+            ],
+            legend_style="corner_lower_left",
+        )
+        fig = cg.FigureSpec(
+            title="V95MarkerEveryPreserve",
+            mode="chart_grammar",
+            panels=[panel],
+            style_preset="style_electrochem",
+            journal_spec="nature_single_89mm",
+            meta={"export_spec": {"formats": ["png"], "dpi": 150, "make_qa_preview": False}},
+        )
+        opju_p = out_m / "marker_every.opju"
+        res = ordr.render_figure_spec_origin(fig, out_m, out_opju=opju_p)
+        self.assertTrue(opju_p.is_file())
+        self.assertTrue(Path(res["primary_figures"]["png"]).is_file())
+
+        # Reopen `.opju` and verify EVERY error column preserves all 150 finite raw values (0 NaNs dropped!)
+        with ob.origin_session() as op:
+            self.assertTrue(op.open(str(opju_p.resolve()), readonly=True))
+            err_cols_checked = 0
+            for wb_item in list(op.pages("w")):
+                for ws_item in wb_item:
+                    for col_i in range(int(ws_item.cols)):
+                        lname = str(ws_item.get_label(col_i, "L") or "")
+                        if lname.endswith("_Err"):
+                            vals = ws_item.to_list(col_i)
+                            self.assertEqual(len(vals), n_pts, f"{lname} length drifted")
+                            finite_vals = [float(v) for v in vals if isinstance(v, (int, float)) and np.isfinite(v)]
+                            self.assertEqual(len(finite_vals), n_pts, f"{lname} dropped cells to NaN!")
+                            self.assertAlmostEqual(finite_vals[1], es[1], places=5)
+                            self.assertAlmostEqual(finite_vals[7], es[7], places=5)
+                            err_cols_checked += 1
+            self.assertEqual(err_cols_checked, 2, "Expected both PureLineErr_Err and SparseMarkerErr_Err intact")
+        ob.set_active_style()
+
 
 if __name__ == "__main__":
     unittest.main()
