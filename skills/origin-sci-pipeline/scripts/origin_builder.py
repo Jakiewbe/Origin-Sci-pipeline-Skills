@@ -2511,10 +2511,24 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                     ex_lines, ex_max_w = _pack_horiz_group_at_fs(ex_grp, fs, sw_w, txt_gap)
                     packed_lines.extend(ex_lines)
                     max_packed_row_w = max(max_packed_row_w, ex_max_w)
-                if (not is_interior_leg) or max_packed_row_w <= max_interior_w_pct + 1e-6 or fs <= min_leg_fs + 1e-6:
+                need_1row_shrink = (
+                    is_interior_leg
+                    and len(ents) == 2
+                    and not extra_row_groups
+                    and len(packed_lines) > 1
+                    and fs > min_leg_fs + 0.05
+                )
+                if (
+                    (not is_interior_leg)
+                    or ((not need_1row_shrink) and max_packed_row_w <= max_interior_w_pct + 1e-6)
+                    or fs <= min_leg_fs + 1e-6
+                ):
                     break
-                shrink_k = min(0.88, max_interior_w_pct / max(max_packed_row_w, 1e-6))
-                fs = max(min_leg_fs, round(fs * shrink_k, 2))
+                if need_1row_shrink:
+                    fs = max(min_leg_fs, round(fs * 0.88, 2))
+                else:
+                    shrink_k = min(0.88, max_interior_w_pct / max(max_packed_row_w, 1e-6))
+                    fs = max(min_leg_fs, round(fs * shrink_k, 2))
 
             n_rows_p = max(1, len(packed_lines))
             if is_grid_hdr:
@@ -3816,7 +3830,12 @@ def _shield_native_grobj_texts_for_com_export(
                                         shield_primitives.append((cur_xp + 0.5 * _sw_w_h, yb_ln - 0.74 * row_step_pct, _m_sp.group(1), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
                                         shield_primitives.append((cur_xp + _sw_w_h + _gap_h + 0.5 * _tw_h, yb_ln, _m_sp.group(2), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
                                     else:
-                                        shield_primitives.append((cur_xp, yb_ln, sp_s, phys_fs, col_i, rot_deg, 2, face_dw, bold_i))
+                                        sw_x_adj = (
+                                            0.38 * leg_m_box["sw_w"]
+                                            if (is_leg_obj and leg_m_box is not None and sp_s.startswith("\\l("))
+                                            else 0.0
+                                        )
+                                        shield_primitives.append((cur_xp + sw_x_adj, yb_ln, sp_s, phys_fs, col_i, rot_deg, 2, face_dw, bold_i))
                                     cur_xp += sw_seg_w
                             else:
                                 if h_al == 1:
