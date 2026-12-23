@@ -2,7 +2,7 @@
   <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.4.2-1D4ED8?style=flat-square" alt="Version 9.4.2" />
+  <img src="https://img.shields.io/badge/version-9.5.0-1D4ED8?style=flat-square" alt="Version 9.5.0" />
   <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
   <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
@@ -89,7 +89,7 @@
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，装至 `.claude/skills/`） | 同上，先 `validate` 再 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端直接上传 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（装至 `.trae/skills/`；全部工作区目录一次装齐可传 `-Target AllWorkspace`） | Windows 本地 Origin 直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成 `dist/origin-sci-pipeline-v9.4.2-skill.zip` 并拖拽上传 | 云端 Linux 加 `--skip-origin` 出离线预览和 `*_repro_config.json`，带回 Windows 生成 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成 `dist/origin-sci-pipeline-v9.5.0-skill.zip` 并拖拽上传 | 云端 Linux 加 `--skip-origin` 出离线预览和 `*_repro_config.json`，带回 Windows 生成 `.opju` |
 
 ### 常用命令
 
@@ -183,7 +183,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## 核心能力（v9.4.2）
+## 核心能力（v9.5.0）
 
 <p align="center">
   <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 五层样式覆盖顺序与跨 OPJU 原生拼图流程" width="100%" />
@@ -580,7 +580,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # 插件清单 (v9.4.2)
+├── plugin.json                                     # 插件清单 (v9.5.0)
 ├── README.md                                       # 中文文档（默认首页）
 ├── README_EN.md                                    # English documentation
 ├── integrations/originsci_mcp/                     # 可选 MCP stdio 适配器（v0.2.0 · 10 工具：从零绘图 + 局部编辑，普通 CLI 零依赖）
