@@ -3,9 +3,11 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import difflib
 import io
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -20,13 +22,89 @@ import urllib.request
 from contextlib import nullcontext
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
 PRESET_DIR = SKILL_ROOT / "presets"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+
+
+def _build_anonymized_doctor_report(info: Mapping[str, Any]) -> Dict[str, Any]:
+    """Build a privacy-safe compatibility summary with zero host/user paths."""
+    keep_keys = (
+        "status",
+        "origin_installed",
+        "origin_release",
+        "recommended_release",
+        "version_float",
+        "compatibility_tier",
+        "verification_status",
+        "edition",
+        "ui_language",
+        "originpro_installed",
+        "originpro_version",
+        "needs_com_text_shield",
+        "probes",
+        "live_probes",
+        "summary_en",
+        "summary_zh",
+    )
+    out: Dict[str, Any] = {
+        "schema_version": 1,
+        "python_version": sys.version.split()[0],
+        "platform": platform.system(),
+    }
+    for k in keep_keys:
+        if k in info:
+            out[k] = info[k]
+    return out
+
+
+def _run_doctor_command(
+    oc_mod: Any,
+    *,
+    live: bool = False,
+    report: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """Zero-numpy doctor dispatcher supporting `--live`, `--report <path>`, and `--force-refresh`."""
+    if live:
+        live_fn = getattr(oc_mod, "run_live_doctor_probes", None)
+        if callable(live_fn):
+            try:
+                res = live_fn(report_path=report, force_refresh=bool(force_refresh))
+            except TypeError:
+                res = live_fn()
+            if isinstance(res, dict):
+                return res
+        base = dict(oc_mod.detect_installed_origins())
+        base["live_probes"] = {
+            "status": "unavailable",
+            "detail": "run_live_doctor_probes is not available in this origin_compat build.",
+        }
+        if report:
+            rep_p = Path(report).resolve()
+            rep_p.parent.mkdir(parents=True, exist_ok=True)
+            rep_p.write_text(
+                json.dumps(_build_anonymized_doctor_report(base), ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            base["report_file"] = str(rep_p)
+        return base
+
+    base = dict(oc_mod.detect_installed_origins())
+    if report:
+        rep_p = Path(report).resolve()
+        rep_p.parent.mkdir(parents=True, exist_ok=True)
+        rep_p.write_text(
+            json.dumps(_build_anonymized_doctor_report(base), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        base["report_file"] = str(rep_p)
+    return base
+
 
 # Zero-dependency fast path so `doctor` / `check-origin` / `list-packs` work without importing
 # `numpy` / `pandas` / `originpro` (and `0/6` domain subpacks), while rejecting extra arguments cleanly.
@@ -48,10 +126,23 @@ if __name__ == "__main__":
                     pass
     _has_help = any(f in _raw_argv for f in ("-h", "--help"))
     _args_no_dbg = [a for a in _raw_argv if a != "--debug-traceback"]
-    if (not _has_help) and _args_no_dbg in (["doctor"], ["check-origin"]):
+    if (not _has_help) and _args_no_dbg and _args_no_dbg[0] in ("doctor", "check-origin"):
         import origin_compat as _oc_fast
 
-        print(json.dumps(_oc_fast.detect_installed_origins(), ensure_ascii=False, indent=2))
+        _doc_parser = argparse.ArgumentParser(prog=f"run_pipeline.py {_args_no_dbg[0]}")
+        _doc_parser.add_argument("--debug-traceback", action="store_true", default=False)
+        _doc_parser.add_argument("cmd", choices=["doctor", "check-origin"])
+        _doc_parser.add_argument("--live", action="store_true", default=False)
+        _doc_parser.add_argument("--report", dest="report", default=None)
+        _doc_parser.add_argument("--force-refresh", dest="force_refresh", action="store_true", default=False)
+        _doc_args = _doc_parser.parse_args(_raw_argv)
+        _doc_out = _run_doctor_command(
+            _oc_fast,
+            live=bool(_doc_args.live),
+            report=_doc_args.report,
+            force_refresh=bool(_doc_args.force_refresh),
+        )
+        print(json.dumps(_doc_out, ensure_ascii=False, indent=2))
         sys.exit(0)
     if (not _has_help) and _args_no_dbg == ["list-packs"]:
         import packs as _pk_fast
@@ -87,7 +178,7 @@ if __name__ == "__main__":
         import origin_edit_engine as _oee_fast
 
         sys.exit(_oee_fast.run_edit_cli(_raw_argv))
-    if (not _has_help) and len(_args_no_dbg) > 1 and _args_no_dbg[0] in ("doctor", "check-origin", "list-packs"):
+    if (not _has_help) and len(_args_no_dbg) > 1 and _args_no_dbg[0] == "list-packs":
         _doc_cmd = _args_no_dbg[0]
         _extra = _args_no_dbg[1:]
         sys.stderr.write(
@@ -165,7 +256,7 @@ except (ModuleNotFoundError, ImportError) as _exc_dep:
             print(
                 f"usage: run_pipeline.py {_sub + ' ' if _sub else ''}[options]\n"
                 "SciOrigin Pipeline CLI (zero-dependency help).\n"
-                "Subcommands: doctor, check-origin, list-modes, list-packs, list-templates, scan, inspect, inspect-opju, audit-opju, extract-style, init-template, validate, run, run-batch, deploy, rollback, inspect-project, preview-graph, plan-edit, apply-edit, undo-edit, mcp-worker.\n"
+                "Subcommands: doctor, check-origin, list-modes, list-packs, list-templates, scan, inspect, propose, inspect-opju, audit-opju, extract-style, init-template, validate, run, run-batch, deploy, rollback, inspect-project, preview-graph, plan-edit, apply-edit, undo-edit, mcp-worker.\n"
                 "Note: plotting/validation requires numpy, scipy, pandas, openpyxl, pillow, matplotlib (plus originpro on Windows)."
             )
             sys.exit(0)
@@ -374,7 +465,380 @@ def cmd_scan(args: argparse.Namespace) -> Dict[str, Any]:
     return _get_parsers().scan_directory(args.target)
 
 
-def _inspect_tabular_fallback(target_p: Path, *, suggest: bool = False) -> Dict[str, Any]:
+_HEADER_UNIT_RE = re.compile(
+    r"^(.*?)\s*(?:\(([^()]{1,36})\)|\[([^\[\]]{1,36})\]|（([^（）]{1,36})）|【([^【】]{1,36})】)\s*$"
+)
+_NON_UNIT_QUALIFIER_RE = re.compile(
+    r"^(?:n\s*=\s*\d+|rep(?:licate)?\s*\d*|trial\s*\d*|run\s*\d*|control|ctrl|sample|group|ref|avg|mean|sd|se|std|err)$",
+    re.IGNORECASE,
+)
+_ERR_STANDALONE_RE = re.compile(
+    r"^(?:sd|se|sem|std|stdev|err|error|errbar|ci|ci95|uncertainty|±|\+/-|误差|标准差|标准误)$",
+    re.IGNORECASE,
+)
+_ERR_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+?)(?:(?:[\s_\-\.]+(?P<kind_sep>sd|se|sem|std|stdev|err|error|errbar|ci95|uncertainty|\+/-|误差|标准差|标准误))|(?:\s*(?P<kind_sym>±|误差|标准差|标准误)))$",
+    re.IGNORECASE,
+)
+_ERR_PREFIX_RE = re.compile(
+    r"^(?P<kind>sd|se|sem|std|stdev|err|error|±|\+/-|误差|标准差|标准误)[\s_\-\.]+(?P<base>.+)$",
+    re.IGNORECASE,
+)
+_ERR_WRAP_RE = re.compile(
+    r"^(?P<kind>sd|se|sem|std|stdev|err|error|误差|标准差|标准误)\s*[\(（](?P<base>[^\)）]+)[\)）]$",
+    re.IGNORECASE,
+)
+
+_DISCIPLINE_PRESET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    (
+        "style_electrochem",
+        re.compile(
+            r"voltage|potential|capacity|mah|mwh|coulombic|impedance|nyquist|bode|overpotential|tafel|faradaic|"
+            r"cycle|cycling|cathode|anode|battery|electrolyte|current|discharge|charge|lsv|eis|oer|orr|her|ecsa|"
+            r"电压|电位|电势|容量|库仑|阻抗|过电位|电流|循环|充放电|电池|电解液|电化学",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_spectroscopy",
+        re.compile(
+            r"wavelength|raman|binding.?energy|cm[-⁻]1|cm⁻¹|wavenumber|ftir|xps|xrd|2theta|2θ|nmr|ppm|"
+            r"absorbance|transmittance|intensity|fluorescence|uv-?vis|spectrum|spectra|raman.?shift|"
+            r"波长|波数|拉曼|结合能|红外|光谱|衍射|透射率|吸光度|荧光|化学位移",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_mechanics",
+        re.compile(
+            r"stress|strain|mpa|gpa|modulus|young|tensile|compressive|fracture|fatigue|hardness|creep|"
+            r"displacement|load|force|\bkn\b|yield.?strength|elongation|"
+            r"应力|应变|模量|拉伸|压缩|断裂|疲劳|硬度|位移|载荷|力学|韧性",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_photonics",
+        re.compile(
+            r"photon|laser|refractive|optical|luminescence|quantum.?efficiency|\beqe\b|\biqe\b|photocurrent|"
+            r"irradiance|fluence|bandgap|terahertz|\bthz\b|cavity|waveguide|reflectance|transmittivity|"
+            r"光子|激光|折射率|光学|量子效率|光电流|带隙|反射率|光致发光|波导",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_ecology",
+        re.compile(
+            r"species|biodiversity|shannon|richness|abundance|biomass|canopy|trophic|habitat|ecosystem|"
+            r"\bnpp\b|\bgpp\b|\bndvi\b|salinity|transect|community|population|"
+            r"物种|多样性|丰度|生物量|生态|群落|生境|植被|种群",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_pharmacology",
+        re.compile(
+            r"ic50|ec50|dose|concentration|inhibition|viability|pharmacokinetic|\bauc\b|cmax|clearance|"
+            r"half.?life|cytotoxicity|agonist|antagonist|\bmg/kg\b|μm|"
+            r"剂量|半数抑制|抑制率|药代|药物|细胞活力|毒性|受体|浓度",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_geoscience",
+        re.compile(
+            r"depth|elevation|altitude|seismic|magnitude|lithology|porosity|permeability|stratigraphy|"
+            r"mineral|isotope|δ18o|δ13c|d18o|d13c|sediment|basalt|crust|fault|geochem|latitude|longitude|"
+            r"深度|高程|海拔|地震|岩性|孔隙度|渗透率|地层|矿物|同位素|沉积|地质|经度|纬度",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_machine_learning",
+        re.compile(
+            r"epoch|loss|train|val|validation|perplexity|bleu|rouge|learning.?rate|gradient|transformer|"
+            r"embedding|latency|throughput|flops|params|ablation|benchmark|reward|"
+            r"训练|验证|损失|轮次|学习率|困惑度|推理|延迟|吞吐|消融|基准",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_ai_classification",
+        re.compile(
+            r"\broc\b|auroc|auprc|precision|recall|\bf1\b|\bfpr\b|\btpr\b|sensitivity|specificity|"
+            r"confusion|accuracy|classifier|logits|threshold|"
+            r"准确率|精确率|召回率|灵敏度|特异度|混淆矩阵|分类|阈值",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_biomedicine",
+        re.compile(
+            r"survival|kaplan|hazard|gene|expression|log2fc|fold.?change|pvalue|p_value|\bfdr\b|padj|"
+            r"transcript|protein|western|elisa|cell|tumor|patient|cohort|biomarker|\brna\b|\bdna\b|"
+            r"存活|生存|基因|表达|蛋白|细胞|肿瘤|患者|队列|显著性|差异表达",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_environment",
+        re.compile(
+            r"pm2\.?5|pm10|\baqi\b|co2|ch4|nox|so2|ozone|\bcod\b|\bbod\b|\btoc\b|heavy.?metal|pollutant|"
+            r"emission|wastewater|degradation|removal|dissolved.?oxygen|turbidity|rainfall|runoff|"
+            r"污染物|排放|废水|降解|去除率|水质|大气|空气质量|浊度|降雨|径流|环境",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_chemical_engineering",
+        re.compile(
+            r"catalyst|catalysis|conversion|selectivity|yield|\btof\b|\bton\b|ghsv|whsv|reactor|kinetics|"
+            r"arrhenius|activation.?energy|adsorption|desorption|isotherm|\bbet\b|pore|mass.?transfer|"
+            r"reynolds|nusselt|viscosity|flow.?rate|mass.?activity|specific.?activity|"
+            r"催化剂|催化|转化率|选择性|产率|收率|反应器|动力学|活化能|吸附|脱附|孔径|传质|黏度|流速|活性",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "style_semiconductor",
+        re.compile(
+            r"\bvgs\b|\bvds\b|\bids\b|mosfet|\bfet\b|mobility|subthreshold|on/off|gate|drain|channel|"
+            r"transconductance|threshold.?voltage|\bvth\b|wafer|doping|carrier|hall|sheet.?resistance|cmos|diode|"
+            r"栅压|漏极|源极|迁移率|亚阈值|阈值电压|晶圆|掺杂|载流子|方块电阻|半导体|器件",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_UNIT_TO_QUANTITY_LABEL: Dict[str, str] = {
+    "mah/g": "Specific Capacity",
+    "mah": "Capacity",
+    "wh/kg": "Energy Density",
+    "w/kg": "Power Density",
+    "ma/cm^2": "Current Density",
+    "a/cm^2": "Current Density",
+    "a/mg_pt": "Mass Activity",
+    "a/mg": "Mass Activity",
+    "a/g": "Specific Current",
+    "v": "Potential",
+    "mv": "Potential",
+    "mpa": "Stress",
+    "gpa": "Modulus",
+    "%": "Percentage",
+    "nm": "Wavelength",
+    "cm^-1": "Wavenumber",
+    "a.u.": "Intensity",
+    "au": "Intensity",
+    "ev": "Energy",
+    "k": "Temperature",
+    "c": "Temperature",
+    "°c": "Temperature",
+    "g": "Mass",
+    "mg": "Mass",
+    "s": "Time",
+    "min": "Time",
+    "h": "Time",
+    "hz": "Frequency",
+    "ohm": "Resistance",
+    "ω": "Resistance",
+}
+
+
+def _canonicalize_unit_key(raw_unit: Optional[str]) -> str:
+    if not raw_unit:
+        return ""
+    u = str(raw_unit).strip().lower()
+    u = u.replace("·", " ").replace("⋅", " ").replace("µ", "u").replace("μ", "u")
+    u = u.replace("⁻¹", "^-1").replace("⁻²", "^-2").replace("²", "^2").replace("³", "^3")
+    u = re.sub(r"\s+([a-z0-9_]+)\s*\^\s*-1\b", r"/\1", u)
+    u = re.sub(r"\s+([a-z0-9_]+)-1\b", r"/\1", u)
+    u = re.sub(r"\s*/\s*", "/", u)
+    u = re.sub(r"\s+", " ", u).strip()
+    return u
+
+
+def _parse_header_label_unit(col_name: str) -> Tuple[str, Optional[str], str]:
+    """Parse `Label (Unit)` / `Label [Unit]` (ASCII or full-width CJK brackets)."""
+    raw = str(col_name or "").strip()
+    m = _HEADER_UNIT_RE.match(raw)
+    if not m:
+        return raw, None, ""
+    base = (m.group(1) or "").strip()
+    unit_cand = next((g for g in m.groups()[1:] if g is not None), "").strip()
+    if not base or not unit_cand or _NON_UNIT_QUALIFIER_RE.fullmatch(unit_cand):
+        return raw, None, ""
+    return base, unit_cand, _canonicalize_unit_key(unit_cand)
+
+
+def _norm_match_key(text: str) -> str:
+    s = re.sub(r"[\s_\-\.]+", "", str(text or "").strip().lower())
+    return s
+
+
+def _strip_mean_suffix(label: str) -> str:
+    return re.sub(r"[\s_\-\.]*(?:mean|avg|average|val|value|均值|平均)$", "", str(label or "").strip(), flags=re.IGNORECASE).strip()
+
+
+def _detect_error_column_stem(col_name: str) -> Tuple[bool, Optional[str], str]:
+    """Return `(is_error_col, base_stem_or_None_if_standalone, err_kind)`."""
+    base_no_unit, _, _ = _parse_header_label_unit(col_name)
+    cand = base_no_unit.strip()
+    if not cand:
+        return False, None, ""
+    if _ERR_STANDALONE_RE.fullmatch(cand):
+        return True, None, cand.upper()
+    m_wrap = _ERR_WRAP_RE.match(cand)
+    if m_wrap:
+        return True, m_wrap.group("base").strip(), m_wrap.group("kind").upper()
+    m_suf = _ERR_SUFFIX_RE.match(cand)
+    if m_suf:
+        kind_tok = (m_suf.group("kind_sep") or m_suf.group("kind_sym") or "SD").strip()
+        return True, m_suf.group("base").strip(), kind_tok.upper()
+    m_pre = _ERR_PREFIX_RE.match(cand)
+    if m_pre:
+        return True, m_pre.group("base").strip(), m_pre.group("kind").upper()
+    return False, None, ""
+
+
+def _pair_error_columns(
+    numeric_cols: List[Dict[str, Any]],
+    x_col: Optional[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[str, str]], List[Dict[str, str]]]:
+    """Pair `*_SD`, `*_SE`, `*_std`, `*_err`, `±`, `误差`, `标准差` columns to matching value columns.
+
+    Orphaned error-named columns with no matching value column are kept as normal value curves
+    so legitimate error metrics (e.g. `MAE_Error`) are never silently dropped.
+    """
+    candidates = [c for c in numeric_cols if c is not x_col]
+    classified: List[Tuple[Dict[str, Any], bool, Optional[str], str]] = []
+    for c in candidates:
+        is_err, stem, kind = _detect_error_column_stem(c["name"])
+        classified.append((c, is_err, stem, kind))
+
+    value_cols = [c for c, is_err, _, _ in classified if not is_err]
+    if not value_cols:
+        return candidates, {}, []
+
+    # Build lookup index for value columns
+    val_key_map: Dict[str, Dict[str, Any]] = {}
+    for vc in value_cols:
+        v_base, _, _ = _parse_header_label_unit(vc["name"])
+        for k_str in (vc["name"], v_base, _strip_mean_suffix(v_base)):
+            nk = _norm_match_key(k_str)
+            if nk and nk not in val_key_map:
+                val_key_map[nk] = vc
+
+    paired_map: Dict[str, Tuple[str, str]] = {}
+    paired_records: List[Dict[str, str]] = []
+    unpaired_err_cols: List[Dict[str, Any]] = []
+
+    last_val_col: Optional[Dict[str, Any]] = None
+    for c, is_err, stem, kind in classified:
+        if not is_err:
+            last_val_col = c
+            continue
+        matched_val: Optional[Dict[str, Any]] = None
+        if stem:
+            nk = _norm_match_key(stem)
+            nk_sm = _norm_match_key(_strip_mean_suffix(stem))
+            matched_val = val_key_map.get(nk) or val_key_map.get(nk_sm)
+            if matched_val is None:
+                # Prefix match fallback (e.g., `Pristine_SD` matching `Pristine_Capacity (mAh/g)`)
+                for vc in value_cols:
+                    if vc["name"] in paired_map:
+                        continue
+                    v_base, _, _ = _parse_header_label_unit(vc["name"])
+                    v_nk = _norm_match_key(v_base)
+                    if nk and len(nk) >= 2 and (v_nk.startswith(nk) or nk.startswith(v_nk)):
+                        matched_val = vc
+                        break
+        elif last_val_col is not None and last_val_col["name"] not in paired_map:
+            matched_val = last_val_col
+        elif len(value_cols) == 1 and value_cols[0]["name"] not in paired_map:
+            matched_val = value_cols[0]
+
+        if matched_val is not None and matched_val["name"] not in paired_map:
+            err_label = "SE" if kind in ("SE", "SEM", "标准误") else ("SD" if kind in ("SD", "STD", "STDEV", "标准差") else "error")
+            paired_map[matched_val["name"]] = (c["name"], err_label)
+            paired_records.append({"value_col": matched_val["name"], "error_col": c["name"], "error_type": err_label})
+        else:
+            unpaired_err_cols.append(c)
+
+    final_vals = [c for c in candidates if c in value_cols or c in unpaired_err_cols]
+    return final_vals, paired_map, paired_records
+
+
+def _infer_discipline_style_preset(path: Path, columns: List[Dict[str, Any]]) -> Tuple[str, Optional[str]]:
+    """Score all 13 `style_*` discipline presets by Chinese + English header & filename keywords."""
+    corpus = " ".join([path.stem] + [str(c.get("name", "")) for c in columns])
+    best_preset = "style_publication_minimal"
+    best_score = 0
+    best_matches: List[str] = []
+    for preset_id, rx in _DISCIPLINE_PRESET_PATTERNS:
+        hits = rx.findall(corpus)
+        if not hits:
+            continue
+        uniq_hits = sorted({str(h).strip().lower() for h in hits if str(h).strip()})
+        score = len(hits) + len(uniq_hits)
+        if score > best_score:
+            best_score = score
+            best_preset = preset_id
+            best_matches = uniq_hits[:4]
+    if best_score > 0:
+        return best_preset, ", ".join(best_matches)
+    return "style_publication_minimal", None
+
+
+def _derive_group_y_axis(series_cols: List[Dict[str, Any]]) -> Tuple[str, Optional[str]]:
+    """Build a crisp Y-axis `(label, unit)` without concatenating 6 headers."""
+    parsed = [_parse_header_label_unit(c["name"]) for c in series_cols]
+    labels = [p[0] for p in parsed]
+    units = [p[1] for p in parsed if p[1]]
+    unit_keys = [p[2] for p in parsed if p[2]]
+    shared_unit = units[0] if units and len(set(unit_keys)) == 1 else None
+    shared_ukey = unit_keys[0] if shared_unit else ""
+
+    if len(series_cols) == 1:
+        return labels[0], shared_unit
+
+    # Check common multi-token prefix (e.g., `Voltage 0`..`Voltage 6` -> `Voltage`)
+    tok_lists = [re.split(r"[\s_\-]+", lb.strip()) for lb in labels if lb.strip()]
+    common_toks: List[str] = []
+    if tok_lists and len(tok_lists) == len(labels):
+        for tok_i in range(min(len(t) for t in tok_lists)):
+            cand_t = tok_lists[0][tok_i]
+            if all(t[tok_i].lower() == cand_t.lower() for t in tok_lists[1:]):
+                common_toks.append(cand_t)
+            else:
+                break
+    if common_toks:
+        prefix = " ".join(common_toks).strip()
+        if len(prefix) >= 2 and not prefix.isdigit():
+            return prefix, shared_unit
+
+    if shared_ukey and shared_ukey in _UNIT_TO_QUANTITY_LABEL:
+        return _UNIT_TO_QUANTITY_LABEL[shared_ukey], shared_unit
+
+    if len(labels) <= 2:
+        joined = " / ".join(labels)
+        if len(joined) <= 42:
+            return joined, shared_unit
+
+    if shared_unit:
+        return "Value", shared_unit
+    return "Value", None
+
+
+def _inspect_tabular_fallback(
+    target_p: Path,
+    *,
+    suggest: bool = False,
+    sheet: Any = 0,
+    journal_spec: Optional[str] = None,
+    style_preset: Optional[str] = None,
+    data_ref: Optional[str] = None,
+    output_dir: str = "./out_figure",
+) -> Dict[str, Any]:
     """Inspect categorical/grouped CSV/TSV/Excel tables when spectrum XY inspection is not applicable."""
     import pandas as pd
 
@@ -382,15 +846,18 @@ def _inspect_tabular_fallback(target_p: Path, *, suggest: bool = False) -> Dict[
     if target_p.suffix.lower() in (".xlsx", ".xls", ".xlsm"):
         with pd.ExcelFile(target_p) as xf:
             sheet_names = [str(s) for s in xf.sheet_names]
-    df = _load_plain_tabular_sheet(target_p)
+    df = _load_plain_tabular_sheet(target_p, sheet=sheet)
     columns_info: List[Dict[str, Any]] = []
     for col in df.columns:
         ser = df[col]
         num = pd.to_numeric(ser, errors="coerce")
         valid_num = num.dropna()
         non_null = ser.dropna()
+        clean_lbl, parsed_u, _ = _parse_header_label_unit(str(col))
         info: Dict[str, Any] = {
             "name": str(col),
+            "clean_label": clean_lbl,
+            "unit": parsed_u,
             "non_null": int(len(non_null)),
             "null_count": int(len(ser) - len(non_null)),
         }
@@ -419,64 +886,499 @@ def _inspect_tabular_fallback(target_p: Path, *, suggest: bool = False) -> Dict[
         "sample_rows": sample_rows,
     }
     if suggest:
-        out["chart_recommendation"] = _recommend_table_chart(target_p, df, columns_info)
+        out["chart_recommendation"] = _recommend_table_chart(
+            target_p,
+            df,
+            columns_info,
+            journal_spec=journal_spec,
+            style_preset=style_preset,
+            data_ref=data_ref,
+            output_dir=output_dir,
+        )
     if sheet_names is not None:
         out["sheets"] = sheet_names
     return out
 
 
-def _recommend_table_chart(path, df, columns):
-    """Map header names directly to the existing file-bound grammar, without guessing units."""
+def _recommend_table_chart(
+    path: Path,
+    df: Any,
+    columns: List[Dict[str, Any]],
+    *,
+    journal_spec: Optional[str] = None,
+    style_preset: Optional[str] = None,
+    data_ref: Optional[str] = None,
+    output_dir: str = "./out_figure",
+) -> Dict[str, Any]:
+    """Moderate-taste smart proposal: pairs error bars, splits incompatible units, sets publication defaults,
+    and declares every inferred choice transparently in `assumptions` + `alternatives` without altering data."""
     numeric = [c for c in columns if c["kind"] == "numeric"]
     cats = [c for c in columns if c["kind"] == "categorical" and c["non_null"]]
-    headers = " ".join(c["name"] for c in columns).lower()
-    preset = "style_publication_minimal"
-    if re.search(r"voltage|capacity|mah|电压|容量|current|potential|impedance|电流", headers):
-        preset = "style_electrochem"
-    elif re.search(r"wavelength|raman|binding energy|cm[-⁻]1|cm⁻¹|wavenumber|波长|波数", headers):
-        preset = "style_spectroscopy"
-    elif re.search(r"stress|strain|mpa|gpa|应力|应变", headers):
-        preset = "style_mechanics"
-    group = next((c for c in cats if re.fullmatch(r"sample(_id)?|group|series|condition|样品|组别", c["name"], re.I)
-                  and 1 < c["unique_count"] < c["non_null"]), None) if len(numeric) == 2 else None
-    category = cats[0] if not group and cats and (columns[0] in cats or len(numeric) == 1) else None
-    x = category or (numeric[0] if numeric else None)
-    ys = [c for c in numeric if c is not x]
+    assumptions: List[str] = []
+    alternatives: List[Dict[str, Any]] = []
+    advice: List[str] = []
+
+    if style_preset:
+        preset = str(style_preset).strip()
+        assumptions.append(f"style_preset='{preset}' (explicitly requested via --style-preset).")
+    else:
+        preset, matched_kw = _infer_discipline_style_preset(path, columns)
+        if matched_kw:
+            assumptions.append(
+                f"style_preset='{preset}' inferred from keywords ({matched_kw}); override via --style-preset or starter_config.style_preset."
+            )
+        else:
+            assumptions.append(
+                f"style_preset='{preset}' (default publication minimal); override via --style-preset for discipline themes."
+            )
+
+    if journal_spec is not None:
+        js_norm = str(journal_spec).strip()
+        if js_norm not in origin_theme.VALID_JOURNAL_SPECS:
+            raise ValueError(
+                f"Invalid journal_spec {js_norm!r}. Valid options: {list(origin_theme.VALID_JOURNAL_SPECS)}"
+            )
+    else:
+        js_norm = None
+
+    # Identify X / grouping column before error pairing
+    # Note: for long-format tables (x + y + optional y_err + group column)
+    group_cand = next(
+        (
+            c
+            for c in cats
+            if re.fullmatch(r"sample(_id)?|group|series|condition|样品|组别", c["name"], re.I)
+            and 1 < c["unique_count"] < c["non_null"]
+        ),
+        None,
+    )
+    raw_first_num = numeric[0] if numeric else None
+    pre_vals, pre_err_map, _ = _pair_error_columns(numeric, raw_first_num)
+    group = group_cand if (group_cand is not None and raw_first_num is not None and len(pre_vals) == 1) else None
+    category = cats[0] if (not group and cats and (columns[0] in cats or len(numeric) == 1)) else None
+    x = category or raw_first_num
+    ys, paired_err_map, paired_err_records = _pair_error_columns(numeric, x)
+
     if not ys:
-        return {"mode": None, "style_preset": preset, "starter_config": None,
-                "advice": ["Choose an X column and at least one numeric Y column."]}
+        return {
+            "mode": None,
+            "style_preset": preset,
+            "journal_spec": js_norm or "nature_single_89mm",
+            "assumptions": assumptions,
+            "alternatives": [],
+            "starter_config": None,
+            "advice": ["Choose an X column and at least one numeric Y column."],
+        }
+
+    if paired_err_records:
+        pair_desc = ", ".join(f"{r['value_col']} +/- {r['error_col']} ({r['error_type']})" for r in paired_err_records)
+        assumptions.append(
+            f"Auto-paired {len(paired_err_records)} error column(s) as y_err_col instead of separate curves: {pair_desc}."
+        )
+
+    eff_data_ref = data_ref or ("./" + path.name)
     x_name = x["name"]
-    long_names = bool(category and max(df[tc.resolve_column(df, x_name)].dropna().astype(str).str.len(), default=0) > 14)
-    log_axes = []
+    _, x_unit, _ = _parse_header_label_unit(x_name)
+
+    cat_vals: List[str] = []
+    max_cat_len = 0
+    total_cat_chars = 0
+    if category is not None:
+        cat_vals = df[tc.resolve_column(df, x_name)].dropna().astype(str).tolist()
+        max_cat_len = max((len(v) for v in cat_vals), default=0)
+        total_cat_chars = sum(len(v) for v in cat_vals)
+    long_names = bool(category and max_cat_len > 14)
+    crowded_cat_x = bool(
+        category and (max_cat_len > 12 or total_cat_chars > 42 or (len(cat_vals) >= 6 and max_cat_len > 8))
+    )
+
+    log_axes: List[str] = []
     if not category and x["min"] > 0 and x["max"] / x["min"] >= 1000:
         log_axes.append("x")
     minimum = min(c["min"] for c in ys)
     if minimum > 0 and max(c["max"] for c in ys) / minimum >= 1000:
         log_axes.append("y1")
-    advice = []
+
     count = group["unique_count"] if group else len(ys)
+    n_pts_per_curve = int(len(df) // max(1, group["unique_count"])) if group else int(len(df))
+    high_density = bool((not category) and n_pts_per_curve > 40)
+
     if count > 6:
         advice.append("Split into panels or use waterfall for related curves.")
-    if long_names:
-        advice.append("Use horizontal bars for long category names.")
+    if long_names or crowded_cat_x:
+        advice.append("Long category names detected; x-tick rotation applied and horizontal/multi-panel alternatives included.")
     if log_axes:
-        advice.append("Consider log10 on " + ", ".join(log_axes) + " after checking units.")
-    layer = {"mark": "bar_grouped_gradient" if category else "line_scatter",
-             "input_file": "./" + path.name, "x_col": x_name,
-             "series": [{"name": c["name"], "y_col": c["name"]} for c in ys]}
-    if category:
-        layer["clean_sample_prefix"] = False
-    panel = {"panel_id": "a", "x_axis": {"label": x_name},
-             "y1_axis": {"label": ", ".join(c["name"] for c in ys)}, "layers": [layer]}
-    if group:
-        panel.pop("layers")
-        panel["data"] = {"source": layer["input_file"], "x": x_name, "y": ys[0]["name"],
-                         "group": group["name"], "mark": "line_scatter"}
-    starter = {"mode": "chart_grammar", "title": path.stem, "style_preset": preset,
-               "output_dir": "./out_figure", "panels": [panel]}
-    return {"mode": starter["mode"], "mark": layer["mark"], "style_preset": preset,
-            "series_count": count, "log10": bool(log_axes), "log10_axes": log_axes,
-            "facet": count > 6, "horizontal_bar": long_names, "advice": advice, "starter_config": starter}
+        advice.append("Consider log10 on " + ", ".join(log_axes) + " after checking units (kept linear by default).")
+
+    # Group Y series by normalized physical unit to prevent incompatible units colliding on one Y axis
+    unit_order: List[str] = []
+    unit_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for c in ys:
+        _, _, ukey = _parse_header_label_unit(c["name"])
+        if ukey not in unit_buckets:
+            unit_order.append(ukey)
+            unit_buckets[ukey] = []
+        unit_buckets[ukey].append(c)
+    distinct_nonempty_units = [uk for uk in unit_order if uk]
+    incompatible_units = len(distinct_nonempty_units) >= 2
+
+    def _build_series_items(cols_subset: List[Dict[str, Any]], strip_unit_from_name: bool) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        for c in cols_subset:
+            c_lbl, _, _ = _parse_header_label_unit(c["name"])
+            disp_name = c_lbl if (strip_unit_from_name and c_lbl) else c["name"]
+            entry: Dict[str, Any] = {"name": disp_name, "y_col": c["name"]}
+            if c["name"] in paired_err_map:
+                entry["y_err_col"] = paired_err_map[c["name"]][0]
+            items.append(entry)
+        return items
+
+    def _make_x_axis(n_panels_target: int) -> Dict[str, Any]:
+        ax_d: Dict[str, Any] = {"label": x_name}
+        if x_unit:
+            ax_d["unit"] = x_unit
+        if crowded_cat_x:
+            rot = 45 if (max_cat_len > 16 or total_cat_chars > 65 or n_panels_target > 1) else 35
+            ax_d["tick_policy"] = {"rotation": rot}
+        return ax_d
+
+    def _make_y_axis(cols_subset: List[Dict[str, Any]]) -> Dict[str, Any]:
+        y_lbl, y_u = _derive_group_y_axis(cols_subset)
+        ax_d: Dict[str, Any] = {"label": y_lbl}
+        if y_u:
+            ax_d["unit"] = y_u
+        return ax_d
+
+    def _make_layer(cols_subset: List[Dict[str, Any]], *, y_axis: str = "y1", force_mark: Optional[str] = None) -> Dict[str, Any]:
+        mk = force_mark or ("bar_grouped_gradient" if category else "line_scatter")
+        y_lbl_chk, y_u_chk = _derive_group_y_axis(cols_subset)
+        strip_u = bool(y_u_chk and len(cols_subset) > 1)
+        ly: Dict[str, Any] = {
+            "mark": mk,
+            "input_file": eff_data_ref,
+            "x_col": x_name,
+            "series": _build_series_items(cols_subset, strip_unit_from_name=strip_u),
+        }
+        if y_axis != "y1":
+            ly["y_axis"] = y_axis
+        if "bar" in mk:
+            ly["clean_sample_prefix"] = False
+            if len(cols_subset) > 1 or len(cat_vals) > 4:
+                ly["show_value_labels"] = False
+        elif high_density:
+            ly["marker_style"] = "none"
+        return ly
+
+    panels: List[Dict[str, Any]] = []
+    layout_cfg: Optional[Dict[str, Any]] = None
+    primary_mark = "bar_grouped_gradient" if category else "line_scatter"
+    unit_groups_meta: List[Dict[str, Any]] = []
+    for uk in unit_order:
+        grp_cols = unit_buckets[uk]
+        g_lbl, g_u = _derive_group_y_axis(grp_cols)
+        unit_groups_meta.append({"unit": g_u, "axis_label": g_lbl, "columns": [c["name"] for c in grp_cols]})
+
+    def _pick_smart_legend_style(cols_subset: List[Dict[str, Any]]) -> Optional[str]:
+        """Choose an unoccupied legend corner from actual data extents (falls back to interior_top)."""
+        if category is not None or group is not None or len(cols_subset) < 2:
+            return None
+        try:
+            import pandas as _pd
+
+            xv = _pd.to_numeric(df[tc.resolve_column(df, x_name)], errors="coerce").to_numpy(dtype=float)
+            xs_all: List[float] = []
+            ys_all: List[float] = []
+            for c_sub in cols_subset:
+                yv = _pd.to_numeric(df[tc.resolve_column(df, c_sub["name"])], errors="coerce").to_numpy(dtype=float)
+                m_ok = np.isfinite(xv) & np.isfinite(yv)
+                if bool(np.any(m_ok)):
+                    xs_all.extend(xv[m_ok].tolist())
+                    ys_all.extend(yv[m_ok].tolist())
+            if not xs_all:
+                return None
+            x_lo, x_hi = min(xs_all), max(xs_all)
+            y_lo, y_hi = min(ys_all), max(ys_all)
+            x_sp = max(x_hi - x_lo, 1e-12)
+            y_sp = max(y_hi - y_lo, 1e-12)
+            nx = [(vx - x_lo) / x_sp for vx in xs_all]
+            ny = [(vy - y_lo) / y_sp for vy in ys_all]
+            corners = (
+                ("corner_upper_right", 0.56, 1.01, 0.62, 1.01),
+                ("corner_lower_left", -0.01, 0.44, -0.01, 0.38),
+                ("corner_upper_left", -0.01, 0.44, 0.62, 1.01),
+                ("corner_lower_right", 0.56, 1.01, -0.01, 0.38),
+            )
+            best_corner = "interior_top"
+            best_hits = len(nx) + 1
+            for cname, cx0, cx1, cy0, cy1 in corners:
+                hits = sum(1 for px, py in zip(nx, ny) if cx0 <= px <= cx1 and cy0 <= py <= cy1)
+                if hits == 0:
+                    return cname
+                if hits < best_hits:
+                    best_hits = hits
+                    best_corner = cname
+            return "interior_top" if best_hits > 0 else best_corner
+        except Exception:
+            return None
+
+    else_single_legend = None
+    if group is not None:
+        y0 = ys[0]
+        y0_lbl, y0_u, _ = _parse_header_label_unit(y0["name"])
+        data_blk: Dict[str, Any] = {
+            "source": eff_data_ref,
+            "x": x_name,
+            "y": y0["name"],
+            "group": group["name"],
+            "mark": "line" if high_density else "line_scatter",
+        }
+        if x_unit:
+            data_blk["x_unit"] = x_unit
+        if y0_u:
+            data_blk["y_unit"] = y0_u
+        if y0["name"] in paired_err_map:
+            data_blk["y_error"] = paired_err_map[y0["name"]][0]
+            data_blk["error_type"] = paired_err_map[y0["name"]][1]
+        y1_ax_g: Dict[str, Any] = {"label": y0_lbl}
+        if y0_u:
+            y1_ax_g["unit"] = y0_u
+        panels = [{"panel_id": "a", "x_axis": _make_x_axis(1), "y1_axis": y1_ax_g, "data": data_blk}]
+    elif incompatible_units:
+        # Build unit-separated groups (keeping distinct physical units apart!)
+        split_groups = [unit_buckets[uk] for uk in unit_order]
+        if category is not None or len(split_groups) > 2:
+            # Categorical bars or >=3 incompatible units -> clean multi-panel side-by-side grid (no overlapping bars!)
+            n_pnl = len(split_groups)
+            layout_cfg = {"type": "grid", "nrows": 1, "ncols": n_pnl}
+            for p_i, grp_cols in enumerate(split_groups):
+                pid = chr(ord("a") + p_i)
+                p_obj: Dict[str, Any] = {
+                    "panel_id": pid,
+                    "x_axis": _make_x_axis(n_pnl),
+                    "y1_axis": _make_y_axis(grp_cols),
+                    "layers": [_make_layer(grp_cols)],
+                }
+                if len(grp_cols) == 1:
+                    p_obj["show_legend"] = False
+                panels.append(p_obj)
+            assumptions.append(
+                f"Detected {len(distinct_nonempty_units)} incompatible physical units ({', '.join(distinct_nonempty_units)}): "
+                f"proposed a {n_pnl}-panel side-by-side layout so different units never collide on one Y axis."
+            )
+            if len(split_groups) == 2:
+                dual_panel = {
+                    "panel_id": "a",
+                    "x_axis": _make_x_axis(1),
+                    "y1_axis": _make_y_axis(split_groups[0]),
+                    "y2_axis": _make_y_axis(split_groups[1]),
+                    "layers": [
+                        _make_layer(split_groups[0], y_axis="y1", force_mark="bar_grouped_gradient"),
+                        _make_layer(split_groups[1], y_axis="y2", force_mark="line_scatter"),
+                    ],
+                }
+                alternatives.append(
+                    {
+                        "id": "dual_y_bar_line",
+                        "summary": "Single-column dual-Y combo (left bars + right line/symbols) when space is limited to 89 mm.",
+                        "when_to_use": "Use if you want a single compact column instead of 2 side-by-side panels.",
+                        "starter_config": {
+                            "mode": "chart_grammar",
+                            "title": path.stem,
+                            "style_preset": preset,
+                            "journal_spec": js_norm or "nature_single_89mm",
+                            "export": {"crop": "page"},
+                            "output_dir": output_dir,
+                            "panels": [dual_panel],
+                        },
+                    }
+                )
+        else:
+            # Continuous numeric X + 2 incompatible units -> clean dual-Y single panel!
+            grp1, grp2 = split_groups[0], split_groups[1]
+            panels = [
+                {
+                    "panel_id": "a",
+                    "x_axis": _make_x_axis(1),
+                    "y1_axis": _make_y_axis(grp1),
+                    "y2_axis": _make_y_axis(grp2),
+                    "layers": [
+                        _make_layer(grp1, y_axis="y1"),
+                        _make_layer(grp2, y_axis="y2"),
+                    ],
+                }
+            ]
+            assumptions.append(
+                f"Detected 2 incompatible physical units ({distinct_nonempty_units[0]} vs {distinct_nonempty_units[1]}): "
+                "proposed a dual-Y panel (y1_axis + y2_axis); see alternatives for a 2-panel split."
+            )
+            alternatives.append(
+                {
+                    "id": "two_panel_split",
+                    "summary": "2-panel side-by-side layout (nature_double_183mm) separating the two physical units.",
+                    "when_to_use": "Use if overlapping dual-Y curves feel visually busy.",
+                    "starter_config": {
+                        "mode": "chart_grammar",
+                        "title": path.stem,
+                        "style_preset": preset,
+                        "journal_spec": js_norm or "nature_double_183mm",
+                        "export": {"crop": "page"},
+                        "layout": {"type": "grid", "nrows": 1, "ncols": 2},
+                        "output_dir": output_dir,
+                        "panels": [
+                            {"panel_id": "a", "x_axis": _make_x_axis(2), "y1_axis": _make_y_axis(grp1), "layers": [_make_layer(grp1)]},
+                            {"panel_id": "b", "x_axis": _make_x_axis(2), "y1_axis": _make_y_axis(grp2), "layers": [_make_layer(grp2)]},
+                        ],
+                    },
+                }
+            )
+    else:
+        ly_single = _make_layer(ys)
+        p_single: Dict[str, Any] = {
+            "panel_id": "a",
+            "x_axis": _make_x_axis(1),
+            "y1_axis": _make_y_axis(ys),
+            "layers": [ly_single],
+        }
+        if category is not None and len(ys) == 1:
+            p_single["show_legend"] = False
+        else:
+            else_single_legend = _pick_smart_legend_style(ys)
+            if else_single_legend:
+                p_single["legend_style"] = else_single_legend
+                assumptions.append(
+                    f"legend_style='{else_single_legend}' chosen from least-occupied data quadrant; override via panels[0].legend_style."
+                )
+        panels = [p_single]
+
+    eff_journal_spec = js_norm or ("nature_double_183mm" if len(panels) > 1 else "nature_single_89mm")
+    if js_norm:
+        assumptions.append(f"journal_spec='{eff_journal_spec}' (explicitly requested via --journal-spec).")
+    else:
+        assumptions.append(
+            f"journal_spec='{eff_journal_spec}' (default publication layout for {len(panels)} panel(s); override via --journal-spec)."
+        )
+
+    if high_density:
+        sparse_step = max(5, n_pts_per_curve // 12)
+        assumptions.append(
+            f"High point density (N={n_pts_per_curve} > 40): defaulted to pure line (marker_style='none') to prevent dense symbol clutter; "
+            f"override with marker_style='circle_solid' and marker_every={sparse_step}."
+        )
+        alternatives.append(
+            {
+                "id": "sparse_markers",
+                "summary": f"Show sparse markers every {sparse_step} points (marker_every={sparse_step}) along the line.",
+                "when_to_use": "Use when curves must be distinguished in grayscale print.",
+                "patch": {"marker_every": sparse_step, "marker_style": "circle_solid"},
+            }
+        )
+
+    if crowded_cat_x:
+        rot_applied = panels[0]["x_axis"].get("tick_policy", {}).get("rotation", 35)
+        assumptions.append(
+            f"Long/crowded categorical X labels (max {max_cat_len} chars, {len(cat_vals)} items): set x_axis.tick_policy.rotation={rot_applied} "
+            "to prevent overlap; adjust rotation or use shorter labels/horizontal layout."
+        )
+        alternatives.append(
+            {
+                "id": "horizontal_or_wrapped_categories",
+                "summary": "Use horizontal bar orientation or wrap long labels with '\\n' / label_map (and nature_double_183mm).",
+                "when_to_use": "Use if rotated X-axis category names still consume too much vertical margin.",
+                "patch": {"journal_spec": "nature_double_183mm", "x_axis": {"tick_policy": {"rotation": 45}}},
+            }
+        )
+
+    if log_axes:
+        assumptions.append(
+            f"Axis {', '.join(log_axes)} spans >=3 orders of magnitude on positive data; kept linear (never silently forced log10)."
+        )
+        alternatives.append(
+            {
+                "id": "log10_scale",
+                "summary": f"Switch {', '.join(log_axes)} axis to scale='log10' after verifying physical positivity.",
+                "when_to_use": "Use when multi-decade exponential/power-law trends are obscured on linear scale.",
+                "patch": {f"{ax}_axis": {"scale": "log10"} for ax in log_axes},
+            }
+        )
+
+    starter: Dict[str, Any] = {
+        "mode": "chart_grammar",
+        "title": path.stem,
+        "style_preset": preset,
+        "journal_spec": eff_journal_spec,
+        "export": {"crop": "page"},
+        "output_dir": output_dir,
+    }
+    if paired_err_records:
+        err_types_seen = sorted({r["error_type"] for r in paired_err_records})
+        starter["meta"] = {"error_type": err_types_seen[0] if len(err_types_seen) == 1 else "/".join(err_types_seen)}
+        for alt in alternatives:
+            if isinstance(alt, dict) and isinstance(alt.get("starter_config"), dict):
+                alt["starter_config"].setdefault("meta", dict(starter["meta"]))
+    if layout_cfg is not None:
+        starter["layout"] = layout_cfg
+    starter["panels"] = panels
+
+    return {
+        "mode": starter["mode"],
+        "mark": primary_mark,
+        "style_preset": preset,
+        "journal_spec": eff_journal_spec,
+        "series_count": count,
+        "panel_count": len(panels),
+        "log10": bool(log_axes),
+        "log10_axes": log_axes,
+        "facet": count > 6,
+        "horizontal_bar": long_names,
+        "paired_error_columns": paired_err_records,
+        "unit_groups": unit_groups_meta,
+        "assumptions": assumptions,
+        "alternatives": alternatives,
+        "advice": advice,
+        "starter_config": starter,
+    }
+
+
+def cmd_propose(args: argparse.Namespace) -> Dict[str, Any]:
+    """Propose a publication-ready task_config.json from a CSV/TSV/Excel table (optionally writing `-o`)."""
+    target_p = Path(args.target)
+    if not target_p.is_file():
+        raise FileNotFoundError(f"Data table not found: {target_p}")
+    out_path_raw = getattr(args, "output", None)
+    data_ref: Optional[str] = None
+    out_p: Optional[Path] = None
+    if out_path_raw:
+        out_p = Path(out_path_raw).resolve()
+        try:
+            rel_s = os.path.relpath(str(target_p.resolve()), str(out_p.parent)).replace("\\", "/")
+            data_ref = rel_s if rel_s.startswith(".") else f"./{rel_s}"
+        except ValueError:
+            data_ref = str(target_p.resolve()).replace("\\", "/")
+
+    sheet_arg = getattr(args, "sheet", 0)
+    if isinstance(sheet_arg, str) and sheet_arg.isdigit():
+        sheet_arg = int(sheet_arg)
+
+    report = _inspect_tabular_fallback(
+        target_p,
+        suggest=True,
+        sheet=sheet_arg,
+        journal_spec=getattr(args, "journal_spec", None),
+        style_preset=getattr(args, "style_preset", None),
+        data_ref=data_ref,
+        output_dir=str(getattr(args, "output_dir", None) or "./out_figure"),
+    )
+    rec = report.get("chart_recommendation") or {}
+    starter = rec.get("starter_config")
+    if out_p is not None:
+        if not isinstance(starter, dict):
+            raise ValueError("ERR_PROPOSE_NO_STARTER: Could not infer a plottable starter_config from this table.")
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(starter, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        report["output_file"] = str(out_p)
+        report["encoding"] = "utf-8"
+        report["next_command"] = f'run "{out_p.name}"'
+    return report
 
 
 def cmd_inspect(args: argparse.Namespace) -> Dict[str, Any]:
@@ -924,6 +1826,73 @@ def _extract_1d_xy_from_file_item(
     return pr_xy["x"].tolist(), pr_xy["y"].tolist()
 
 
+def _extract_1d_xy_err_from_file_item(
+    item: Dict[str, Any],
+    parent_block: Dict[str, Any],
+    *,
+    base_dir: Optional[Path] = None,
+    findings: Optional[List[Dict[str, str]]] = None,
+) -> Tuple[List[Any], List[float], Optional[List[float]]]:
+    """Load `(x, y, y_err)` arrays from a tabular/instrument file, preserving aligned `y_err_col`/`yerr_col`."""
+    import pandas as pd
+
+    yerr_ref = item.get("y_err_col", item.get("yerr_col"))
+    raw_fp = item.get("file") or parent_block.get("input_file")
+    eff_base = base_dir or (Path(parent_block["_config_dir"]) if parent_block.get("_config_dir") else None)
+    fpath = _resolve_config_data_path(raw_fp, eff_base, findings, field_name="series.file")
+    ext = fpath.suffix.lower()
+    modality = str(item.get("modality") or parent_block.get("modality") or "").strip().upper()
+    xc_ref = item.get("x_col", parent_block.get("x_col", 0))
+    yc_ref = item.get("y_col", parent_block.get("y_col", 1))
+    despike = bool(item.get("despike", False))
+
+    is_tabular_src = (
+        not modality
+        and (
+            ext in (".xlsx", ".xlsm", ".xls", ".csv", ".tsv")
+            or (
+                ext in (".txt", ".dat")
+                and not despike
+                and (
+                    isinstance(xc_ref, str)
+                    or isinstance(yc_ref, str)
+                    or "header_row" in item
+                    or "header_row" in parent_block
+                )
+            )
+        )
+    )
+    if is_tabular_src:
+        df = _load_plain_tabular_sheet(
+            fpath,
+            sheet=item.get("sheet", parent_block.get("sheet", 0)),
+            header_row=item.get("header_row", parent_block.get("header_row", 0)),
+        )
+        xc = tc.resolve_column(df, xc_ref)
+        yc = tc.resolve_column(df, yc_ref)
+        xv_num = pd.to_numeric(df[xc], errors="coerce").to_numpy(dtype=float)
+        yv_num = pd.to_numeric(df[yc], errors="coerce").to_numpy(dtype=float)
+        if bool(np.any(np.isfinite(xv_num))):
+            mask = np.isfinite(xv_num) & np.isfinite(yv_num)
+            x_out: List[Any] = xv_num[mask].tolist()
+        else:
+            # Categorical X labels (e.g., dual-Y bar + line overlay over named samples)
+            x_raw_ser = df[xc]
+            x_valid = x_raw_ser.notna() & x_raw_ser.astype(str).str.strip().ne("")
+            mask = x_valid.to_numpy(dtype=bool) & np.isfinite(yv_num)
+            x_out = [str(v).strip() for v in x_raw_ser[mask].tolist()]
+        y_out = yv_num[mask].tolist()
+        err_out: Optional[List[float]] = None
+        if yerr_ref is not None:
+            ec = tc.resolve_column(df, yerr_ref)
+            ev_num = pd.to_numeric(df[ec], errors="coerce").to_numpy(dtype=float)
+            err_out = [float(v) if np.isfinite(v) else float("nan") for v in ev_num[mask]]
+        return x_out, y_out, err_out
+
+    sx, sy = _extract_1d_xy_from_file_item(item, parent_block, base_dir=base_dir, findings=findings)
+    return sx, sy, None
+
+
 def _apply_tabular_series_extraction(
     block: Dict[str, Any],
     loaded_tables: Dict[str, Any],
@@ -966,8 +1935,9 @@ def _apply_tabular_series_extraction(
     specs_for_ext = []
     for it in raw_items:
         sp = dict(it)
-        if "y_err_col" in sp and "y_err" not in sp:
-            sp["y_err"] = sp["y_err_col"]
+        err_col_tok = sp.get("y_err_col", sp.get("yerr_col"))
+        if err_col_tok is not None and "y_err" not in sp:
+            sp["y_err"] = err_col_tok
         specs_for_ext.append(sp)
 
     norm_flag = bool(force_100 or block.get("normalize_100", False))
@@ -1189,16 +2159,21 @@ def _preload_grammar_config_data(
                 x_ax_d["unit"] = x_unit
             if y_unit:
                 y1_ax_d["unit"] = y_unit
+            raw_data_mk = data_blk.get("mark") or work_cfg.get("mark") or "line_scatter"
+            norm_data_mk, norm_data_imp = chart_grammar.normalize_layer_mark(
+                raw_data_mk, has_yerr=(err_c is not None)
+            )
+            data_layer_d: Dict[str, Any] = {
+                "mark": norm_data_mk,
+                "series": built_series,
+            }
+            if norm_data_imp.get("marker_style"):
+                data_layer_d["marker_style"] = norm_data_imp["marker_style"]
             panel_entry: Dict[str, Any] = {
                 "panel_id": "panel_a",
                 "x_axis": x_ax_d,
                 "y1_axis": y1_ax_d,
-                "layers": [
-                    {
-                        "mark": str(data_blk.get("mark") or work_cfg.get("mark") or "line_scatter"),
-                        "series": built_series,
-                    }
-                ],
+                "layers": [data_layer_d],
             }
             if err_type:
                 panel_entry["meta"] = {"error_type": err_type}
@@ -1461,7 +2436,9 @@ def _preload_grammar_config_data(
                 for l_idx, l_cfg in enumerate(p_cfg.get("layers", [])):
                     if not isinstance(l_cfg, dict):
                         continue
-                    mk = str(l_cfg.get("mark", "line_scatter")).lower()
+                    mk, mk_imp = chart_grammar.normalize_layer_mark(l_cfg.get("mark", "line_scatter"))
+                    if mk_imp.get("marker_style") and l_cfg.get("marker_style") is None and l_cfg.get("marker") is None:
+                        l_cfg["marker_style"] = mk_imp["marker_style"]
                     if mk in ("bar_grouped_gradient", "bar_stacked", "bar_stacked_100pct"):
                         _apply_tabular_series_extraction(
                             l_cfg,
@@ -1484,11 +2461,13 @@ def _preload_grammar_config_data(
                     else:
                         for s_it in l_cfg.get("series", l_cfg.get("curves", [])):
                             if isinstance(s_it, dict) and s_it.get("y") is None and (s_it.get("file") or l_cfg.get("input_file")):
-                                sx, sy = _extract_1d_xy_from_file_item(
+                                sx, sy, serr = _extract_1d_xy_err_from_file_item(
                                     s_it, l_cfg, base_dir=cfg_base_dir, findings=findings
                                 )
                                 s_it["x"] = sx
                                 s_it["y"] = sy
+                                if serr is not None and s_it.get("y_err") is None:
+                                    s_it["y_err"] = serr
 
     # 7. xy_fit_and_band / dose_response_4pl
     if mode in ("xy_fit_and_band", "dose_response_4pl"):
@@ -1903,20 +2882,56 @@ def _heal_budget(value):
     return value
 
 
+_ALLOWED_LEGEND_STYLES = (
+    "interior_top",
+    "corner_upper_right",
+    "corner_upper_left",
+    "corner_lower_right",
+    "corner_lower_left",
+    "shared_band",
+)
+
+
 def _apply_visual_patch(cfg, hint):
     """Construct a fresh patch from permitted leaves. Never merge arbitrary nested objects."""
     if not isinstance(hint, dict):
         return cfg, {}
-    patch = {}
-    if hint.get("legend_style") == "interior_top" and cfg.get("legend_style") != "none":
-        patch["legend_style"] = "interior_top"
+    ext_patch_fn = getattr(validator, "apply_extended_visual_patch", None)
+    if callable(ext_patch_fn):
+        return ext_patch_fn(cfg, hint)
+
+    patch: Dict[str, Any] = {}
+    leg_val = hint.get("legend_style")
+    if leg_val in _ALLOWED_LEGEND_STYLES and cfg.get("legend_style") != "none":
+        patch["legend_style"] = leg_val
+    if "y_headroom_pct" in hint:
+        yh = hint.get("y_headroom_pct")
+        if type(yh) in (int, float) and 0 < yh <= 60:
+            patch["y_headroom_pct"] = float(yh)
+    if "marker_every" in hint:
+        me = hint.get("marker_every")
+        if type(me) is int and 1 <= me <= 500:
+            patch["marker_every"] = me
+    if hint.get("line_only") is True:
+        patch["line_only"] = True
+    x_ax_hint = hint.get("x_axis")
+    x_rot_val: Optional[float] = None
+    if isinstance(x_ax_hint, dict):
+        if type(x_ax_hint.get("rotation")) in (int, float) and 0 <= float(x_ax_hint["rotation"]) <= 90:
+            x_rot_val = float(x_ax_hint["rotation"])
+        elif isinstance(x_ax_hint.get("tick_policy"), dict):
+            tp_rot = x_ax_hint["tick_policy"].get("rotation")
+            if type(tp_rot) in (int, float) and 0 <= float(tp_rot) <= 90:
+                x_rot_val = float(tp_rot)
+    if x_rot_val is not None:
+        patch["x_axis"] = {"tick_policy": {"rotation": x_rot_val}}
     style = hint.get("style_overrides") or {}
     if isinstance(style, dict):
         typo = style.get("typography")
         if isinstance(typo, dict):
             for k in ("tick_label_pt", "legend_pt", "callout_pt"):
                 v = typo.get(k)
-                if type(v) in (float, int) and 6 <= v <= 32:
+                if type(v) in (float, int) and 5 <= v <= 32:
                     patch.setdefault("style_overrides", {}).setdefault("typography", {})[k] = v
         colors = style.get("series_palette")
         if (not cfg.get("paper_style") and isinstance(colors, list) and colors
@@ -1950,7 +2965,16 @@ def _apply_visual_patch(cfg, hint):
     if not patch:
         return cfg, {}
     trial = copy.deepcopy(cfg)
-    merge(trial, patch)
+    merge(trial, {k: v for k, v in patch.items() if k != "x_axis"})
+    if "x_axis" in patch:
+        rot_v = patch["x_axis"]["tick_policy"]["rotation"]
+        panels_t = trial.get("panels")
+        if isinstance(panels_t, list) and panels_t:
+            for pnl_t in panels_t:
+                if isinstance(pnl_t, dict):
+                    pnl_t.setdefault("x_axis", {}).setdefault("tick_policy", {})["rotation"] = rot_v
+        else:
+            trial.setdefault("x_axis", {}).setdefault("tick_policy", {})["rotation"] = rot_v
     if "legend_style" in patch:
         for panel in trial.get("panels") or []:
             if panel.get("legend_style") and panel["legend_style"] != "none":
@@ -1965,6 +2989,11 @@ def _apply_visual_patch(cfg, hint):
 
 _VISUAL_PATCH_KEYS = (
     "legend_style",
+    "x_axis.rotation",
+    "x_axis.tick_policy.rotation",
+    "y_headroom_pct",
+    "marker_every",
+    "line_only",
     "style_overrides.typography.tick_label_pt",
     "style_overrides.typography.legend_pt",
     "style_overrides.typography.callout_pt",
@@ -1985,11 +3014,14 @@ def _visual_critic_receipt(status: str, elapsed_s: float, *, error_code: Optiona
     return receipt
 
 
-def _redact_visual_critic_text(value: Any) -> str:
+def _redact_visual_critic_text(value: Any, *, extra_secrets: Sequence[str] = ()) -> str:
     text = str(value or "")
-    secret = str(os.environ.get("ORIGINSCI_CRITIC_API_KEY") or "")
-    if secret:
-        text = text.replace(secret, "[REDACTED]")
+    ext_redact = getattr(validator, "redact_vlm_text", None)
+    if callable(ext_redact):
+        text = str(ext_redact(text))
+    for secret in (str(os.environ.get("ORIGINSCI_CRITIC_API_KEY") or ""), *(str(s or "") for s in extra_secrets)):
+        if secret:
+            text = text.replace(secret, "[REDACTED]")
     text = re.sub(r"(?i)Bearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]", text)
     return text
 
@@ -2051,73 +3083,129 @@ def _call_visual_critic(
     meta_clean = dict(preview_metadata or {})
     if preview_jpg_path and not meta_clean and Path(preview_jpg_path).is_file():
         meta_clean = {"size_bytes": Path(preview_jpg_path).stat().st_size}
+    allowed_keys_v = getattr(validator, "VISUAL_PATCH_ALLOWED_KEYS", None)
     context = {
         "preview_jpg_path": str(preview_jpg_path or ""),
         "preview_metadata": meta_clean,
         "visual_report": dict(visual_report or {}),
-        "allowed_patch_keys": list(_VISUAL_PATCH_KEYS),
+        "allowed_patch_keys": list(allowed_keys_v) if allowed_keys_v else list(_VISUAL_PATCH_KEYS),
         "mode": str(mode or ""),
     }
+    resolve_vlm_fn = getattr(validator, "resolve_vlm_critic_config", None)
+    resolved_vlm: Optional[Dict[str, Any]] = None
+    if callable(resolve_vlm_fn):
+        try:
+            cand_vlm = resolve_vlm_fn(raw)
+            if isinstance(cand_vlm, dict):
+                resolved_vlm = cand_vlm
+        except Exception:
+            resolved_vlm = None
+
+    def _run_http_vlm(base_url: str, model: str, api_key: str, timeout_s: float) -> str:
+        remote_context = {k: v for k, v in context.items() if k != "preview_jpg_path"}
+        content_parts: List[Dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    "Return strict JSON {\"verdict\":\"pass\"|\"revise\",\"summary\":\"...\",\"patch\":{...}} "
+                    "using only allowed_patch_keys. Context: "
+                    + json.dumps(remote_context, ensure_ascii=False)
+                ),
+            }
+        ]
+        if preview_jpg_path and Path(preview_jpg_path).is_file():
+            b64 = base64.b64encode(Path(preview_jpg_path).read_bytes()).decode("ascii")
+            content_parts.append(
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+            )
+        body = json.dumps(
+            {"model": model, "messages": [{"role": "user", "content": content_parts}]},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if int(getattr(resp, "status", 200)) != 200:
+                raise RuntimeError(f"http_{int(resp.status)}")
+            outer = json.loads(resp.read().decode("utf-8"))
+        content = (((outer.get("choices") or [{}])[0].get("message") or {}).get("content") or "") if isinstance(outer, dict) else ""
+        return str(content).strip()
+
     try:
-        if raw.startswith("cmd:"):
-            if in_mcp:
+        if raw.startswith("cmd:") or (resolved_vlm is not None and resolved_vlm.get("kind") == "cmd"):
+            if in_mcp or (resolved_vlm is not None and resolved_vlm.get("mcp_forbidden")):
                 return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="mcp_cmd_forbidden")
-            command = raw[4:].strip()
+            command = (
+                str(resolved_vlm.get("command") or "").strip()
+                if (resolved_vlm is not None and resolved_vlm.get("command"))
+                else raw[4:].strip()
+            )
             if not command:
                 raise ValueError("ERR_VISUAL_CRITIC_SPEC")
             argv = shlex.split(command, posix=(os.name != "nt"))
             if not argv:
                 raise ValueError("ERR_VISUAL_CRITIC_SPEC")
+            cmd_timeout = max(
+                1.0,
+                float((resolved_vlm or {}).get("timeout_s") or os.environ.get("ORIGINSCI_VISUAL_CRITIC_TIMEOUT_S", "30") or "30"),
+            )
             proc = subprocess.run(
                 argv,
                 input=(json.dumps(context, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=max(1.0, float(os.environ.get("ORIGINSCI_VISUAL_CRITIC_TIMEOUT_S", "30") or "30")),
+                timeout=cmd_timeout,
                 shell=False,
                 check=False,
             )
             if proc.returncode != 0:
                 return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="process_failed")
             raw_out = proc.stdout.decode("utf-8", errors="strict").strip()
+        elif resolved_vlm is not None:
+            if not resolved_vlm.get("enabled"):
+                return {}, _visual_critic_receipt("skipped", 0.0, error_code="disabled")
+            if not resolved_vlm.get("ready"):
+                reason_s = str(resolved_vlm.get("reason") or "").lower()
+                if resolved_vlm.get("missing_env") or "missing" in reason_s or "config" in reason_s:
+                    err_c = "config_missing"
+                elif "unsupported" in reason_s or "unknown" in reason_s:
+                    err_c = "unsupported_spec"
+                else:
+                    err_c = reason_s or "config_missing"
+                return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code=err_c)
+            base_url = str(resolved_vlm.get("base_url") or "").strip()
+            model = str(resolved_vlm.get("model") or "").strip()
+            key_env_name = str(resolved_vlm.get("api_key_env") or "ORIGINSCI_CRITIC_API_KEY").strip()
+            api_key = str(os.environ.get(key_env_name) or "").strip()
+            if not base_url or not model or not api_key:
+                return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="config_missing")
+            timeout_s = max(
+                1.0,
+                float(resolved_vlm.get("timeout_s") or os.environ.get("ORIGINSCI_VISUAL_CRITIC_TIMEOUT_S", "30") or "30"),
+            )
+            try:
+                raw_out = _run_http_vlm(base_url, model, api_key, timeout_s)
+            except RuntimeError as http_exc:
+                if str(http_exc).startswith("http_"):
+                    return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code=str(http_exc))
+                raise
         elif raw == "openai_compat":
             base_url = str(os.environ.get("ORIGINSCI_CRITIC_BASE_URL") or "").strip()
             model = str(os.environ.get("ORIGINSCI_CRITIC_MODEL") or "").strip()
             api_key = str(os.environ.get("ORIGINSCI_CRITIC_API_KEY") or "").strip()
             if not base_url or not model or not api_key:
                 return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="config_missing")
-            remote_context = {k: v for k, v in context.items() if k != "preview_jpg_path"}
-            content_parts: List[Dict[str, Any]] = [
-                {
-                    "type": "text",
-                    "text": (
-                        "Return strict JSON {\"verdict\":\"pass\"|\"revise\",\"summary\":\"...\",\"patch\":{...}} "
-                        "using only allowed_patch_keys. Context: "
-                        + json.dumps(remote_context, ensure_ascii=False)
-                    ),
-                }
-            ]
-            if preview_jpg_path and Path(preview_jpg_path).is_file():
-                b64 = base64.b64encode(Path(preview_jpg_path).read_bytes()).decode("ascii")
-                content_parts.append(
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
-                )
-            body = json.dumps(
-                {"model": model, "messages": [{"role": "user", "content": content_parts}]},
-                ensure_ascii=False,
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                base_url.rstrip("/") + "/chat/completions",
-                data=body,
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=max(1.0, float(os.environ.get("ORIGINSCI_VISUAL_CRITIC_TIMEOUT_S", "30") or "30"))) as resp:
-                if int(getattr(resp, "status", 200)) != 200:
-                    return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code=f"http_{int(resp.status)}")
-                outer = json.loads(resp.read().decode("utf-8"))
-            content = (((outer.get("choices") or [{}])[0].get("message") or {}).get("content") or "") if isinstance(outer, dict) else ""
-            raw_out = str(content).strip()
+            timeout_s = max(1.0, float(os.environ.get("ORIGINSCI_VISUAL_CRITIC_TIMEOUT_S", "30") or "30"))
+            try:
+                raw_out = _run_http_vlm(base_url, model, api_key, timeout_s)
+            except RuntimeError as http_exc:
+                if str(http_exc).startswith("http_"):
+                    return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code=str(http_exc))
+                raise
         else:
             return {}, _visual_critic_receipt("error", time.perf_counter() - t0, error_code="unsupported_spec")
         result = json.loads(raw_out)
@@ -2149,27 +3237,44 @@ def _choose_visual_config(cfg, budget, draft, *, visual_critic: Optional[str] = 
 
     audit = draft(cfg)
     rejected_attempts: set[tuple[str, str]] = set()
+    cand_builder_fn = getattr(validator, "build_auto_heal_candidates", None)
     for iteration in range(1, budget + 1):
         before = metrics(audit)
         if not before["codes"] or any(f["code"] not in before["codes"] for f in audit["blocking_errors"]):
             break
-        chosen_key = None
+        raw_candidates: List[Tuple[str, Any]] = []
+        if callable(cand_builder_fn):
+            for c_item in (cand_builder_fn(cfg, audit) or []):
+                if isinstance(c_item, dict):
+                    c_code = str(c_item.get("code") or c_item.get("trigger") or "").strip()
+                    c_patch = c_item.get("patch") if "patch" in c_item else c_item.get("config_patch_hint")
+                    raw_candidates.append((c_code, c_patch))
         for hint in audit.get("aesthetics_hints", []):
-            if hint["code"] not in before["codes"]:
+            if isinstance(hint, dict):
+                raw_candidates.append((str(hint.get("code") or "").strip(), hint.get("config_patch_hint")))
+
+        chosen_key = None
+        chosen_code = ""
+        trial: Any = cfg
+        patch: Dict[str, Any] = {}
+        for h_code, h_patch in raw_candidates:
+            if h_code not in before["codes"]:
                 continue
-            if hint["code"] == "WARN_DATA_COMPRESSED":
+            if h_code == "WARN_DATA_COMPRESSED":
                 continue
-            trial, patch = _apply_visual_patch(cfg, hint.get("config_patch_hint"))
-            if not patch or trial == cfg:
+            cand_trial, cand_patch = _apply_visual_patch(cfg, h_patch)
+            if not cand_patch or cand_trial == cfg:
                 continue
-            attempt_key = (hint["code"], json.dumps(patch, sort_keys=True))
+            attempt_key = (h_code, json.dumps(cand_patch, sort_keys=True))
             if attempt_key in rejected_attempts:
                 continue
             chosen_key = attempt_key
+            chosen_code = h_code
+            trial, patch = cand_trial, cand_patch
             break
-        else:
+        if chosen_key is None:
             break
-        entry = {"round": iteration, "trigger": hint["code"], "patch": patch, "before": before, "accepted": False}
+        entry = {"round": iteration, "trigger": chosen_code, "patch": patch, "before": before, "accepted": False}
         history.append(entry)
         try:
             candidate = draft(trial)
@@ -3182,6 +4287,11 @@ def cmd_run_config(
                             run_payload=run_res,
                             overwrite=eff_overwrite,
                         )
+                        _preserve_failed_qa_previews(
+                            sandbox_dir=sandbox_dir,
+                            target_out_dir=target_out_dir,
+                            run_payload=run_res,
+                        )
             return run_res
         finally:
             preserve_sentinel = getattr(
@@ -3199,6 +4309,98 @@ def cmd_run_config(
                         pass
 
 
+def _preserve_failed_qa_previews(
+    *,
+    sandbox_dir: Path,
+    target_out_dir: Path,
+    run_payload: Dict[str, Any],
+) -> List[str]:
+    """Copy failed QA preview images out of the ephemeral sandbox before cleanup so callers can inspect failures.
+
+    Never overwrites an existing target file; uses a `_failed` suffix if a filename already exists in `_qa_previews`.
+    """
+    sb_res = sandbox_dir.resolve()
+    tgt_res = target_out_dir.resolve()
+    if not sb_res.is_dir():
+        return []
+    try:
+        origin_project_io.assert_no_symlink_lineage(tgt_res, label="target_out_dir")
+    except Exception:
+        return []
+
+    candidates: List[Path] = []
+    qa_src_dir = sb_res / "_qa_previews"
+    if qa_src_dir.is_dir():
+        candidates.extend(sorted(qa_src_dir.glob("*_preview.jpg")))
+        candidates.extend(sorted(p for p in qa_src_dir.glob("*.jpg") if p not in candidates))
+        candidates.extend(sorted(qa_src_dir.glob("*.png")))
+    if not candidates:
+        # Offline preview PNGs/JPGs directly under sandbox_dir when `_qa_previews` was not emitted
+        candidates.extend(sorted(sb_res.glob("*_preview.jpg")))
+        candidates.extend(sorted(p for p in sb_res.glob("*.png") if p not in candidates))
+        candidates.extend(sorted(p for p in sb_res.glob("*.jpg") if p not in candidates))
+
+    if not candidates:
+        return []
+
+    qa_dst_dir = tgt_res / "_qa_previews"
+    try:
+        origin_project_io.assert_no_symlink_lineage(qa_dst_dir, label="_qa_previews")
+        qa_dst_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        return []
+
+    preserved: List[str] = []
+    for src in candidates:
+        try:
+            src_real = src.resolve(strict=True)
+            src_real.relative_to(sb_res)
+        except (OSError, ValueError):
+            continue
+        if not src_real.is_file() or src_real.is_symlink():
+            continue
+        dst = qa_dst_dir / src_real.name
+        if dst.exists():
+            dst = qa_dst_dir / f"{src_real.stem}_failed{src_real.suffix}"
+        try:
+            if dst.is_symlink():
+                continue
+            shutil.copy2(str(src_real), str(dst))
+            preserved.append(str(dst.resolve()))
+        except OSError:
+            continue
+
+    if preserved:
+        run_payload["failed_qa_previews"] = preserved
+        run_payload["failed_qa_preview"] = preserved[0]
+        if isinstance(run_payload.get("quality_audit"), dict):
+            run_payload["quality_audit"]["failed_qa_previews"] = preserved
+    return preserved
+
+
+def _rank_close_values(bad_token: Optional[str], candidates: Sequence[str], *, limit: int = 8) -> List[str]:
+    """Order candidate values putting closest `difflib` matches first."""
+    uniq: List[str] = []
+    seen: set[str] = set()
+    for c in candidates:
+        s = str(c)
+        if s and s not in seen:
+            seen.add(s)
+            uniq.append(s)
+    if not bad_token:
+        return uniq[:limit]
+    tok = str(bad_token).strip()
+    low_map = {u.lower(): u for u in uniq}
+    close_low = difflib.get_close_matches(tok.lower(), list(low_map.keys()), n=min(5, limit), cutoff=0.35)
+    ranked = [low_map[k] for k in close_low]
+    for u in uniq:
+        if u not in ranked:
+            ranked.append(u)
+        if len(ranked) >= limit:
+            break
+    return ranked[:limit]
+
+
 def _format_cli_exception(
     exc: BaseException,
     *,
@@ -3207,34 +4409,60 @@ def _format_cli_exception(
     execution_mode: str = "error",
 ) -> Dict[str, Any]:
     """Convert unhandled CLI exceptions into concise, machine-readable JSON diagnostics with actionable hints."""
-    msg = str(exc).strip() or exc.__class__.__name__
+    if isinstance(exc, KeyError) and exc.args and isinstance(exc.args[0], str):
+        msg = exc.args[0].strip() or exc.__class__.__name__
+    else:
+        msg = str(exc).strip() or exc.__class__.__name__
     err_code = "ERR_PIPELINE_RUNTIME"
     field_path: Optional[str] = None
     hint = "Inspect the message above and run 'validate <task_config.json>' before re-running."
+    fix_hint: Optional[str] = None
     valid_options: Optional[List[str]] = None
+    valid_values: Optional[List[str]] = None
 
     if isinstance(exc, OriginExtensionError):
         err_code = exc.code
         field_path = "origin_extension"
         msg = exc.detail
         hint = "Pass --allow-origin-extension on native runs (never with --skip-origin) and verify relative path, sha256, and LabTalk allowlist."
+        fix_hint = hint
     elif isinstance(exc, UnicodeDecodeError):
         err_code = "ERR_CONFIG_ENCODING"
         field_path = str(config_path) if config_path else "config"
         hint = (
             "The config file is not valid UTF-8 (PowerShell 5.1 '>' redirection writes UTF-16LE BOM). "
-            "Re-create it with 'init-template <mode> -o task_config.json' or re-save as UTF-8."
+            "Re-create it with 'propose <data.csv> -o task_config.json' or 'init-template <mode> -o task_config.json'."
         )
+        fix_hint = hint
     elif isinstance(exc, json.JSONDecodeError):
         err_code = "ERR_CONFIG_JSON_SYNTAX"
         field_path = f"line {exc.lineno}, col {exc.colno}"
         hint = "Fix JSON syntax (check commas, quotes, and escape Windows backslashes as '/' or '\\\\')."
+        fix_hint = hint
     elif isinstance(exc, FileNotFoundError):
-        err_code = "ERR_FILE_NOT_FOUND"
-        hint = "Verify the file path exists. Relative paths resolve against task_config.json's parent directory."
+        low_fnf = msg.lower()
+        if "style preset not found" in low_fnf:
+            err_code = "ERR_STYLE_PRESET_NOT_FOUND"
+            field_path = "style_preset"
+            m_sp = re.search(r"style preset not found:\s*(.+)$", msg, re.IGNORECASE)
+            bad_sp = m_sp.group(1).strip().strip("'\"") if m_sp else None
+            all_presets = sorted(set(origin_theme.BUILTIN_STYLE_ALIASES.values()))
+            valid_values = _rank_close_values(bad_sp, all_presets, limit=8)
+            valid_options = all_presets
+            top_sp = valid_values[0] if valid_values else "style_publication_minimal"
+            fix_hint = (
+                f"Replace style_preset={bad_sp!r} with {top_sp!r} "
+                "(or omit style_preset to use default 'style_publication_minimal')."
+            )
+            hint = fix_hint
+        else:
+            err_code = "ERR_FILE_NOT_FOUND"
+            hint = "Verify the file path exists. Relative paths resolve against task_config.json's parent directory."
+            fix_hint = hint
     elif isinstance(exc, ModuleNotFoundError):
         err_code = "ERR_DEPENDENCY_MISSING"
         hint = "Install required packages: pip install numpy scipy pandas openpyxl pillow matplotlib (plus originpro on Windows)."
+        fix_hint = hint
     else:
         m_code = re.match(r"^(ERR_[A-Z0-9_]+)\s*:\s*(.*)$", msg, flags=re.DOTALL)
         if m_code:
@@ -3243,27 +4471,95 @@ def _format_cli_exception(
         elif isinstance(exc, KeyError):
             err_code = "ERR_MISSING_KEY"
             field_path = str(exc.args[0]) if exc.args else None
-            hint = "Check required keys using 'init-template <mode> -o task_config.json'."
+            hint = f"Add required key '{field_path}' (or generate a starter via 'propose <data.csv> -o task_config.json')."
+            fix_hint = hint
         elif isinstance(exc, (ValueError, TypeError)):
             err_code = "ERR_CONFIG_VALIDATION"
 
         low_msg = msg.lower()
-        if "unsupported pipeline mode" in low_msg:
+        if "unsupported pipeline mode" in low_msg or "unsupported chart grammar mode" in low_msg:
             err_code = "ERR_UNSUPPORTED_MODE"
             field_path = "mode"
-            valid_options = list(CANONICAL_ALL_MODES)
-            hint = "Choose one of 'valid_options' or run 'list-modes'."
+            m_md = re.search(r"mode[:\s]+['\"]?([A-Za-z0-9_\-]+)['\"]?", msg, re.IGNORECASE)
+            bad_md = m_md.group(1) if m_md else None
+            all_modes = list(CANONICAL_ALL_MODES)
+            valid_options = all_modes
+            valid_values = _rank_close_values(bad_md, list(CANONICAL_ALL_MODES) + list(GRAMMAR_ALIAS_MODES), limit=8)
+            best_m = valid_values[0] if valid_values else "chart_grammar"
+            fix_hint = (
+                f"Replace mode={bad_md!r} with {best_m!r} (for general CSV/Excel tables use 'chart_grammar' or run 'propose <file> -o task_config.json')."
+            )
+            hint = fix_hint
+        elif "layerspec.mark must be one of" in low_msg:
+            err_code = "ERR_INVALID_MARK"
+            field_path = "panels[0].layers[0].mark"
+            m_mk = re.search(r"got\s+['\"]([^'\"]+)['\"]", msg)
+            bad_mk = m_mk.group(1) if m_mk else None
+            natural_aliases = ["line", "scatter", "bar", "stacked_bar", "box", "violin", "heatmap", "area", "errorbar"]
+            all_marks = list(chart_grammar.SUPPORTED_LAYER_MARKS)
+            valid_options = all_marks
+            valid_values = _rank_close_values(bad_mk, natural_aliases + all_marks, limit=8)
+            best_mk = valid_values[0] if valid_values else "line_scatter"
+            fix_hint = (
+                f"Replace mark={bad_mk!r} with {best_mk!r} (accepted natural aliases: line, bar, stacked_bar, box, violin, heatmap, area, errorbar)."
+            )
+            hint = fix_hint
+        elif "style preset not found" in low_msg or "style_preset" in low_msg:
+            err_code = "ERR_STYLE_PRESET_NOT_FOUND"
+            field_path = "style_preset"
+            m_sp = re.search(r"(?:not found|got|invalid)[:\s]+['\"]?([^'\"\s,]+)['\"]?", msg, re.IGNORECASE)
+            bad_sp = m_sp.group(1) if m_sp else None
+            all_presets = sorted(set(origin_theme.BUILTIN_STYLE_ALIASES.values()))
+            valid_options = all_presets
+            valid_values = _rank_close_values(bad_sp, all_presets, limit=8)
+            best_sp = valid_values[0] if valid_values else "style_publication_minimal"
+            fix_hint = f"Replace style_preset with {best_sp!r} (or omit to use 'style_publication_minimal')."
+            hint = fix_hint
         elif "journal_spec" in low_msg:
             if err_code == "ERR_CONFIG_VALIDATION":
                 err_code = "ERR_JOURNAL_SPEC"
             field_path = field_path or "journal_spec"
-            valid_options = list(getattr(origin_theme, "VALID_JOURNAL_SPECS", ()))
-            hint = "Use one of 'valid_options' for --journal-spec / journal_spec."
+            m_js = re.search(r"(?:journal_spec|got)\s+['\"]([^'\"]+)['\"]", msg, re.IGNORECASE)
+            bad_js = m_js.group(1) if m_js else None
+            all_js = list(getattr(origin_theme, "VALID_JOURNAL_SPECS", ()))
+            valid_options = all_js
+            valid_values = _rank_close_values(bad_js, all_js, limit=8)
+            best_js = valid_values[0] if valid_values else "nature_single_89mm"
+            fix_hint = f"Replace journal_spec with {best_js!r} (single column: 'nature_single_89mm', multi-panel: 'nature_double_183mm')."
+            hint = fix_hint
         elif "column" in low_msg and ("not found" in low_msg or "available" in low_msg):
-            if err_code == "ERR_CONFIG_VALIDATION":
+            if err_code in ("ERR_CONFIG_VALIDATION", "ERR_MISSING_KEY"):
                 err_code = "ERR_DATA_COLUMN_NOT_FOUND"
-            field_path = field_path or "data"
-            hint = "Run 'inspect <data_file>' first to verify exact column headers and units."
+            field_path = "data"
+            m_col = re.search(r"column\s+['\"]([^'\"]+)['\"]", msg, re.IGNORECASE)
+            bad_col = m_col.group(1) if m_col else None
+            m_avail = re.search(r"available(?:\s+columns)?\s*[:=]\s*\[([^\]]+)\]", msg, re.IGNORECASE)
+            if m_avail:
+                avail_cols = [c.strip().strip("'\"") for c in m_avail.group(1).split(",") if c.strip().strip("'\"")]
+                valid_values = _rank_close_values(bad_col, avail_cols, limit=8)
+                if valid_values:
+                    fix_hint = f"Replace column {bad_col!r} with {valid_values[0]!r} (available: {valid_values[:5]})."
+            if not fix_hint:
+                fix_hint = "Run 'propose <data_file>' or 'inspect <data_file>' first to verify exact column headers."
+            hint = fix_hint
+        elif "axisspec.scale must be one of" in low_msg:
+            err_code = "ERR_AXIS_SCALE"
+            field_path = "panels[0].y1_axis.scale"
+            m_sc = re.search(r"got\s+['\"]([^'\"]+)['\"]", msg)
+            bad_sc = m_sc.group(1) if m_sc else None
+            all_sc = list(getattr(origin_theme, "VALID_AXIS_SCALES", ("linear", "log10")))
+            valid_options = all_sc
+            valid_values = _rank_close_values(bad_sc, all_sc, limit=6)
+            fix_hint = f"Set axis scale to one of {all_sc} (e.g. 'linear' or 'log10')."
+            hint = fix_hint
+        elif "marker_every" in low_msg:
+            field_path = field_path or "marker_every"
+            fix_hint = "Set marker_every to an integer >= 1 (e.g. 5 or 10), or omit it."
+            hint = fix_hint
+        elif "y_headroom_pct" in low_msg:
+            field_path = field_path or "y_headroom_pct"
+            fix_hint = "Set y_headroom_pct to a number between 0 and 100 (recommended: 15 to 25)."
+            hint = fix_hint
 
     session_entered = bool(getattr(exc, "_origin_session_entered", False))
     eff_exec_mode = "origin_native" if (session_entered and execution_mode == "error") else execution_mode
@@ -3275,6 +4571,7 @@ def _format_cli_exception(
         "exception_type": exc.__class__.__name__,
         "message": msg,
         "hint": hint,
+        "fix_hint": fix_hint or hint,
     }
     if cmd:
         out["command"] = cmd
@@ -3282,6 +4579,8 @@ def _format_cli_exception(
         out["config_file"] = str(config_path)
     if field_path:
         out["field_path"] = field_path
+    if valid_values:
+        out["valid_values"] = valid_values
     if valid_options:
         out["valid_options"] = valid_options
     return out
@@ -3516,7 +4815,13 @@ def cmd_validate_config(
 
         if blocking:
             _, first_code, first_msg = validator.classify_finding(blocking[0])
-            return {
+            blk_region = str(blocking[0].get("region") or "").strip() or None
+            blk_fix = (
+                f"Fix '{blk_region}': {first_msg}"
+                if blk_region and first_msg
+                else "Resolve the blocking finding(s) in task_config.json before calling 'run'."
+            )
+            res_blk: Dict[str, Any] = {
                 "status": "error",
                 "execution_mode": "validate_only",
                 "mode": effective_mode,
@@ -3524,12 +4829,16 @@ def cmd_validate_config(
                 "resolved_output_dir": str(out_dir),
                 "error_code": first_code or "ERR_SEMANTIC_VALIDATION",
                 "message": first_msg or "Blocking validation error.",
-                "hint": "Resolve the blocking finding(s) in task_config.json before calling 'run'.",
+                "hint": blk_fix,
+                "fix_hint": blk_fix,
                 "blocking_errors": blocking,
                 "warnings": warnings_list,
                 "findings": findings,
                 "summary": summary,
             }
+            if blk_region:
+                res_blk["field_path"] = blk_region
+            return res_blk
 
         return {
             "status": "valid",
@@ -3569,6 +4878,17 @@ def main() -> None:
     p_insp.add_argument("--suggest", action="store_true", help="Suggest a chart and portable starter config for a table")
     p_insp.add_argument("--skip-origin", dest="skip_origin", action="store_true", default=False, help="Offline inspection for .oth/.pal/.otpu without launching OriginPro")
 
+    p_prop = sub.add_parser(
+        "propose",
+        help="Smart publication-ready starter task_config.json proposal from CSV/TSV/Excel (auto-pairs error bars, splits incompatible units, sets journal_spec)",
+    )
+    p_prop.add_argument("target", help="Path to CSV/TSV/Excel data table")
+    p_prop.add_argument("-o", "--output", dest="output", default=None, help="Write proposed starter_config directly to path as UTF-8 (no BOM)")
+    p_prop.add_argument("--journal-spec", dest="journal_spec", default=None, help="Optional journal_spec override (default: nature_single_89mm or nature_double_183mm)")
+    p_prop.add_argument("--style-preset", dest="style_preset", default=None, help="Optional style_preset override (auto-inferred from headers by default)")
+    p_prop.add_argument("--sheet", dest="sheet", default=0, help="Excel sheet name or 0-based index (default 0)")
+    p_prop.add_argument("--output-dir", dest="output_dir", default="./out_figure", help="Target output_dir embedded in starter_config (default ./out_figure)")
+
     p_insp_opju = sub.add_parser("inspect-opju", help="Read-only copy-first inspection of an existing Origin .opju/.opj project")
     p_insp_opju.add_argument("target", help="Path to .opju or .opj project file")
 
@@ -3598,8 +4918,14 @@ def main() -> None:
     p_ltpl.add_argument("--include-system", dest="include_system", action="store_true", default=False, help="Also list built-in templates/themes in Origin install folder")
     p_ltpl.add_argument("--limit", dest="limit", type=int, default=200, help="Max items per category (default 200)")
 
-    sub.add_parser("doctor", help="Detect installed Origin versions, active COM server, User Files templates, Python runtime, and compatibility tier")
-    sub.add_parser("check-origin", help="Alias for 'doctor': inspect Origin multi-version compatibility")
+    p_doc = sub.add_parser("doctor", help="Detect installed Origin versions, active COM server, User Files templates, Python runtime, and compatibility tier")
+    p_doc.add_argument("--live", action="store_true", default=False, help="Run live OriginPro COM capability probes (and refresh local profile cache)")
+    p_doc.add_argument("--report", dest="report", default=None, help="Write anonymized compatibility report JSON to this path")
+    p_doc.add_argument("--force-refresh", dest="force_refresh", action="store_true", default=False, help="Bypass cached live probe profile when --live is set")
+    p_chk = sub.add_parser("check-origin", help="Alias for 'doctor': inspect Origin multi-version compatibility")
+    p_chk.add_argument("--live", action="store_true", default=False, help="Run live OriginPro COM capability probes")
+    p_chk.add_argument("--report", dest="report", default=None, help="Write anonymized compatibility report JSON to this path")
+    p_chk.add_argument("--force-refresh", dest="force_refresh", action="store_true", default=False, help="Bypass cached live probe profile when --live is set")
 
     p_ext_st = sub.add_parser(
         "extract-style",
@@ -3737,6 +5063,8 @@ def main() -> None:
             out: Any = cmd_scan(args)
         elif args.cmd == "inspect":
             out = cmd_inspect(args)
+        elif args.cmd == "propose":
+            out = cmd_propose(args)
         elif args.cmd == "inspect-opju":
             resolved_opju_cli = origin_compat.resolve_local_origin_asset(
                 args.target,
@@ -3766,7 +5094,12 @@ def main() -> None:
         elif args.cmd in origin_edit_engine.EDIT_CLI_SUBCOMMANDS:
             out = origin_edit_engine.dispatch_edit_cli_args(args)
         elif args.cmd in ("doctor", "check-origin"):
-            out = origin_compat.detect_installed_origins()
+            out = _run_doctor_command(
+                origin_compat,
+                live=bool(getattr(args, "live", False)),
+                report=getattr(args, "report", None),
+                force_refresh=bool(getattr(args, "force_refresh", False)),
+            )
         elif args.cmd == "list-modes":
             grammar_modes = sorted(chart_grammar.SUPPORTED_GRAMMAR_MODES)
             domain_modes = list(CANONICAL_DOMAIN_MODES)
@@ -3920,6 +5253,8 @@ def main() -> None:
 
     print(json.dumps(out, ensure_ascii=False, indent=2))
     if args.cmd == "validate" and isinstance(out, dict) and out.get("status") != "valid":
+        sys.exit(2)
+    if args.cmd == "propose" and isinstance(out, dict) and out.get("status") == "error":
         sys.exit(2)
     if args.cmd in ("run", "run-batch", "deploy", "rollback", "audit-opju", "audit-paper") and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
         sys.exit(2)

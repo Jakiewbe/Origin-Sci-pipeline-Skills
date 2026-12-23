@@ -241,6 +241,70 @@ ORIGIN_TEMPLATE_BY_MARK: Dict[str, Optional[str]] = {
     "pie_3d": "PIE",
 }
 
+LAYER_MARK_ALIASES: Dict[str, str] = {
+    "line": "line_scatter",
+    "lines": "line_scatter",
+    "line_only": "line_scatter",
+    "bar": "bar_grouped_gradient",
+    "bars": "bar_grouped_gradient",
+    "column": "bar_grouped_gradient",
+    "columns": "bar_grouped_gradient",
+    "grouped_bar": "bar_grouped_gradient",
+    "stacked_bar": "bar_stacked",
+    "stacked_bar_100": "bar_stacked_100pct",
+    "100pct_stacked_bar": "bar_stacked_100pct",
+    "box": "stat_box_jitter",
+    "boxplot": "stat_box_jitter",
+    "violin": "violin_box",
+    "heatmap": "matrix_heatmap",
+    "errorbar": "line_scatter",
+    "error_bar": "line_scatter",
+    "area": "line_band",
+    "band": "line_band",
+    "step": "step_line",
+    "contour": "contour_pseudocolor",
+    "contour_2d": "contour_pseudocolor",
+}
+
+_PURE_LINE_MARK_ALIASES = frozenset({"line", "lines", "line_only"})
+
+
+def normalize_layer_mark(raw_mark: Any, *, has_yerr: bool = False) -> Tuple[str, Dict[str, Any]]:
+    """Normalize natural mark aliases (e.g. 'line', 'bar', 'box', 'heatmap') before validation.
+
+    Returns `(canonical_mark, implied_defaults)`. Unknown marks are returned normalized as-is
+    so `LayerSpec.validate()` emits a clear error for `validate` to enrich with suggestions.
+    """
+    tok = re.sub(r"[\s\-]+", "_", str(raw_mark if raw_mark is not None else "line_scatter").strip().lower())
+    if not tok:
+        tok = "line_scatter"
+    if tok in _PURE_LINE_MARK_ALIASES:
+        return "line_scatter", {"marker_style": "none"}
+    if tok in ("errorbar", "error_bar"):
+        return "line_scatter", ({"has_yerr": True} if has_yerr else {})
+    if tok in LAYER_MARK_ALIASES:
+        return LAYER_MARK_ALIASES[tok], {}
+    return tok, {}
+
+
+def _validate_marker_every(value: Any, *, field_name: str = "marker_every") -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{field_name} must be a positive integer >= 1, got {value!r}")
+    return int(value)
+
+
+def _validate_y_headroom_pct(value: Any, *, field_name: str = "y_headroom_pct") -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number in [0, 100], got {value!r}")
+    fv = float(value)
+    if not math.isfinite(fv) or fv < 0.0 or fv > 100.0:
+        raise ValueError(f"{field_name} must be a finite number in [0, 100], got {value!r}")
+    return fv
+
 
 def _as_float_list(seq: Optional[Sequence[Any]], field_name: str = "values") -> Optional[List[float]]:
     if seq is None:
@@ -373,6 +437,7 @@ class SeriesSpec:
     line_width_pt: float = 2.8
     marker_style: str = "none"
     marker_size_pt: float = 6.0
+    marker_every: Optional[int] = None
     fill_alpha: Optional[float] = None
     fill_to_baseline: bool = False
     show_value_labels: bool = False
@@ -399,6 +464,7 @@ class SeriesSpec:
         self.fill_to_baseline = bool(self.fill_to_baseline)
         if self.fill_to_baseline and self.fill_alpha is None:
             self.fill_alpha = 0.28
+        self.marker_every = _validate_marker_every(self.marker_every, field_name=f"Series '{self.name}'.marker_every")
         self.label_placement = _normalize_label_placement_token(self.label_placement)
         if self.label_format is not None:
             self.label_format = str(self.label_format)
@@ -462,6 +528,20 @@ class SeriesSpec:
             d["y_unit"] = d.pop("unit")
         else:
             d.pop("unit", None)
+        if "marker" in d and d.get("marker_style") is None:
+            d["marker_style"] = str(d.pop("marker"))
+        else:
+            d.pop("marker", None)
+        if "values" in d and d.get("y") is None:
+            d["y"] = d.pop("values")
+        else:
+            d.pop("values", None)
+        if "errors" in d and d.get("y_err") is None:
+            d["y_err"] = d.pop("errors")
+        else:
+            d.pop("errors", None)
+        for col_extra in ("x_col", "y_col", "y_err_col", "yerr_col", "file", "table_key", "sheet"):
+            d.pop(col_extra, None)
         return cls(**d)
 
 
@@ -543,6 +623,7 @@ class AxisSpec:
     tick_policy: Dict[str, Any] = field(default_factory=dict)
     breaks: List[Dict[str, Any]] = field(default_factory=list)
     linked_top: Optional[Dict[str, Any]] = None
+    y_headroom_pct: Optional[float] = None
 
     def __post_init__(self) -> None:
         w = str(self.which).strip().lower()
@@ -562,19 +643,23 @@ class AxisSpec:
             self.categories = [str(c) for c in self.categories]
         if self.major_step is not None:
             self.major_step = float(self.major_step)
+        self.y_headroom_pct = _validate_y_headroom_pct(self.y_headroom_pct, field_name=f"AxisSpec({self.which}).y_headroom_pct")
         self.breaks = _normalize_axis_breaks(self.breaks)
         self.linked_top = _normalize_linked_top(self.linked_top)
         if self.origin_rich_label is None:
             self.origin_rich_label = ot.format_origin_axis_title(self.label, bold=True)
-        if not self.tick_policy:
-            if self.axis_kind == "dual_y_right":
-                self.tick_policy = ot.resolve_axis_tick_policy(
-                    self.axis_kind, self.scale, right_axis_color=self.color
-                )
-            else:
-                self.tick_policy = ot.resolve_axis_tick_policy(
-                    self.axis_kind, self.scale, left_axis_color=self.color
-                )
+        if self.axis_kind == "dual_y_right":
+            base_policy = ot.resolve_axis_tick_policy(
+                self.axis_kind, self.scale, right_axis_color=self.color
+            )
+        else:
+            base_policy = ot.resolve_axis_tick_policy(
+                self.axis_kind, self.scale, left_axis_color=self.color
+            )
+        if self.tick_policy:
+            self.tick_policy = {**base_policy, **dict(self.tick_policy)}
+        else:
+            self.tick_policy = base_policy
         self.validate()
 
     def validate(self) -> None:
@@ -606,6 +691,12 @@ class AxisSpec:
         d = copy.deepcopy(data)
         if d.get("limits") is not None:
             d["limits"] = tuple(d["limits"])
+        if d.get("rotation") is not None:
+            tp = dict(d.get("tick_policy") or {}) if isinstance(d.get("tick_policy"), dict) else {}
+            tp.setdefault("rotation", float(d.pop("rotation")))
+            d["tick_policy"] = tp
+        else:
+            d.pop("rotation", None)
         allowed = set(cls.__dataclass_fields__.keys())
         d = {k: v for k, v in d.items() if k in allowed}
         return cls(**d)
@@ -808,9 +899,11 @@ class LayerSpec:
     hide_contour_lines: bool = True
     origin_template: Optional[str] = None
     origin_plot_type: Optional[int] = None
+    marker_every: Optional[int] = None
     style_overrides: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        raw_mark_in = self.mark
         ya = str(self.y_axis).strip().lower()
         if ya in ("y", "left", "left_y"):
             ya = "y1"
@@ -821,6 +914,18 @@ class LayerSpec:
             s if isinstance(s, SeriesSpec) else SeriesSpec.from_dict(s)
             for s in self.series
         ]
+        has_yerr_any = any(s.y_err is not None for s in self.series)
+        canon_mark, implied = normalize_layer_mark(raw_mark_in, has_yerr=has_yerr_any)
+        self.mark = canon_mark
+        self.marker_every = _validate_marker_every(self.marker_every, field_name=f"LayerSpec '{self.layer_id}'.marker_every")
+        if self.marker_every is not None:
+            for s in self.series:
+                if s.marker_every is None:
+                    s.marker_every = self.marker_every
+        if implied.get("marker_style") == "none":
+            for s in self.series:
+                if not s.marker_style or s.marker_style == "none":
+                    s.marker_style = "none"
         if self.categories is not None:
             self.categories = [str(c) for c in self.categories]
         self.palette_colors = [ot.normalize_hex(c) for c in self.palette_colors]
@@ -836,7 +941,10 @@ class LayerSpec:
         if self.label_offset_y is not None:
             self.label_offset_y = int(round(float(self.label_offset_y)))
         if self.origin_plot_type is None and self.mark in ORIGIN_PLOT_ID_BY_MARK:
-            self.origin_plot_type = ORIGIN_PLOT_ID_BY_MARK[self.mark]
+            if implied.get("marker_style") == "none" and self.series and all(s.marker_style == "none" for s in self.series):
+                self.origin_plot_type = 200
+            else:
+                self.origin_plot_type = ORIGIN_PLOT_ID_BY_MARK[self.mark]
         if self.origin_template is None and self.mark in ORIGIN_TEMPLATE_BY_MARK:
             self.origin_template = ORIGIN_TEMPLATE_BY_MARK[self.mark]
         if self.mark == "bar_stacked_100pct":
@@ -901,9 +1009,33 @@ class LayerSpec:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "LayerSpec":
         d = copy.deepcopy(data)
-        for extra_k in ("matrix_x", "matrix_y", "matrix_z", "z_unit", "y_labels"):
+        layer_default_marker = d.pop("marker_style", d.pop("marker", None))
+        if d.pop("line_only", False) and layer_default_marker is None:
+            layer_default_marker = "none"
+        for extra_k in (
+            "matrix_x",
+            "matrix_y",
+            "matrix_z",
+            "z_unit",
+            "y_labels",
+            "input_file",
+            "x_col",
+            "sheet",
+            "header_row",
+            "clean_sample_prefix",
+        ):
             d.pop(extra_k, None)
-        d["series"] = [SeriesSpec.from_dict(s) for s in d.get("series", [])]
+        raw_series = d.get("series", [])
+        built_series: List[SeriesSpec] = []
+        for s in raw_series:
+            if isinstance(s, SeriesSpec):
+                built_series.append(s)
+            else:
+                sd = dict(s)
+                if layer_default_marker is not None and sd.get("marker_style") is None and sd.get("marker") is None:
+                    sd["marker_style"] = str(layer_default_marker)
+                built_series.append(SeriesSpec.from_dict(sd))
+        d["series"] = built_series
         return cls(**d)
 
 
@@ -1395,8 +1527,9 @@ def _compile_bar_grouped_gradient(
         if vals is None and s_tbl is not None and s_item.get("y_col") is not None:
             vals = _extract_column_from_table(s_tbl, s_item["y_col"])
         errs = s_item.get("errors", s_item.get("y_err"))
-        if errs is None and s_tbl is not None and s_item.get("y_err_col") is not None:
-            errs = _extract_column_from_table(s_tbl, s_item["y_err_col"])
+        err_col_ref = s_item.get("y_err_col", s_item.get("yerr_col"))
+        if errs is None and s_tbl is not None and err_col_ref is not None:
+            errs = _extract_column_from_table(s_tbl, err_col_ref)
 
         c_hex = ot.normalize_hex(s_item["color"]) if s_item.get("color") else resolved_colors[idx]
         grad_info = ot.compute_gradient_pair_and_label_color(c_hex)
@@ -1429,7 +1562,7 @@ def _compile_bar_grouped_gradient(
                 "sheet": s_item.get("sheet", cfg.get("sheet", 0)),
                 "x_col": s_item.get("x_col", cfg.get("x_col", 0)),
                 "y_col": s_item.get("y_col"),
-                "y_err_col": s_item.get("y_err_col"),
+                "y_err_col": s_item.get("y_err_col", s_item.get("yerr_col")),
             }
 
         lbl_kw = _extract_label_style_kwargs(s_item, cfg)
@@ -1493,11 +1626,19 @@ def _compile_bar_grouped_gradient(
         style_overrides=dict(cfg.get("style_overrides") or {}),
     )
 
+    x_tp_bar: Dict[str, Any] = {}
+    if isinstance(cfg.get("x_axis"), dict) and isinstance(cfg["x_axis"].get("tick_policy"), dict):
+        x_tp_bar.update(cfg["x_axis"]["tick_policy"])
+    if isinstance(cfg.get("x_axis"), dict) and cfg["x_axis"].get("rotation") is not None:
+        x_tp_bar.setdefault("rotation", float(cfg["x_axis"]["rotation"]))
+    elif cfg.get("x_rotation") is not None:
+        x_tp_bar.setdefault("rotation", float(cfg["x_rotation"]))
     x_ax = AxisSpec(
         which="x",
         label=cfg.get("x_label", ""),
         axis_kind="categorical",
         categories=categories,
+        tick_policy=x_tp_bar,
     )
     y_ax = AxisSpec(
         which="y1",
@@ -1506,6 +1647,7 @@ def _compile_bar_grouped_gradient(
         axis_kind="quantitative",
         scale=cfg.get("y_scale", "linear"),
         limits=tuple(cfg["y_limits"]) if cfg.get("y_limits") is not None else None,
+        y_headroom_pct=cfg.get("y_headroom_pct"),
     )
     guides = _build_guides_from_cfg(cfg.get("guides", []), theme)
 
@@ -1716,6 +1858,7 @@ def _compile_line_scatter_layer(
     shared_x: Optional[List[Any]] = None,
     foreground_over_bars: bool = False,
     y2_axis_color: Optional[str] = None,
+    mark_override: str = "line_scatter",
 ) -> LayerSpec:
     clean_prefix = bool(block.get("clean_sample_prefix", theme.get("clean_sample_prefix", True)))
     tbl = _lookup_loaded_table(loaded_tables, block.get("table_key"), block.get("input_file"), "main")
@@ -1769,7 +1912,17 @@ def _compile_line_scatter_layer(
         resolved_colors = ot.resolve_series_colors(len(raw_series), roles=roles, scheme=eff_scheme)
 
     default_lw = float(theme.get("curve_linewidth", 3.0))
-    default_marker = "circle_solid" if foreground_over_bars else block.get("marker_style", "circle_solid")
+    eff_mark = str(mark_override or "line_scatter").strip().lower()
+    block_marker_val = block.get("marker_style", block.get("marker"))
+    line_only_blk = bool(block.get("line_only", False))
+    if line_only_blk and block_marker_val is None and eff_mark != "scatter":
+        block_marker_val = "none"
+    default_marker = (
+        "circle_solid"
+        if (foreground_over_bars and block_marker_val is None)
+        else (str(block_marker_val) if block_marker_val is not None else "circle_solid")
+    )
+    block_marker_every = _validate_marker_every(block.get("marker_every"), field_name=f"Layer '{layer_id}'.marker_every")
 
     compiled: List[SeriesSpec] = []
     for idx, s_item in enumerate(raw_series):
@@ -1781,27 +1934,33 @@ def _compile_line_scatter_layer(
         if yv is None and s_tbl is not None and s_item.get("y_col") is not None:
             yv = _extract_column_from_table(s_tbl, s_item["y_col"])
         yerr = s_item.get("y_err", s_item.get("errors"))
-        if yerr is None and s_tbl is not None and s_item.get("y_err_col") is not None:
-            yerr = _extract_column_from_table(s_tbl, s_item["y_err_col"])
+        s_yerr_col = s_item.get("y_err_col", s_item.get("yerr_col"))
+        if yerr is None and s_tbl is not None and s_yerr_col is not None:
+            yerr = _extract_column_from_table(s_tbl, s_yerr_col)
 
         c_hex = ot.normalize_hex(s_item["color"]) if s_item.get("color") else resolved_colors[idx]
         fill_base_flag = bool(
             s_item.get(
                 "fill_to_baseline",
-                block.get("fill_to_baseline", False),
+                block.get("fill_to_baseline", eff_mark == "line_band" and s_item.get("y_low") is None and s_item.get("y_high") is None),
             )
         )
         role_tok_ls = str(s_item.get("role") or "").strip().lower()
         is_smooth_spectral_role = fill_base_flag or role_tok_ls in ("baseline", "component", "fit", "envelope")
-        if s_item.get("marker_style") is not None:
-            m_style = str(s_item["marker_style"])
-        elif block.get("marker_style") is not None:
-            m_style = str(block["marker_style"])
+        s_marker_val = s_item.get("marker_style", s_item.get("marker"))
+        if s_marker_val is not None:
+            m_style = str(s_marker_val)
+        elif block_marker_val is not None:
+            m_style = str(block_marker_val)
         elif is_smooth_spectral_role:
             m_style = "none"
         else:
             m_style = default_marker
-        l_style = s_item.get("line_style", "solid")
+        l_style = s_item.get("line_style", "none" if eff_mark == "scatter" else "solid")
+        s_marker_every = _validate_marker_every(
+            s_item.get("marker_every", block_marker_every),
+            field_name=f"Series '{s_item.get('name', idx + 1)}'.marker_every",
+        )
 
         src_ref = None
         if block.get("input_file") or s_item.get("file") or s_item.get("y_col") is not None:
@@ -1810,7 +1969,7 @@ def _compile_line_scatter_layer(
                 "sheet": s_item.get("sheet", block.get("sheet", 0)),
                 "x_col": s_item.get("x_col", block.get("x_col", 0)),
                 "y_col": s_item.get("y_col"),
-                "y_err_col": s_item.get("y_err_col"),
+                "y_err_col": s_yerr_col,
             }
 
         s_lbl_kw = _extract_label_style_kwargs(s_item, block)
@@ -1853,6 +2012,7 @@ def _compile_line_scatter_layer(
                 line_width_pt=float(s_item.get("line_width_pt", default_lw)),
                 marker_style=m_style,
                 marker_size_pt=float(s_item.get("marker_size_pt", 7.5)),
+                marker_every=s_marker_every,
                 fill_alpha=eff_fill_alpha,
                 fill_to_baseline=fill_base_flag,
                 show_value_labels=eff_ls_show,
@@ -1875,7 +2035,7 @@ def _compile_line_scatter_layer(
 
     return LayerSpec(
         layer_id=layer_id,
-        mark="line_scatter",
+        mark=eff_mark,
         y_axis=y_axis,
         series=compiled,
         color_scheme=default_scheme,
@@ -1888,6 +2048,7 @@ def _compile_line_scatter_layer(
         label_fontsize_pt=ly_ls_lbl["label_fontsize_pt"],
         label_offset_y=ly_ls_lbl["label_offset_y"],
         origin_plot_type=plot_id,
+        marker_every=block_marker_every,
     )
 
 
@@ -3374,7 +3535,10 @@ def _compile_universal_chart_grammar(
         is_pie_panel = str(p_cfg.get("coord", "")).strip().lower() == "pie"
         sub_z_ax: Optional[AxisSpec] = None
         cats_found: Optional[List[str]] = None
-        has_bar_bg = any("bar" in str(l_item.get("mark", "")).lower() for l_item in raw_layers)
+        has_bar_bg = any(
+            "bar" in normalize_layer_mark(l_item.get("mark", "line_scatter"))[0]
+            for l_item in raw_layers
+        )
         y2_cfg = p_cfg.get("y2_axis")
         explicit_y2_col = (
             ot.normalize_hex(y2_cfg["color"])
@@ -3383,38 +3547,52 @@ def _compile_universal_chart_grammar(
         )
 
         for l_idx, l_cfg in enumerate(raw_layers):
-            mark = str(l_cfg.get("mark", "line_scatter")).lower()
-            ya = l_cfg.get("y_axis", "y1")
-            lid = l_cfg.get("layer_id", f"{pid}_layer_{l_idx + 1}")
+            raw_series_chk = l_cfg.get("series", l_cfg.get("curves", [])) or []
+            has_yerr_cfg = any(
+                isinstance(s_c, dict) and any(s_c.get(k) is not None for k in ("y_err", "errors", "y_err_col", "yerr_col"))
+                for s_c in raw_series_chk
+            )
+            mark, implied_mk = normalize_layer_mark(l_cfg.get("mark", "line_scatter"), has_yerr=has_yerr_cfg)
+            eff_l_base = dict(l_cfg)
+            if implied_mk.get("marker_style") and eff_l_base.get("marker_style") is None and eff_l_base.get("marker") is None:
+                eff_l_base["marker_style"] = implied_mk["marker_style"]
+            if bool(p_cfg.get("line_only", cfg.get("line_only", False))) and "line_only" not in eff_l_base:
+                eff_l_base["line_only"] = True
+            if eff_l_base.get("marker_every") is None:
+                inh_me = p_cfg.get("marker_every", cfg.get("marker_every"))
+                if inh_me is not None:
+                    eff_l_base["marker_every"] = inh_me
+            ya = eff_l_base.get("y_axis", "y1")
+            lid = eff_l_base.get("layer_id", f"{pid}_layer_{l_idx + 1}")
             if mark in ("pie", "pie_2d", "pie_3d"):
                 ly, pie_cats, pie_meta = _compile_pie_layer(
-                    l_cfg, p_cfg, cfg, theme, loaded_tables, layer_id=lid
+                    eff_l_base, p_cfg, cfg, theme, loaded_tables, layer_id=lid
                 )
                 cats_found = cats_found or pie_cats
                 p_extra_meta.update(pie_meta)
                 is_pie_panel = True
                 p_layers.append(ly)
-            elif mark == "deconv_envelope" or l_cfg.get("pre_fitted_components") is not None:
+            elif mark == "deconv_envelope" or eff_l_base.get("pre_fitted_components") is not None:
                 ly, dec_guides = _compile_deconv_envelope_layer(
-                    l_cfg, p_cfg, theme, loaded_tables, y_axis=ya, layer_id=lid
+                    eff_l_base, p_cfg, theme, loaded_tables, y_axis=ya, layer_id=lid
                 )
                 p_auto_guides.extend(dec_guides)
                 p_layers.append(ly)
             elif mark in ("bar_stacked", "bar_stacked_100pct"):
                 ly, l_cats = _compile_bar_stacked_layer(
-                    l_cfg, theme, loaded_tables, force_100pct=(mark == "bar_stacked_100pct"), y_axis=ya, layer_id=lid
+                    eff_l_base, theme, loaded_tables, force_100pct=(mark == "bar_stacked_100pct"), y_axis=ya, layer_id=lid
                 )
                 cats_found = cats_found or l_cats
                 p_layers.append(ly)
             elif mark == "bar_grouped_gradient":
-                sub_f = _compile_bar_grouped_gradient(l_cfg, theme, loaded_tables)
+                sub_f = _compile_bar_grouped_gradient(eff_l_base, theme, loaded_tables)
                 ly = sub_f.panels[0].layers[0]
                 ly.y_axis = ya
                 ly.layer_id = lid
                 cats_found = cats_found or ly.categories
                 p_layers.append(ly)
-            elif mark in ("contour_pseudocolor", "contour_2d", "matrix_heatmap", "heatmap"):
-                eff_l_cfg = dict(l_cfg)
+            elif mark in ("contour_pseudocolor", "matrix_heatmap"):
+                eff_l_cfg = dict(eff_l_base)
                 s0_l = (
                     eff_l_cfg["series"][0]
                     if (isinstance(eff_l_cfg.get("series"), list) and eff_l_cfg["series"] and isinstance(eff_l_cfg["series"][0], dict))
@@ -3457,7 +3635,7 @@ def _compile_universal_chart_grammar(
                             and cfg.get(inh_k) is not None
                         ):
                             eff_l_cfg[inh_k] = cfg[inh_k]
-                if mark in ("matrix_heatmap", "heatmap"):
+                if mark == "matrix_heatmap":
                     sub_c = _compile_matrix_heatmap_new(eff_l_cfg, theme, loaded_tables)
                 else:
                     sub_c = _compile_contour_pseudocolor_2d(eff_l_cfg, theme, loaded_tables)
@@ -3468,24 +3646,31 @@ def _compile_universal_chart_grammar(
                 if sub_z_ax is None and sub_pnl_c.z_axis is not None:
                     sub_z_ax = sub_pnl_c.z_axis
                 p_layers.append(ly)
-            elif mark == "line_scatter":
+            elif mark in ("line_scatter", "scatter", "line_band"):
                 ly = _compile_line_scatter_layer(
-                    l_cfg,
+                    eff_l_base,
                     theme,
                     loaded_tables,
                     y_axis=ya,
                     layer_id=lid,
                     foreground_over_bars=has_bar_bg,
                     y2_axis_color=(explicit_y2_col if ya == "y2" else None),
+                    mark_override=mark,
                 )
                 p_layers.append(ly)
             else:
-                p_layers.append(LayerSpec.from_dict(l_cfg))
+                eff_l_base["mark"] = mark
+                eff_l_base.setdefault("layer_id", lid)
+                eff_l_base.setdefault("y_axis", ya)
+                p_layers.append(LayerSpec.from_dict(eff_l_base))
 
         has_y2 = any(ly.y_axis == "y2" for ly in p_layers)
         x_cfg = p_cfg.get("x_axis", {})
         y1_cfg = p_cfg.get("y1_axis", {})
 
+        x_tp_cfg: Dict[str, Any] = dict(x_cfg.get("tick_policy") or {}) if isinstance(x_cfg.get("tick_policy"), dict) else {}
+        if x_cfg.get("rotation") is not None and "rotation" not in x_tp_cfg:
+            x_tp_cfg["rotation"] = float(x_cfg["rotation"])
         x_ax = AxisSpec(
             which="x",
             label=x_cfg.get("label", p_cfg.get("x_label", "")),
@@ -3496,6 +3681,7 @@ def _compile_universal_chart_grammar(
             invert=bool(x_cfg.get("invert", False)),
             categories=x_cfg.get("categories", cats_found),
             major_step=float(x_cfg["major_step"]) if x_cfg.get("major_step") is not None else None,
+            tick_policy=x_tp_cfg,
             breaks=x_cfg.get("breaks", p_cfg.get("x_breaks", [])),
             linked_top=x_cfg.get("linked_top", p_cfg.get("linked_top_x")),
         )
@@ -3516,6 +3702,8 @@ def _compile_universal_chart_grammar(
             y1_inv_val = bool(p_cfg["y_invert"])
         else:
             y1_inv_val = bool(has_hm_y1)
+        y1_tp_cfg: Dict[str, Any] = dict(y1_cfg.get("tick_policy") or {}) if isinstance(y1_cfg.get("tick_policy"), dict) else {}
+        y1_headroom = y1_cfg.get("y_headroom_pct", p_cfg.get("y_headroom_pct", cfg.get("y_headroom_pct")))
         y1_ax = AxisSpec(
             which="y1",
             label=y1_cfg.get("label", p_cfg.get("y_label", "Y")),
@@ -3530,7 +3718,9 @@ def _compile_universal_chart_grammar(
             categories=y1_cats,
             color=y1_cfg.get("color", "#111111"),
             major_step=float(y1_cfg["major_step"]) if y1_cfg.get("major_step") is not None else None,
+            tick_policy=y1_tp_cfg,
             breaks=y1_cfg.get("breaks", p_cfg.get("y_breaks", [])),
+            y_headroom_pct=y1_headroom,
         )
         z_cfg = p_cfg.get("z_axis")
         if isinstance(z_cfg, dict):
@@ -3556,6 +3746,7 @@ def _compile_universal_chart_grammar(
         y2_ax = None
         if has_y2 or y2_cfg is not None:
             y2_d = y2_cfg or {}
+            y2_tp_cfg: Dict[str, Any] = dict(y2_d.get("tick_policy") or {}) if isinstance(y2_d.get("tick_policy"), dict) else {}
             y2_ax = AxisSpec(
                 which="y2",
                 label=y2_d.get("label", "Right Y"),
@@ -3565,7 +3756,9 @@ def _compile_universal_chart_grammar(
                 limits=tuple(y2_d["limits"]) if y2_d.get("limits") is not None else None,
                 color=right_col,
                 major_step=float(y2_d["major_step"]) if y2_d.get("major_step") is not None else None,
+                tick_policy=y2_tp_cfg,
                 breaks=y2_d.get("breaks", []),
+                y_headroom_pct=y2_d.get("y_headroom_pct", p_cfg.get("y_headroom_pct", cfg.get("y_headroom_pct"))),
             )
 
         insets: List[InsetSpec] = []
@@ -3580,22 +3773,26 @@ def _compile_universal_chart_grammar(
                     if isinstance(sub_l, LayerSpec):
                         built_ins_layers.append(sub_l)
                         continue
-                    sub_mk = str(sub_l.get("mark", "line_scatter")).strip().lower()
-                    sub_lid = sub_l.get("layer_id", f"{pid}_ins{ins_i + 1}_L{sub_i + 1}")
+                    sub_mk, sub_imp = normalize_layer_mark(sub_l.get("mark", "line_scatter"))
+                    sub_eff = dict(sub_l)
+                    if sub_imp.get("marker_style") and sub_eff.get("marker_style") is None and sub_eff.get("marker") is None:
+                        sub_eff["marker_style"] = sub_imp["marker_style"]
+                    sub_lid = sub_eff.get("layer_id", f"{pid}_ins{ins_i + 1}_L{sub_i + 1}")
                     if sub_mk == "bar_grouped_gradient":
-                        sf_in = _compile_bar_grouped_gradient(sub_l, theme, loaded_tables)
+                        sf_in = _compile_bar_grouped_gradient(sub_eff, theme, loaded_tables)
                         ly_in = sf_in.panels[0].layers[0]
                         ly_in.layer_id = sub_lid
                         built_ins_layers.append(ly_in)
                     elif sub_mk in ("bar_stacked", "bar_stacked_100pct"):
                         ly_in, _ = _compile_bar_stacked_layer(
-                            sub_l, theme, loaded_tables, force_100pct=(sub_mk == "bar_stacked_100pct"), layer_id=sub_lid
+                            sub_eff, theme, loaded_tables, force_100pct=(sub_mk == "bar_stacked_100pct"), layer_id=sub_lid
                         )
                         built_ins_layers.append(ly_in)
-                    elif sub_mk == "line_scatter" and any(k in sub_l for k in ("curves", "input_file", "table_key")):
-                        built_ins_layers.append(_compile_line_scatter_layer(sub_l, theme, loaded_tables, layer_id=sub_lid))
+                    elif sub_mk in ("line_scatter", "scatter", "line_band") and any(k in sub_eff for k in ("curves", "input_file", "table_key", "series")):
+                        built_ins_layers.append(_compile_line_scatter_layer(sub_eff, theme, loaded_tables, layer_id=sub_lid, mark_override=sub_mk))
                     else:
-                        built_ins_layers.append(LayerSpec.from_dict(sub_l))
+                        sub_eff["mark"] = sub_mk
+                        built_ins_layers.append(LayerSpec.from_dict(sub_eff))
                 ins_d["layers"] = built_ins_layers
             if isinstance(ins_d.get("guides"), list):
                 ins_d["guides"] = [
@@ -9239,6 +9436,76 @@ def compile_config_to_figure_spec(
         if work_cfg.get("linked_top_x") and p0.x_axis.linked_top is None:
             p0.x_axis.linked_top = _normalize_linked_top(work_cfg["linked_top_x"])
         p0.validate()
+
+    # Apply optional top-level/panel/axis non-data-altering visual helpers (`line_only`, `marker_every`, `y_headroom_pct`)
+    top_line_only = bool(work_cfg.get("line_only", False))
+    top_marker_every = _validate_marker_every(work_cfg.get("marker_every"), field_name="marker_every")
+    top_y_headroom = _validate_y_headroom_pct(work_cfg.get("y_headroom_pct"), field_name="y_headroom_pct")
+    for pnl_sp in fig_spec.panels:
+        if top_line_only or top_marker_every is not None:
+            for ly_sp in pnl_sp.layers:
+                if top_marker_every is not None and ly_sp.marker_every is None:
+                    ly_sp.marker_every = top_marker_every
+                for s_sp in ly_sp.series:
+                    if top_line_only and ly_sp.mark in ("line_scatter", "line_band"):
+                        s_sp.marker_style = "none"
+                    if top_marker_every is not None and s_sp.marker_every is None:
+                        s_sp.marker_every = top_marker_every
+                if top_line_only and ly_sp.mark == "line_scatter" and ly_sp.series and all(s_sp.marker_style == "none" for s_sp in ly_sp.series):
+                    ly_sp.origin_plot_type = 200
+        for ax_key, ax_obj in (("y1", pnl_sp.y1_axis), ("y2", pnl_sp.y2_axis)):
+            if ax_obj is None:
+                continue
+            eff_hr = ax_obj.y_headroom_pct if ax_obj.y_headroom_pct is not None else top_y_headroom
+            if eff_hr is not None and ax_obj.y_headroom_pct is None:
+                ax_obj.y_headroom_pct = eff_hr
+            if eff_hr is not None and eff_hr > 0.0 and ax_obj.limits is None:
+                ax_layers = [ly_sp for ly_sp in pnl_sp.layers if ly_sp.y_axis == ax_key]
+                y_vals_lo: List[float] = []
+                y_vals_hi: List[float] = []
+                is_bar_ax = any("bar" in ly_sp.mark for ly_sp in ax_layers)
+                for ly_sp in ax_layers:
+                    if ly_sp.mark in ("bar_stacked", "bar_stacked_100pct"):
+                        if ly_sp.mark == "bar_stacked_100pct":
+                            y_vals_lo.append(0.0)
+                            y_vals_hi.append(100.0)
+                        elif ly_sp.series and all(s_sp.y is not None for s_sp in ly_sp.series):
+                            n_st = min(len(s_sp.y or []) for s_sp in ly_sp.series)
+                            for ri in range(n_st):
+                                tot = sum(float((s_sp.y or [0.0])[ri]) for s_sp in ly_sp.series if math.isfinite(float((s_sp.y or [0.0])[ri])))
+                                y_vals_lo.append(min(0.0, tot))
+                                y_vals_hi.append(tot)
+                        continue
+                    for s_sp in ly_sp.series:
+                        if s_sp.y is not None:
+                            for idx_y, yv in enumerate(s_sp.y):
+                                if not math.isfinite(yv):
+                                    continue
+                                ev = 0.0
+                                if s_sp.y_err is not None and idx_y < len(s_sp.y_err) and math.isfinite(s_sp.y_err[idx_y]):
+                                    ev = abs(float(s_sp.y_err[idx_y]))
+                                y_vals_lo.append(yv - ev)
+                                y_vals_hi.append(yv + ev)
+                        if s_sp.y_low is not None:
+                            y_vals_lo.extend(v for v in s_sp.y_low if math.isfinite(v))
+                        if s_sp.y_high is not None:
+                            y_vals_hi.extend(v for v in s_sp.y_high if math.isfinite(v))
+                if y_vals_lo and y_vals_hi:
+                    d_min = min(y_vals_lo)
+                    d_max = max(y_vals_hi)
+                    if ax_obj.scale == "log10":
+                        pos_lo = [v for v in y_vals_lo if v > 0.0]
+                        if pos_lo and d_max > 0.0:
+                            lo_lim = min(pos_lo) * 0.9
+                            hi_lim = d_max * (10.0 ** (0.35 * eff_hr / 20.0))
+                            if hi_lim > lo_lim > 0.0:
+                                ax_obj.limits = (lo_lim, hi_lim)
+                    else:
+                        span = max(d_max - d_min, abs(d_max) * 0.1, 1e-9)
+                        lo_lim = 0.0 if (is_bar_ax and d_min >= 0.0) else (d_min - 0.04 * span)
+                        hi_lim = d_max + span * (eff_hr / 100.0)
+                        if hi_lim > lo_lim:
+                            ax_obj.limits = (round(lo_lim, 6), round(hi_lim, 6))
 
     if isinstance(work_cfg.get("export"), dict) or work_cfg.get("trim_pad_px") is not None:
         fig_spec.meta["export_spec"] = ot.resolve_export_spec(work_cfg, journal_spec=fig_spec.journal_spec)
