@@ -129,8 +129,13 @@ def test_strict_best_and_safe_leaves(outcome):
         return audit() if outcome == "pass" else audit(obj([45, 45, 55, 55]), colors=["#FFFF00"])
 
     best, history = rp._choose_visual_config(cfg, 2, draft)
-    assert len(calls) == 2 and len(history) == 1 and history[0]["accepted"] == (outcome == "pass")
-    assert cfg == original and calls[1]["fit"] == cfg["fit"] and calls[1]["data"] == cfg["data"]
+    if outcome == "pass":
+        assert len(calls) == 2 and len(history) == 1 and history[0]["accepted"] is True
+    else:
+        # v9.5 multi-candidate fallback cycling tries round 2 within budget=2 and rejects all non-improving candidates
+        assert len(calls) == 3 and len(history) == 2 and all(not h["accepted"] for h in history)
+        assert best == original
+    assert cfg == original and all(c["fit"] == cfg["fit"] and c["data"] == cfg["data"] for c in calls[1:])
     assert calls[1]["style_overrides"] == {"typography": {"font_family": "Arial", "legend_pt": 9.}}
     assert "export" not in calls[1]
     assert best.get("legend_style") == ("interior_top" if outcome == "pass" else None)
