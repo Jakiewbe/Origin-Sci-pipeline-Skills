@@ -481,6 +481,36 @@ def test_extended_auto_heal_multi_corner_legend_y_headroom_and_guardrails():
     assert va.build_auto_heal_candidates(cfg, comp_aud) == []
 
 
+def test_build_auto_heal_candidates_primary_hint_first_and_breadth_first():
+    # (1) Primary aesthetics_hints patch (with extra safe leaves) MUST be emitted first while stripping unsafe keys
+    leg_hit = _make_vo([45, 38, 60, 48], kind="legend", name="Legend", frame=True)
+    aud_single = _make_snapshot_audit(leg_hit, x=[0.0, 10.0], y=[0.0, 10.0])
+    aud_single["aesthetics_hints"][0]["config_patch_hint"].update(
+        data={"x_unit": "V"},
+        fit={"model": "bad"},
+        style_overrides={"typography": {"legend_pt": 9.0, "model": "bad"}},
+    )
+    cfg_plain = {"mode": "chart_grammar", "style_overrides": {"typography": {"font_family": "Arial"}}}
+    cands_single = va.build_auto_heal_candidates(cfg_plain, aud_single)
+    assert cands_single[0]["code"] == "ERR_VISUAL_LEGEND_COLLISION"
+    assert cands_single[0]["patch"] == {
+        "legend_style": "interior_top",
+        "style_overrides": {"typography": {"legend_pt": 9.0}},
+    }
+
+    # (2) Multi-defect audit MUST order breadth-first across distinct defect codes before secondary legend fallbacks
+    fig_yellow = {"panels": [{"layers": [{"series": [{"name": "S", "color": "#FFFF00"}]}]}]}
+    aud_both = _make_snapshot_audit(leg_hit, x=[0.0, 10.0], y=[0.0, 10.0], fig_spec=fig_yellow)
+    cands_both = va.build_auto_heal_candidates({}, aud_both)
+    assert len(cands_both) >= 3
+    assert cands_both[0]["code"] == "ERR_VISUAL_LEGEND_COLLISION"
+    assert cands_both[0]["patch"] == {"legend_style": "interior_top"}
+    assert cands_both[1]["code"] == "WARN_PALETTE_LOW_CONTRAST"
+    assert "series_palette" in cands_both[1]["patch"].get("style_overrides", {})
+    # Secondary legend fallback (e.g. y_headroom_pct / empty corner) follows in Pass 2
+    assert cands_both[2]["code"] == "ERR_VISUAL_LEGEND_COLLISION"
+
+
 # ---------------------------------------------------------------------------
 # 5. Blind Spatial Digest (<=12 lines, compact, actionable for text-only LLMs)
 # ---------------------------------------------------------------------------

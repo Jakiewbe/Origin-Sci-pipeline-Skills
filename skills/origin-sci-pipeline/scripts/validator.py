@@ -5006,7 +5006,6 @@ def build_auto_heal_candidates(
         if isinstance(h, Mapping) and h.get("code")
     }
 
-    raw_candidates: List[Dict[str, Any]] = []
     # Sort blocking errors before warnings; skip WARN_DATA_COMPRESSED (never auto-alter limits/scale)
     ordered_codes: List[Tuple[str, Mapping[str, Any]]] = []
     seen_code_order: set[str] = set()
@@ -5020,51 +5019,64 @@ def build_auto_heal_candidates(
         ordered_codes.append((c, d))
 
     has_layout = isinstance(cfg.get("layout"), Mapping) and bool(cfg["layout"])
+    queues_by_code: List[List[Dict[str, Any]]] = []
 
     for code, finding in ordered_codes:
+        per_code_raw: List[Dict[str, Any]] = []
+        # Always prioritize the explicit `aesthetics_hints` patch for this defect code first
+        # (validated through `apply_extended_visual_patch` with `shrink_only=True`).
+        h_entry = hints_by_code.get(code)
+        if h_entry and isinstance(h_entry.get("config_patch_hint"), dict) and h_entry["config_patch_hint"]:
+            per_code_raw.append({
+                "code": code,
+                "strategy": f"hint_{code.lower()}",
+                "action": str(h_entry.get("action") or f"Apply hint for {code}"),
+                "patch": copy.deepcopy(h_entry["config_patch_hint"]),
+            })
+
         if code == "ERR_VISUAL_TICK_OVERLAP":
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "x_tick_rotate_45",
                 "action": "Rotate overlapping categorical X-tick labels 45 degrees.",
                 "patch": {"x_axis": {"tick_policy": {"rotation": 45}}},
             })
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "x_tick_rotate_35",
                 "action": "Rotate overlapping categorical X-tick labels 35 degrees.",
                 "patch": {"x_axis": {"tick_policy": {"rotation": 35}}},
             })
             if shrunk_tick is not None:
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "x_tick_rotate_45_and_shrink",
                     "action": f"Rotate X-ticks 45 degrees and shrink tick_label_pt to {shrunk_tick} pt.",
                     "patch": {"x_axis": {"tick_policy": {"rotation": 45}}, "style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}},
                 })
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "shrink_tick_font_rel",
                     "action": f"Shrink tick_label_pt relatively to {shrunk_tick} pt.",
                     "patch": {"style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}},
                 })
         elif code == "WARN_VISUAL_TICK_CROWDING":
             if finding.get("axis") in (None, "x"):
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "x_tick_rotate_45",
                     "action": "Rotate crowded X-tick labels 45 degrees.",
                     "patch": {"x_axis": {"tick_policy": {"rotation": 45}}},
                 })
             if shrunk_tick is not None:
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "shrink_tick_font_rel",
                     "action": f"Shrink tick_label_pt relatively to {shrunk_tick} pt.",
                     "patch": {"style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}},
                 })
         elif code == "ERR_VISUAL_LEGEND_COLLISION":
             if cur_leg != "interior_top":
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "legend_interior_top",
                     "action": "Move colliding legend to interior_top.",
                     "patch": {"legend_style": "interior_top"},
                 })
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "legend_interior_top_headroom_20",
                 "action": "Move legend to interior_top and add +20% upper Y headroom.",
                 "patch": {"legend_style": "interior_top", "y_headroom_pct": 20.0},
@@ -5072,18 +5084,18 @@ def build_auto_heal_candidates(
             for corner in ranked_corners:
                 if corner == cur_leg:
                     continue
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": f"legend_{corner}",
                     "action": f"Relocate colliding legend to empty/alternate corner {corner}.",
                     "patch": {"legend_style": corner},
                 })
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "y_headroom_18pct",
                 "action": "Add +18% upper Y headroom so legend clears top curves.",
                 "patch": {"y_headroom_pct": 18.0},
             })
             if cur_leg != "shared_band":
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "legend_shared_band",
                     "action": "Move legend to a shared_band above the plot frame.",
                     "patch": {"legend_style": "shared_band"},
@@ -5092,68 +5104,68 @@ def build_auto_heal_candidates(
             ov_p: Dict[str, Any] = {"legend_style": "interior_top"}
             if shrunk_legend is not None:
                 ov_p["style_overrides"] = {"typography": {"legend_pt": shrunk_legend}}
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "overflow_interior_top_rel_shrink",
                 "action": "Move overflowing legend to interior_top with relative font shrink.",
                 "patch": ov_p,
             })
             if shrunk_legend is not None:
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "shrink_legend_font_rel",
                     "action": f"Shrink legend_pt relatively to {shrunk_legend} pt.",
                     "patch": {"style_overrides": {"typography": {"legend_pt": shrunk_legend}}},
                 })
             if cur_leg != "shared_band":
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "legend_shared_band",
                     "action": "Use shared_band legend to prevent frame overflow.",
                     "patch": {"legend_style": "shared_band"},
                 })
         elif code in ("ERR_VISUAL_TEXT_OVERLAP", "WARN_VISUAL_LABEL_DATA_COLLISION", "ERR_VISUAL_DATA_LABEL_OVERLAP", "WARN_VISUAL_DATA_LABEL_OVERLAP"):
             if shrunk_callout is not None:
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "shrink_callout_font_rel",
                     "action": f"Shrink callout_pt relatively to {shrunk_callout} pt.",
                     "patch": {"style_overrides": {"typography": {"callout_pt": shrunk_callout}}},
                 })
             if has_layout:
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "increase_layout_gap",
                     "action": "Increase panel gap_mm to separate overlapping labels.",
                     "patch": {"layout": {"gap_mm": 4.0}},
                 })
         elif code == "WARN_VISUAL_DATA_LABEL_CLIP":
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "y_headroom_18pct",
                 "action": "Add +18% upper Y headroom for top value labels.",
                 "patch": {"y_headroom_pct": 18.0},
             })
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "y_headroom_22pct",
                 "action": "Add +22% upper Y headroom for tall value labels.",
                 "patch": {"y_headroom_pct": 22.0},
             })
         elif code == "WARN_VISUAL_INK_OVERLOAD":
             rec_me = int(finding.get("recommended_marker_every") or 10)
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "thin_markers",
                 "action": f"Thin dense markers with marker_every={rec_me}.",
                 "patch": {"marker_every": max(2, rec_me)},
             })
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "switch_line_only",
                 "action": "Switch dense line_scatter series to pure line_only.",
                 "patch": {"line_only": True},
             })
         elif code in ("ERR_VISUAL_AXIS_TITLE_COLLISION", "WARN_VISUAL_AXIS_TITLE_COLLISION"):
             if shrunk_tick is not None:
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "shrink_tick_font_rel",
                     "action": f"Shrink tick_label_pt relatively to {shrunk_tick} pt for axis-title clearance.",
                     "patch": {"style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}},
                 })
             if has_layout:
-                raw_candidates.append({
+                per_code_raw.append({
                     "code": code, "strategy": "expand_axis_margins",
                     "action": "Increase left/bottom layout margins for axis title clearance.",
                     "patch": {"layout": {"margins_mm": {"left": 10.0, "right": 6.0, "top": 6.0, "bottom": 10.0}}},
@@ -5162,37 +5174,47 @@ def build_auto_heal_candidates(
             cb_p: Dict[str, Any] = {"export": {"crop": "page"}}
             if has_layout:
                 cb_p["layout"] = {"margins_mm": {"left": 8.0, "right": 11.0, "top": 6.0, "bottom": 8.0}}
-            raw_candidates.append({
+            per_code_raw.append({
                 "code": code, "strategy": "expand_right_margin_for_colorbar",
                 "action": "Set export.crop='page' and reserve wider right margin for colorbar.",
                 "patch": cb_p,
             })
-        else:
-            h_entry = hints_by_code.get(code)
-            if h_entry and isinstance(h_entry.get("config_patch_hint"), dict):
-                raw_candidates.append({
-                    "code": code, "strategy": f"hint_{code.lower()}",
-                    "action": str(h_entry.get("action") or f"Apply hint for {code}"),
-                    "patch": copy.deepcopy(h_entry["config_patch_hint"]),
-                })
 
-    # Validate every candidate through apply_extended_visual_patch (drop no-ops, deduplicate)
+        # Pre-validate per-code queue (drop no-ops and intra-code duplicates before interleaving)
+        code_queue: List[Dict[str, Any]] = []
+        code_seen: set[str] = set()
+        for cand in per_code_raw:
+            trial, applied = apply_extended_visual_patch(cfg, cand["patch"], shrink_only=True)
+            if not applied or trial == dict(cfg):
+                continue
+            key_s = json.dumps(applied, sort_keys=True, ensure_ascii=False)
+            if key_s in code_seen:
+                continue
+            code_seen.add(key_s)
+            code_queue.append({
+                "code": cand["code"],
+                "strategy": cand["strategy"],
+                "action": cand["action"],
+                "patch": applied,
+            })
+        if code_queue:
+            queues_by_code.append(code_queue)
+
+    # Interleave breadth-first across distinct defect codes:
+    # Pass 0 tries the primary candidate for EVERY defect code before Pass 1+ tries secondary fallbacks.
     validated: List[Dict[str, Any]] = []
     seen_patches: set[str] = set()
-    for cand in raw_candidates:
-        trial, applied = apply_extended_visual_patch(cfg, cand["patch"], shrink_only=True)
-        if not applied or trial == dict(cfg):
-            continue
-        key_s = json.dumps(applied, sort_keys=True, ensure_ascii=False)
-        if key_s in seen_patches:
-            continue
-        seen_patches.add(key_s)
-        validated.append({
-            "code": cand["code"],
-            "strategy": cand["strategy"],
-            "action": cand["action"],
-            "patch": applied,
-        })
+    max_depth = max((len(q) for q in queues_by_code), default=0)
+    for depth in range(max_depth):
+        for q in queues_by_code:
+            if depth >= len(q):
+                continue
+            cand = q[depth]
+            key_s = json.dumps(cand["patch"], sort_keys=True, ensure_ascii=False)
+            if key_s in seen_patches:
+                continue
+            seen_patches.add(key_s)
+            validated.append(cand)
     return validated
 
 
