@@ -62,10 +62,12 @@ def _format_peak_callout_rich_text(raw_text: str) -> str:
     txt = str(raw_text or "").strip()
     if not txt:
         return ""
+    txt = _ob._unwrap_any_origin_font_override(txt)
     # Convert plain chemical/subscript tokens like `C-F_2` or `CF_x` to Origin `\-(...)` before escaping
     txt = re.sub(r"_\{([^{}]+)\}", r"\\-(\1)", txt)
     txt = re.sub(r"_([A-Za-z0-9+-]+)", r"\\-(\1)", txt)
-    if "\\b(" in txt or "\\i(" in txt:
+    bold_i = int(_ob.get_active_spec().get("bold_int", 1))
+    if not bold_i or "\\b(" in txt or "\\i(" in txt:
         return txt
     return f"\\b({txt})"
 
@@ -211,8 +213,8 @@ def solve_and_render_repulsive_peak_arrows(
             desired_ty = max(y_min_box, min(y_max_box - nd["h"], nd["py"] - 0.35 * nd["h"]))
         nd["ty"] = max(y_min_box, min(y_max_box - nd["h"], desired_ty))
 
-    pad_x = 1.6
-    pad_y = 1.6
+    pad_x = 1.1 if pw_in < 5.0 else 1.6
+    pad_y = 1.2 if ph_in < 4.0 else 1.6
     for _it in range(40):
         moved = False
         for i in range(n_nd):
@@ -336,14 +338,17 @@ def solve_and_render_repulsive_peak_arrows(
             ty_p = py_t
 
         arr_base = f"{id_prefix}Arr_{layer_num_1based}_{k_out}"
+        seg_names: List[str] = []
         if abs(ax_p - tx_p) >= 1.3 and abs(ty_p - ay_p) >= 1.6:
             kx_p = tx_p + 0.28 * (ax_p - tx_p)
             ky_p = ay_p + 0.34 * (ty_p - ay_p)
             _emit_line_seg(f"{arr_base}_1", ax_p, ay_p, kx_p, ky_p, lt_col)
             _emit_line_seg(f"{arr_base}_2", kx_p, ky_p, tx_p, ty_p, lt_col)
+            seg_names.extend([f"{arr_base}_1", f"{arr_base}_2"])
             vx_from, vy_from = kx_p, ky_p
         else:
             _emit_line_seg(f"{arr_base}_1", ax_p, ay_p, tx_p, ty_p, lt_col)
+            seg_names.append(f"{arr_base}_1")
             vx_from, vy_from = ax_p, ay_p
 
         dx_v = tx_p - vx_from
@@ -359,6 +364,7 @@ def solve_and_render_repulsive_peak_arrows(
             wy2 = ty_p - wing_len * (-ux * sa + uy * ca)
             _emit_line_seg(f"{arr_base}_3", wx1, wy1, tx_p, ty_p, lt_col)
             _emit_line_seg(f"{arr_base}_4", wx2, wy2, tx_p, ty_p, lt_col)
+            seg_names.extend([f"{arr_base}_3", f"{arr_base}_4"])
 
         lbl_name = f"{id_prefix}Lbl_{layer_num_1based}_{k_out}"
         _ob.add_page_text_label(
@@ -375,13 +381,26 @@ def solve_and_render_repulsive_peak_arrows(
             pos_scatter=0,
             format_math=False,
         )
-        placed_records.append(
-            {
-                "arrow_prefix": arr_base,
-                "label_name": lbl_name,
-                "bbox_page_pct": [cx_l - 0.5 * w_l, ty_l, cx_l + 0.5 * w_l, ty_l + h_l],
-            }
-        )
+        rec_pk = {
+            "layer_num": int(layer_num_1based),
+            "arrow_prefix": arr_base,
+            "segment_names": seg_names,
+            "label_name": lbl_name,
+            "text": ot.strip_origin_rich_text(nd["rich_lbl"]),
+            "color": c_hex,
+            "peak_xy": [round(float(nd["xv"]), 6), round(float(nd["yv"]), 6)],
+            "peak_page_pct": [round(float(px_t), 3), round(float(py_t), 3)],
+            "bbox_page_pct": [
+                round(float(cx_l - 0.5 * w_l), 3),
+                round(float(ty_l), 3),
+                round(float(cx_l + 0.5 * w_l), 3),
+                round(float(ty_l + h_l), 3),
+            ],
+        }
+        placed_records.append(rec_pk)
+    if gp is not None and getattr(gp, "name", None) and placed_records:
+        g_meta = _ob._GRAPH_RENDER_META.setdefault(str(gp.name), {})
+        g_meta.setdefault("peak_callouts", []).extend(placed_records)
     return placed_records
 
 
@@ -519,6 +538,7 @@ def _populate_deconv_layer(
     if panel_title:
         t_clean = ot.clean_semantic_sample_name(panel_title, True)
         if is_small_cell:
+            s_ax_cell = max(0.28, float(axis_title_pt or spec["axis_title_pt"]) / 28.0)
             _ob.add_page_text_label(
                 op,
                 gp,
@@ -528,7 +548,7 @@ def _populate_deconv_layer(
                 t_clean,
                 l_p + 0.5 * w_p,
                 max(1.8, t_p - 2.6),
-                fontsize=max(15.0, float(axis_title_pt or spec["axis_title_pt"]) * 0.86),
+                fontsize=max(round(15.0 * s_ax_cell, 2), float(axis_title_pt or spec["axis_title_pt"]) * 0.86),
                 pos_scatter=0,
                 format_math=False,
             )
@@ -1059,6 +1079,7 @@ def build_batch_deconv_opju(
                 xlim_lo=x_lo_b,
                 xlim_hi=x_hi_b,
                 tick_label_pt=float(spec["tick_label_pt"]),
+                dataset_range=f"[{wb_sum.name}]{wks_sum.name}!A",
             )
             leg_bar = [
                 (k_i, str(comp_labels[k_i - 1]), resolved_cols[(k_i - 1) % len(resolved_cols)], "bar")
@@ -1889,11 +1910,12 @@ def build_bet_opju(
             f"layer.x.label.pt={ins_comp_pt}; layer.y.label.pt={ins_comp_pt}; layer.x.label.bold={bold_i}; layer.y.label.bold={bold_i}; "
             f"XB.show=0; YL.show=0; label -r Legend;"
         )
+        ins_ax_pt_bet = min(15.5, max(5.5, float(spec["axis_title_pt"]) * 0.72))
         _ob.style_origin_native_axis_title(
-            gl_in, "XB", "Pore Width (nm)", fontsize=15.5, color_int=ink_int, op=op, gp=gp_iso, layer_num_1based=2
+            gl_in, "XB", "Pore Width (nm)", fontsize=ins_ax_pt_bet, color_int=ink_int, op=op, gp=gp_iso, layer_num_1based=2
         )
         _ob.style_origin_native_axis_title(
-            gl_in, "YL", "dV/dD", fontsize=15.5, color_int=ink_int, op=op, gp=gp_iso, layer_num_1based=2
+            gl_in, "YL", "dV/dD", fontsize=ins_ax_pt_bet, color_int=ink_int, op=op, gp=gp_iso, layer_num_1based=2
         )
 
         _ob.configure_custom_legend(
@@ -2551,7 +2573,7 @@ def build_xy_trend_opju(
                 _ob.configure_custom_legend(
                     gl,
                     leg_entries,
-                    fontsize=20.0,
+                    fontsize=min(20.0, float(spec["legend_pt"])),
                     horizontal=True,
                     pos_mode="interior_top",
                     layer_rect_pct=rect,

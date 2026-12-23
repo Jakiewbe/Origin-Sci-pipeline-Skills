@@ -76,6 +76,45 @@ def _record_graph_render_meta(
     }
 
 
+def _compute_colorbar_right_margin_in(
+    *,
+    has_title: bool,
+    tick_pt: float,
+    title_pt: float,
+    max_tick_chars: int = 4,
+    bar_w_in: Optional[float] = None,
+) -> float:
+    """
+    Compute physical inches required to the right of a plot box for a native `SPECTRUM1` colorbar,
+    its tick labels, optional 90-deg rotated title, and safe outer page edge padding (preventing
+    right-edge or tight-crop clipping across `nature_single_89mm`..`presentation_4_3`).
+    """
+    s_f = max(0.22, float(title_pt) / 28.0)
+    gap_in = max(0.06, 0.14 * s_f)
+    bw_in = float(bar_w_in) if bar_w_in is not None else max(0.09, 0.24 * s_f)
+    tk_w_in = max(0.14, (0.62 * max(2, int(max_tick_chars)) + 0.65) * float(tick_pt) / 72.0)
+    tit_w_in = (max(0.16, 1.85 * float(title_pt) / 72.0) + max(0.06, 0.12 * s_f)) if has_title else 0.0
+    edge_pad_in = max(0.08, 0.18 * s_f)
+    return round(gap_in + bw_in + tk_w_in + tit_w_in + edge_pad_in, 4)
+
+
+def _compute_error_bar_label_y_offset(
+    err_val: float,
+    *,
+    y_span: float,
+    box_h_in: float,
+    eff_phys_pt: float,
+    min_off: int = 24,
+    max_off: int = 320,
+) -> int:
+    """Compute Origin `PosColumn=3` outward `YOffset` (% of font height) clearing an error bar cap."""
+    e_abs = abs(float(err_val))
+    if not math.isfinite(e_abs) or e_abs <= 0.0:
+        return 14
+    err_pt_h = (e_abs / max(abs(float(y_span)), 1e-6)) * max(float(box_h_in), 1.0) * 72.0
+    return min(int(max_off), max(int(min_off), int(round((err_pt_h / max(float(eff_phys_pt), 6.0)) * 100.0 + 34.0))))
+
+
 def _python_fmt_to_origin_fmt(fmt: Optional[str]) -> str:
     if not fmt:
         return ".2"
@@ -1415,6 +1454,17 @@ def _plot_layer_into_glayer(
                 return 24
 
             opt_gap = _opt_gap_single(N)
+            y_vals_s0_fin = [float(v) for v in (s0.y or []) if v is not None and math.isfinite(float(v))]
+            y_err_s0_max = max(
+                (abs(float(e)) for e in (y_errs or ()) if e is not None and math.isfinite(float(e))),
+                default=0.0,
+            )
+            y_span_s0 = max(
+                (max(y_vals_s0_fin, default=1.0) + y_err_s0_max) - min(0.0, min(y_vals_s0_fin, default=0.0)),
+                1e-6,
+            )
+            box_h_s0 = max(1.2, float(spec.get("box_rect_h_in", 4.8)))
+            eff_phys_s0 = max(6.0, float(req_s0_pt) if req_s0_pt is not None else float(spec.get("callout_pt", 18.0)))
 
             for i in range(N):
                 has_err_i = bool(y_errs is not None and abs(float(y_errs[i])) > 0.0)
@@ -1454,7 +1504,22 @@ def _plot_layer_into_glayer(
                     else None
                 )
                 y_off_single = s0.label_offset_y if s0.label_offset_y is not None else layer.label_offset_y
-                apply_origin_bar_gradient_and_label(
+                eff_y_off_i = (
+                    int(y_off_single)
+                    if y_off_single is not None
+                    else (
+                        _compute_error_bar_label_y_offset(
+                            float(y_errs[i]),
+                            y_span=y_span_s0,
+                            box_h_in=box_h_s0,
+                            eff_phys_pt=eff_phys_s0,
+                            min_off=24,
+                        )
+                        if has_err_i and y_errs is not None
+                        else 14
+                    )
+                )
+                ob.apply_origin_bar_gradient_and_label(
                     p_i,
                     c_fill,
                     c_bot_opt,
@@ -1466,7 +1531,7 @@ def _plot_layer_into_glayer(
                     label_size=lbl_sz,
                     label_fmt=lbl_fmt,
                     has_yerr=has_err_i,
-                    label_y_offset=y_off_single,
+                    label_y_offset=eff_y_off_i,
                     gl=gl,
                     plot_idx_1based=bar_p_idx,
                     tnr_face_dword=tnr_dword,
@@ -1474,7 +1539,7 @@ def _plot_layer_into_glayer(
                 if show_lbl and c_lbl is not None:
                     pl_place = str(s0.label_placement or layer.label_placement or "outside_top").strip().lower()
                     pos_b_i = 0 if pl_place == "inside" else 3
-                    oc.apply_dataplot_label_twopass(
+                    ok_bar_lbl = oc.apply_dataplot_label_twopass(
                         p_i,
                         form=1,
                         format_string=lbl_fmt,
@@ -1483,12 +1548,17 @@ def _plot_layer_into_glayer(
                         bold=int(spec["bold_int"]),
                         color_int=c_lbl,
                         pos_bar=pos_b_i,
-                        y_offset=(int(y_off_single) if y_off_single is not None else (24 if has_err_i else 14)),
+                        y_offset=(0 if (pos_b_i == 0 and y_off_single is None) else eff_y_off_i),
                         op=op,
                         graph_name=gp.name,
                         layer_idx_0based=layer_num_1based - 1,
                         plot_idx_0based=max(0, bar_p_idx - 1),
                     )
+                    if not ok_bar_lbl:
+                        oc.record_compat_warning(
+                            f"Single bar value label twopass failed on [{gp.name}]{layer_num_1based}!{bar_p_idx}; "
+                            "bar top label may require native Theme inspection."
+                        )
             if panel.y2_axis is not None and s0.name and N >= 1:
                 return [(1, str(s0.name), bar_cols[0], "box")]
             return []
@@ -1761,7 +1831,7 @@ def _plot_layer_into_glayer(
                     y_off_cur = min(320, max(32, int(round((err_pt_hc / max(eff_phys_pt, 8.0)) * 100.0 + 36.0))))
                 else:
                     y_off_cur = 0 if pos_b_cur == 0 else 18
-                oc.apply_dataplot_label_twopass(
+                ok_grp_lbl = oc.apply_dataplot_label_twopass(
                     plist_grp_after[bar_num - 1],
                     form=1,
                     format_string=s_fmt_cur,
@@ -1777,6 +1847,11 @@ def _plot_layer_into_glayer(
                     layer_idx_0based=layer_num_1based - 1,
                     plot_idx_0based=bar_num - 1,
                 )
+                if not ok_grp_lbl:
+                    oc.record_compat_warning(
+                        f"Grouped bar value label twopass failed on [{gp.name}]{layer_num_1based}!{bar_num} "
+                        f"('{s_cur.name}'); verify Origin C bridge availability."
+                    )
             leg_entries.append((bar_num, s_cur.name, s_colors[s_idx], "bar"))
 
         for err_num in err_plot_nums:
@@ -1911,7 +1986,7 @@ def _plot_layer_into_glayer(
                     if (wb_nm_st and wks_nm_st)
                     else f"%(col({st_lbl_col_1based[k_idx]})[i])"
                 )
-                oc.apply_dataplot_label_twopass(
+                ok_st_lbl = oc.apply_dataplot_label_twopass(
                     plist_st[k_idx],
                     form=4,
                     format_string=st_fmt_expr,
@@ -1927,6 +2002,11 @@ def _plot_layer_into_glayer(
                     layer_idx_0based=layer_num_1based - 1,
                     plot_idx_0based=k_idx,
                 )
+                if not ok_st_lbl:
+                    oc.record_compat_warning(
+                        f"Stacked bar segment label twopass failed on [{gp.name}]{layer_num_1based}!{k_idx + 1} "
+                        f"('{s.name}'); verify Origin C bridge availability."
+                    )
 
         return leg_entries
 
@@ -6013,7 +6093,29 @@ def _render_contour_2d_page(
         sq_h = float(spec["box_sq_side_in"])
         sq_w = sq_h if (is_heatmap or bool(contour_panel.equal_aspect)) else min(float(spec["box_rect_w_in"]) - 0.85, sq_h * 1.18)
         sq_top = float(spec["box_sq_top_in"])
-        sq_left = max(2.10, (float(spec["box_sq_left_in"]) - 0.40) if abs(sq_w - sq_h) < 1e-3 else float(spec["box_rect_left_in"]))
+        sq_left = max(
+            float(spec["box_rect_left_in"]) * 0.85,
+            (float(spec["box_sq_left_in"]) - 0.40) if abs(sq_w - sq_h) < 1e-3 else float(spec["box_rect_left_in"]),
+        )
+        # Reserve explicit right margin for `SPECTRUM1` + tick labels + 90-deg rotated colorbar title
+        has_cb_tit_2d = bool(contour_panel.z_axis is not None and str(contour_panel.z_axis.label or "").strip())
+        cb_bar_w_2d = max(0.09, 0.24 * max(0.22, float(spec["axis_title_pt"]) / 28.0))
+        cb_right_need_2d = _compute_colorbar_right_margin_in(
+            has_title=has_cb_tit_2d,
+            tick_pt=float(spec["tick_label_pt"]) * 0.88,
+            title_pt=float(spec["axis_title_pt"]) * 0.88,
+            max_tick_chars=4,
+            bar_w_in=cb_bar_w_2d,
+        )
+        if sq_left + sq_w + cb_right_need_2d > page_w:
+            overflow_2d = (sq_left + sq_w + cb_right_need_2d) - page_w
+            shift_left_2d = min(overflow_2d * 0.45, max(0.0, sq_left - max(0.45, float(spec["box_rect_left_in"]) * 0.72)))
+            sq_left = round(sq_left - shift_left_2d, 4)
+            rem_ov_2d = max(0.0, (sq_left + sq_w + cb_right_need_2d) - page_w)
+            if rem_ov_2d > 0.0:
+                sq_w = round(max(1.2, sq_w - rem_ov_2d), 4)
+                if is_heatmap or bool(contour_panel.equal_aspect):
+                    sq_h = min(sq_h, sq_w)
         sq_box_in = (sq_left, sq_top, sq_w, sq_h)
         c_box_in_fixed = sq_box_in
         ob.set_graph_page_inches(gp, page_w, page_h)
@@ -6049,8 +6151,8 @@ def _render_contour_2d_page(
         gl_c.lt_exec("label -r Legend;")
         c_rect_pct = ot.rect_in_to_page_pct(*sq_box_in, page_w, page_h)
         y_lbl_rect_pct = c_rect_pct
-        cb_gap_sq_in = 0.012 * page_w
-        cb_box_in = (sq_left + sq_w + cb_gap_sq_in, sq_top, 0.24, sq_h)
+        cb_gap_sq_in = max(0.05, 0.012 * page_w)
+        cb_box_in = (sq_left + sq_w + cb_gap_sq_in, sq_top, cb_bar_w_2d, sq_h)
         spec_x_pct, spec_top_pct, bar_w_pct, spec_h_pct = ot.rect_in_to_page_pct(*cb_box_in, page_w, page_h)
     else:
         page_w, page_h = 11.4, 6.9
@@ -7770,8 +7872,21 @@ def _render_single_panel_page(
         sx_pg_f = pw / 10.40
         base_right_f = float(spec["box_rect_left_in"]) + float(spec["box_rect_w_in"])
         left_f = min(3.15 * sx_pg_f, max(float(spec["box_rect_left_in"]), (0.55 + 0.13 * forest_max_y_len) * sx_pg_f))
-        right_cb_res = (1.35 * sx_pg_f) if has_bub_cb else 0.0
-        w_f = max(2.80 * sx_pg_f, base_right_f - left_f - right_cb_res)
+        has_bub_tit = bool(panel.z_axis is not None and str(panel.z_axis.label or "").strip())
+        right_cb_res = (
+            max(
+                1.35 * sx_pg_f,
+                _compute_colorbar_right_margin_in(
+                    has_title=has_bub_tit,
+                    tick_pt=float(spec["tick_label_pt"]) * 0.85,
+                    title_pt=float(spec["axis_title_pt"]) * 0.85,
+                    max_tick_chars=5,
+                ),
+            )
+            if has_bub_cb
+            else 0.0
+        )
+        w_f = max(1.60, min(float(spec["box_rect_w_in"]), pw - left_f - right_cb_res if has_bub_cb else (base_right_f - left_f)))
         box_in = (
             round(left_f, 3),
             float(spec["box_rect_top_in"]),
@@ -7779,10 +7894,22 @@ def _render_single_panel_page(
             float(spec["box_rect_h_in"]),
         )
     elif has_bub_cb:
+        has_bub_tit = bool(panel.z_axis is not None and str(panel.z_axis.label or "").strip())
+        cb_res_in = max(
+            1.35 * (pw / 10.40),
+            _compute_colorbar_right_margin_in(
+                has_title=has_bub_tit,
+                tick_pt=float(spec["tick_label_pt"]) * 0.85,
+                title_pt=float(spec["axis_title_pt"]) * 0.85,
+                max_tick_chars=5,
+            ),
+        )
+        left_b = float(spec["box_rect_left_in"])
+        max_w_b = max(1.5, pw - left_b - cb_res_in)
         box_in = (
-            float(spec["box_rect_left_in"]),
+            left_b,
             float(spec["box_rect_top_in"]),
-            max(3.4, float(spec["box_rect_w_in"]) - 1.35 * (pw / 10.40)),
+            round(min(float(spec["box_rect_w_in"]), max_w_b), 4),
             float(spec["box_rect_h_in"]),
         )
     else:
@@ -9709,11 +9836,12 @@ def _render_lshape_triple_page(
     p_right = p_by_role.get("right") or fig_spec.panels[2]
 
     has_2d_main = any(ly.mark in ("contour_pseudocolor", "matrix_heatmap") for ly in p_main.layers)
-    def_main = (17.5, 30.5, 47.0, 52.5) if has_2d_main else (18.5, 30.5, 52.0, 52.5)
+    has_ls_cb_tit = bool(has_2d_main and p_main.z_axis is not None and str(p_main.z_axis.label or "").strip())
+    def_main = (17.0, 30.5, 44.5 if has_ls_cb_tit else 47.0, 52.5) if has_2d_main else (18.5, 30.5, 52.0, 52.5)
     r_main = tuple(float(v) for v in (p_main.meta.get("explicit_rect_pct") or def_main))
     r_top = tuple(float(v) for v in (p_top.meta.get("explicit_rect_pct") or (r_main[0], 8.5, r_main[2], 19.5)))
-    def_rw = 16.0 if has_2d_main else 19.5
-    def_gap = 3.6 if has_2d_main else 2.5
+    def_rw = (15.5 if has_ls_cb_tit else 16.0) if has_2d_main else 19.5
+    def_gap = 3.2 if has_2d_main else 2.5
     r_right = tuple(float(v) for v in (p_right.meta.get("explicit_rect_pct") or (r_main[0] + r_main[2] + def_gap, r_main[1], def_rw, r_main[3])))
 
     tpl_main = "Heat_Map_With_Labels" if has_2d_main else None

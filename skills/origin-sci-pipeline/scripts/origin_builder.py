@@ -7,7 +7,7 @@ import re
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -389,6 +389,9 @@ def _is_fatal_origin_com_error(exc: BaseException, op: Any) -> bool:
             "originpro com",
             "coinitialize",
             "the object invoked has disconnected",
+            "unknown interface",
+            "接口未知",
+            "远程过程调用失败",
         )
     )
 
@@ -552,6 +555,204 @@ def origin_session() -> Iterator[Any]:
                 )
 
 
+def _needs_com_text_shield(caps: Optional[Any] = None) -> bool:
+    """Return True when the active OriginPro build requires transient COM text shielding during `expGraph`."""
+    c = caps if caps is not None else oc.get_session_capabilities()
+    return bool(getattr(c, "needs_com_text_shield", True))
+
+
+def _refresh_graph_for_measure(op: Any, gp: Any) -> None:
+    """Force OriginPro to recompute `GraphObject` bounding boxes before LabTalk `left/top/width/height` reads."""
+    if op is None or gp is None:
+        return
+    gn = str(getattr(gp, "name", "") or "").strip()
+    if gn:
+        try:
+            op.lt_exec(f'win -a "{gn}"; doc -uw; sec -p 0.05;')
+        except Exception:
+            pass
+
+
+def _query_grobj_lt_bbox_page_pct(
+    op: Any,
+    gp: Any,
+    layer_num_1based: int,
+    obj_name: str,
+    *,
+    refresh: bool = False,
+) -> Optional[Tuple[float, float, float, float]]:
+    """
+    Read REAL Origin rendered bounding box `(left_pct, top_pct, width_pct, height_pct)` in Page-%
+    directly from LabTalk `{obj_name}.left/top/width/height` divided by `page.width`/`page.height`
+    (both in Origin logical units). Returns `None` when live LabTalk metrics are unavailable.
+    """
+    if op is None or gp is None or not obj_name:
+        return None
+    for attempt in range(3):
+        try:
+            if attempt > 0:
+                time.sleep(0.05)
+            activate_layer(op, gp, int(layer_num_1based))
+            if refresh or attempt > 0:
+                _refresh_graph_for_measure(op, gp)
+                activate_layer(op, gp, int(layer_num_1based))
+            pw_lt = oc.lt_float_safe(op, "page.width")
+            ph_lt = oc.lt_float_safe(op, "page.height")
+            lf = oc.lt_float_safe(op, f"{obj_name}.left")
+            tp = oc.lt_float_safe(op, f"{obj_name}.top")
+            wd = oc.lt_float_safe(op, f"{obj_name}.width")
+            ht = oc.lt_float_safe(op, f"{obj_name}.height")
+            if not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                for v in (pw_lt, ph_lt, lf, tp, wd, ht)
+            ):
+                continue
+            pw_f, ph_f = float(pw_lt), float(ph_lt)
+            wd_f, ht_f = float(wd), float(ht)
+            if pw_f <= 0.0 or ph_f <= 0.0 or wd_f <= 0.0 or ht_f <= 0.0:
+                continue
+            l_pct = (float(lf) / pw_f) * 100.0
+            t_pct = (float(tp) / ph_f) * 100.0
+            w_pct = (wd_f / pw_f) * 100.0
+            h_pct = (ht_f / ph_f) * 100.0
+            if not (-50.0 <= l_pct <= 150.0 and -50.0 <= t_pct <= 150.0 and 0.0 < w_pct <= 180.0 and 0.0 < h_pct <= 180.0):
+                continue
+            return (l_pct, t_pct, w_pct, h_pct)
+        except Exception:
+            continue
+    return None
+
+
+def _set_grobj_lt_left_top_page_pct(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    layer_num_1based: int,
+    obj_name: str,
+    left_pct: float,
+    top_pct: float,
+) -> bool:
+    """
+    Pin a native `GraphObject`'s top-left corner (`attach=1`) to exact Page-% coordinates using
+    Origin's live logical units (`page.width` / `page.height`), avoiding `Dimension.Units` drift.
+    Returns True if applied via LabTalk LU, False when caller should fall back to `oc.set_grobj_page_pct`.
+    """
+    if op is None or gp is None or gl is None or not obj_name:
+        return False
+    try:
+        activate_layer(op, gp, int(layer_num_1based))
+        pw_lt = oc.lt_float_safe(op, "page.width")
+        ph_lt = oc.lt_float_safe(op, "page.height")
+        if (
+            pw_lt is None
+            or ph_lt is None
+            or not (math.isfinite(float(pw_lt)) and math.isfinite(float(ph_lt)))
+            or float(pw_lt) <= 0.0
+            or float(ph_lt) <= 0.0
+        ):
+            return False
+        left_lu = (float(left_pct) / 100.0) * float(pw_lt)
+        top_lu = (float(top_pct) / 100.0) * float(ph_lt)
+        gl.lt_exec(f"{obj_name}.attach=1; {obj_name}.left={left_lu:.2f}; {obj_name}.top={top_lu:.2f};")
+        return True
+    except Exception:
+        return False
+
+
+def compute_real_measured_legend_placement(
+    *,
+    real_w_pct: float,
+    real_h_pct: float,
+    frame_rect_pct: Tuple[float, float, float, float],
+    pos_mode: str,
+    horizontal: bool,
+    is_interior_leg: bool,
+    is_grid_hdr: bool,
+    is_shared_band: bool,
+    use_explicit_rect: bool,
+    has_box_sw: bool = False,
+    n_rows: int = 1,
+) -> Tuple[float, float]:
+    """
+    Compute exact `(left_pct, top_pct)` for a native `Legend` from Origin's REAL measured
+    `(real_w_pct, real_h_pct)` bounding box so centered horizontal and corner vertical legends
+    stay strictly inside their plot frame / band / page bounds.
+    """
+    l_p, t_p, w_p, h_p = [float(v) for v in frame_rect_pct]
+    rw = max(0.5, float(real_w_pct))
+    rh = max(0.5, float(real_h_pct))
+    pmode = str(pos_mode or "corner_upper_left")
+
+    if horizontal or is_grid_hdr or is_shared_band:
+        cx_target = l_p + 0.5 * w_p
+        left_pct = cx_target - 0.5 * rw
+        if is_grid_hdr:
+            top_pct = max(1.2, t_p - rh - 1.8)
+            left_pct = max(1.2, min(98.8 - rw, left_pct))
+        elif is_shared_band:
+            top_pct = max(1.0, t_p + 0.5 * max(0.0, h_p - rh))
+            left_pct = max(1.2, min(98.8 - rw, left_pct))
+        elif is_interior_leg:
+            pad_x = 1.25 if w_p >= 35.0 else 0.9
+            top_pad = (2.0 if n_rows == 1 else 1.6) if has_box_sw else (1.8 if h_p < 42.0 else 2.4)
+            top_pct = t_p + top_pad
+            min_l = l_p + pad_x
+            max_l = l_p + w_p - pad_x - rw
+            if max_l >= min_l:
+                left_pct = max(min_l, min(max_l, left_pct))
+            else:
+                left_pct = cx_target - 0.5 * rw
+            min_t = t_p + 1.0
+            max_t = t_p + h_p - 1.2 - rh
+            if max_t >= min_t:
+                top_pct = max(min_t, min(max_t, top_pct))
+        elif use_explicit_rect:
+            min_l = max(1.0, l_p + 0.5)
+            max_l = min(99.0 - rw, l_p + w_p - 0.5 - rw)
+            left_pct = max(min_l, min(max_l, left_pct)) if max_l >= min_l else max(1.0, min(99.0 - rw, left_pct))
+            top_pct = max(1.0, t_p + 0.5 * max(0.0, h_p - rh))
+        else:
+            top_pct = t_p + 2.0
+            left_pct = max(1.2, min(98.8 - rw, left_pct))
+    else:
+        r_pad = 1.6 if w_p < 40.0 else 2.2
+        l_pad = 1.6 if w_p < 40.0 else 2.4
+        t_pad = 1.8 if h_p < 45.0 else 2.8
+        b_pad = 2.0 if h_p < 45.0 else 3.0
+        if pmode == "page_upper_right":
+            left_pct = max(l_p, min(98.2 - rw, l_p + w_p - rw - 0.8))
+            top_pct = max(1.6, t_p)
+        elif pmode == "corner_upper_right":
+            left_pct = l_p + w_p - rw - r_pad
+            top_pct = t_p + t_pad
+        elif pmode == "corner_lower_left":
+            left_pct = l_p + l_pad
+            top_pct = t_p + h_p - rh - b_pad
+        elif pmode == "corner_lower_right":
+            left_pct = l_p + w_p - rw - r_pad
+            top_pct = t_p + h_p - rh - b_pad
+        else:
+            left_pct = l_p + l_pad
+            top_pct = t_p + t_pad
+
+        if is_interior_leg:
+            pad_x = 1.25 if w_p >= 35.0 else 0.9
+            min_l = l_p + pad_x
+            max_l = l_p + w_p - pad_x - rw
+            if max_l >= min_l:
+                left_pct = max(min_l, min(max_l, left_pct))
+            else:
+                left_pct = l_p + 0.5 * (w_p - rw)
+            min_t = t_p + 1.0
+            max_t = t_p + h_p - 1.2 - rh
+            if max_t >= min_t:
+                top_pct = max(min_t, min(max_t, top_pct))
+
+    left_pct = max(0.8, min(max(0.8, 99.2 - rw), left_pct))
+    top_pct = max(0.8, min(max(0.8, 99.2 - rh), top_pct))
+    return (round(left_pct, 3), round(top_pct, 3))
+
+
 def _unwrap_origin_cmd_balanced(s: str, prefix: str) -> str:
     """Unwrap balanced Origin escape wrappers like `\\b(...)` or `\\f:Times New Roman(...)`."""
     out = s
@@ -575,24 +776,34 @@ def _unwrap_origin_cmd_balanced(s: str, prefix: str) -> str:
     return out
 
 
+def _unwrap_any_origin_font_override(s: str) -> str:
+    """Unwrap any balanced `\\f:<Family>(...)` inline font override while keeping rich math escapes intact."""
+    out = s
+    while True:
+        m = re.search(r"\\f:[^()]+\(", out, flags=re.IGNORECASE)
+        if not m:
+            break
+        out = _unwrap_origin_cmd_balanced(out, m.group(0))
+    return out
+
+
 def prepare_plot_label_rich_text(raw_text: str, format_math: bool = True) -> str:
     """
-    Prepare clean Origin `tr.Label` rich text (`\\i(...)`, `\\-(...)`, `\\+(...)`, `\\g(...)`)
-    for `Form=4` (`PLOTLABEL_UI_FORM_CUSTOM`) rendering with active `Face` and `Bold` settings.
+    Prepare clean Origin `tr.Label` / native `GraphObject` rich text (`\\i(...)`, `\\-(...)`, `\\+(...)`, `\\g(...)`)
+    without inline `\\f:...(...)` font overrides or full-text `\\b(...)` wrappers so Theme/property-level
+    `Face` and `Bold` control typography cleanly and self-generated `.opju` passes `origin_edit_engine` gates.
     """
     s = str(raw_text or "").strip()
     if not s:
         return ""
-    s = _unwrap_origin_cmd_balanced(s, "\\f:Times New Roman(")
-    s = _unwrap_origin_cmd_balanced(s, "\\f:Arial(")
+    s = _unwrap_any_origin_font_override(s)
     s = _unwrap_origin_cmd_balanced(s, "\\b(")
     if format_math:
         s = ot.format_origin_axis_title(s, bold=False)
     s = ot.convert_unicode_scripts_to_origin(s)
     s = re.sub(r"\bOhm\b", lambda _: "\\g(W)", s)
     s = s.replace("-CF2-", "-CF\\-(2)-").replace("-CF3", "-CF\\-(3)")
-    s = _unwrap_origin_cmd_balanced(s, "\\f:Times New Roman(")
-    s = _unwrap_origin_cmd_balanced(s, "\\f:Arial(")
+    s = _unwrap_any_origin_font_override(s)
     s = _unwrap_origin_cmd_balanced(s, "\\b(")
     return s.strip()
 
@@ -833,8 +1044,11 @@ def render_categorical_x_labels_clean(
     comp_pt = (eff_pt / max(fac, 0.1)) if is_fixed else ot.compensate_origin_layer_pt(eff_pt, lw_in, lh_in, pw_in, ph_in)
 
     ds_clause = f'layer.x.label.type=2; layer.x.label.dataset$="{dataset_range}"; ' if dataset_range else ""
+    lim_lo_eff = float(xlim_lo) if xlim_lo is not None else 0.4
+    lim_hi_eff = float(xlim_hi) if xlim_hi is not None else (float(n_cats) + 0.6)
     gl.lt_exec(
-        f"layer.x.showLabels=1; layer.x.ticks=0; layer.x2.ticks=0; layer.x.minorTicks=0; layer.x.showMinorTicks=0; layer.x.inc=1; "
+        f"layer.x.showLabels=1; layer.x.ticks=0; layer.x2.ticks=0; layer.x.minorTicks=0; layer.x.showMinorTicks=0; "
+        f"layer.x.from={lim_lo_eff}; layer.x.to={lim_hi_eff}; layer.x.inc=1; layer.x.firstTick=1; "
         f"{ds_clause}{f_clause}"
         f"layer.x.label.pt={comp_pt:.4f}; layer.x.label.bold={bold_i}; "
         f"layer.x.label.color={c_use}; layer.x.label.rotate={rot_deg};"
@@ -1264,8 +1478,15 @@ def _read_physical_layer_pt(
     layer_num_1based: int,
     raw_fsize: float,
     rect_cache: Optional[Dict[int, Tuple[float, float, float, float, int, int]]] = None,
+    *,
+    attach: Optional[int] = None,
 ) -> float:
-    """Inverse of `_compute_compensated_layer_pt`: recover rendered physical point size from `GraphObject.fsize`."""
+    """
+    Inverse of `_compute_compensated_layer_pt`: recover rendered physical point size from `GraphObject.fsize`.
+    Empirically verified on OriginPro 2024: Origin scales `GraphObject.fsize` by the owning layer's
+    `layer.factor` / `compute_origin_layer_scale` identically for both `attach == 0` and `attach == 1`.
+    """
+    _ = attach
     if op is None or gp is None:
         return float(raw_fsize)
     cache_use = rect_cache if rect_cache is not None else {}
@@ -1332,41 +1553,23 @@ def _apply_native_grobj_on_layer(
             pass
         return None
 
-    # Resolve canonical anchor contract when explicit layer-fraction `(x_lf, y_lf)` placement is requested
+    # Resolve canonical anchor contract when explicit layer-fraction `(x_lf, y_lf)` placement is requested:
+    # - 2D Cartesian axis titles (`XB`, `XT`, `YL`, `YR`): strip template-born `AutoPos` (`label -r` + recreate)
+    #   and pin via `attach=1` (Page coordinates) so titles NEVER drift on rescale / axis-limit edits or reopen!
+    # - Non-Cartesian axis titles (Polar / RADAR / Ternary / PIE): bind `attach=0` `[0..1]` Layer-Frame fraction.
+    # - Floating annotations (`Callout*`, `Note*`, `PnlTitle*`, etc.): pin via `attach=1` Page-% coordinates.
     use_axis_data_anchor = False
     axis_xy_data: Tuple[float, float] = (0.0, 0.0)
     use_page_pct_anchor = False
     is_2d_cart_axis_title = False
+    is_page_attached_legend = bool(obj_name == "Legend" and x_lf is not None and y_lf is not None and op is not None and gp is not None)
     if x_lf is not None and y_lf is not None and op is not None and gp is not None and obj_name not in ("Legend", "ZF", "ZB"):
         if obj_name in ("XB", "XT", "YL", "YR"):
             if oc.is_2d_cartesian_layer(op, getattr(gp, "name", ""), lay_n - 1):
                 is_2d_cart_axis_title = True
-                xf = oc.lt_float_safe(op, "layer.x.from")
-                xt = oc.lt_float_safe(op, "layer.x.to")
-                yf = oc.lt_float_safe(op, "layer.y.from")
-                yt = oc.lt_float_safe(op, "layer.y.to")
-                xtype = oc.lt_float_safe(op, "layer.x.type")
-                ytype = oc.lt_float_safe(op, "layer.y.type")
-                x_log = (xtype is not None) and math.isfinite(xtype) and int(round(xtype)) == 2
-                y_log = (ytype is not None) and math.isfinite(ytype) and int(round(ytype)) == 2
-                valid_x = ls.has_valid_axis_span(xf, xt, is_log=x_log)
-                valid_y = ls.has_valid_axis_span(yf, yt, is_log=y_log)
-                x_brk_v = oc.lt_float_safe(op, "layer.x.breaks.enable")
-                y_brk_v = oc.lt_float_safe(op, "layer.y.breaks.enable")
-                has_axis_break = (
-                    (x_brk_v is not None and math.isfinite(x_brk_v) and int(round(x_brk_v)) >= 1)
-                    or (y_brk_v is not None and math.isfinite(y_brk_v) and int(round(y_brk_v)) >= 1)
-                )
                 gl.lt_exec(f"if (exist({obj_name}, 16)) {{ label -r {obj_name}; }};")
                 gl.lt_exec(f'label -{obj_name.lower()} "_";')
-                if valid_x and valid_y and not has_axis_break:
-                    axis_xy_data = (
-                        ls.frac_to_axis_data(float(x_lf), float(xf), float(xt), is_log=x_log),
-                        ls.frac_to_axis_data(1.0 - float(y_lf), float(yf), float(yt), is_log=y_log),
-                    )
-                    use_axis_data_anchor = True
-                else:
-                    use_page_pct_anchor = True
+                use_page_pct_anchor = True
         else:
             use_page_pct_anchor = True
 
@@ -1408,11 +1611,16 @@ def _apply_native_grobj_on_layer(
             except Exception:
                 pass
 
+    # Origin scales `GraphObject.fsize` by owning layer scale even when `attach=1`, so always compensate
+    # `comp_fs` AND set `attach=1` BEFORE any LabTalk width/height measurement so measured dimensions match `.opju` 1:1!
+    will_attach_page = bool(use_page_pct_anchor or is_page_attached_legend)
     comp_fs = _compute_compensated_layer_pt(op, gp, lay_n, float(physical_pt), rect_cache)
     f_id = get_font_id(op) if op is not None else 0
     font_cl = f"{obj_name}.font={f_id}; " if f_id > 0 else ""
     if use_axis_data_anchor:
         pos_cl = f"{obj_name}.attach=0; {obj_name}.x={axis_xy_data[0]:.17g}; {obj_name}.y={axis_xy_data[1]:.17g};"
+    elif will_attach_page:
+        pos_cl = f"{obj_name}.attach=1;"
     elif x_lf is not None and y_lf is not None and not use_page_pct_anchor and not is_2d_cart_axis_title:
         pos_cl = f"{obj_name}.attach=0; {obj_name}.x={float(x_lf):.6f}; {obj_name}.y={float(y_lf):.6f};"
     else:
@@ -1425,17 +1633,44 @@ def _apply_native_grobj_on_layer(
 
     if use_page_pct_anchor and x_lf is not None and y_lf is not None:
         rcache = rect_cache if rect_cache is not None else {}
-        l_p, t_p, w_p, h_p, _u, _ysl = _query_layer_rect_page_pct(op, gp, lay_n, rcache)
+        l_p, t_p, w_p, h_p, u_c_cur, y_sl_cur = _query_layer_rect_page_pct(op, gp, lay_n, rcache)
         xp_pct = l_p + float(x_lf) * w_p
         y_top_pct = t_p + float(y_lf) * h_p
+        active_spec = get_active_spec()
+        tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
+        pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(gp.obj, "Width", 8.0)))
+        ph_in = tgt_wh[1] if tgt_wh else max(1.5, float(getattr(gp.obj, "Height", 6.0)))
+        upi = _origin_units_per_inch(active_spec)
         if is_2d_cart_axis_title:
             y_page_use = float(y_top_pct)
+            meas_ax = _query_grobj_lt_bbox_page_pct(op, gp, lay_n, obj_name, refresh=True)
+            if meas_ax is not None:
+                _ml, _mt, obj_w_pct, obj_h_pct = meas_ax
+                tk_pt_est = float(active_spec.get("tick_label_pt", max(5.0, float(physical_pt) * 0.85)))
+                tgt_l_pct = xp_pct - 0.5 * obj_w_pct
+                tgt_t_pct = y_page_use - 0.5 * obj_h_pct
+                if obj_name == "XB" and u_c_cur != 7:
+                    x_rot_deg = abs(float(oc.lt_float_safe(op, "layer.x.label.rotate") or 0.0))
+                    min_gap_in = ((2.15 if x_rot_deg >= 15.0 else 1.48) * tk_pt_est + 0.32 * float(physical_pt)) / 72.0
+                    min_xb_top = (t_p + h_p) + (min_gap_in / max(ph_in, 1.0)) * 100.0
+                    tgt_t_pct = max(tgt_t_pct, min_xb_top)
+                elif obj_name == "XT" and u_c_cur != 7:
+                    min_gap_in = (1.35 * tk_pt_est + 0.30 * float(physical_pt)) / 72.0
+                    max_xt_bot = t_p - (min_gap_in / max(ph_in, 1.0)) * 100.0
+                    tgt_t_pct = min(tgt_t_pct, max_xt_bot - obj_h_pct)
+                elif obj_name == "YL" and u_c_cur != 7 and y_sl_cur != 0:
+                    min_gap_in = ((2.25 if pw_in < 5.0 else 1.85) * tk_pt_est + 0.35 * float(physical_pt)) / 72.0
+                    max_yl_r = l_p - (min_gap_in / max(pw_in, 1.0)) * 100.0
+                    tgt_l_pct = min(tgt_l_pct, max_yl_r - obj_w_pct)
+                elif obj_name == "YR" and u_c_cur != 7:
+                    min_gap_in = ((2.25 if pw_in < 5.0 else 1.85) * tk_pt_est + 0.35 * float(physical_pt)) / 72.0
+                    min_yr_l = (l_p + w_p) + (min_gap_in / max(pw_in, 1.0)) * 100.0
+                    tgt_l_pct = max(tgt_l_pct, min_yr_l)
+                tgt_l_pct = max(0.6, min(max(0.6, 99.4 - obj_w_pct), tgt_l_pct))
+                tgt_t_pct = max(0.6, min(max(0.6, 99.4 - obj_h_pct), tgt_t_pct))
+                if _set_grobj_lt_left_top_page_pct(op, gp, gl, lay_n, obj_name, tgt_l_pct, tgt_t_pct):
+                    return
         else:
-            active_spec = get_active_spec()
-            tgt_wh = _PAGE_TARGET_INCHES.get(gp.name)
-            pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(gp.obj, "Width", 8.0)))
-            ph_in = tgt_wh[1] if tgt_wh else max(1.5, float(getattr(gp.obj, "Height", 6.0)))
-            upi = _origin_units_per_inch(active_spec)
             xp_pct, y_page_use = _clamp_grobj_page_pct(
                 xp_pct,
                 y_top_pct,
@@ -1447,6 +1682,25 @@ def _apply_native_grobj_on_layer(
                 h_align=int(h_align),
                 rotate_deg=int(rotate_deg),
             )
+            meas_fl = _query_grobj_lt_bbox_page_pct(op, gp, lay_n, obj_name, refresh=True)
+            if meas_fl is not None:
+                _ml, _mt, obj_w_pct, obj_h_pct = meas_fl
+                if int(h_align) == 1:
+                    tgt_l_pct = xp_pct - 0.5 * obj_w_pct
+                elif int(h_align) == 2:
+                    tgt_l_pct = xp_pct - obj_w_pct
+                else:
+                    tgt_l_pct = xp_pct
+                if int(v_align) == 1:
+                    tgt_t_pct = y_page_use - 0.5 * obj_h_pct
+                elif int(v_align) == 2:
+                    tgt_t_pct = y_page_use - obj_h_pct
+                else:
+                    tgt_t_pct = y_page_use
+                tgt_l_pct = max(0.6, min(max(0.6, 99.4 - obj_w_pct), tgt_l_pct))
+                tgt_t_pct = max(0.6, min(max(0.6, 99.4 - obj_h_pct), tgt_t_pct))
+                if _set_grobj_lt_left_top_page_pct(op, gp, gl, lay_n, obj_name, tgt_l_pct, tgt_t_pct):
+                    return
         ok_set = oc.set_grobj_page_pct(
             op,
             gp.name,
@@ -1893,6 +2147,8 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                     extra_gap = max(extra_gap, 3.0)
                 elif ym >= 1000.0 or (0.0 < ym < 0.01):
                     extra_gap = max(extra_gap, 2.8)
+                elif pw_in < 5.0 and 0.01 <= ym < 10.0:
+                    extra_gap = max(extra_gap, 1.6)
             except Exception:
                 pass
             y_wide_layers[ln] = extra_gap
@@ -2246,7 +2502,9 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                     x_leg_pct = l_p + 0.5 * w_p
                     left_leg_pct = max(1.5, x_leg_pct - 0.5 * max_packed_row_w)
             leg_text = "\r\n".join(packed_lines)
-            h_al, v_al = 1, 0
+            # Single-line horizontal legends render identically with left-align when centered by exact real width,
+            # keeping native (h_align=0, v_align=0) edit-engine parity; multi-line rows stay mutually centered.
+            h_al, v_al = (1 if len(packed_lines) >= 2 else 0), 0
         else:
             max_em_v = 3.4
             for _ptk, raw_e, _ce, _ske in ents:
@@ -2314,6 +2572,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
 
         x_leg_coord = (x_leg_pct - lay_l_p) / max(lay_w_p, 1e-6)
         y_leg_coord = (y_top_leg - lay_t_p) / max(lay_h_p, 1e-6)
+        leg_box_flag = bool(active_spec.get("legend_box", False))
         _apply_native_grobj_on_layer(
             op,
             gp,
@@ -2328,11 +2587,186 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             y_lf=y_leg_coord,
             h_align=h_al,
             v_align=v_al,
-            box_frame=bool(active_spec.get("legend_box", False)),
+            box_frame=leg_box_flag,
             rect_cache=rect_cache,
         )
         if op is not None:
-            oc.set_grobj_page_pct(op, gp.name, ln - 1, "Legend", x_leg_pct, y_top_leg, left_pct=left_leg_pct)
+            # Pin initial `attach=1` LU coordinates BEFORE measuring so Origin flushes `Legend`'s true
+            # post-attach/post-fsize bounding box instead of returning a stale pre-layout box.
+            _set_grobj_lt_left_top_page_pct(op, gp, gl_leg, ln, "Legend", left_leg_pct, y_top_leg)
+            # Closed-loop REAL Origin rendered width/height readback: wrap/shrink if Legend overflows frame,
+            # then recenter/clamp using Origin's exact measured dimensions instead of pure-Python width estimates!
+            meas_leg = _query_grobj_lt_bbox_page_pct(op, gp, ln, "Legend", refresh=True)
+            if meas_leg is not None:
+                _rl, _rt, real_w_pct, real_h_pct = meas_leg
+                if is_interior_leg:
+                    max_real_w_pct = max(6.0, w_p - 2.5)
+                    max_real_h_pct = max(4.0, h_p - 2.5)
+                elif is_shared_band:
+                    max_real_w_pct = max(12.0, min(96.0, w_p - 1.2))
+                    max_real_h_pct = max(4.0, h_p)
+                elif is_grid_hdr:
+                    max_real_w_pct = min(95.0, max(w_p + 8.0, 74.0))
+                    max_real_h_pct = max(4.0, t_p - 2.0)
+                elif pmode == "page_upper_right":
+                    max_real_w_pct = max(14.0, min(97.0 - l_p, w_p - 1.0))
+                    max_real_h_pct = 90.0
+                else:
+                    max_real_w_pct = max(8.0, min(97.0, w_p - 1.5))
+                    max_real_h_pct = max(4.0, h_p - 1.5)
+
+                cur_n_rows = max(1, len(leg_text.splitlines()))
+                cur_horiz = horiz
+                cur_max_span = max_row_span if horiz else max_real_w_pct
+                total_leg_ents = n_e + sum(len(g) for g in extra_row_groups)
+                min_leg_fs_fit = (
+                    min_leg_fs
+                    if is_slide_scale
+                    else max(4.0, min(min_leg_fs, 0.50 * active_leg_pt))
+                )
+                for _ref_it in range(7):
+                    w_over = real_w_pct > max_real_w_pct + 0.15
+                    h_over = is_interior_leg and (real_h_pct > max_real_h_pct + 0.15)
+                    if not (w_over or h_over):
+                        break
+                    changed_leg = False
+                    if cur_horiz and w_over and total_leg_ents >= 2:
+                        # Step A: try wrapping horizontal legend into additional row(s) using real width ratio
+                        ratio_cal = max(1.08, real_w_pct / max(max_real_w_pct, 1e-6))
+                        tighter_span = max(4.0, cur_max_span / ratio_cal * 0.94)
+                        leg_m_ref = ls.compute_legend_swatch_metrics_pct(
+                            fs,
+                            pw_in=pw_in,
+                            ph_in=ph_in,
+                            units_per_in=upi,
+                            w_pct=w_p,
+                            h_pct=h_p,
+                            has_box_swatch=has_box_sw,
+                            is_slide_scale=is_slide_scale,
+                        )
+                        rich_main_ref = [
+                            (p_tok, prepare_plot_label_rich_text(raw_l, format_math=True))
+                            for p_tok, raw_l, _chx, _sk in ents
+                        ]
+                        cand_lines, _cand_w = ls.pack_horizontal_legend_rows(
+                            rich_main_ref,
+                            fs_pt=fs,
+                            sw_w_pct=leg_m_ref["sw_w"],
+                            txt_gap_pct=leg_m_ref["txt_gap"],
+                            inter_gap_pct=inter_gap,
+                            max_row_span_pct=tighter_span,
+                            unit_to_pct_w=unit_to_pct_w,
+                            txt_w_floor_pct=txt_w_floor,
+                        )
+                        for ex_grp in extra_row_groups:
+                            rich_ex_ref = [
+                                (p_tok, prepare_plot_label_rich_text(raw_l, format_math=True))
+                                for p_tok, raw_l, _chx, _sk in ex_grp
+                            ]
+                            ex_lns_ref, _ = ls.pack_horizontal_legend_rows(
+                                rich_ex_ref,
+                                fs_pt=fs,
+                                sw_w_pct=leg_m_ref["sw_w"],
+                                txt_gap_pct=leg_m_ref["txt_gap"],
+                                inter_gap_pct=inter_gap,
+                                max_row_span_pct=tighter_span,
+                                unit_to_pct_w=unit_to_pct_w,
+                                txt_w_floor_pct=txt_w_floor,
+                            )
+                            cand_lines.extend(ex_lns_ref)
+                        cand_text = "\r\n".join(cand_lines)
+                        cur_max_span = tighter_span
+                        if cand_text != leg_text and len(cand_lines) > cur_n_rows:
+                            leg_text = cand_text
+                            cur_n_rows = len(cand_lines)
+                            h_al = 1 if cur_n_rows >= 2 else 0
+                            changed_leg = True
+                    eff_fs_floor = (
+                        min_leg_fs
+                        if (cur_horiz and cur_n_rows < total_leg_ents)
+                        else min_leg_fs_fit
+                    )
+                    if not changed_leg and fs > eff_fs_floor + 0.05:
+                        # Step B: gently shrink font size respecting readability floor (`min_leg_fs_fit` once wrapped/vertical)
+                        sk_w = (max_real_w_pct * 0.96) / max(real_w_pct, 1e-6) if w_over else 1.0
+                        sk_h = (max_real_h_pct * 0.96) / max(real_h_pct, 1e-6) if h_over else 1.0
+                        sk_use = min(0.92, sk_w, sk_h)
+                        new_fs = max(eff_fs_floor, round(fs * sk_use, 2))
+                        if new_fs < fs - 0.02:
+                            fs = new_fs
+                            changed_leg = True
+                    if not changed_leg and cur_horiz and w_over and n_e >= 2:
+                        # Step C: last-resort vertical layout if horizontal still overflows at readability floor
+                        all_v_ents = list(ents) + [it for g in extra_row_groups for it in g]
+                        leg_text = "\r\n".join(
+                            f"\\l({p_tok}) {prepare_plot_label_rich_text(raw_l, format_math=True)}"
+                            for p_tok, raw_l, _chx, _sk in all_v_ents
+                        )
+                        cur_horiz = False
+                        cur_n_rows = len(all_v_ents)
+                        h_al = 0
+                        changed_leg = True
+                    if not changed_leg:
+                        break
+                    _apply_native_grobj_on_layer(
+                        op,
+                        gp,
+                        gl_leg,
+                        ln,
+                        "Legend",
+                        leg_text,
+                        physical_pt=fs,
+                        color_int=ink_int,
+                        rotate_deg=0,
+                        x_lf=x_leg_coord,
+                        y_lf=y_leg_coord,
+                        h_align=h_al,
+                        v_align=v_al,
+                        box_frame=leg_box_flag,
+                        rect_cache=rect_cache,
+                    )
+                    _set_grobj_lt_left_top_page_pct(op, gp, gl_leg, ln, "Legend", left_leg_pct, y_top_leg)
+                    meas_next = _query_grobj_lt_bbox_page_pct(op, gp, ln, "Legend", refresh=True)
+                    if meas_next is None:
+                        break
+                    _rl, _rt, real_w_pct, real_h_pct = meas_next
+
+                left_leg_pct, y_top_leg = compute_real_measured_legend_placement(
+                    real_w_pct=real_w_pct,
+                    real_h_pct=real_h_pct,
+                    frame_rect_pct=(l_p, t_p, w_p, h_p),
+                    pos_mode=pmode,
+                    horizontal=cur_horiz,
+                    is_interior_leg=is_interior_leg,
+                    is_grid_hdr=is_grid_hdr,
+                    is_shared_band=is_shared_band,
+                    use_explicit_rect=bool(lg.get("use_explicit_rect")),
+                    has_box_sw=has_box_sw,
+                    n_rows=cur_n_rows,
+                )
+                x_leg_pct = left_leg_pct + (0.5 * real_w_pct if h_al == 1 else 0.0)
+                if not _set_grobj_lt_left_top_page_pct(op, gp, gl_leg, ln, "Legend", left_leg_pct, y_top_leg):
+                    oc.set_grobj_page_pct(op, gp.name, ln - 1, "Legend", x_leg_pct, y_top_leg, left_pct=left_leg_pct)
+                else:
+                    post_bb = _query_grobj_lt_bbox_page_pct(op, gp, ln, "Legend", refresh=True)
+                    if post_bb is not None and (abs(post_bb[2] - real_w_pct) > 0.25 or abs(post_bb[0] - left_leg_pct) > 0.25):
+                        left_leg_pct2, y_top_leg2 = compute_real_measured_legend_placement(
+                            real_w_pct=post_bb[2],
+                            real_h_pct=post_bb[3],
+                            frame_rect_pct=(l_p, t_p, w_p, h_p),
+                            pos_mode=pmode,
+                            horizontal=cur_horiz,
+                            is_interior_leg=is_interior_leg,
+                            is_grid_hdr=is_grid_hdr,
+                            is_shared_band=is_shared_band,
+                            use_explicit_rect=bool(lg.get("use_explicit_rect")),
+                            has_box_sw=has_box_sw,
+                            n_rows=cur_n_rows,
+                        )
+                        _set_grobj_lt_left_top_page_pct(op, gp, gl_leg, ln, "Legend", left_leg_pct2, y_top_leg2)
+                        _refresh_graph_for_measure(op, gp)
+            else:
+                oc.set_grobj_page_pct(op, gp.name, ln - 1, "Legend", x_leg_pct, y_top_leg, left_pct=left_leg_pct)
         layers_with_legend.add(ln)
 
     # Remove default `Legend` ONLY from layers that do NOT own a configured native Legend
@@ -2701,22 +3135,27 @@ def apply_origin_bar_gradient_and_label(
             if getattr(tr, "Spacing", None) is not None:
                 tr.Spacing.SetIntValue(int(gap), "Gap")
 
-            if label_color is not None and getattr(tr, "Label", None) is not None:
-                lbl = tr.Label
-                lbl.SetIntValue(1, "Enable")
-                lbl.SetIntValue(3, "PosColumn")
-                lbl.SetDoubleValue(float(label_size), "Size")
-                lbl.SetIntValue(int(get_active_spec()["bold_int"]), "Bold")
-                lbl.SetIntValue(int(label_color), "Color")
-                lbl.SetIntValue(0, "FrameType")
-                lbl.SetIntValue(0, "WhiteOut")
-                lbl.SetIntValue(1, "Form")
-                lbl.SetStrValue(str(label_fmt), "FormatString")
-                lbl.SetIntValue(y_off, "YOffset")
-                if label_angle:
-                    lbl.SetIntValue(int(label_angle), "Angle")
-                if tnr_face_dword:
-                    lbl.SetIntValue(int(tnr_face_dword), "Face")
+            if label_color is not None:
+                lbl = getattr(tr, "Label", None)
+                if lbl is not None:
+                    lbl.SetIntValue(1, "Enable")
+                    lbl.SetIntValue(3, "PosColumn")
+                    lbl.SetDoubleValue(float(label_size), "Size")
+                    lbl.SetIntValue(int(get_active_spec()["bold_int"]), "Bold")
+                    lbl.SetIntValue(int(label_color), "Color")
+                    lbl.SetIntValue(0, "FrameType")
+                    lbl.SetIntValue(0, "WhiteOut")
+                    lbl.SetIntValue(1, "Form")
+                    lbl.SetStrValue(str(label_fmt), "FormatString")
+                    lbl.SetIntValue(y_off, "YOffset")
+                    if label_angle:
+                        lbl.SetIntValue(int(label_angle), "Angle")
+                    if tnr_face_dword:
+                        lbl.SetIntValue(int(tnr_face_dword), "Face")
+                else:
+                    oc.record_compat_warning(
+                        f"Bar Theme TreeNode lacked 'Label' node on plot {plot_idx_1based or '?'}; caller must apply OC two-pass label fallback."
+                    )
 
             dp_obj.Theme = tr
             if gl is not None and plot_idx_1based is not None:
@@ -2801,6 +3240,10 @@ def _shield_native_grobj_texts_for_com_export(
     substituting crisp zero-overline `tr.Label` items on a temporary layer and unconditionally restoring
     100% of native `GraphObject`s and layer/workbook state in `finally`.
     """
+    if not _needs_com_text_shield():
+        yield
+        return
+
     skip_names_upper = {
         "SPECTRUM1",
         "COLORSCALE",
@@ -2867,6 +3310,7 @@ def _shield_native_grobj_texts_for_com_export(
                 pass
 
             orig_layer_cnt = int(g_item.obj.Layers.Count)
+            _refresh_graph_for_measure(op, g_item)
             tgt_wh = _PAGE_TARGET_INCHES.get(g_item.name)
             pw_in = tgt_wh[0] if tgt_wh else max(1.5, float(getattr(g_item.obj, "Width", 8.0)))
             ph_in = tgt_wh[1] if tgt_wh else max(1.2, float(getattr(g_item.obj, "Height", 6.0)))
@@ -2969,13 +3413,16 @@ def _shield_native_grobj_texts_for_com_export(
                     # Upgrade bare `\l(k)` swatch refs to `\l(lay_num.k)` so `tr.Label` on `gl_tmp` binds the exact plot!
                     txt_upgraded = re.sub(r"\\l\((\d+)\)", rf"\\l({lay_num}.\1)", raw_txt_clean)
 
+                    att_lt = oc.lt_float_safe(op, f"{gnm}.attach")
+                    orig_att = int(round(float(att_lt))) if _is_fin(att_lt) else 0
+
                     raw_fs = oc.lt_float_safe(op, f"{gnm}.fsize")
                     if raw_fs is None or not math.isfinite(raw_fs) or raw_fs <= 0:
                         try:
                             raw_fs = float(go.Theme.Font.GetDoubleValue("Size"))
                         except Exception:
                             raw_fs = 20.0
-                    phys_fs = max(4.5, _read_physical_layer_pt(op, g_item, lay_num, float(raw_fs), rect_cache))
+                    phys_fs = max(4.5, _read_physical_layer_pt(op, g_item, lay_num, float(raw_fs), rect_cache, attach=orig_att))
 
                     col_lt = oc.lt_float_safe(op, f"{gnm}.color")
                     col_i = int(round(col_lt)) if (col_lt is not None and math.isfinite(col_lt)) else 16843009
@@ -3005,8 +3452,6 @@ def _shield_native_grobj_texts_for_com_export(
                     except Exception:
                         pass
 
-                    att_lt = oc.lt_float_safe(op, f"{gnm}.attach")
-                    orig_att = int(round(float(att_lt))) if _is_fin(att_lt) else 0
                     x_raw = oc.lt_float_safe(op, f"{gnm}.x")
                     y_raw = oc.lt_float_safe(op, f"{gnm}.y")
                     coords_resolved = False
@@ -3021,11 +3466,34 @@ def _shield_native_grobj_texts_for_com_export(
                         if w1_p < 98.0 or h1_p < 98.0:
                             box_l_p, box_t_p, box_w_p, box_h_p = l1_p, t1_p, w1_p, h1_p
 
-                    if orig_att == 1:
-                        try:
-                            g_item.obj.Refresh(True)
-                        except Exception:
-                            pass
+                    # WYSIWYG 1:1 primary path: read Origin's REAL rendered bounding box `(lt_l, lt_t, lt_w, lt_h)`
+                    # in Page-% directly from LabTalk so exported raster matches `.opju` 1:1 (fixing `XB`/`YL`
+                    # tick collision and Legend horizontal drift on all journal specs).
+                    # Skip LabTalk bbox on raw Origin-template `attach == 2` AutoPos axis titles (whose LabTalk
+                    # `left`/`top` report un-laid-out coordinates) and reject off-page/uninitialized boxes.
+                    real_lt_bbox = (
+                        None
+                        if (gnm_u in {"XB", "YL", "YR", "XT"} and orig_att == 2)
+                        else _query_grobj_lt_bbox_page_pct(op, g_item, lay_num, gnm, refresh=False)
+                    )
+                    if real_lt_bbox is not None:
+                        rl_p, rt_p, rw_p, rh_p = real_lt_bbox
+                        if (
+                            -2.0 <= rl_p <= 102.0
+                            and -2.0 <= rt_p <= 102.0
+                            and 0.0 < rw_p <= 104.0
+                            and 0.0 < rh_p <= 104.0
+                            and (rl_p + rw_p) <= 102.0
+                            and (rt_p + rh_p) <= 102.0
+                        ):
+                            coords_resolved = True
+                            xp_pct = rl_p + (0.5 * rw_p if h_al == 1 else (rw_p if h_al == 2 else 0.0))
+                            y_top_pct = rt_p + (0.5 * rh_p if v_al == 1 else (rh_p if v_al == 2 else 0.0))
+                        else:
+                            real_lt_bbox = None
+
+                    if not coords_resolved and orig_att == 1:
+                        _refresh_graph_for_measure(op, g_item)
                         pg_xy_1 = oc.query_grobj_page_pct(op, g_item.name, l_idx, gnm)
                         if pg_xy_1 is not None:
                             xp_pct, y_top_pct = pg_xy_1
@@ -3046,7 +3514,8 @@ def _shield_native_grobj_texts_for_com_export(
                                 y_top_pct = float(y_raw)
                                 coords_resolved = True
                     elif (
-                        orig_att == 0
+                        not coords_resolved
+                        and orig_att == 0
                         and is_2d_cart_sh
                         and has_x_scale
                         and has_y_scale
@@ -3081,10 +3550,7 @@ def _shield_native_grobj_texts_for_com_export(
                         coords_resolved = True
 
                     if not coords_resolved:
-                        try:
-                            g_item.obj.Refresh(True)
-                        except Exception:
-                            pass
+                        _refresh_graph_for_measure(op, g_item)
                         pg_xy = oc.query_grobj_page_pct(op, g_item.name, l_idx, gnm)
                         if pg_xy is not None and (
                             gnm_u not in {"XB", "YL", "YR", "XT"}
@@ -3184,11 +3650,17 @@ def _shield_native_grobj_texts_for_com_export(
                         continue
 
                     bd_lt = oc.lt_float_safe(op, f"{gnm}.bold")
-                    bold_i = (
-                        1
-                        if ("\\b(" in txt_upgraded or (_is_fin(bd_lt) and int(round(float(bd_lt))) != 0))
-                        else (0 if _is_fin(bd_lt) else default_bold)
-                    )
+                    if "\\b(" in txt_upgraded:
+                        bold_i = 1
+                    elif _is_fin(bd_lt):
+                        bold_i = 1 if int(round(float(bd_lt))) != 0 else 0
+                    else:
+                        lay_bd_lt = oc.lt_float_safe(op, "layer.x.label.bold")
+                        bold_i = (
+                            (1 if int(round(float(lay_bd_lt))) != 0 else 0)
+                            if _is_fin(lay_bd_lt)
+                            else default_bold
+                        )
                     pos_sc = 0 if h_al == 1 else (1 if h_al == 2 else 2)
 
                     lines_split = [ln_s.strip() for ln_s in txt_upgraded.splitlines()]
@@ -3218,6 +3690,108 @@ def _shield_native_grobj_texts_for_com_export(
                         else None
                     )
                     pad_x_b = 1.15
+                    if real_lt_bbox is not None:
+                        # Direct 1:1 WYSIWYG placement from Origin's real measured bounding box `(rl_p, rt_p, rw_p, rh_p)`.
+                        rl_p, rt_p, rw_p, rh_p = real_lt_bbox
+                        rot_norm_sh = int(rot_deg) % 360
+                        is_vert_rot_sh = rot_norm_sh in (90, 270)
+                        if is_framed_legend:
+                            shield_frame_boxes.append(
+                                (
+                                    max(0.4, rl_p),
+                                    100.0 - min(99.6, rt_p + rh_p),
+                                    min(99.6, rl_p + rw_p),
+                                    100.0 - max(0.4, rt_p),
+                                    col_i,
+                                )
+                            )
+                        row_split_cache = [
+                            ls.split_horizontal_legend_swatch_segments(
+                                ln_s,
+                                phys_fs_pt=phys_fs,
+                                w_pct=box_w_p,
+                                unit_to_pct_w=unit_to_pct_w,
+                                inter_gap_pct=2.7,
+                            )
+                            for ln_s in lines_split
+                        ]
+                        max_est_multi_w = max(
+                            (tot_rw for sw_p, _seg_ws, tot_rw in row_split_cache if len(sw_p) >= 2),
+                            default=0.0,
+                        )
+                        multi_w_scale = (rw_p / max_est_multi_w) if (max_est_multi_w > 1e-6) else 1.0
+                        for idx_ln, (ln_str, (sw_parts, seg_widths, tot_row_w)) in enumerate(
+                            zip(lines_split, row_split_cache)
+                        ):
+                            if not ln_str:
+                                continue
+                            if is_vert_rot_sh:
+                                x_ln = rl_p + ((idx_ln + 0.5) / max(1, n_lns)) * rw_p
+                                if linked_graphs:
+                                    # Origin LayoutPage EMF metafile replay shifts 90-deg rotated `tr.Label`
+                                    # rightward by +1*line_height (+rw_p); compensate to preserve 1:1 parity!
+                                    x_ln = max(0.5, min(99.5, x_ln + (-rw_p if rot_norm_sh == 90 else rw_p)))
+                                yb_ln = 100.0 - (rt_p + 0.5 * rh_p)
+                                shield_primitives.append((x_ln, yb_ln, ln_str, phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                continue
+
+                            if n_lns == 1 and v_al == 1 and not is_leg_obj:
+                                # Origin `tr.Label` (`PosScatter=0`) renders single-line `v_al=1` axis titles
+                                # ~0.28*rh higher than native `GROBJ_TN_TEXT`; align vertically 1:1.
+                                y_ln_top = rt_p + 0.78 * rh_p
+                            else:
+                                y_ln_top = rt_p + ((idx_ln + 0.5) / max(1, n_lns)) * rh_p
+                            yb_ln = 100.0 - y_ln_top
+                            if len(sw_parts) >= 2:
+                                scaled_segs = [sw_w_i * multi_w_scale for sw_w_i in seg_widths]
+                                scaled_tot = sum(scaled_segs)
+                                if h_al == 1:
+                                    cur_xp = rl_p + 0.5 * (rw_p - scaled_tot)
+                                elif h_al == 2:
+                                    cur_xp = rl_p + rw_p - scaled_tot
+                                else:
+                                    cur_xp = rl_p
+                                cur_xp = max(0.6, min(max(0.6, 99.4 - scaled_tot), cur_xp))
+                                for sp_s, sw_seg_w in zip(sw_parts, scaled_segs):
+                                    _m_sp = re.match(r"^(\\l\(\d+(?:\.\d+)?\))\s+(.+)$", sp_s) if (linked_graphs and is_leg_obj) else None
+                                    if _m_sp and leg_m_box is not None:
+                                        _sw_w_h = leg_m_box["sw_w"]
+                                        _gap_h = leg_m_box["txt_gap"]
+                                        _em_h = ls.estimate_origin_rich_text_em(_m_sp.group(2)) * (1.08 if bold_i else 1.0)
+                                        _tw_h = (_em_h + 0.15) * phys_fs * unit_to_pct_w
+                                        shield_primitives.append((cur_xp + 0.5 * _sw_w_h, yb_ln - 0.74 * row_step_pct, _m_sp.group(1), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                        shield_primitives.append((cur_xp + _sw_w_h + _gap_h + 0.5 * _tw_h, yb_ln, _m_sp.group(2), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                    else:
+                                        shield_primitives.append((cur_xp, yb_ln, sp_s, phys_fs, col_i, rot_deg, 2, face_dw, bold_i))
+                                    cur_xp += sw_seg_w
+                            else:
+                                if h_al == 1:
+                                    x_ln_use, psc_ln_use = rl_p + 0.5 * rw_p, 0
+                                elif h_al == 2:
+                                    x_ln_use, psc_ln_use = rl_p + rw_p, 1
+                                else:
+                                    x_ln_use, psc_ln_use = rl_p, 2
+                                _m_ln = re.match(r"^(\\l\(\d+(?:\.\d+)?\))\s+(.+)$", ln_str) if (linked_graphs and is_leg_obj) else None
+                                if _m_ln and leg_m_box is not None:
+                                    _sw_w_v = leg_m_box["sw_w"]
+                                    _gap_v = leg_m_box["txt_gap"]
+                                    _em_v = ls.estimate_origin_rich_text_em(_m_ln.group(2)) * (1.08 if bold_i else 1.0)
+                                    _tw_v = (_em_v + 0.15) * phys_fs * unit_to_pct_w
+                                    _tot_v = _sw_w_v + _gap_v + _tw_v
+                                    _rx0_v = (
+                                        x_ln_use - 0.5 * _tot_v
+                                        if psc_ln_use == 0
+                                        else (x_ln_use - _tot_v if psc_ln_use == 1 else x_ln_use)
+                                    )
+                                    _rx0_v = max(0.6, min(max(0.6, 99.4 - _tot_v), _rx0_v))
+                                    shield_primitives.append((_rx0_v + 0.5 * _sw_w_v, yb_ln - 0.74 * row_step_pct, _m_ln.group(1), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                    shield_primitives.append((_rx0_v + _sw_w_v + _gap_v + 0.5 * _tw_v, yb_ln, _m_ln.group(2), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
+                                else:
+                                    shield_primitives.append((x_ln_use, yb_ln, ln_str, phys_fs, col_i, rot_deg, psc_ln_use, face_dw, bold_i))
+                        to_hide_on_graph.append((lay_num, gnm, go))
+                        continue
+
+                    # Legacy fallback when LabTalk bounding boxes are unavailable (e.g. unit-test mocks).
                     # In `sciorigin_grobj_page_pct`, `Legend` returns `PosX` when `Dimension.Units == UNITS_PAGE (1)`
                     # (which is center when `h_al == 1`, right when `h_al == 2`, left when `h_al == 0`), and `Left` when `dim_u != 1`.
                     leg_xp_is_left = bool(is_leg_obj and orig_att != 0 and (h_al == 0 or (dim_u is not None and dim_u != 1)))
@@ -3321,7 +3895,15 @@ def _shield_native_grobj_texts_for_com_export(
                                 shield_primitives.append((_rx0_v + 0.5 * _sw_w_v, yb_ln - 0.74 * row_step_pct, _m_ln.group(1), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
                                 shield_primitives.append((_rx0_v + _sw_w_v + _gap_v + 0.5 * _tw_v, yb_ln, _m_ln.group(2), phys_fs, col_i, rot_deg, 0, face_dw, bold_i))
                             else:
-                                shield_primitives.append((xp_pct, yb_ln, ln_str, phys_fs, col_i, rot_deg, eff_psc, face_dw, bold_i))
+                                xp_emit = xp_pct
+                                rot_norm_leg = int(rot_deg) % 360
+                                if linked_graphs and rot_norm_leg in (90, 270):
+                                    est_lh_pct = max(2.0, (1.45 * phys_fs / 72.0) / max(pw_in, 1.0) * 100.0)
+                                    xp_emit = max(
+                                        0.5,
+                                        min(99.5, xp_pct + (-est_lh_pct if rot_norm_leg == 90 else est_lh_pct)),
+                                    )
+                                shield_primitives.append((xp_emit, yb_ln, ln_str, phys_fs, col_i, rot_deg, eff_psc, face_dw, bold_i))
                             if is_framed_legend and leg_m_box is not None:
                                 ln_vis_s = re.sub(r"\\l\(\d+(?:\.\d+)?\)\s*", "", ln_str)
                                 em_est = ls.estimate_origin_rich_text_em(ln_vis_s) * (1.08 if bold_i else 1.0)
@@ -3609,12 +4191,17 @@ def export_origin_publication_figures(
     if not need_any_export:
         return res
 
-    with _shield_native_grobj_texts_for_com_export(
-        op,
-        gp,
-        linked_graphs=linked_graphs,
-        preserve_user_objects=(prep_mode == "preserve" and not linked_graphs),
-    ):
+    shield_cm = (
+        _shield_native_grobj_texts_for_com_export(
+            op,
+            gp,
+            linked_graphs=linked_graphs,
+            preserve_user_objects=(prep_mode == "preserve" and not linked_graphs),
+        )
+        if _needs_com_text_shield(caps_cur)
+        else nullcontext()
+    )
+    with shield_cm:
         if prep_mode == "generated" and tgt_wh is not None:
             oc.safe_set_page_inches(gp, float(tgt_wh[0]), float(tgt_wh[1]))
         op.lt_exec(win_cmd)

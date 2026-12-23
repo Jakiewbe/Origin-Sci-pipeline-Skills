@@ -1012,14 +1012,34 @@ def _edit_axis_live_state(
     }
 
 
+def _edit_layer_has_zero_data_plots(ly: Dict[str, Any]) -> bool:
+    """Return True only when a layer explicitly reports 0 data plots (e.g. a decorative top/right frame border layer)."""
+    pc = ly.get("plot_count")
+    if isinstance(pc, bool) or not isinstance(pc, int) or pc != 0:
+        return False
+    if ly.get("plots_binding") or ly.get("plots"):
+        return False
+    return True
+
+
 def _edit_annotate_page_axis_links(layers_out: List[Dict[str, Any]]) -> None:
-    """Compute bidirectional axis-link membership across all layers of one graph page."""
+    """
+    Compute bidirectional axis-link membership across all layers of one graph page.
+    True multi-data linked axes remain bidirectionally blocked (`ERR_AXIS_LINKED`).
+    When a data layer's ONLY linked sibling on an axis is a 0-plot decorative frame border
+    layer straight-linked 1:1 (`x_link == 1` / `y_link == 1`), keep the decorative layer
+    marked linked while allowing the owning single data layer to edit its limits cleanly.
+    """
     linked_x: set[int] = set()
     linked_y: set[int] = set()
     unknown_x: set[int] = set()
     unknown_y: set[int] = set()
+    dec_x_by_src: Dict[int, List[int]] = {}
+    dec_y_by_src: Dict[int, List[int]] = {}
     any_err = False
     multi = len(layers_out) > 1
+    by_lnum: Dict[int, Dict[str, Any]] = {int(ly.get("layer_num") or 0): ly for ly in layers_out}
+
     for ly in layers_out:
         lnum = int(ly.get("layer_num") or 0)
         al = ly.get("axis_live") if isinstance(ly.get("axis_live"), dict) else {}
@@ -1032,18 +1052,37 @@ def _edit_annotate_page_axis_links(layers_out: List[Dict[str, Any]]) -> None:
         if isinstance(src_l, int) and src_l >= 1:
             x_lk = al.get("x_link")
             y_lk = al.get("y_link")
+            src_ly = by_lnum.get(src_l)
+            src_has_plots = bool(
+                isinstance(src_ly, dict)
+                and isinstance(src_ly.get("plot_count"), int)
+                and not isinstance(src_ly.get("plot_count"), bool)
+                and int(src_ly["plot_count"]) > 0
+            )
+            is_dec_border = (
+                lnum != src_l
+                and _edit_layer_has_zero_data_plots(ly)
+                and src_has_plots
+                and not bool(ly.get("is_typography_overlay"))
+            )
             if x_lk is None:
                 unknown_x.add(lnum)
                 unknown_x.add(src_l)
             elif x_lk != 0:
                 linked_x.add(lnum)
-                linked_x.add(src_l)
+                if is_dec_border and x_lk == 1:
+                    dec_x_by_src.setdefault(src_l, []).append(lnum)
+                else:
+                    linked_x.add(src_l)
             if y_lk is None:
                 unknown_y.add(lnum)
                 unknown_y.add(src_l)
             elif y_lk != 0:
                 linked_y.add(lnum)
-                linked_y.add(src_l)
+                if is_dec_border and y_lk == 1:
+                    dec_y_by_src.setdefault(src_l, []).append(lnum)
+                else:
+                    linked_y.add(src_l)
     for ly in layers_out:
         lnum = int(ly.get("layer_num") or 0)
         al = ly.get("axis_live")
@@ -1052,6 +1091,8 @@ def _edit_annotate_page_axis_links(layers_out: List[Dict[str, Any]]) -> None:
             al["y_linked"] = lnum in linked_y
             al["x_linked_unknown"] = bool((any_err and multi) or lnum in unknown_x)
             al["y_linked_unknown"] = bool((any_err and multi) or lnum in unknown_y)
+            al["x_decorative_linked_layers"] = sorted(set(dec_x_by_src.get(lnum) or ()))
+            al["y_decorative_linked_layers"] = sorted(set(dec_y_by_src.get(lnum) or ()))
 
 
 def _edit_find_graph(op: Any, short_name: str, pe_folder: str = "") -> Any:
@@ -1559,6 +1600,39 @@ def _edit_legend_gates(
     return reasons
 
 
+def _edit_legend_editable_properties(leg_out: Dict[str, Any], reasons: Sequence[Dict[str, str]]) -> List[str]:
+    """
+    Resolve editable legend properties from `_edit_legend_gates` reasons.
+    - Standard left/top aligned legends (`h_align=0, v_align=0`, 0 reasons): all 3 properties.
+    - Center-aligned top-anchored single-layer legends (`h_align=1, v_align=0`, only alignment gate):
+      safely enable `position_preset` and `font_size_pt` while keeping `anchor_page_pct` rejected.
+    """
+    if not reasons:
+        return list(_EDIT_LEGEND_PROPERTIES)
+    codes = {str(r.get("code") or "") for r in reasons if isinstance(r, dict)}
+    if (
+        codes == {"ERR_LEGEND_UNSUPPORTED_ALIGNMENT"}
+        and leg_out.get("h_align") == 1
+        and leg_out.get("v_align") == 0
+    ):
+        return ["position_preset", "font_size_pt"]
+    return []
+
+
+def _edit_legend_disallowed_reason(target_ref: Dict[str, Any], prop: str) -> Tuple[str, str]:
+    by_code = {
+        str(r.get("code") or ""): str(r.get("detail") or "")
+        for r in (target_ref.get("reject_reasons") or [])
+        if isinstance(r, dict)
+    }
+    if prop == "anchor_page_pct" and "ERR_LEGEND_UNSUPPORTED_ALIGNMENT" in by_code:
+        return "ERR_LEGEND_UNSUPPORTED_ALIGNMENT", by_code["ERR_LEGEND_UNSUPPORTED_ALIGNMENT"]
+    for code, detail in by_code.items():
+        if code:
+            return code, detail
+    return "ERR_PROPERTY_NOT_APPLICABLE", f"Property {prop!r} is not editable on {target_ref.get('ref')}."
+
+
 def _edit_limit_val_close(
     v1: Any,
     v2: Any,
@@ -2037,8 +2111,8 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                 layer_is_overlay=bool(layer.get("is_typography_overlay")),
                 rect_page_pct=rect_pct,
             )
-            leg_editable = len(leg_reasons) == 0
-            leg_props = list(_EDIT_LEGEND_PROPERTIES) if leg_editable else []
+            leg_props = _edit_legend_editable_properties(leg_merged, leg_reasons)
+            leg_editable = len(leg_props) > 0
             leg_merged["ref"] = leg_ref
             leg_merged["editable"] = leg_editable
             leg_merged["editable_properties"] = leg_props
@@ -2111,6 +2185,7 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                 t_rot = t_live.get("rotate_deg") if "rotate_deg" in t_live else t_snap.get("angle")
                 ax_linked = bool(axis_live.get(f"{ax_name}_linked"))
                 ax_linked_unk = bool(axis_live.get(f"{ax_name}_linked_unknown"))
+                ax_dec_links = list(axis_live.get(f"{ax_name}_decorative_linked_layers") or ())
                 ax_fp = _edit_compute_axis_fingerprint(
                     page_short=page_short,
                     layer_num=lnum,
@@ -2128,6 +2203,7 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "opposite_synced": opp_synced,
                     "linked": ax_linked,
                     "linked_unknown": ax_linked_unk,
+                    "decorative_linked_layers": ax_dec_links,
                     "layer_fixed": axis_live.get("layer_fixed"),
                     "layer_scale_k": scale_k_val,
                     "title_present": t_present,
@@ -2421,7 +2497,12 @@ def _edit_legend_diff_allowed(
                 return has_font and isinstance(cand, (int, float)) and not isinstance(cand, bool) and float(cand) > 0.0
             return (has_font or has_pos) and isinstance(cand, (int, float)) and not isinstance(cand, bool)
         if sub in ("lt_bbox_pct[0]", "lt_bbox_pct[1]", "anchor_page_pct[0]", "anchor_page_pct[1]"):
-            if not has_pos or isinstance(cand, bool) or not isinstance(cand, (int, float)):
+            is_centered_x_resize = bool(
+                has_font
+                and target_meta.get("h_align") == 1
+                and sub in ("lt_bbox_pct[0]", "anchor_page_pct[0]")
+            )
+            if (not has_pos and not is_centered_x_resize) or isinstance(cand, bool) or not isinstance(cand, (int, float)):
                 return False
             if sub.startswith("anchor_page_pct[") and "anchor_page_pct" in ch_map:
                 idx = 0 if sub.endswith("[0]") else 1
@@ -2435,7 +2516,7 @@ def _edit_legend_diff_allowed(
         if sub == "attach":
             return has_pos and cand == 1
         if sub == "dim_units":
-            return has_pos and cand == 7
+            return has_pos and cand in (1, 7)
         if sub == "position_preset":
             if "position_preset" in ch_map:
                 return cand == ch_map["position_preset"]
@@ -2474,7 +2555,8 @@ def _edit_legend_diff_allowed(
                 return math.isclose(float(cand), want_phys, rel_tol=0.0, abs_tol=0.15)
             return True
         if sub in ("anchor_page_pct[0]", "anchor_page_pct[1]"):
-            if not has_pos or isinstance(cand, bool) or not isinstance(cand, (int, float)):
+            is_centered_x_vo = bool(has_font and target_meta.get("h_align") == 1 and sub == "anchor_page_pct[0]")
+            if (not has_pos and not is_centered_x_vo) or isinstance(cand, bool) or not isinstance(cand, (int, float)):
                 return False
             if "anchor_page_pct" in ch_map:
                 idx = 0 if sub.endswith("[0]") else 1
@@ -2626,8 +2708,6 @@ def _edit_axis_diff_allowed(
     p_idx, l_num, sub = parsed
     t_pidx = int(target_meta.get("page_index") or 0)
     t_lnum = int(target_meta.get("layer_num") or 0)
-    if (p_idx, l_num) != (t_pidx, t_lnum):
-        return False
     ax = str(target_meta.get("axis") or "")
     gnm = str(target_meta.get("title_name") or _EDIT_AXIS_TITLE_OBJ.get(ax, ""))
     if ax not in _EDIT_AXIS_NAMES or not gnm:
@@ -2637,6 +2717,10 @@ def _edit_axis_diff_allowed(
     has_text = "title_text" in ch_map
     has_font = "title_font_size_pt" in ch_map
     scale_k = target_meta.get("layer_scale_k")
+    dec_sibs = {int(x) for x in (target_meta.get("decorative_linked_layers") or ()) if isinstance(x, int)}
+    is_dec_sibling = bool(has_limits and p_idx == t_pidx and l_num != t_lnum and l_num in dec_sibs)
+    if (p_idx, l_num) != (t_pidx, t_lnum) and not is_dec_sibling:
+        return False
 
     if has_limits:
         want_lim = ch_map["limits"]
@@ -2665,9 +2749,9 @@ def _edit_axis_diff_allowed(
                 zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
                 span_cap_tol=_EDIT_AXIS_LIMIT_READBACK_SPAN_CAP_TOL,
             )
-        if opp_synced and sub == f"axes.{ax}2.invert":
+        if (opp_synced or is_dec_sibling) and sub == f"axes.{ax}2.invert":
             return cand is want_inv
-        if opp_synced and sub in (f"axes.{ax}2.from", f"axes.{ax}2.to"):
+        if (opp_synced or is_dec_sibling) and sub in (f"axes.{ax}2.from", f"axes.{ax}2.to"):
             idx = 0 if sub.endswith(".from") else 1
             return _edit_limit_val_close(
                 cand,
@@ -2677,6 +2761,8 @@ def _edit_axis_diff_allowed(
                 zero_span_tol=_EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL,
                 span_cap_tol=_EDIT_AXIS_LIMIT_READBACK_SPAN_CAP_TOL,
             )
+    if is_dec_sibling:
+        return False
 
     if has_text:
         want_raw = str(ch_map["title_text"])
@@ -2979,6 +3065,9 @@ def _edit_validate_changes(
             }
         if target_kind == "axis" and prop not in (target_ref.get("editable_properties") or ()):
             rcode, rdetail = _edit_axis_disallowed_reason(target_ref, str(prop))
+            return [], {"code": rcode, "detail": rdetail}
+        if target_kind == "legend" and prop not in (target_ref.get("editable_properties") or ()):
+            rcode, rdetail = _edit_legend_disallowed_reason(target_ref, str(prop))
             return [], {"code": rcode, "detail": rdetail}
         if prop in seen_props:
             return [], {"code": "ERR_DUPLICATE_CHANGE", "detail": f"Property {prop!r} appears more than once."}
@@ -3328,13 +3417,15 @@ def _edit_plan_target_from_ref(inventory: Dict[str, Any], target_ref: str) -> Op
             "layer_scale_k": leg.get("layer_scale_k"),
             "attach": leg.get("attach"),
             "dim_units": leg.get("dim_units"),
+            "h_align": leg.get("h_align"),
+            "v_align": leg.get("v_align"),
             "anchor_page_pct": leg.get("anchor_page_pct"),
             "lt_bbox_pct": leg.get("lt_bbox_pct"),
             "size_page_pct": leg.get("size_page_pct"),
             "position_preset": leg.get("position_preset"),
             "rect_page_pct": ly.get("rect_page_pct"),
             "editable": editable,
-            "editable_properties": list(_EDIT_LEGEND_PROPERTIES) if editable else [],
+            "editable_properties": list(leg.get("editable_properties") or (_EDIT_LEGEND_PROPERTIES if editable else ())),
             "reject_reasons": leg.get("reject_reasons") or [],
         }
     if rkind == "axis":
@@ -3362,6 +3453,7 @@ def _edit_plan_target_from_ref(inventory: Dict[str, Any], target_ref: str) -> Op
             "invert": bool(ax_obj.get("invert")),
             "opposite_synced": ax_obj.get("opposite_synced"),
             "linked": bool(ax_obj.get("linked")),
+            "decorative_linked_layers": list(ax_obj.get("decorative_linked_layers") or ()),
             "layer_fixed": ax_obj.get("layer_fixed"),
             "layer_scale_k": ax_obj.get("layer_scale_k"),
             "title_present": bool(ax_obj.get("title_present")),
@@ -4863,11 +4955,21 @@ def _edit_apply_legend_live_changes(
         anch_xy, err_pos = _edit_compute_legend_corner_anchor(rect_page_pct, live_size, preset)
         if err_pos or anch_xy is None:
             raise RuntimeError(err_pos or "ERR_LEGEND_MOVE_FAILED: Could not compute corner anchor.")
-        ok_pos = oc.set_grobj_page_pct(
-            op, gp.name, layer_num - 1, "Legend", float(anch_xy[0]), float(anch_xy[1]), left_pct=float(anch_xy[0])
-        )
-        if not ok_pos:
-            raise RuntimeError("ERR_LEGEND_MOVE_FAILED: set_grobj_page_pct returned False for Legend.")
+        try:
+            aln_cur = _edit_theme_child(go.Theme, "Alignment")
+            cur_h_al = _edit_theme_node_int(aln_cur, "Horizontal")
+        except Exception:
+            cur_h_al = 0
+        if cur_h_al == 1:
+            left_lu = (float(anch_xy[0]) / 100.0) * float(pw_lt)
+            top_lu = (float(anch_xy[1]) / 100.0) * float(ph_lt)
+            gl.lt_exec(f"Legend.attach=1; Legend.left={left_lu:.2f}; Legend.top={top_lu:.2f};")
+        else:
+            ok_pos = oc.set_grobj_page_pct(
+                op, gp.name, layer_num - 1, "Legend", float(anch_xy[0]), float(anch_xy[1]), left_pct=float(anch_xy[0])
+            )
+            if not ok_pos:
+                raise RuntimeError("ERR_LEGEND_MOVE_FAILED: set_grobj_page_pct returned False for Legend.")
         applied_meta["computed_anchor_page_pct"] = [anch_xy[0], anch_xy[1]]
         op.wait("r")
     elif "anchor_page_pct" in ch_map:
@@ -4927,7 +5029,15 @@ def _edit_verify_legend_readback(
                 "observed": pos_preset_after,
             }
             if isinstance(computed_anchor, (list, tuple)) and len(computed_anchor) == 2:
-                got_a = live_after.get("anchor_page_pct")
+                lt_bb_after = live_after.get("lt_bbox_pct")
+                if (
+                    live_after.get("h_align") == 1
+                    and isinstance(lt_bb_after, (list, tuple))
+                    and len(lt_bb_after) == 4
+                ):
+                    got_a = [round(float(lt_bb_after[0]), 2), round(float(lt_bb_after[1]), 2)]
+                else:
+                    got_a = live_after.get("anchor_page_pct")
                 anch_ok = (
                     isinstance(got_a, (list, tuple))
                     and len(got_a) == 2
@@ -5696,7 +5806,10 @@ def _edit_legend_pixel_box(legend: Dict[str, Any]) -> Tuple[Optional[List[float]
     lw = lx1 - lx0
     lh = ly1 - ly0
     if legend.get("attach") == 1:
-        box = [lx0 - 1.8, ly0 - 1.2, lx1 + 0.30 * lw + 1.8, ly1 + 3.2]
+        if legend.get("h_align") == 1:
+            box = [lx0 - 0.18 * lw - 1.8, ly0 - 1.2, lx1 + 0.18 * lw + 1.8, ly1 + 3.2]
+        else:
+            box = [lx0 - 1.8, ly0 - 1.2, lx1 + 0.30 * lw + 1.8, ly1 + 3.2]
     else:
         box = [lx0 - 3.2, ly0 - 1.5, lx1 + 0.55 * lw + 3.5, ly1 + 0.65 * lh + 3.2]
     return [max(0.0, min(100.0, box[0])), max(0.0, min(100.0, box[1])), max(0.0, min(100.0, box[2])), max(0.0, min(100.0, box[3]))], None
@@ -5903,7 +6016,9 @@ def _edit_execute_staged_change(
                     layer_is_overlay=bool(live_lay.get("is_typography_overlay")),
                     rect_page_pct=live_rect,
                 )
-                if leg_reasons:
+                live_leg_props = _edit_legend_editable_properties(live_leg, leg_reasons)
+                req_leg_props = [str(ch.get("property") or "") for ch in (plan.get("changes") or [])]
+                if not live_leg_props or any(p not in live_leg_props for p in req_leg_props):
                     out["error_code"] = "ERR_TARGET_NOT_EDITABLE"
                     out["detail"] = "; ".join(f"{r['code']}: {r['detail']}" for r in leg_reasons)
                     return out
@@ -5984,7 +6099,18 @@ def _edit_execute_staged_change(
                         al = _edit_axis_live_state(op, gp, gp[li], ln, lsnap if isinstance(lsnap, dict) else {}, pw_in=pw_in, ph_in=ph_in)
                     except Exception as exc:
                         al = {"capture_error": str(exc), "titles": {}}
-                    page_layers_live.append({"layer_num": ln, "axis_live": al})
+                    page_layers_live.append(
+                        {
+                            "layer_num": ln,
+                            "plot_count": (
+                                int(lsnap.get("plot_count") or len(lsnap.get("plots") or ()))
+                                if isinstance(lsnap, dict)
+                                else 0
+                            ),
+                            "is_typography_overlay": bool(lsnap.get("is_typography_overlay")) if isinstance(lsnap, dict) else False,
+                            "axis_live": al,
+                        }
+                    )
                 _edit_annotate_page_axis_links(page_layers_live)
                 ob.activate_layer(op, gp, lnum)
                 live_lay = live_layers[lnum - 1] if lnum - 1 < len(live_layers) and isinstance(live_layers[lnum - 1], dict) else {}
