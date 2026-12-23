@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -3514,7 +3515,198 @@ def _curve_hits_box(x, y, connect, box):
     return bool(np.any(enter <= leave))
 
 
-def _audit_axis_space(axis, key, span_pt, bounds, region, warn):
+_NUM_LABEL_RE = re.compile(r"^[+\-\u2212]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-\u2212]?\d+)?%?$")
+
+_ALLOWED_LEGEND_STYLES: Tuple[str, ...] = (
+    "interior_top",
+    "corner_upper_right",
+    "corner_upper_left",
+    "corner_lower_right",
+    "corner_lower_left",
+    "shared_band",
+)
+
+VISUAL_PATCH_ALLOWED_KEYS: Tuple[str, ...] = (
+    "legend_style",
+    "x_axis.rotation",
+    "x_axis.tick_policy.rotation",
+    "y_headroom_pct",
+    "marker_every",
+    "line_only",
+    "style_overrides.typography.tick_label_pt",
+    "style_overrides.typography.legend_pt",
+    "style_overrides.typography.callout_pt",
+    "style_overrides.series_palette",
+    "layout.gap_mm",
+    "layout.margins_mm",
+    "export.crop",
+)
+
+
+def _estimate_label_width_pt(label: Any, pt: float) -> float:
+    """Estimate rendered horizontal width in pt, taking the widest line for wrapped labels."""
+    text = str(label or "")
+    lines = [ln for ln in text.splitlines() if ln] or [text]
+    return float(pt) * max(
+        (sum(1.0 if ord(c) > 255 else 0.52 for c in ln) for ln in lines),
+        default=0.0,
+    )
+
+
+def _is_categorical_axis(axis: Mapping[str, Any], labels: Sequence[str]) -> bool:
+    if axis.get("categories"):
+        return True
+    if str(axis.get("axis_kind") or "").strip().lower() == "categorical":
+        return True
+    non_empty = [str(v).strip() for v in labels if str(v).strip()]
+    if len(non_empty) < 2:
+        return False
+    non_num = sum(1 for v in non_empty if not _NUM_LABEL_RE.match(v))
+    return non_num >= max(1, len(non_empty) // 2)
+
+
+def _resolve_active_typography_pt(
+    fig_d: Optional[Mapping[str, Any]] = None,
+    snap_d: Optional[Mapping[str, Any]] = None,
+    export_spec: Optional[Mapping[str, Any]] = None,
+    findings: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Dict[str, float]:
+    """Resolve active font sizes (tick_label_pt, legend_pt, callout_pt) for relative scaling."""
+    resolved: Dict[str, Optional[float]] = {
+        "tick_label_pt": None,
+        "legend_pt": None,
+        "callout_pt": None,
+    }
+
+    def _set_if_valid(key: str, raw: Any) -> None:
+        if resolved[key] is not None or raw is None or isinstance(raw, bool):
+            return
+        try:
+            val = float(raw)
+            if math.isfinite(val) and 1.0 <= val <= 96.0:
+                resolved[key] = val
+        except (TypeError, ValueError):
+            pass
+
+    if isinstance(fig_d, Mapping):
+        so = fig_d.get("style_overrides")
+        if isinstance(so, Mapping):
+            typo = so.get("typography")
+            if isinstance(typo, Mapping):
+                for k in ("tick_label_pt", "legend_pt", "callout_pt"):
+                    _set_if_valid(k, typo.get(k))
+        theme = fig_d.get("theme")
+        if isinstance(theme, Mapping):
+            on = theme.get("origin_native") if isinstance(theme.get("origin_native"), Mapping) else {}
+            _set_if_valid("tick_label_pt", on.get("tick_label_pt") or theme.get("tick_label_size"))
+            _set_if_valid("legend_pt", on.get("legend_pt") or theme.get("title_annot_size"))
+            _set_if_valid(
+                "callout_pt",
+                on.get("callout_pt")
+                or on.get("value_label_pt")
+                or theme.get("callout_font_size")
+                or theme.get("bar_value_label_size"),
+            )
+        js_raw = (
+            fig_d.get("journal_spec")
+            or (theme.get("journal_spec") if isinstance(theme, Mapping) else None)
+            or (theme.get("_journal_spec_applied") if isinstance(theme, Mapping) else None)
+        )
+        if js_raw and any(v is None for v in resolved.values()):
+            try:
+                js_key = str(js_raw).strip().lower()
+                js_aliases = getattr(ot, "_JOURNAL_SPEC_ALIASES", {}) or {}
+                js_key = js_aliases.get(js_key, js_key)
+                js_tbl = ot.load_journal_specs()
+                js_entry = js_tbl.get(js_key) if isinstance(js_tbl, Mapping) else None
+                if isinstance(js_entry, Mapping):
+                    _set_if_valid("tick_label_pt", js_entry.get("tick_label_pt"))
+                    _set_if_valid("legend_pt", js_entry.get("legend_pt"))
+                    _set_if_valid("callout_pt", js_entry.get("callout_pt") or js_entry.get("legend_pt"))
+            except Exception:
+                pass
+
+    if isinstance(snap_d, Mapping) and any(v is None for v in resolved.values()):
+        raw_g = snap_d.get("graphs")
+        g_list = list(raw_g) if isinstance(raw_g, (list, tuple)) else (list(raw_g.values()) if isinstance(raw_g, Mapping) else [])
+        for g in g_list:
+            if not isinstance(g, Mapping):
+                continue
+            for ly in g.get("layers") or []:
+                if not isinstance(ly, Mapping):
+                    continue
+                axes = ly.get("axes")
+                if isinstance(axes, Mapping):
+                    for ax_k in ("x", "y"):
+                        ax_d = axes.get(ax_k)
+                        if isinstance(ax_d, Mapping):
+                            _set_if_valid("tick_label_pt", ax_d.get("tick_label_pt"))
+                for vo in ly.get("visual_objects") or []:
+                    if not isinstance(vo, Mapping):
+                        continue
+                    vk = str(vo.get("kind") or "").strip().lower()
+                    if vk == "legend":
+                        _set_if_valid("legend_pt", vo.get("fsize_pt"))
+                    elif vk in ("text", "peak_label", "data_label", "value_label", "callout"):
+                        _set_if_valid("callout_pt", vo.get("fsize_pt"))
+
+    if findings and resolved["tick_label_pt"] is None:
+        for item in findings:
+            if isinstance(item, Mapping):
+                _set_if_valid("tick_label_pt", item.get("tick_label_pt"))
+
+    # Physical page width fallback so compact journal figures never fall back to slide scale
+    width_mm: Optional[float] = None
+    for cand in (
+        (export_spec or {}).get("target_width_mm") if isinstance(export_spec, Mapping) else None,
+        ((export_spec or {}).get("target_width_in") * 25.4)
+        if isinstance(export_spec, Mapping) and isinstance((export_spec or {}).get("target_width_in"), (int, float))
+        else None,
+        (fig_d or {}).get("width_mm") if isinstance(fig_d, Mapping) else None,
+        ((fig_d or {}).get("theme") or {}).get("width_mm") if isinstance(fig_d, Mapping) and isinstance(fig_d.get("theme"), Mapping) else None,
+    ):
+        if cand is not None and not isinstance(cand, bool):
+            try:
+                fv = float(cand)
+                if math.isfinite(fv) and fv > 0.0:
+                    width_mm = fv
+                    break
+            except (TypeError, ValueError):
+                pass
+    if width_mm is None and isinstance(snap_d, Mapping):
+        raw_g = snap_d.get("graphs")
+        g_list = list(raw_g) if isinstance(raw_g, (list, tuple)) else (list(raw_g.values()) if isinstance(raw_g, Mapping) else [])
+        for g in g_list:
+            if isinstance(g, Mapping) and g.get("page_width_in"):
+                try:
+                    pw = float(g["page_width_in"])
+                    if math.isfinite(pw) and pw > 0.0:
+                        width_mm = pw * 25.4
+                        break
+                except (TypeError, ValueError):
+                    pass
+
+    if width_mm is not None and width_mm <= 110.0:
+        defaults = {"tick_label_pt": 7.0, "legend_pt": 6.5, "callout_pt": 6.5}
+    elif width_mm is not None and width_mm <= 195.0:
+        defaults = {"tick_label_pt": 8.0, "legend_pt": 7.5, "callout_pt": 7.5}
+    else:
+        defaults = {"tick_label_pt": 10.0, "legend_pt": 10.0, "callout_pt": 10.0}
+
+    return {k: float(resolved[k] if resolved[k] is not None else defaults[k]) for k in defaults}
+
+
+def _shrink_font_pt(cur_pt: float, *, factor: float = 0.85, floor_pt: float = 5.5) -> Optional[float]:
+    """Compute a strictly smaller relative font size, never enlarging an already smaller journal font."""
+    if not math.isfinite(cur_pt) or cur_pt <= floor_pt:
+        return None
+    target = max(floor_pt, round(float(cur_pt) * float(factor), 1))
+    if target >= cur_pt:
+        return None
+    return target
+
+
+def _audit_axis_space(axis, key, span_pt, bounds, region, warn, error=None, metrics_out=None):
     import numpy as np
 
     limits = _norm_limits_pair(axis.get("limits") or [axis.get("from"), axis.get("to")])
@@ -3526,15 +3718,84 @@ def _audit_axis_space(axis, key, span_pt, bounds, region, warn):
         count = int(min(1e9, abs(limits[1] - limits[0]) / step + 1.001))
         labels = [f"{v:g}" for v in (*limits, step)]
     pt = float(axis.get("tick_label_pt") or 10)
-    angle = math.radians(float(axis.get("rotation") or policy.get("rotation") or 0))
-    width = pt * max((sum(1 if ord(c) > 255 else .52 for c in label) for label in labels), default=2)
+    raw_rot = axis.get("rotation")
+    if raw_rot is None:
+        raw_rot = policy.get("rotation")
+    angle_deg = float(raw_rot or 0.0)
+    angle = math.radians(angle_deg)
+    max_w = max((_estimate_label_width_pt(label, pt) for label in labels), default=pt * 2.0)
     a, b = abs(math.cos(angle)), abs(math.sin(angle))
     # Parallel rotated labels can overlap in projection while remaining separated vertically.
-    extent = min(width / max(.001, a), pt * 1.1 / max(.001, b)) if key == "x" else pt * 1.12
+    extent = min(max_w / max(.001, a), pt * 1.1 / max(.001, b)) if key == "x" else pt * 1.12
     long_decimal = any(re.search(r"\.\d{7,}", v) for v in labels)
-    if policy.get("show_labels") is not False and (long_decimal or (count > 1 and span_pt > 0 and extent * (count-1) > span_pt * 1.05)):
-        warn("WARN_VISUAL_TICK_CROWDING", f"{region}.{key}: {count} ticks at {pt:g} pt across {span_pt:.0f} pt"
-             + (" with excessive decimals." if long_decimal else " risk overlap."), axis=key)
+    is_cat = _is_categorical_axis(axis, labels)
+    proj_ratio = (extent * (count - 1) / span_pt) if (count > 1 and span_pt > 0) else 0.0
+
+    sum_w = 0.0
+    cat_span_ratio = 0.0
+    if key == "x" and is_cat and count > 1 and span_pt > 0:
+        if labels:
+            sum_w = sum(_estimate_label_width_pt(lbl, pt) for lbl in labels)
+            if count > len(labels):
+                sum_w *= float(count) / float(len(labels))
+        else:
+            sum_w = max_w * float(count)
+        if abs(angle_deg) < 10.0:
+            cat_span_ratio = sum_w / span_pt
+        else:
+            avg_w = sum_w / max(1, count)
+            rot_ext = min(avg_w / max(.001, a), pt * 1.1 / max(.001, b))
+            cat_span_ratio = (rot_ext * count) / span_pt
+
+    eff_ratio = max(proj_ratio, cat_span_ratio) if (key == "x" and is_cat) else proj_ratio
+    if isinstance(metrics_out, dict):
+        prev_r = float((metrics_out.get(key) or {}).get("ratio") or 0.0)
+        if key not in metrics_out or eff_ratio >= prev_r:
+            metrics_out[key] = {
+                "ratio": round(eff_ratio, 2),
+                "rotation_deg": round(angle_deg, 1),
+                "count": int(count),
+                "categorical": bool(is_cat),
+                "tick_label_pt": round(pt, 2),
+            }
+
+    if policy.get("show_labels") is not False:
+        severe_cat_overlap = (
+            key == "x"
+            and is_cat
+            and abs(angle_deg) < 10.0
+            and count > 1
+            and span_pt > 0
+            and cat_span_ratio > 1.35
+        )
+        if severe_cat_overlap and callable(error):
+            error(
+                "ERR_VISUAL_TICK_OVERLAP",
+                f"{region}.x: {count} unrotated categorical X-tick labels at {pt:g} pt span {sum_w:.0f} pt "
+                f"across {span_pt:.0f} pt ({cat_span_ratio:.2f}x > 1.35x); rotate 45°, wrap labels, or use horizontal bars.",
+                axis="x",
+                crowding_ratio=round(cat_span_ratio, 2),
+                tick_label_pt=pt,
+                rotation_deg=round(angle_deg, 1),
+            )
+            warn(
+                "WARN_VISUAL_TICK_CROWDING",
+                f"{region}.{key}: {count} ticks at {pt:g} pt across {span_pt:.0f} pt risk overlap.",
+                axis=key,
+                crowding_ratio=round(cat_span_ratio, 2),
+                tick_label_pt=pt,
+                superseded_by="ERR_VISUAL_TICK_OVERLAP",
+            )
+        elif long_decimal or (count > 1 and span_pt > 0 and proj_ratio > 1.05):
+            warn(
+                "WARN_VISUAL_TICK_CROWDING",
+                f"{region}.{key}: {count} ticks at {pt:g} pt across {span_pt:.0f} pt"
+                + (" with excessive decimals." if long_decimal else " risk overlap."),
+                axis=key,
+                crowding_ratio=round(eff_ratio, 2),
+                tick_label_pt=pt,
+                rotation_deg=round(angle_deg, 1),
+            )
     if not bounds or axis.get("categories") or axis.get("breaks"):
         return
     low, high = min(v[0] for v in bounds), max(v[1] for v in bounds)
@@ -3556,7 +3817,524 @@ def _audit_axis_space(axis, key, span_pt, bounds, region, warn):
     warn("WARN_DATA_COMPRESSED", f"{region}.{key}: {reason}.", axis=key, config_patch_hint=hint)
 
 
-def _audit_layer_geometry(layer, rect, objects, region, panel, page, tick_pt, error, warn, panel_index=None):
+def _audit_axis_title_clearance(rect, objects, transforms, page, region, error, warn):
+    """Detect geometric collisions between axis titles (XB/YL/YR) and tick-label bands."""
+    pw_in, ph_in = float(page[0] or 0.0), float(page[1] or 0.0)
+    if pw_in <= 0.0 or ph_in <= 0.0 or not objects:
+        return
+    fl, ft, fw, fh = rect
+    fr, fb = fl + fw, ft + fh
+
+    x_ax = transforms.get("x") or {}
+    y_ax = transforms.get("y") or {}
+    x_pol = x_ax.get("tick_policy") or {}
+    y_pol = y_ax.get("tick_policy") or {}
+    x_pt = float(x_ax.get("tick_label_pt") or 10.0)
+    y_pt = float(y_ax.get("tick_label_pt") or 10.0)
+    x_rot = float(x_ax.get("rotation") if x_ax.get("rotation") is not None else (x_pol.get("rotation") or 0.0))
+    x_labels = [str(v) for v in (x_ax.get("categories") or x_ax.get("tick_labels") or [])]
+    y_labels = [str(v) for v in (y_ax.get("categories") or y_ax.get("tick_labels") or [])]
+
+    x_tick_h_pt = x_pt * 1.15
+    if abs(x_rot) >= 10.0 and x_labels:
+        x_max_w = max((_estimate_label_width_pt(s, x_pt) for s in x_labels), default=x_pt * 2.0)
+        rad = math.radians(abs(x_rot))
+        x_tick_h_pt = max(x_tick_h_pt, x_max_w * math.sin(rad) + x_pt * math.cos(rad))
+    x_band_pct = (x_tick_h_pt / (ph_in * 72.0)) * 100.0
+
+    y_max_w = max((_estimate_label_width_pt(s, y_pt) for s in y_labels), default=y_pt * 1.8)
+    y_band_w_pt = max(y_pt * 1.2, min(y_pt * 5.5, y_max_w))
+    y_band_pct = (y_band_w_pt / (pw_in * 72.0)) * 100.0
+
+    for obj in objects:
+        if obj.get("kind") != "axis_title":
+            continue
+        nm = str(obj.get("name") or "")
+        nm_up = nm.upper()
+        ax0, ay0, ax1, ay1 = obj["bbox"]
+        if nm_up == "XB" and x_pol.get("show_labels") is not False:
+            if min(ax1, fr) - max(ax0, fl) > 0.0 and ay1 > fb - 2.0 and ay0 < fb + 18.0:
+                gap = ay0 - fb
+                if gap < 0.45 * x_band_pct:
+                    error(
+                        "ERR_VISUAL_AXIS_TITLE_COLLISION",
+                        f"{region}: axis title '{nm}' collides with X tick labels (clearance={gap:.2f}% vs tick_band={x_band_pct:.2f}%).",
+                        object_name=nm,
+                        axis="x",
+                    )
+                elif gap < 0.72 * x_band_pct:
+                    warn(
+                        "WARN_VISUAL_AXIS_TITLE_COLLISION",
+                        f"{region}: axis title '{nm}' is cramped against X tick labels (clearance={gap:.2f}% vs tick_band={x_band_pct:.2f}%).",
+                        object_name=nm,
+                        axis="x",
+                    )
+        elif nm_up == "YL" and y_pol.get("show_labels") is not False and str(y_ax.get("axis_kind") or "").lower() != "intensity_arbitrary":
+            if min(ay1, fb) - max(ay0, ft) > 0.0 and ax0 < fl + 2.0 and ax1 > fl - 22.0:
+                gap = fl - ax1
+                if gap < 0.45 * y_band_pct:
+                    error(
+                        "ERR_VISUAL_AXIS_TITLE_COLLISION",
+                        f"{region}: axis title '{nm}' collides with Y tick labels (clearance={gap:.2f}% vs tick_band={y_band_pct:.2f}%).",
+                        object_name=nm,
+                        axis="y",
+                    )
+                elif gap < 0.72 * y_band_pct:
+                    warn(
+                        "WARN_VISUAL_AXIS_TITLE_COLLISION",
+                        f"{region}: axis title '{nm}' is cramped against Y tick labels (clearance={gap:.2f}% vs tick_band={y_band_pct:.2f}%).",
+                        object_name=nm,
+                        axis="y",
+                    )
+        elif nm_up == "YR":
+            if min(ay1, fb) - max(ay0, ft) > 0.0 and ax1 > fr - 2.0 and ax0 < fr + 22.0:
+                gap = ax0 - fr
+                if gap < 0.45 * y_band_pct:
+                    error(
+                        "ERR_VISUAL_AXIS_TITLE_COLLISION",
+                        f"{region}: axis title '{nm}' collides with right-Y tick labels (clearance={gap:.2f}% vs tick_band={y_band_pct:.2f}%).",
+                        object_name=nm,
+                        axis="y2",
+                    )
+                elif gap < 0.72 * y_band_pct:
+                    warn(
+                        "WARN_VISUAL_AXIS_TITLE_COLLISION",
+                        f"{region}: axis title '{nm}' is cramped against right-Y tick labels (clearance={gap:.2f}% vs tick_band={y_band_pct:.2f}%).",
+                        object_name=nm,
+                        axis="y2",
+                    )
+
+
+def _audit_data_labels(layer, rect, objects, transforms, panel, page, tick_pt, region, error, warn):
+    """Audit `tr.Label` / value data-label overlap and frame/canvas clipping."""
+    import numpy as np
+
+    fl, ft, fw, fh = rect
+    fr, fb = fl + fw, ft + fh
+
+    # 1. Explicit data-label bounding boxes from snapshot (`visual_objects` or `data_labels`)
+    dl_boxes: List[Dict[str, Any]] = []
+    for obj in objects:
+        if obj.get("kind") in ("data_label", "value_label", "point_label"):
+            dl_boxes.append({"name": obj["name"], "bbox": obj["bbox"]})
+    raw_dls: List[Any] = list(layer.get("data_labels") or [])
+    for pl in layer.get("plots") or []:
+        if isinstance(pl, Mapping) and isinstance(pl.get("data_labels"), list):
+            raw_dls.extend(pl["data_labels"])
+    for idx_dl, dl in enumerate(raw_dls):
+        if not isinstance(dl, Mapping):
+            continue
+        bb = dl.get("bbox_page_pct")
+        if isinstance(bb, (list, tuple)) and len(bb) == 4:
+            bx0, by0, bx1, by1 = (float(v) for v in bb)
+            if all(math.isfinite(v) for v in (bx0, by0, bx1, by1)) and bx1 > bx0 and by1 > by0:
+                dl_boxes.append({"name": str(dl.get("name") or dl.get("text") or f"DataLbl_{idx_dl+1}"), "bbox": (bx0, by0, bx1, by1)})
+
+    if dl_boxes:
+        clipped_names: List[str] = []
+        cores = []
+        for item in dl_boxes:
+            bx0, by0, bx1, by1 = item["bbox"]
+            if bx0 < -1.0 or by0 < -1.0 or bx1 > 101.0 or by1 > 101.0 or by0 < ft - 1.5 or bx1 > fr + 1.5 or bx0 < fl - 1.5:
+                clipped_names.append(item["name"])
+            bw_d, bh_d = bx1 - bx0, by1 - by0
+            cx0, cx1 = bx0 + 0.06 * bw_d, bx1 - 0.06 * bw_d
+            cy0, cy1 = by0 + 0.06 * bh_d, by1 - 0.06 * bh_d
+            ca = max(0.0, cx1 - cx0) * max(0.0, cy1 - cy0)
+            if ca > 1e-6:
+                cores.append((item["name"], cx0, cy0, cx1, cy1, ca))
+        if clipped_names:
+            warn(
+                "WARN_VISUAL_DATA_LABEL_CLIP",
+                f"{region}: {len(clipped_names)} data label(s) clip frame/canvas bounds (e.g. '{clipped_names[0]}'); add y_headroom_pct or adjust label_offset_y.",
+                clipped_count=len(clipped_names),
+            )
+        ov_pairs = 0
+        max_ov = 0.0
+        first_pair = None
+        for i in range(len(cores)):
+            na, ax0, ay0, ax1, ay1, aa = cores[i]
+            for j in range(i + 1, len(cores)):
+                nb, bx0, by0, bx1, by1, ab = cores[j]
+                ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+                iy = max(0.0, min(ay1, by1) - max(ay0, by0))
+                if ix > 0.0 and iy > 0.0:
+                    ratio = (ix * iy) / max(min(aa, ab), 1e-6)
+                    if ratio > 0.15:
+                        ov_pairs += 1
+                        if ratio > max_ov:
+                            max_ov = ratio
+                            first_pair = (na, nb)
+        if ov_pairs > 0:
+            if ov_pairs >= 2 or max_ov > 0.35:
+                error(
+                    "ERR_VISUAL_DATA_LABEL_OVERLAP",
+                    f"{region}: {ov_pairs} colliding data-label pair(s) (e.g. '{first_pair[0]}' vs '{first_pair[1]}', overlap={max_ov:.2f}); reduce callout_pt or disable dense value labels.",
+                    overlap_pairs=ov_pairs,
+                )
+            else:
+                warn(
+                    "WARN_VISUAL_DATA_LABEL_OVERLAP",
+                    f"{region}: data labels '{first_pair[0]}' and '{first_pair[1]}' overlap (ratio={max_ov:.2f}); reduce callout_pt or offset labels.",
+                    overlap_pairs=ov_pairs,
+                )
+        return
+
+    # 2. Declared `fig_spec` `show_value_labels=True` geometry estimate (when snapshot lacks boxes)
+    pw_in, ph_in = float(page[0] or 0.0), float(page[1] or 0.0)
+    if pw_in <= 0.0 or ph_in <= 0.0:
+        return
+    frame_w_pt = pw_in * 72.0 * (fw / 100.0)
+    frame_h_pt = ph_in * 72.0 * (fh / 100.0)
+    if frame_w_pt <= 0.0 or frame_h_pt <= 0.0:
+        return
+    for ly_spec in panel.get("layers") or []:
+        if not isinstance(ly_spec, Mapping):
+            continue
+        mark = str(ly_spec.get("mark") or "").lower()
+        s_list = [s for s in (ly_spec.get("series") or []) if isinstance(s, Mapping)]
+        labeled_s = [s for s in s_list if bool(s.get("show_value_labels", ly_spec.get("show_value_labels", False)))]
+        if not labeled_s:
+            continue
+        if "bar" in mark:
+            n_cat = max((len(s.get("y") or []) for s in labeled_s), default=0)
+            if n_cat <= 0:
+                continue
+            total_slots = n_cat if "stacked" in mark else max(1, n_cat * len(s_list))
+            slot_w_pt = (frame_w_pt * 0.82) / float(total_slots)
+            sample_w = 0.0
+            top_clip_hit = False
+            for s in labeled_s:
+                lpt = float(s.get("label_fontsize_pt") or tick_pt or 8.0)
+                fmt = str(s.get("label_format") or s.get("value_format") or "{:.2f}")
+                ys = [v for v in (s.get("y") or []) if isinstance(v, (int, float)) and math.isfinite(v)]
+                yerrs = s.get("y_err") or []
+                for idx_y, yv in enumerate(ys):
+                    try:
+                        txt = fmt.format(yv)
+                    except Exception:
+                        txt = f"{yv:.2f}"
+                    sample_w = max(sample_w, _estimate_label_width_pt(txt, lpt))
+                    y_top = float(yv) + (float(yerrs[idx_y]) if idx_y < len(yerrs) and isinstance(yerrs[idx_y], (int, float)) else 0.0)
+                    y_tr_ax = dict(transforms.get("y") or {})
+                    if y_tr_ax.get("scale") is None and y_tr_ax.get("limits") is not None:
+                        y_tr_ax["scale"] = "linear"
+                    zy = _visual_axis_transform(y_tr_ax, np.array([y_top], dtype=float))
+                    if zy is not None and np.isfinite(zy).all() and float(zy[0]) > 0.92 and str(s.get("label_placement") or "above").lower() != "inside":
+                        top_clip_hit = True
+            if sample_w > slot_w_pt * 1.15:
+                warn(
+                    "WARN_VISUAL_DATA_LABEL_OVERLAP",
+                    f"{region}: bar value labels (~{sample_w:.1f} pt wide) exceed bar slot width ({slot_w_pt:.1f} pt); shrink callout_pt or hide dense value labels.",
+                )
+            if top_clip_hit:
+                warn(
+                    "WARN_VISUAL_DATA_LABEL_CLIP",
+                    f"{region}: bar top value labels reach >92% of Y-axis upper limit and risk clipping top frame; increase y_headroom_pct.",
+                )
+        else:
+            est_boxes = []
+            clip_cnt = 0
+            for s in labeled_s:
+                xv_raw, yv_raw = s.get("x"), s.get("y")
+                if not isinstance(xv_raw, list) or not isinstance(yv_raw, list) or len(xv_raw) != len(yv_raw) or not xv_raw:
+                    continue
+                try:
+                    xv = np.asarray(xv_raw, dtype=float)
+                    yv = np.asarray(yv_raw, dtype=float)
+                except (ValueError, TypeError):
+                    continue
+                tx = _visual_axis_transform(transforms.get("x") or {}, xv)
+                ty = _visual_axis_transform(transforms.get("y") or {}, yv)
+                if tx is None or ty is None:
+                    continue
+                lpt = float(s.get("label_fontsize_pt") or tick_pt or 8.0)
+                fmt = str(s.get("label_format") or s.get("value_format") or "{:.2f}")
+                lh_pct = (lpt * 1.15 / (ph_in * 72.0)) * 100.0
+                for xi, yi, yorig in zip(tx, ty, yv):
+                    if not (math.isfinite(xi) and math.isfinite(yi)):
+                        continue
+                    px, py = fl + fw * float(xi), ft + fh * (1.0 - float(yi))
+                    try:
+                        txt = fmt.format(float(yorig))
+                    except Exception:
+                        txt = f"{float(yorig):.2f}"
+                    lw_pct = (_estimate_label_width_pt(txt, lpt) / (pw_in * 72.0)) * 100.0
+                    bx0, by0, bx1, by1 = px - 0.5 * lw_pct, py - lh_pct - 0.4, px + 0.5 * lw_pct, py - 0.4
+                    if by0 < ft - 0.5 or bx0 < fl - 0.5 or bx1 > fr + 0.5:
+                        clip_cnt += 1
+                    est_boxes.append((bx0, by0, bx1, by1))
+            if clip_cnt > 0:
+                warn(
+                    "WARN_VISUAL_DATA_LABEL_CLIP",
+                    f"{region}: {clip_cnt} XY data label(s) risk clipping plot frame bounds; increase y_headroom_pct.",
+                    clipped_count=clip_cnt,
+                )
+            ov = 0
+            for i in range(len(est_boxes)):
+                ax0, ay0, ax1, ay1 = est_boxes[i]
+                aa = max(1e-6, (ax1 - ax0) * (ay1 - ay0))
+                for j in range(i + 1, len(est_boxes)):
+                    bx0, by0, bx1, by1 = est_boxes[j]
+                    ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+                    iy = max(0.0, min(ay1, by1) - max(ay0, by0))
+                    if ix > 0.0 and iy > 0.0 and (ix * iy) / min(aa, max(1e-6, (bx1 - bx0) * (by1 - by0))) > 0.20:
+                        ov += 1
+                        break
+            if ov > 0:
+                warn(
+                    "WARN_VISUAL_DATA_LABEL_OVERLAP",
+                    f"{region}: {ov} XY value label(s) overlap neighboring labels; reduce callout_pt or thin value labels.",
+                    overlap_pairs=ov,
+                )
+
+
+def _audit_ink_overload(layer, rect, panel, page, fig_d, region, warn, *, interior_ink_ratio=None):
+    """Warn on dense scatter/error-bar ink saturation ('caterpillar' effect)."""
+    pw_in = float(page[0] or 0.0)
+    frame_w_pt = pw_in * 72.0 * (float(rect[2]) / 100.0) if pw_in > 0.0 else 0.0
+    theme = (fig_d or {}).get("theme") if isinstance(fig_d, Mapping) else {}
+    global_stride = None
+    global_line_only = bool((fig_d or {}).get("line_only", False)) if isinstance(fig_d, Mapping) else False
+    if isinstance(fig_d, Mapping) and isinstance(fig_d.get("marker_every"), int) and not isinstance(fig_d.get("marker_every"), bool):
+        global_stride = max(1, int(fig_d["marker_every"]))
+
+    emitted = False
+    is_filled_only = False
+    max_eff_n = 0
+    best_rec_stride = 5
+
+    for ly_spec in panel.get("layers") or []:
+        if not isinstance(ly_spec, Mapping):
+            continue
+        mark = str(ly_spec.get("mark") or "line_scatter").strip().lower()
+        if mark not in ("line_scatter", "line_symbol", "scatter", "line"):
+            if any(tok in mark for tok in ("bar", "heatmap", "contour", "area", "band", "hist", "violin", "box")):
+                is_filled_only = True
+            continue
+        for s in ly_spec.get("series") or []:
+            if not isinstance(s, Mapping):
+                continue
+            ys = s.get("y")
+            xs = s.get("x")
+            raw_n = len(ys) if isinstance(ys, list) else (len(xs) if isinstance(xs, list) else 0)
+            if raw_n < 30:
+                continue
+            m_style = str(s.get("marker_style") if s.get("marker_style") is not None else ("none" if (mark == "line" or global_line_only) else "circle_solid")).strip().lower()
+            has_markers = (m_style not in ("none", "")) and not (global_line_only and mark != "scatter")
+            has_err = bool(isinstance(s.get("y_err"), list) and len(s["y_err"]) >= 30)
+            if not has_markers and not has_err:
+                continue
+            s_stride_raw = s.get("marker_every", s.get("markevery", global_stride))
+            stride = max(1, int(s_stride_raw)) if (isinstance(s_stride_raw, int) and not isinstance(s_stride_raw, bool) and s_stride_raw >= 1) else 1
+            eff_n = int(math.ceil(float(raw_n) / float(stride)))
+            max_eff_n = max(max_eff_n, eff_n)
+            mk_pt = float(s.get("marker_size_pt") or (theme.get("marker_size_pt") if isinstance(theme, Mapping) else None) or 6.0)
+            spacing_pt = (frame_w_pt / float(max(1, eff_n))) if frame_w_pt > 0.0 else 0.0
+            dense_mk = has_markers and eff_n >= 40 and ((frame_w_pt > 0.0 and spacing_pt < mk_pt * 1.15) or eff_n >= 80)
+            dense_err = has_err and eff_n >= 30 and ((frame_w_pt > 0.0 and spacing_pt < max(mk_pt, 4.0) * 1.25) or eff_n >= 60)
+            if dense_mk or dense_err:
+                rec_every = max(2, int(math.ceil(float(raw_n) / 20.0)))
+                best_rec_stride = max(best_rec_stride, rec_every)
+                s_name = str(s.get("name") or "series")
+                warn(
+                    "WARN_VISUAL_INK_OVERLOAD",
+                    f"{region}: dense marker/error-bar series '{s_name}' ({raw_n} pts, eff={eff_n}, stride={stride}) causes ink overload ('caterpillar' effect); switch to line_only or set marker_every={rec_every}.",
+                    series=s_name,
+                    point_count=raw_n,
+                    recommended_marker_every=rec_every,
+                )
+                emitted = True
+                break
+        if emitted:
+            break
+
+    # Snapshot-only fallback (when fig_spec series unavailable)
+    if not emitted and not (panel.get("layers") or []):
+        plots = [p for p in (layer.get("plots") or []) if isinstance(p, Mapping)]
+        has_eb_plot = any(bool(p.get("is_error_bar")) for p in plots)
+        for pl in plots:
+            if bool(pl.get("is_error_bar")) or pl.get("data_kind") in ("matrix", "generated"):
+                continue
+            ys = pl.get("y")
+            xs = pl.get("x")
+            raw_n = len(ys) if isinstance(ys, list) else (len(xs) if isinstance(xs, list) else int(pl.get("point_count") or 0))
+            if raw_n < 40:
+                continue
+            p_mark = str(pl.get("mark") or "").lower()
+            has_markers = p_mark in ("line_scatter", "line_symbol", "scatter") or (pl.get("connect") is False)
+            if not has_markers and not has_eb_plot:
+                continue
+            stride = global_stride or 1
+            eff_n = int(math.ceil(float(raw_n) / float(stride)))
+            max_eff_n = max(max_eff_n, eff_n)
+            mk_pt = float(pl.get("marker_size_pt") or 6.0)
+            spacing_pt = (frame_w_pt / float(max(1, eff_n))) if frame_w_pt > 0.0 else 0.0
+            if (eff_n >= 40 and ((frame_w_pt > 0.0 and spacing_pt < mk_pt * 1.15) or eff_n >= 80)) or (has_eb_plot and eff_n >= 40):
+                rec_every = max(2, int(math.ceil(float(raw_n) / 20.0)))
+                s_name = str(pl.get("name") or "plot")
+                warn(
+                    "WARN_VISUAL_INK_OVERLOAD",
+                    f"{region}: dense marker/error-bar plot '{s_name}' ({raw_n} pts, eff={eff_n}) causes ink overload; switch to line_only or set marker_every={rec_every}.",
+                    series=s_name,
+                    point_count=raw_n,
+                    recommended_marker_every=rec_every,
+                )
+                emitted = True
+                break
+
+    # Raster interior ink saturation supplement (only for non-filled line/scatter plots)
+    if (not emitted) and (not is_filled_only) and interior_ink_ratio is not None and float(interior_ink_ratio) > 0.35 and max_eff_n >= 30:
+        warn(
+            "WARN_VISUAL_INK_OVERLOAD",
+            f"{region}: plot interior ink density is {float(interior_ink_ratio) * 100:.1f}% (>35%) with {max_eff_n} dense points; switch to line_only or set marker_every={best_rec_stride}.",
+            interior_ink_ratio=round(float(interior_ink_ratio), 4),
+            recommended_marker_every=best_rec_stride,
+        )
+
+
+def _rank_empty_corners_from_curves(rect, projected_curves):
+    """Rank the 4 standard interior corners from cleanest to busiest using projected curve geometry."""
+    import numpy as np
+
+    fl, ft, fw, fh = rect
+    if fw <= 0.0 or fh <= 0.0:
+        return []
+    corner_boxes = (
+        ("corner_upper_right", (fl + 0.71 * fw, ft + 0.03 * fh, fl + 0.97 * fw, ft + 0.25 * fh)),
+        ("corner_upper_left", (fl + 0.03 * fw, ft + 0.03 * fh, fl + 0.29 * fw, ft + 0.25 * fh)),
+        ("corner_lower_right", (fl + 0.71 * fw, ft + 0.75 * fh, fl + 0.97 * fw, ft + 0.97 * fh)),
+        ("corner_lower_left", (fl + 0.03 * fw, ft + 0.75 * fh, fl + 0.29 * fw, ft + 0.97 * fh)),
+    )
+    scores: List[Tuple[int, float, int, str]] = []
+    for idx_c, (cname, cbox) in enumerate(corner_boxes):
+        hit_cnt = 0
+        pt_density = 0.0
+        l_b, t_b, r_b, b_b = cbox
+        for xv, yv, conn in projected_curves:
+            if _curve_hits_box(xv, yv, conn, cbox):
+                hit_cnt += 1
+            inside = np.sum((xv >= l_b) & (xv <= r_b) & (yv >= t_b) & (yv <= b_b))
+            pt_density += float(inside) / float(max(1, len(xv)))
+        scores.append((hit_cnt, round(pt_density, 4), idx_c, cname))
+    scores.sort()
+    return [
+        {"corner": cname, "hits": hit_cnt, "density": dens, "clean": hit_cnt == 0}
+        for hit_cnt, dens, _idx, cname in scores
+    ]
+
+
+def _inspect_raster_frame_and_bands(
+    arr_u8: Any,
+    bg_rgb: Any,
+    *,
+    axis_title_boxes_pct: Optional[Mapping[str, Tuple[float, float, float, float]]] = None,
+) -> Dict[str, Any]:
+    """Inspect 2D frame interior ink density, 4-corner occupancy, and axis-spine tick/title pixel bands."""
+    import numpy as np
+
+    out: Dict[str, Any] = {}
+    ah, aw = int(arr_u8.shape[0]), int(arr_u8.shape[1])
+    if ah < 48 or aw < 48:
+        return out
+    spine = _detect_2d_frame_spine_box_px(arr_u8)
+    if spine is None:
+        return out
+    fx0, fy0, fx1, fy1 = spine
+    fw_px = fx1 - fx0
+    fh_px = fy1 - fy0
+    out["frame_box_pct"] = (
+        round((fx0 / float(aw)) * 100.0, 1),
+        round((fy0 / float(ah)) * 100.0, 1),
+        round((fw_px / float(aw)) * 100.0, 1),
+        round((fh_px / float(ah)) * 100.0, 1),
+    )
+
+    arr_i16 = arr_u8.astype(np.int16)
+    fg_mask = np.abs(arr_i16 - bg_rgb).max(axis=2) > 20
+    pad_x = max(3, int(round(0.03 * fw_px)))
+    pad_y = max(3, int(round(0.03 * fh_px)))
+    ix0, iy0 = int(round(fx0)) + pad_x, int(round(fy0)) + pad_y
+    ix1, iy1 = int(round(fx1)) - pad_x, int(round(fy1)) - pad_y
+    if ix1 > ix0 + 8 and iy1 > iy0 + 8:
+        interior = fg_mask[iy0:iy1, ix0:ix1]
+        out["interior_ink_ratio"] = round(float(interior.mean()), 4)
+        ih, iw = interior.shape
+        cw = max(4, int(round(0.28 * iw)))
+        ch = max(4, int(round(0.24 * ih)))
+        corner_occ = [
+            ("corner_upper_right", float(interior[:ch, iw - cw:].mean())),
+            ("corner_upper_left", float(interior[:ch, :cw].mean())),
+            ("corner_lower_right", float(interior[ih - ch:, iw - cw:].mean())),
+            ("corner_lower_left", float(interior[ih - ch:, :cw].mean())),
+        ]
+        corner_occ.sort(key=lambda t: t[1])
+        out["empty_corners"] = [
+            {"corner": nm, "hits": 0 if occ < 0.015 else 1, "density": round(occ, 4), "clean": occ < 0.015}
+            for nm, occ in corner_occ
+        ]
+
+    # Pixel-band collision check between tick zone and XB / YL boxes when geometric boxes exist
+    collisions: List[Dict[str, Any]] = []
+    if axis_title_boxes_pct:
+        xb_box = axis_title_boxes_pct.get("XB")
+        if xb_box is not None:
+            tx0 = max(0, int(round(fx0)))
+            tx1 = min(aw, int(round(fx1)))
+            start_y = min(ah - 1, int(round(fy1)) + max(2, int(round(0.01 * fh_px))))
+            xb_y0 = max(0, min(ah - 1, int(round((xb_box[1] / 100.0) * ah))))
+            xb_y1 = max(xb_y0 + 1, min(ah, int(round((xb_box[3] / 100.0) * ah))))
+            if tx1 > tx0 + 8 and xb_y0 >= start_y and xb_y1 > start_y + 4:
+                band = fg_mask[start_y:min(ah, xb_y1), tx0:tx1]
+                if band.shape[0] >= 4:
+                    row_ink = band.mean(axis=1)
+                    rel_xb0 = max(0, min(band.shape[0] - 1, xb_y0 - start_y))
+                    tick_rows = row_ink[:max(1, rel_xb0)]
+                    if len(tick_rows) >= 2 and float(tick_rows.max()) >= 0.02:
+                        # If NO clean white separator row (<0.005) exists between peak tick ink and XB box top:
+                        t_peak = int(np.argmax(tick_rows))
+                        bridge = row_ink[t_peak:min(len(row_ink), rel_xb0 + 2)]
+                        if len(bridge) >= 2 and float(bridge.min()) >= 0.015:
+                            collisions.append({"axis": "x", "object_name": "XB", "bridge_ink": round(float(bridge.min()), 4)})
+        yl_box = axis_title_boxes_pct.get("YL")
+        if yl_box is not None:
+            ty0 = max(0, int(round(fy0)))
+            ty1 = min(ah, int(round(fy1)))
+            end_x = max(1, int(round(fx0)) - max(2, int(round(0.01 * fw_px))))
+            yl_x0 = max(0, min(aw - 1, int(round((yl_box[0] / 100.0) * aw))))
+            yl_x1 = max(yl_x0 + 1, min(aw, int(round((yl_box[2] / 100.0) * aw))))
+            if ty1 > ty0 + 8 and yl_x1 <= end_x and end_x > yl_x0 + 4:
+                band = fg_mask[ty0:ty1, max(0, yl_x0):end_x]
+                if band.shape[1] >= 4:
+                    col_ink = band.mean(axis=0)
+                    rel_yl1 = max(1, min(band.shape[1] - 1, yl_x1 - max(0, yl_x0)))
+                    tick_cols = col_ink[rel_yl1:]
+                    if len(tick_cols) >= 2 and float(tick_cols.max()) >= 0.02:
+                        t_peak = rel_yl1 + int(np.argmax(tick_cols))
+                        bridge = col_ink[max(0, rel_yl1 - 1):t_peak + 1]
+                        if len(bridge) >= 2 and float(bridge.min()) >= 0.015:
+                            collisions.append({"axis": "y", "object_name": "YL", "bridge_ink": round(float(bridge.min()), 4)})
+    if collisions:
+        out["axis_title_pixel_collisions"] = collisions
+    return out
+
+
+def _audit_layer_geometry(
+    layer,
+    rect,
+    objects,
+    region,
+    panel,
+    page,
+    tick_pt,
+    error,
+    warn,
+    panel_index=None,
+    *,
+    fig_d=None,
+    spatial_metrics=None,
+    interior_ink_ratio=None,
+):
     import numpy as np
 
     if not layer.get("is_2d_cartesian", True) or panel.get("coord", "cartesian") != "cartesian":
@@ -3570,6 +4348,7 @@ def _audit_layer_geometry(layer, rect, objects, region, panel, page, tick_pt, er
         plots = series
     checked = set()
     transforms = {}
+    tick_metrics = spatial_metrics.setdefault("ticks", {}) if isinstance(spatial_metrics, dict) else None
     for i, key in enumerate(("x", "y")):
         spec = panel.get("x_axis" if i == 0 else "y1_axis") or {}
         axis = {"tick_label_pt": tick_pt, **spec, **(axes.get(key) or {})}
@@ -3590,11 +4369,15 @@ def _audit_layer_geometry(layer, rect, objects, region, panel, page, tick_pt, er
                     pair = min(vals), max(vals)
             if pair:
                 bounds.append(pair)
-        _audit_axis_space(axis, key, page[i] * 72 * rect[i+2] / 100, bounds, region, warn)
+        _audit_axis_space(axis, key, page[i] * 72 * rect[i+2] / 100, bounds, region, warn, error=error, metrics_out=tick_metrics)
+
+    _audit_axis_title_clearance(rect, objects, transforms, page, region, error, warn)
+    _audit_data_labels(layer, rect, objects, transforms, panel, page, tick_pt, region, error, warn)
+    _audit_ink_overload(layer, rect, panel, page, fig_d, region, warn, interior_ink_ratio=interior_ink_ratio)
+
     left, top, w, h = rect
+    projected_curves = []
     for idx, plot in enumerate(plots):
-        if not objects:
-            break
         data = plot
         if "connect" in data and data["connect"] is None:
             # Unknown Origin plot type: only project a matching declared XY series.
@@ -3616,30 +4399,37 @@ def _audit_layer_geometry(layer, rect, objects, region, panel, page, tick_pt, er
         if x is None or y is None:
             continue
         x, y = left + w*x, top + h*(1-y)
+        conn = bool(data.get("connect", data.get("mark") != "scatter"))
+        projected_curves.append((x, y, conn))
+        if not objects:
+            continue
         name = (series[idx].get("name") if len(series) == len(plots) else None) or plot.get("name") or f"plot {idx+1}"
         for obj in objects:
             if id(obj) in checked or obj["kind"] in ("axis_title", "title", "panel_tag"):
                 continue
             l, t, r, b = obj["bbox"]
             box = max(l, left), max(t, top), min(r, left+w), min(b, top+h)
-            if _curve_hits_box(x, y, data.get("connect", data.get("mark") != "scatter"), box):
+            if _curve_hits_box(x, y, conn, box):
                 legend = obj["kind"] == "legend"
                 (error if legend else warn)(
                     "ERR_VISUAL_LEGEND_COLLISION" if legend else "WARN_VISUAL_LABEL_DATA_COLLISION",
                     f"{region}: {obj['kind']} '{obj['name']}' covers '{name}' at page x={l:.0f}–{r:.0f}%, y={t:.0f}–{b:.0f}%.",
                     object_name=obj["name"], series=name, layer_num=obj["layer_num"])
                 checked.add(id(obj))
+
+    if isinstance(spatial_metrics, dict) and projected_curves and not spatial_metrics.get("empty_corners"):
+        spatial_metrics["empty_corners"] = _rank_empty_corners_from_curves(rect, projected_curves)
     return checked
 
 
 def _visual_dimension(code):
     if code.startswith("WARN_PALETTE_"):
         return "palette"
-    if code == "WARN_DATA_COMPRESSED":
+    if code in ("WARN_DATA_COMPRESSED", "WARN_VISUAL_INK_OVERLOAD"):
         return "data_utilization"
     if "LEGEND" in code:
         return "legend"
-    if any(token in code for token in ("TEXT", "TICK", "LABEL")):
+    if any(token in code for token in ("TEXT", "TICK", "LABEL", "AXIS_TITLE")):
         return "typography"
     return "layout"
 
@@ -3650,13 +4440,109 @@ def visual_defects(audit):
             or f.get("code") in ("WARN_DATA_COMPRESSED", "ERR_RENDER_LAYOUT_DRIFT")]
 
 
-def _visual_scorecard(audit, hints):
+def format_spatial_digest(
+    scorecard: Mapping[str, Any],
+    hints: Sequence[Mapping[str, Any]],
+    *,
+    spatial_context: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Compact <=12-line plain-text spatial digest so blind/text-only LLMs can inspect figure geometry."""
+    ctx = spatial_context if isinstance(spatial_context, Mapping) else {}
+    subs = scorecard.get("subscores") or {}
+    lines: List[str] = [
+        f"Verdict: {scorecard.get('verdict', 'pass')} (score={scorecard.get('score', 100)}) | "
+        f"Layout={subs.get('layout', 100)} Legend={subs.get('legend', 100)} "
+        f"Typo={subs.get('typography', 100)} Data={subs.get('data_utilization', 100)} Pal={subs.get('palette', 100)}"
+    ]
+
+    plot_pct = ctx.get("plot_area_pct")
+    margins = ctx.get("margins_pct")
+    plot_str = f"{float(plot_pct):.1f}%" if isinstance(plot_pct, (int, float)) else "n/a"
+    if isinstance(margins, Mapping) and all(k in margins for k in ("left", "right", "top", "bottom")):
+        m_str = (
+            f"L={float(margins['left']):.0f}% R={float(margins['right']):.0f}% "
+            f"T={float(margins['top']):.0f}% B={float(margins['bottom']):.0f}%"
+        )
+    else:
+        m_str = "n/a"
+    lines.append(f"Canvas: plot_area={plot_str} | margins {m_str}")
+
+    leg_info = ctx.get("legend")
+    empty_corners = ctx.get("empty_corners") or []
+    clean_names = [
+        str(c.get("corner", "")).replace("corner_", "")
+        for c in empty_corners
+        if isinstance(c, Mapping) and c.get("clean")
+    ]
+    if not clean_names and empty_corners:
+        clean_names = [
+            str(c.get("corner", "")).replace("corner_", "")
+            for c in empty_corners[:2]
+            if isinstance(c, Mapping) and c.get("corner")
+        ]
+    corner_str = ", ".join(clean_names[:3]) if clean_names else "n/a"
+    if isinstance(leg_info, Mapping) and leg_info.get("bbox"):
+        lb = leg_info["bbox"]
+        leg_stat = "COLLIDES" if leg_info.get("collides") else "ok"
+        lines.append(
+            f"Legend: [{lb[0]:.0f}-{lb[2]:.0f}%, {lb[1]:.0f}-{lb[3]:.0f}%] ({leg_stat}) | empty_corners: {corner_str}"
+        )
+    else:
+        lines.append(f"Legend: none/untracked | empty_corners: {corner_str}")
+
+    ticks = ctx.get("ticks") if isinstance(ctx.get("ticks"), Mapping) else {}
+    tx = ticks.get("x") if isinstance(ticks.get("x"), Mapping) else None
+    ty = ticks.get("y") if isinstance(ticks.get("y"), Mapping) else None
+    tx_s = f"{float(tx['ratio']):.2f}x (rot={float(tx.get('rotation_deg', 0.0)):.0f}deg)" if tx else "n/a"
+    ty_s = f"{float(ty['ratio']):.2f}x" if ty else "n/a"
+    lines.append(f"Ticks: x_crowd={tx_s} | y_crowd={ty_s}")
+
+    fg_pct = ctx.get("foreground_pct")
+    int_pct = ctx.get("interior_ink_pct")
+    fg_s = f"{float(fg_pct):.1f}%" if isinstance(fg_pct, (int, float)) else "n/a"
+    int_s = f"{float(int_pct):.1f}%" if isinstance(int_pct, (int, float)) else "n/a"
+    n_obj = int(ctx.get("text_object_count") or 0)
+    n_cb = int(ctx.get("colorbar_count") or 0)
+    ink_line = f"Ink: fg={fg_s} interior={int_s} | objs={n_obj}"
+    if n_cb:
+        ink_line += f" colorbars={n_cb}"
+    lines.append(ink_line)
+
+    # Top 3 compact runnable JSON patches
+    patch_idx = 0
+    for h in hints or []:
+        if not isinstance(h, Mapping):
+            continue
+        p = h.get("config_patch_hint")
+        if not isinstance(p, dict) or not p:
+            continue
+        patch_idx += 1
+        p_json = json.dumps(p, ensure_ascii=False, separators=(",", ":"))
+        if len(p_json) > 110:
+            p_json = p_json[:107] + "..."
+        lines.append(f"Patch {patch_idx} ({h.get('code', '')}): {p_json}")
+        if patch_idx >= 3 or len(lines) >= 12:
+            break
+    if patch_idx == 0:
+        lines.append("Patches: none needed.")
+    digest = "\n".join(lines[:12])
+    if len(digest) > 680:
+        digest = digest[:677] + "..."
+    return digest
+
+
+def _visual_scorecard(audit, hints, *, spatial_context=None):
     issues = visual_defects(audit)
+    present_codes = {str(i.get("code") or "") for i in issues}
     subs = dict.fromkeys(("layout", "legend", "typography", "data_utilization", "palette"), 100)
     actions, sentences = [], []
     for issue in sorted(issues, key=lambda item: (not item["code"].startswith("ERR_"),
                                                  item["code"] in ("WARN_DATA_COMPRESSED", "WARN_VISUAL_ASPECT"))):
         code = issue["code"]
+        # Do not double-penalize a companion warning superseded by its escalated blocking error.
+        superseded_by = issue.get("superseded_by")
+        if superseded_by and superseded_by in present_codes:
+            continue
         key = _visual_dimension(code)
         subs[key] = max(0, subs[key] - (40 if code.startswith("ERR_") else 15))
         hint = next((h for h in hints if h["code"] == code), None)
@@ -3664,10 +4550,15 @@ def _visual_scorecard(audit, hints):
             actions.append(hint)
             sentences.append(f"{issue['detail'][:160].rstrip('.')} — {hint['action']}")
     fail = any(f["code"].startswith("ERR_") for f in issues)
-    return {"score": sum(subs.values()) // 5, "subscores": subs,
-            "verdict": "fail" if fail else "needs_attention" if issues else "pass",
-            "summary": " ".join(sentences) or "No visual defects detected in the available evidence.",
-            "top_actions": actions}
+    card = {
+        "score": sum(subs.values()) // 5,
+        "subscores": subs,
+        "verdict": "fail" if fail else "needs_attention" if issues else "pass",
+        "summary": " ".join(sentences) or "No visual defects detected in the available evidence.",
+        "top_actions": actions,
+    }
+    card["spatial_digest"] = format_spatial_digest(card, actions or hints, spatial_context=spatial_context)
+    return card
 
 
 _AESTHETIC_LAYOUT_TARGETS = ("grammar_layout", "grammar_no_layout", "compose")
@@ -3680,6 +4571,8 @@ def _build_aesthetics_hints(
     export_spec: Optional[Mapping[str, Any]] = None,
     layout_target: str = "grammar_layout",
     palette: Optional[Sequence[str]] = None,
+    fig_spec: Optional[Mapping[str, Any]] = None,
+    opju_snapshot: Optional[Mapping[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Map visual/export audit findings to machine-valid JSON patch objects and concise actions."""
     exp_d = dict(export_spec) if isinstance(export_spec, Mapping) else {}
@@ -3712,37 +4605,105 @@ def _build_aesthetics_hints(
     if target_w_mm is not None:
         width_patch["export"]["target_width_mm"] = target_w_mm
 
-    # Margin/spacing patches must merge into a schema-valid config for the producing workflow:
-    # grammar `layout.margins_mm`/`layout.gap_mm` only when `layout` already exists (a new `layout`
-    # without `type` fails validation), compose `canvas.margin_mm`/`canvas.gap_mm`, otherwise text only.
     if layout_target not in _AESTHETIC_LAYOUT_TARGETS:
         raise ValueError(f"layout_target must be one of {_AESTHETIC_LAYOUT_TARGETS}, got {layout_target!r}.")
     ws_patch: Optional[Dict[str, Any]] = None
     clip_patch: Optional[Dict[str, Any]] = None
     drift_patch: Optional[Dict[str, Any]] = None
+    cbar_clip_patch: Optional[Dict[str, Any]] = None
     if layout_target == "grammar_layout":
         ws_patch = {"layout": {"margins_mm": {"left": 4.0, "right": 4.0, "top": 4.0, "bottom": 4.0}}}
         clip_patch = {"export": {"crop": "page"}, "layout": {"margins_mm": {"left": 8.0, "right": 6.0, "top": 6.0, "bottom": 8.0}}}
+        cbar_clip_patch = {"export": {"crop": "page"}, "layout": {"margins_mm": {"left": 8.0, "right": 11.0, "top": 6.0, "bottom": 8.0}}}
         drift_patch = {"layout": {"gap_mm": 3.0}}
     elif layout_target == "compose":
         ws_patch = {"canvas": {"margin_mm": 2.0}}
         clip_patch = {"export": {"crop": "page"}, "canvas": {"margin_mm": {"left": 6.0, "right": 4.0, "top": 4.0, "bottom": 6.0}}}
+        cbar_clip_patch = {"export": {"crop": "page"}, "canvas": {"margin_mm": {"left": 6.0, "right": 10.0, "top": 4.0, "bottom": 6.0}}}
         drift_patch = {"canvas": {"gap_mm": 3.0}}
 
     palette_hint = ("Use the discipline palette and remove low-contrast series overrides.",
                     {"style_overrides": {"series_palette": list(palette or ot.resolve_series_colors(4))}})
     if layout_target == "grammar_no_layout":
         clip_patch = {"export": {"crop": "page"}}
+        cbar_clip_patch = {"export": {"crop": "page"}}
         ws_patch = {"export": {"crop": "tight_in_page"}}
+
+    # Compute RELATIVE shrunk font targets from active figure/theme/snapshot sizes (never enlarge!).
+    all_items = [*blocking_errors, *warnings]
+    active_pt = _resolve_active_typography_pt(fig_spec, opju_snapshot, exp_d, all_items)
+    shrunk_tick = _shrink_font_pt(active_pt["tick_label_pt"], factor=0.85, floor_pt=5.5)
+    shrunk_legend = _shrink_font_pt(active_pt["legend_pt"], factor=0.85, floor_pt=5.5)
+    shrunk_callout = _shrink_font_pt(active_pt["callout_pt"], factor=0.85, floor_pt=5.5)
+
+    tick_shrink_patch = (
+        {"style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}}
+        if shrunk_tick is not None
+        else {"x_axis": {"tick_policy": {"rotation": 45}}}
+    )
+    callout_shrink_patch = (
+        {"style_overrides": {"typography": {"callout_pt": shrunk_callout}}}
+        if shrunk_callout is not None
+        else None
+    )
+    overflow_patch: Dict[str, Any] = {"legend_style": "interior_top"}
+    if shrunk_legend is not None:
+        overflow_patch["style_overrides"] = {"typography": {"legend_pt": shrunk_legend}}
+
+    # Extract recommended marker_every from ink-overload finding if present
+    rec_marker_every = 10
+    for item in all_items:
+        if item.get("code") == "WARN_VISUAL_INK_OVERLOAD" and isinstance(item.get("recommended_marker_every"), int):
+            rec_marker_every = max(2, int(item["recommended_marker_every"]))
+            break
+
     hint_map: Dict[str, tuple[str, Optional[Dict[str, Any]]]] = {
         "WARN_PALETTE_LOW_CONTRAST": palette_hint,
         "WARN_PALETTE_LOW_SEPARATION": palette_hint,
         "WARN_VISUAL_LABEL_DATA_COLLISION": (
             "Offset the annotation from the curve or reduce callout size.",
-            {"style_overrides": {"typography": {"callout_pt": 10.0}}}),
+            callout_shrink_patch,
+        ),
+        "ERR_VISUAL_TICK_OVERLAP": (
+            "Rotate categorical X-tick labels 45°, wrap long labels with '\\n', or switch to horizontal bars.",
+            {"x_axis": {"tick_policy": {"rotation": 45}}},
+        ),
         "WARN_VISUAL_TICK_CROWDING": (
             "Rotate categories 45°, use horizontal bars or format numeric ticks in scientific notation.",
-            {"style_overrides": {"typography": {"tick_label_pt": 9.0}}}),
+            tick_shrink_patch,
+        ),
+        "ERR_VISUAL_AXIS_TITLE_COLLISION": (
+            "Increase axis-title clearance from tick labels or reduce tick_label_pt.",
+            tick_shrink_patch if shrunk_tick is not None else clip_patch,
+        ),
+        "WARN_VISUAL_AXIS_TITLE_COLLISION": (
+            "Increase margin clearance between axis title and tick labels or reduce tick_label_pt.",
+            tick_shrink_patch if shrunk_tick is not None else clip_patch,
+        ),
+        "ERR_VISUAL_DATA_LABEL_OVERLAP": (
+            "Reduce value-label callout_pt, thin labels, or disable show_value_labels on dense bars/points.",
+            callout_shrink_patch,
+        ),
+        "WARN_VISUAL_DATA_LABEL_OVERLAP": (
+            "Reduce callout_pt or hide overlapping value labels on crowded series.",
+            callout_shrink_patch,
+        ),
+        "WARN_VISUAL_DATA_LABEL_CLIP": (
+            "Add upper Y headroom (y_headroom_pct) so top value labels stay inside the plot frame.",
+            {"y_headroom_pct": 18.0},
+        ),
+        "WARN_VISUAL_INK_OVERLOAD": (
+            f"Thin dense markers (marker_every={rec_marker_every}) or switch to line_only (marker_style='none') to eliminate caterpillar ink overload.",
+            {"marker_every": rec_marker_every},
+        ),
+        "ERR_VISUAL_COLORBAR_CLIP": (
+            "Reserve wider right margin and use export.crop='page' so SPECTRUM1 colorbar and its title stay inside the canvas.",
+            cbar_clip_patch,
+        ),
+        "WARN_VISUAL_COLORBAR_CLIP": (
+            "Increase right margin or export.crop='page' so the colorbar does not clip against the edge or plot frame.",
+            cbar_clip_patch,
+        ),
         "WARN_DATA_COMPRESSED": (
             "Review manual limits or use log10 for strictly positive multi-decade data.", None),
         "WARN_VISUAL_WHITESPACE": (
@@ -3798,27 +4759,31 @@ def _build_aesthetics_hints(
             drift_patch,
         ),
         "ERR_VISUAL_LEGEND_COLLISION": (
-            "Move the legend to interior_top or an empty corner.",
+            "Move the legend to interior_top or an empty corner, or add upper y_headroom_pct.",
             {"legend_style": "interior_top"},
         ),
         "ERR_VISUAL_TEXT_OVERFLOW": (
-            "Shorten or wrap overflowing legend/annotation labels, reduce legend_pt, or use legend_style='interior_top' so text stays inside frame and page bounds.",
-            {"legend_style": "interior_top", "style_overrides": {"typography": {"legend_pt": 16.0}}},
+            "Shorten or wrap overflowing legend/annotation labels, shrink legend_pt relatively, or use legend_style='interior_top' so text stays inside bounds.",
+            overflow_patch,
         ),
         "ERR_VISUAL_TEXT_OVERLAP": (
             "Separate overlapping text labels/titles by adjusting callout positions, using repulsive peak_callout guides, or increasing layout gap_mm.",
-            drift_patch or {"style_overrides": {"typography": {"callout_pt": 10.0}}},
+            drift_patch or callout_shrink_patch,
         ),
         "ERR_VISUAL_PLOT_AREA_TOO_SMALL": (
             "Reduce excessive outer margins or legend band height so data layers occupy at least 14% of the page canvas.",
             ws_patch,
         ),
     }
+    blocking_codes = {str(e.get("code") or "").strip() for e in blocking_errors}
     hints: List[Dict[str, Any]] = []
     seen_codes: set[str] = set()
-    for item in [*blocking_errors, *warnings]:
+    for item in all_items:
         code = str(item.get("code") or "").strip()
         if not code or code in seen_codes or code not in hint_map:
+            continue
+        sup = item.get("superseded_by")
+        if sup and sup in blocking_codes:
             continue
         seen_codes.add(code)
         action, patch_hint = hint_map[code]
@@ -3832,6 +4797,634 @@ def _build_aesthetics_hints(
             }
         )
     return hints
+
+
+def _iter_cfg_series_dicts_local(cfg: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """Local series iterator (zero chart_grammar import, keeps validator.py DAG-clean)."""
+    out: List[Tuple[str, Dict[str, Any]]] = []
+    for p_idx, pnl in enumerate(cfg.get("panels") or []):
+        if not isinstance(pnl, dict):
+            continue
+        for l_idx, ly in enumerate(pnl.get("layers") or []):
+            if not isinstance(ly, dict):
+                continue
+            mark = str(ly.get("mark") or "line_scatter").strip().lower()
+            for s_item in ly.get("series") or []:
+                if isinstance(s_item, dict):
+                    out.append((mark, s_item))
+    top_mark = str(cfg.get("mark") or "line_scatter").strip().lower()
+    for s_item in cfg.get("series") or []:
+        if isinstance(s_item, dict):
+            out.append((top_mark, s_item))
+    return out
+
+
+def apply_extended_visual_patch(
+    cfg: Mapping[str, Any],
+    hint: Any,
+    *,
+    shrink_only: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Apply whitelisted, strictly non-data-altering visual auto-heal leaves to a copy of `cfg`.
+
+    Returns `(trial_cfg, applied_patch)`. Returns `(cfg, {})` if no valid leaf applies.
+    """
+    if not isinstance(cfg, Mapping) or not isinstance(hint, Mapping):
+        return (dict(cfg) if isinstance(cfg, Mapping) else cfg), {}  # type: ignore[return-value]
+
+    patch: Dict[str, Any] = {}
+    leg_val = hint.get("legend_style")
+    if isinstance(leg_val, str) and leg_val in _ALLOWED_LEGEND_STYLES and cfg.get("legend_style") != "none":
+        patch["legend_style"] = leg_val
+
+    # X-axis tick rotation (accepts x_axis.rotation, x_axis.tick_policy.rotation, or flat x_axis_rotation)
+    raw_rot = None
+    x_ax_hint = hint.get("x_axis")
+    if isinstance(x_ax_hint, Mapping):
+        if isinstance(x_ax_hint.get("tick_policy"), Mapping) and x_ax_hint["tick_policy"].get("rotation") is not None:
+            raw_rot = x_ax_hint["tick_policy"].get("rotation")
+        elif x_ax_hint.get("rotation") is not None:
+            raw_rot = x_ax_hint.get("rotation")
+    elif hint.get("x_axis_rotation") is not None:
+        raw_rot = hint.get("x_axis_rotation")
+    if isinstance(raw_rot, (int, float)) and not isinstance(raw_rot, bool) and math.isfinite(raw_rot) and -90.0 <= float(raw_rot) <= 90.0:
+        rot_clean = int(raw_rot) if float(raw_rot).is_integer() else round(float(raw_rot), 1)
+        patch["x_axis"] = {"tick_policy": {"rotation": rot_clean}}
+
+    # Upper Y-axis headroom padding (strictly widens upper limit without touching data)
+    raw_headroom = hint.get("y_headroom_pct")
+    if (
+        isinstance(raw_headroom, (int, float))
+        and not isinstance(raw_headroom, bool)
+        and math.isfinite(raw_headroom)
+        and 0.0 < float(raw_headroom) <= 60.0
+    ):
+        patch["y_headroom_pct"] = round(float(raw_headroom), 1)
+
+    # Marker thinning / pure-line switch for ink overload
+    raw_me = hint.get("marker_every")
+    if isinstance(raw_me, int) and not isinstance(raw_me, bool) and 1 <= raw_me <= 500:
+        patch["marker_every"] = int(raw_me)
+    if hint.get("line_only") is True:
+        patch["line_only"] = True
+
+    style = hint.get("style_overrides")
+    if isinstance(style, Mapping):
+        typo = style.get("typography")
+        if isinstance(typo, Mapping):
+            active_pt = _resolve_active_typography_pt(cfg, None) if shrink_only else None
+            for k in ("tick_label_pt", "legend_pt", "callout_pt"):
+                v = typo.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and 5.0 <= float(v) <= 32.0:
+                    if shrink_only and active_pt is not None and float(v) >= active_pt[k]:
+                        continue
+                    patch.setdefault("style_overrides", {}).setdefault("typography", {})[k] = round(float(v), 2)
+        colors = style.get("series_palette")
+        if (
+            not cfg.get("paper_style")
+            and isinstance(colors, list)
+            and colors
+            and all(isinstance(c, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", c) for c in colors)
+        ):
+            patch.setdefault("style_overrides", {})["series_palette"] = list(colors)
+
+    layout = hint.get("layout")
+    if isinstance(layout, Mapping) and isinstance(cfg.get("layout"), Mapping) and cfg["layout"]:
+        for k in ("gap_mm", "margins_mm"):
+            v = layout.get(k)
+            if k == "gap_mm" and isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 20.0:
+                patch.setdefault("layout", {})[k] = round(float(v), 2)
+            elif k == "margins_mm" and isinstance(v, Mapping):
+                for edge in ("top", "bottom", "left", "right"):
+                    ev = v.get(edge)
+                    if isinstance(ev, (int, float)) and not isinstance(ev, bool) and 0.0 <= float(ev) <= 30.0:
+                        patch.setdefault("layout", {}).setdefault(k, {})[edge] = round(float(ev), 2)
+
+    export = hint.get("export")
+    export_key = "export_spec" if isinstance(cfg.get("export_spec"), Mapping) else "export"
+    if isinstance(export, Mapping) and export.get("crop") in ("page", "tight_in_page"):
+        current = cfg.get(export_key) if isinstance(cfg.get(export_key), Mapping) else {}
+        if (
+            export["crop"] == "page"
+            and current.get("trim_pad_px", cfg.get("trim_pad_px")) is None
+            or export["crop"] == "tight_in_page"
+            and not (current.get("crop") or cfg.get("journal_spec"))
+        ):
+            patch[export_key] = {"crop": export["crop"]}
+
+    if not patch:
+        return (cfg if isinstance(cfg, dict) else dict(cfg)), {}
+
+    def _merge(dst: Dict[str, Any], src: Mapping[str, Any]) -> None:
+        for key, val in src.items():
+            if isinstance(val, Mapping) and isinstance(dst.get(key), dict):
+                _merge(dst[key], val)
+            else:
+                dst[key] = copy.deepcopy(val)
+
+    trial = copy.deepcopy(dict(cfg))
+    # Apply non-x_axis keys directly via recursive merge
+    direct_patch = {k: v for k, v in patch.items() if k != "x_axis"}
+    _merge(trial, direct_patch)
+
+    if "x_axis" in patch:
+        rot_v = patch["x_axis"]["tick_policy"]["rotation"]
+        panels_t = trial.get("panels")
+        if isinstance(panels_t, list) and any(isinstance(p, dict) for p in panels_t):
+            for pnl in panels_t:
+                if isinstance(pnl, dict):
+                    x_d = pnl.setdefault("x_axis", {})
+                    if isinstance(x_d, dict):
+                        tp_d = x_d.setdefault("tick_policy", {})
+                        if isinstance(tp_d, dict):
+                            tp_d["rotation"] = rot_v
+        else:
+            x_d = trial.setdefault("x_axis", {})
+            if isinstance(x_d, dict):
+                tp_d = x_d.setdefault("tick_policy", {})
+                if isinstance(tp_d, dict):
+                    tp_d["rotation"] = rot_v
+
+    if "legend_style" in patch:
+        for pnl in trial.get("panels") or []:
+            if isinstance(pnl, dict) and pnl.get("legend_style") and pnl["legend_style"] != "none":
+                pnl["legend_style"] = patch["legend_style"]
+
+    palette_p = patch.get("style_overrides", {}).get("series_palette")
+    if palette_p:
+        for idx_s, (_mk, item) in enumerate(_iter_cfg_series_dicts_local(trial)):
+            if item.get("color"):
+                item["color"] = palette_p[idx_s % len(palette_p)]
+
+    if "marker_every" in patch:
+        me_v = patch["marker_every"]
+        for _mk, item in _iter_cfg_series_dicts_local(trial):
+            if str(item.get("marker_style") or "").lower() != "none":
+                item["marker_every"] = me_v
+
+    if patch.get("line_only") is True:
+        for mk, item in _iter_cfg_series_dicts_local(trial):
+            if mk in ("line_scatter", "line_symbol", "line"):
+                item["marker_style"] = "none"
+                if str(item.get("line_style") or "").lower() == "none":
+                    item["line_style"] = "solid"
+
+    return trial, patch
+
+
+def build_auto_heal_candidates(
+    cfg: Mapping[str, Any],
+    audit: Mapping[str, Any],
+) -> List[Dict[str, Any]]:
+    """Build ordered, deduplicated, pre-validated deterministic auto-heal candidate patches."""
+    if not isinstance(cfg, Mapping) or not isinstance(audit, Mapping):
+        return []
+    defects = visual_defects(audit)
+    if not defects:
+        return []
+
+    active_pt = _resolve_active_typography_pt(cfg, None, None, defects)
+    shrunk_tick = _shrink_font_pt(active_pt["tick_label_pt"], factor=0.85, floor_pt=5.5)
+    shrunk_legend = _shrink_font_pt(active_pt["legend_pt"], factor=0.85, floor_pt=5.5)
+    shrunk_callout = _shrink_font_pt(active_pt["callout_pt"], factor=0.85, floor_pt=5.5)
+
+    spatial = audit.get("spatial_metrics") if isinstance(audit.get("spatial_metrics"), Mapping) else {}
+    empty_corners_raw = spatial.get("empty_corners") if isinstance(spatial.get("empty_corners"), list) else []
+    ranked_corners = [
+        str(c.get("corner"))
+        for c in empty_corners_raw
+        if isinstance(c, Mapping) and str(c.get("corner")) in _ALLOWED_LEGEND_STYLES
+    ]
+    for fallback_c in ("corner_upper_right", "corner_upper_left", "corner_lower_right", "corner_lower_left"):
+        if fallback_c not in ranked_corners:
+            ranked_corners.append(fallback_c)
+
+    cur_leg = str(cfg.get("legend_style") or "").strip().lower()
+    hints_by_code = {
+        str(h.get("code") or ""): h
+        for h in (audit.get("aesthetics_hints") or [])
+        if isinstance(h, Mapping) and h.get("code")
+    }
+
+    raw_candidates: List[Dict[str, Any]] = []
+    # Sort blocking errors before warnings; skip WARN_DATA_COMPRESSED (never auto-alter limits/scale)
+    ordered_codes: List[Tuple[str, Mapping[str, Any]]] = []
+    seen_code_order: set[str] = set()
+    for d in sorted(defects, key=lambda item: (not str(item.get("code") or "").startswith("ERR_"), str(item.get("code") or ""))):
+        c = str(d.get("code") or "")
+        if not c or c == "WARN_DATA_COMPRESSED" or c in seen_code_order:
+            continue
+        if d.get("superseded_by") and any(x.get("code") == d.get("superseded_by") for x in defects):
+            continue
+        seen_code_order.add(c)
+        ordered_codes.append((c, d))
+
+    has_layout = isinstance(cfg.get("layout"), Mapping) and bool(cfg["layout"])
+
+    for code, finding in ordered_codes:
+        if code == "ERR_VISUAL_TICK_OVERLAP":
+            raw_candidates.append({
+                "code": code, "strategy": "x_tick_rotate_45",
+                "action": "Rotate overlapping categorical X-tick labels 45 degrees.",
+                "patch": {"x_axis": {"tick_policy": {"rotation": 45}}},
+            })
+            raw_candidates.append({
+                "code": code, "strategy": "x_tick_rotate_35",
+                "action": "Rotate overlapping categorical X-tick labels 35 degrees.",
+                "patch": {"x_axis": {"tick_policy": {"rotation": 35}}},
+            })
+            if shrunk_tick is not None:
+                raw_candidates.append({
+                    "code": code, "strategy": "x_tick_rotate_45_and_shrink",
+                    "action": f"Rotate X-ticks 45 degrees and shrink tick_label_pt to {shrunk_tick} pt.",
+                    "patch": {"x_axis": {"tick_policy": {"rotation": 45}}, "style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}},
+                })
+                raw_candidates.append({
+                    "code": code, "strategy": "shrink_tick_font_rel",
+                    "action": f"Shrink tick_label_pt relatively to {shrunk_tick} pt.",
+                    "patch": {"style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}},
+                })
+        elif code == "WARN_VISUAL_TICK_CROWDING":
+            if finding.get("axis") in (None, "x"):
+                raw_candidates.append({
+                    "code": code, "strategy": "x_tick_rotate_45",
+                    "action": "Rotate crowded X-tick labels 45 degrees.",
+                    "patch": {"x_axis": {"tick_policy": {"rotation": 45}}},
+                })
+            if shrunk_tick is not None:
+                raw_candidates.append({
+                    "code": code, "strategy": "shrink_tick_font_rel",
+                    "action": f"Shrink tick_label_pt relatively to {shrunk_tick} pt.",
+                    "patch": {"style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}},
+                })
+        elif code == "ERR_VISUAL_LEGEND_COLLISION":
+            if cur_leg != "interior_top":
+                raw_candidates.append({
+                    "code": code, "strategy": "legend_interior_top",
+                    "action": "Move colliding legend to interior_top.",
+                    "patch": {"legend_style": "interior_top"},
+                })
+            raw_candidates.append({
+                "code": code, "strategy": "legend_interior_top_headroom_20",
+                "action": "Move legend to interior_top and add +20% upper Y headroom.",
+                "patch": {"legend_style": "interior_top", "y_headroom_pct": 20.0},
+            })
+            for corner in ranked_corners:
+                if corner == cur_leg:
+                    continue
+                raw_candidates.append({
+                    "code": code, "strategy": f"legend_{corner}",
+                    "action": f"Relocate colliding legend to empty/alternate corner {corner}.",
+                    "patch": {"legend_style": corner},
+                })
+            raw_candidates.append({
+                "code": code, "strategy": "y_headroom_18pct",
+                "action": "Add +18% upper Y headroom so legend clears top curves.",
+                "patch": {"y_headroom_pct": 18.0},
+            })
+            if cur_leg != "shared_band":
+                raw_candidates.append({
+                    "code": code, "strategy": "legend_shared_band",
+                    "action": "Move legend to a shared_band above the plot frame.",
+                    "patch": {"legend_style": "shared_band"},
+                })
+        elif code == "ERR_VISUAL_TEXT_OVERFLOW":
+            ov_p: Dict[str, Any] = {"legend_style": "interior_top"}
+            if shrunk_legend is not None:
+                ov_p["style_overrides"] = {"typography": {"legend_pt": shrunk_legend}}
+            raw_candidates.append({
+                "code": code, "strategy": "overflow_interior_top_rel_shrink",
+                "action": "Move overflowing legend to interior_top with relative font shrink.",
+                "patch": ov_p,
+            })
+            if shrunk_legend is not None:
+                raw_candidates.append({
+                    "code": code, "strategy": "shrink_legend_font_rel",
+                    "action": f"Shrink legend_pt relatively to {shrunk_legend} pt.",
+                    "patch": {"style_overrides": {"typography": {"legend_pt": shrunk_legend}}},
+                })
+            if cur_leg != "shared_band":
+                raw_candidates.append({
+                    "code": code, "strategy": "legend_shared_band",
+                    "action": "Use shared_band legend to prevent frame overflow.",
+                    "patch": {"legend_style": "shared_band"},
+                })
+        elif code in ("ERR_VISUAL_TEXT_OVERLAP", "WARN_VISUAL_LABEL_DATA_COLLISION", "ERR_VISUAL_DATA_LABEL_OVERLAP", "WARN_VISUAL_DATA_LABEL_OVERLAP"):
+            if shrunk_callout is not None:
+                raw_candidates.append({
+                    "code": code, "strategy": "shrink_callout_font_rel",
+                    "action": f"Shrink callout_pt relatively to {shrunk_callout} pt.",
+                    "patch": {"style_overrides": {"typography": {"callout_pt": shrunk_callout}}},
+                })
+            if has_layout:
+                raw_candidates.append({
+                    "code": code, "strategy": "increase_layout_gap",
+                    "action": "Increase panel gap_mm to separate overlapping labels.",
+                    "patch": {"layout": {"gap_mm": 4.0}},
+                })
+        elif code == "WARN_VISUAL_DATA_LABEL_CLIP":
+            raw_candidates.append({
+                "code": code, "strategy": "y_headroom_18pct",
+                "action": "Add +18% upper Y headroom for top value labels.",
+                "patch": {"y_headroom_pct": 18.0},
+            })
+            raw_candidates.append({
+                "code": code, "strategy": "y_headroom_22pct",
+                "action": "Add +22% upper Y headroom for tall value labels.",
+                "patch": {"y_headroom_pct": 22.0},
+            })
+        elif code == "WARN_VISUAL_INK_OVERLOAD":
+            rec_me = int(finding.get("recommended_marker_every") or 10)
+            raw_candidates.append({
+                "code": code, "strategy": "thin_markers",
+                "action": f"Thin dense markers with marker_every={rec_me}.",
+                "patch": {"marker_every": max(2, rec_me)},
+            })
+            raw_candidates.append({
+                "code": code, "strategy": "switch_line_only",
+                "action": "Switch dense line_scatter series to pure line_only.",
+                "patch": {"line_only": True},
+            })
+        elif code in ("ERR_VISUAL_AXIS_TITLE_COLLISION", "WARN_VISUAL_AXIS_TITLE_COLLISION"):
+            if shrunk_tick is not None:
+                raw_candidates.append({
+                    "code": code, "strategy": "shrink_tick_font_rel",
+                    "action": f"Shrink tick_label_pt relatively to {shrunk_tick} pt for axis-title clearance.",
+                    "patch": {"style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}},
+                })
+            if has_layout:
+                raw_candidates.append({
+                    "code": code, "strategy": "expand_axis_margins",
+                    "action": "Increase left/bottom layout margins for axis title clearance.",
+                    "patch": {"layout": {"margins_mm": {"left": 10.0, "right": 6.0, "top": 6.0, "bottom": 10.0}}},
+                })
+        elif code in ("ERR_VISUAL_COLORBAR_CLIP", "WARN_VISUAL_COLORBAR_CLIP"):
+            cb_p: Dict[str, Any] = {"export": {"crop": "page"}}
+            if has_layout:
+                cb_p["layout"] = {"margins_mm": {"left": 8.0, "right": 11.0, "top": 6.0, "bottom": 8.0}}
+            raw_candidates.append({
+                "code": code, "strategy": "expand_right_margin_for_colorbar",
+                "action": "Set export.crop='page' and reserve wider right margin for colorbar.",
+                "patch": cb_p,
+            })
+        else:
+            h_entry = hints_by_code.get(code)
+            if h_entry and isinstance(h_entry.get("config_patch_hint"), dict):
+                raw_candidates.append({
+                    "code": code, "strategy": f"hint_{code.lower()}",
+                    "action": str(h_entry.get("action") or f"Apply hint for {code}"),
+                    "patch": copy.deepcopy(h_entry["config_patch_hint"]),
+                })
+
+    # Validate every candidate through apply_extended_visual_patch (drop no-ops, deduplicate)
+    validated: List[Dict[str, Any]] = []
+    seen_patches: set[str] = set()
+    for cand in raw_candidates:
+        trial, applied = apply_extended_visual_patch(cfg, cand["patch"], shrink_only=True)
+        if not applied or trial == dict(cfg):
+            continue
+        key_s = json.dumps(applied, sort_keys=True, ensure_ascii=False)
+        if key_s in seen_patches:
+            continue
+        seen_patches.add(key_s)
+        validated.append({
+            "code": cand["code"],
+            "strategy": cand["strategy"],
+            "action": cand["action"],
+            "patch": applied,
+        })
+    return validated
+
+
+_VLM_CRITIC_PRESETS: Dict[str, Dict[str, Any]] = {
+    "doubao": {
+        "provider": "doubao",
+        "default_base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "base_url_envs": ("ORIGINSCI_CRITIC_BASE_URL", "ARK_BASE_URL", "DOUBAO_BASE_URL"),
+        "model_envs": ("ORIGINSCI_CRITIC_MODEL", "DOUBAO_VLM_MODEL", "ARK_MODEL"),
+        "default_model": "doubao-1-5-vision-pro-32k-250115",
+        "api_key_envs": ("ORIGINSCI_CRITIC_API_KEY", "ARK_API_KEY", "DOUBAO_API_KEY"),
+    },
+    "qwen": {
+        "provider": "qwen",
+        "default_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "base_url_envs": ("ORIGINSCI_CRITIC_BASE_URL", "DASHSCOPE_BASE_URL", "QWEN_BASE_URL"),
+        "model_envs": ("ORIGINSCI_CRITIC_MODEL", "QWEN_VLM_MODEL", "DASHSCOPE_VLM_MODEL"),
+        "default_model": "qwen-vl-max-latest",
+        "api_key_envs": ("ORIGINSCI_CRITIC_API_KEY", "DASHSCOPE_API_KEY", "QWEN_API_KEY"),
+    },
+    "glm": {
+        "provider": "glm",
+        "default_base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "base_url_envs": ("ORIGINSCI_CRITIC_BASE_URL", "ZHIPU_BASE_URL", "GLM_BASE_URL"),
+        "model_envs": ("ORIGINSCI_CRITIC_MODEL", "GLM_VLM_MODEL", "ZHIPU_VLM_MODEL"),
+        "default_model": "glm-4v-plus",
+        "api_key_envs": ("ORIGINSCI_CRITIC_API_KEY", "ZHIPUAI_API_KEY", "ZHIPU_API_KEY", "GLM_API_KEY"),
+    },
+    "gemini": {
+        "provider": "gemini",
+        "default_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "base_url_envs": ("ORIGINSCI_CRITIC_BASE_URL", "GEMINI_OPENAI_BASE_URL"),
+        "model_envs": ("ORIGINSCI_CRITIC_MODEL", "GEMINI_VLM_MODEL"),
+        "default_model": "gemini-2.5-flash",
+        "api_key_envs": ("ORIGINSCI_CRITIC_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    },
+    "openai_compat": {
+        "provider": "openai_compat",
+        "default_base_url": "",
+        "base_url_envs": ("ORIGINSCI_CRITIC_BASE_URL", "OPENAI_BASE_URL"),
+        "model_envs": ("ORIGINSCI_CRITIC_MODEL", "OPENAI_VLM_MODEL"),
+        "default_model": "",
+        "api_key_envs": ("ORIGINSCI_CRITIC_API_KEY", "OPENAI_API_KEY"),
+    },
+}
+
+_VLM_PRESET_ALIASES: Dict[str, str] = {
+    "volcengine": "doubao",
+    "ark": "doubao",
+    "dashscope": "qwen",
+    "qwen_vl": "qwen",
+    "zhipu": "glm",
+    "bigmodel": "glm",
+    "google": "gemini",
+    "openai": "openai_compat",
+}
+
+_ALL_VLM_SECRET_ENVS: Tuple[str, ...] = (
+    "ORIGINSCI_CRITIC_API_KEY",
+    "ARK_API_KEY",
+    "DOUBAO_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "QWEN_API_KEY",
+    "ZHIPUAI_API_KEY",
+    "ZHIPU_API_KEY",
+    "GLM_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+)
+
+
+def redact_vlm_text(
+    value: Any,
+    *,
+    extra_secrets: Sequence[str] = (),
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Redact API keys and Bearer tokens from critic logs, errors, and receipts."""
+    text = str(value or "")
+    env_map = env if isinstance(env, Mapping) else os.environ
+    secrets: List[str] = []
+    for k in _ALL_VLM_SECRET_ENVS:
+        sv = str(env_map.get(k) or "").strip()
+        if sv:
+            secrets.append(sv)
+    for ex in extra_secrets:
+        sv = str(ex or "").strip()
+        if sv:
+            secrets.append(sv)
+    for sv in sorted(set(secrets), key=len, reverse=True):
+        text = text.replace(sv, "[REDACTED]")
+    text = re.sub(r"(?i)Bearer\s+[A-Za-z0-9._\-]+", "Bearer [REDACTED]", text)
+    return text
+
+
+def resolve_vlm_critic_config(
+    spec: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Resolve opt-in VLM critic preset/command config with zero-network default and secret redaction.
+
+    Never stores raw secret values in the returned dictionary; callers read the bearer token from
+    `os.environ.get(cfg['api_key_env'])` only at outbound HTTP send time.
+    """
+    env_map = env if isinstance(env, Mapping) else os.environ
+    try:
+        timeout_s = max(1.0, float(env_map.get("ORIGINSCI_VISUAL_CRITIC_TIMEOUT_S", "30") or "30"))
+    except (TypeError, ValueError):
+        timeout_s = 30.0
+    in_mcp = (
+        str(env_map.get("ORIGINSCI_MCP_CALL") or "") == "1"
+        or str(env_map.get("ORIGINSCI_MCP_WORKER_CHILD") or "") == "1"
+    )
+    raw = str(spec if spec is not None else (env_map.get("ORIGINSCI_VISUAL_CRITIC") or "")).strip()
+    if not raw or raw.lower() in ("none", "off", "disabled", "false", "0"):
+        return {
+            "enabled": False,
+            "kind": "disabled",
+            "provider": "none",
+            "network_required": False,
+            "ready": False,
+            "reason": "disabled",
+            "base_url": None,
+            "model": None,
+            "api_key_present": False,
+            "api_key_env": None,
+            "api_key_redacted": None,
+            "timeout_s": timeout_s,
+            "command": None,
+            "missing_env": [],
+            "mcp_forbidden": False,
+        }
+
+    if raw.startswith("cmd:"):
+        command = raw[4:].strip()
+        return {
+            "enabled": bool(command),
+            "kind": "cmd",
+            "provider": "local_cmd",
+            "network_required": False,
+            "ready": bool(command) and not in_mcp,
+            "reason": "mcp_cmd_forbidden" if in_mcp else ("ok" if command else "empty_command"),
+            "base_url": None,
+            "model": None,
+            "api_key_present": False,
+            "api_key_env": None,
+            "api_key_redacted": None,
+            "timeout_s": timeout_s,
+            "command": command or None,
+            "missing_env": [],
+            "mcp_forbidden": in_mcp,
+        }
+
+    # Parse optional `provider:model_override` syntax (e.g. `qwen:qwen-vl-max`, `doubao:ep-123`)
+    provider_tok, model_override = (raw.split(":", 1) + [""])[:2]
+    provider_key = _VLM_PRESET_ALIASES.get(provider_tok.strip().lower(), provider_tok.strip().lower())
+    preset = _VLM_CRITIC_PRESETS.get(provider_key)
+    if preset is None:
+        return {
+            "enabled": False,
+            "kind": "unsupported",
+            "provider": provider_key,
+            "network_required": False,
+            "ready": False,
+            "reason": "unsupported_spec",
+            "base_url": None,
+            "model": None,
+            "api_key_present": False,
+            "api_key_env": None,
+            "api_key_redacted": None,
+            "timeout_s": timeout_s,
+            "command": None,
+            "missing_env": [],
+            "mcp_forbidden": False,
+        }
+
+    base_url = ""
+    for k in preset["base_url_envs"]:
+        v = str(env_map.get(k) or "").strip()
+        if v:
+            base_url = v
+            break
+    if not base_url:
+        base_url = str(preset["default_base_url"])
+
+    model = model_override.strip()
+    if not model:
+        for k in preset["model_envs"]:
+            v = str(env_map.get(k) or "").strip()
+            if v:
+                model = v
+                break
+    if not model:
+        model = str(preset["default_model"])
+
+    api_key_env: Optional[str] = None
+    api_key_present = False
+    for k in preset["api_key_envs"]:
+        v = str(env_map.get(k) or "").strip()
+        if v:
+            api_key_env = k
+            api_key_present = True
+            break
+
+    missing_env: List[str] = []
+    if not base_url:
+        missing_env.append(preset["base_url_envs"][0])
+    if not model:
+        missing_env.append(preset["model_envs"][0])
+    if not api_key_present:
+        missing_env.append(preset["api_key_envs"][-1] if preset["provider"] != "openai_compat" else "ORIGINSCI_CRITIC_API_KEY")
+
+    ready = bool(base_url and model and api_key_present)
+    return {
+        "enabled": True,
+        "kind": "openai_compat",
+        "provider": preset["provider"],
+        "network_required": True,
+        "ready": ready,
+        "reason": "ok" if ready else "config_missing",
+        "base_url": base_url or None,
+        "model": model or None,
+        "api_key_present": api_key_present,
+        "api_key_env": api_key_env,
+        "api_key_redacted": "[REDACTED]" if api_key_present else None,
+        "timeout_s": timeout_s,
+        "command": None,
+        "missing_env": missing_env,
+        "mcp_forbidden": False,
+    }
 
 
 def _compute_pct_rects_union_ratio(rects_pct: Sequence[Sequence[float]]) -> float:
@@ -4245,14 +5838,43 @@ def audit_rendered_deliverables(
 
     is_compose_layout = bool(snap_d.get("primary_layout") or snap_d.get("layouts"))
 
+    spatial_metrics: Dict[str, Any] = {}
     warnings.extend(audit_series_palette(fig_d))
     if fig_d and not graph_entries and not is_compose_layout:
         # Declared scale, data extent and page size are still useful for raster-only callers.
-        page = tuple(float(fig_d.get(k) or 0) / 25.4 for k in ("width_mm", "height_mm"))
-        pt = (fig_d.get("theme") or {}).get("tick_label_size") or 10
-        for idx, panel in enumerate(fig_d.get("panels") or []):
-            _audit_layer_geometry({}, (0, 0, 100, 100), [], panel.get("panel_id") or f"Panel {idx+1}",
-                                  panel, page, pt, _add_err, _add_warn, idx)
+        w_mm_f = float(fig_d.get("width_mm") or ((fig_d.get("theme") or {}).get("width_mm") if isinstance(fig_d.get("theme"), Mapping) else 0) or 0)
+        h_mm_f = float(fig_d.get("height_mm") or ((fig_d.get("theme") or {}).get("height_mm") if isinstance(fig_d.get("theme"), Mapping) else 0) or 0)
+        if (w_mm_f <= 0.0 or h_mm_f <= 0.0) and fig_d.get("journal_spec"):
+            try:
+                js_k = str(fig_d["journal_spec"]).strip().lower()
+                js_k = (getattr(ot, "_JOURNAL_SPEC_ALIASES", {}) or {}).get(js_k, js_k)
+                js_e = (ot.load_journal_specs() or {}).get(js_k)
+                if isinstance(js_e, Mapping):
+                    if w_mm_f <= 0.0 and js_e.get("width_mm"):
+                        w_mm_f = float(js_e["width_mm"])
+                    if h_mm_f <= 0.0 and js_e.get("height_mm"):
+                        h_mm_f = float(js_e["height_mm"])
+            except Exception:
+                pass
+        page = (w_mm_f / 25.4, h_mm_f / 25.4)
+        pt = _resolve_active_typography_pt(fig_d, None, exp_d)["tick_label_pt"]
+        est_panels = fig_d.get("panels") or []
+        est_rect = (20.0, 12.0, 62.0, 62.0) if len(est_panels) <= 1 else (12.0, 12.0, 38.0, 42.0)
+        for idx, panel in enumerate(est_panels):
+            _audit_layer_geometry(
+                {},
+                est_rect,
+                [],
+                panel.get("panel_id") or f"Panel {idx+1}",
+                panel,
+                page,
+                pt,
+                _add_err,
+                _add_warn,
+                idx,
+                fig_d=fig_d,
+                spatial_metrics=spatial_metrics,
+            )
 
     if not ordered_paths and not graph_entries and not is_compose_layout and not blocking_errors and not warnings:
         empty_res: Dict[str, Any] = {
@@ -4620,6 +6242,28 @@ def audit_rendered_deliverables(
             x0_all, x1_all = int(xs_fg_all.min()), int(xs_fg_all.max())
             bbox_area_all = ((x1_all - x0_all + 1) * (y1_all - y0_all + 1)) / float(aw * ah)
             f_info["ink_bbox_area_ratio"] = round(bbox_area_all, 4)
+            if "foreground_pct" not in spatial_metrics:
+                spatial_metrics["foreground_pct"] = round(fg_ratio * 100.0, 2)
+            if "margins_pct" not in spatial_metrics:
+                spatial_metrics["margins_pct"] = {
+                    "left": round((x0_all / float(aw)) * 100.0, 1),
+                    "right": round(((aw - 1 - x1_all) / float(aw)) * 100.0, 1),
+                    "top": round((y0_all / float(ah)) * 100.0, 1),
+                    "bottom": round(((ah - 1 - y1_all) / float(ah)) * 100.0, 1),
+                }
+
+        raster_frame_info: Dict[str, Any] = {}
+        if border_agree >= 0.70 and fg_mask.any() and (not is_matrix_fig) and (not is_3d_surface_fig) and (not is_compose_layout):
+            raster_frame_info = _inspect_raster_frame_and_bands(arr_u8, bg_rgb)
+            if "interior_ink_ratio" in raster_frame_info and "interior_ink_pct" not in spatial_metrics:
+                spatial_metrics["interior_ink_pct"] = round(float(raster_frame_info["interior_ink_ratio"]) * 100.0, 2)
+            if "frame_box_pct" in raster_frame_info and "plot_area_pct" not in spatial_metrics:
+                fbx = raster_frame_info["frame_box_pct"]
+                spatial_metrics["plot_area_pct"] = round((float(fbx[2]) * float(fbx[3])) / 100.0, 1)
+            if "empty_corners" in raster_frame_info and not spatial_metrics.get("empty_corners"):
+                spatial_metrics["empty_corners"] = list(raster_frame_info["empty_corners"])
+        if "plot_area_pct" not in spatial_metrics and f_info.get("ink_bbox_area_ratio") is not None:
+            spatial_metrics["plot_area_pct"] = round(float(f_info["ink_bbox_area_ratio"]) * 100.0, 1)
 
         if is_page_crop and border_agree >= 0.70 and fg_mask.any():
             ys_fg, xs_fg = np.where(fg_mask)
@@ -4691,6 +6335,7 @@ def audit_rendered_deliverables(
                 "dpi_pair": dpi_pair,
                 "rec": rec,
                 "orig_size_px": (w_px, h_px),
+                "interior_ink_ratio": raster_frame_info.get("interior_ink_ratio"),
             }
         )
 
@@ -5010,6 +6655,19 @@ def audit_rendered_deliverables(
         if (not is_compose_layout) and (not is_3d_surface_fig) and len(data_layers_by_num) >= 1:
             if layer_rects_pct_by_num:
                 union_plot_ratio = _compute_pct_rects_union_ratio(list(layer_rects_pct_by_num.values()))
+                spatial_metrics["plot_area_pct"] = round(union_plot_ratio * 100.0, 1)
+                if "margins_pct" not in spatial_metrics:
+                    rects_l = list(layer_rects_pct_by_num.values())
+                    min_l = min(r[0] for r in rects_l)
+                    min_t = min(r[1] for r in rects_l)
+                    max_r = max(r[0] + r[2] for r in rects_l)
+                    max_b = max(r[1] + r[3] for r in rects_l)
+                    spatial_metrics["margins_pct"] = {
+                        "left": round(max(0.0, min_l), 1),
+                        "right": round(max(0.0, 100.0 - max_r), 1),
+                        "top": round(max(0.0, min_t), 1),
+                        "bottom": round(max(0.0, 100.0 - max_b), 1),
+                    }
                 if union_plot_ratio < 0.14:
                     _add_err(
                         "ERR_VISUAL_PLOT_AREA_TOO_SMALL",
@@ -5031,6 +6689,7 @@ def audit_rendered_deliverables(
         # Collect visible `visual_objects` across data layers of `gname`
         graph_text_vos: List[Dict[str, Any]] = []
         graph_legend_vos: List[Dict[str, Any]] = []
+        graph_colorscale_vos: List[Dict[str, Any]] = []
         if not is_3d_surface_fig:
             for l_num_k, ly_v in data_layers_by_num.items():
                 for raw_vo in ly_v.get("visual_objects") or []:
@@ -5044,8 +6703,17 @@ def audit_rendered_deliverables(
                         continue
                     vo_kind = str(raw_vo.get("kind") or "text").strip().lower()
                     vo_name = str(raw_vo.get("name") or vo_kind)
-                    if vo_name.lower().startswith(("peakarr", "circ")):
+                    vo_plain_text = str(raw_vo.get("plain_text") or raw_vo.get("text") or "").strip()
+                    is_vector_kind = vo_kind in ("arrow", "line", "vector", "shape", "graphic") or bool(raw_vo.get("is_vector_line", False))
+                    if is_vector_kind:
                         continue
+                    if vo_name.lower().startswith("circ") and not vo_plain_text and vo_kind not in ("text", "peak_label", "callout"):
+                        continue
+                    if vo_name.lower().startswith("peakarr"):
+                        # Keep excluding pure non-text arrow lines; audit visible peak text labels!
+                        has_text_field = ("plain_text" in raw_vo) or ("text" in raw_vo)
+                        if has_text_field and not vo_plain_text and vo_kind not in ("text", "peak_label", "callout"):
+                            continue
                     vo_rec = {
                         "name": vo_name,
                         "kind": vo_kind,
@@ -5054,11 +6722,52 @@ def audit_rendered_deliverables(
                         "box_frame": bool(raw_vo.get("box_frame", False)),
                         "horizontal": bool(raw_vo.get("horizontal", False)),
                         "is_interior": raw_vo.get("is_interior"),
+                        "plain_text": vo_plain_text,
                     }
-                    if vo_kind != "colorscale":
+                    if vo_kind == "colorscale" or vo_name.upper() in ("SPECTRUM1", "COLORSCALE"):
+                        graph_colorscale_vos.append(vo_rec)
+                    else:
                         graph_text_vos.append(vo_rec)
                     if vo_kind == "legend":
                         graph_legend_vos.append(vo_rec)
+
+        spatial_metrics["text_object_count"] = int(spatial_metrics.get("text_object_count") or 0) + len(graph_text_vos)
+        spatial_metrics["colorbar_count"] = int(spatial_metrics.get("colorbar_count") or 0) + len(graph_colorscale_vos)
+
+        # Colorbar (`SPECTRUM1` / `colorscale`) edge-clip & plot-frame intrusion check
+        for cvo in graph_colorscale_vos:
+            bx0, by0, bx1, by1 = cvo["bbox"]
+            c_ln = cvo["layer_num"]
+            if bx1 > 100.5 or bx0 < -0.5 or by0 < -0.5 or by1 > 100.5:
+                _add_err(
+                    "ERR_VISUAL_COLORBAR_CLIP",
+                    f"Colorbar '{cvo['name']}' on {gname}.L{c_ln} clips outside page canvas (bbox={[round(v, 1) for v in cvo['bbox']]}).",
+                    graph=gname,
+                    layer_num=c_ln,
+                    object_name=cvo["name"],
+                )
+            elif bx1 > 98.5 or bx0 < 0.5 or by0 < 0.5 or by1 > 98.5:
+                _add_warn(
+                    "WARN_VISUAL_COLORBAR_CLIP",
+                    f"Colorbar '{cvo['name']}' on {gname}.L{c_ln} sits flush against page edge leaving no room for tick labels/title (bbox={[round(v, 1) for v in cvo['bbox']]}).",
+                    graph=gname,
+                    layer_num=c_ln,
+                    object_name=cvo["name"],
+                )
+            l_rect_c = layer_rects_pct_by_num.get(c_ln)
+            if l_rect_c is not None:
+                fl_c, ft_c, fw_c, fh_c = l_rect_c
+                ix_cb = max(0.0, min(bx1, fl_c + fw_c) - max(bx0, fl_c))
+                iy_cb = max(0.0, min(by1, ft_c + fh_c) - max(by0, ft_c))
+                cb_area = max(1e-6, (bx1 - bx0) * (by1 - by0))
+                if (ix_cb * iy_cb) / cb_area > 0.10:
+                    _add_warn(
+                        "WARN_VISUAL_COLORBAR_CLIP",
+                        f"Colorbar '{cvo['name']}' on {gname}.L{c_ln} overlaps plot data frame ({(ix_cb * iy_cb / cb_area) * 100:.0f}% overlap).",
+                        graph=gname,
+                        layer_num=c_ln,
+                        object_name=cvo["name"],
+                    )
 
         # (b) `ERR_VISUAL_TEXT_OVERFLOW`
         for tvo in graph_text_vos:
@@ -5134,6 +6843,10 @@ def audit_rendered_deliverables(
         panels = (fig_d or {}).get("panels") or []
         theme = (fig_d or {}).get("theme") or {}
         tick_pt = (theme.get("origin_native") or {}).get("tick_label_pt") or theme.get("tick_label_size") or 10
+        matched_int_ink = next(
+            (rm.get("interior_ink_ratio") for rm in matched_rasters if rm.get("interior_ink_ratio") is not None),
+            None,
+        )
         for num, rect in layer_rects_pct_by_num.items():
             ly = data_layers_by_num[num]
             pid = ly.get("panel_id") or next((k for k, v in panel_layers.items() if v.get("primary") == num), None)
@@ -5143,8 +6856,64 @@ def audit_rendered_deliverables(
             objects = [o for o in graph_text_vos if o["layer_num"] == num or
                        layer_rects_pct_by_num.get(o["layer_num"]) == rect]
             panel_index = next((i for i, p in enumerate(panels) if p is panel), None)
-            hits.update(_audit_layer_geometry(ly, rect, objects, f"{gname}.L{num}", panel,
-                                              (pw_in, ph_in), tick_pt, _add_err, _add_warn, panel_index))
+            hits.update(
+                _audit_layer_geometry(
+                    ly,
+                    rect,
+                    objects,
+                    f"{gname}.L{num}",
+                    panel,
+                    (pw_in, ph_in),
+                    tick_pt,
+                    _add_err,
+                    _add_warn,
+                    panel_index,
+                    fig_d=fig_d,
+                    spatial_metrics=spatial_metrics,
+                    interior_ink_ratio=matched_int_ink,
+                )
+            )
+
+        # Pixel-band axis-title vs tick-label inspection when raster and XB/YL bboxes coexist
+        if matched_rasters and graph_text_vos and not is_matrix_fig and not is_3d_surface_fig:
+            ax_title_boxes = {
+                str(o["name"]).upper(): o["bbox"]
+                for o in graph_text_vos
+                if o.get("kind") == "axis_title" and str(o["name"]).upper() in ("XB", "YL")
+            }
+            if ax_title_boxes:
+                already_reported_ax = {
+                    str(f.get("axis") or "")
+                    for f in [*blocking_errors, *warnings]
+                    if f.get("code") in ("ERR_VISUAL_AXIS_TITLE_COLLISION", "WARN_VISUAL_AXIS_TITLE_COLLISION")
+                }
+                for rm in matched_rasters:
+                    if rm["border_agree"] < 0.70 or not rm["is_page_crop"]:
+                        continue
+                    band_res = _inspect_raster_frame_and_bands(
+                        rm["arr_u8"], rm["bg_rgb"], axis_title_boxes_pct=ax_title_boxes
+                    )
+                    for hit_ax in band_res.get("axis_title_pixel_collisions") or []:
+                        if hit_ax["axis"] in already_reported_ax:
+                            continue
+                        already_reported_ax.add(hit_ax["axis"])
+                        _add_warn(
+                            "WARN_VISUAL_AXIS_TITLE_COLLISION",
+                            f"Raster ink bridges continuously between tick labels and axis title '{hit_ax['object_name']}' on '{gname}' ({rm['name']}, bridge_ink={hit_ax['bridge_ink']}).",
+                            graph=gname,
+                            axis=hit_ax["axis"],
+                            object_name=hit_ax["object_name"],
+                            file=rm["path_str"],
+                        )
+                    break
+
+        if graph_legend_vos and "legend" not in spatial_metrics:
+            l0 = graph_legend_vos[0]
+            spatial_metrics["legend"] = {
+                "name": l0["name"],
+                "bbox": [round(v, 1) for v in l0["bbox"]],
+                "collides": id(l0) in hits,
+            }
 
         # Supplemental raster evidence is reliable only through a transparent background.
         if (not offline_mode) and graph_legend_vos and matched_rasters:
@@ -5173,6 +6942,8 @@ def audit_rendered_deliverables(
                         orig_size_px=rm["orig_size_px"],
                     )
                     if col_hit is not None:
+                        if isinstance(spatial_metrics.get("legend"), dict):
+                            spatial_metrics["legend"]["collides"] = True
                         _add_err(
                             "ERR_VISUAL_LEGEND_COLLISION",
                             f"Data ink collides with transparent Legend on '{gname}' ({rm['name']}: {col_hit['kind']}, box_px={col_hit['pixel_box']}); use legend_style='interior_top' or a clean corner.",
@@ -5226,8 +6997,13 @@ def audit_rendered_deliverables(
     else:
         hint_layout_target = "grammar_no_layout"
     aesthetics_hints = _build_aesthetics_hints(
-        blocking_errors, warnings, export_spec=exp_d, layout_target=hint_layout_target,
+        blocking_errors,
+        warnings,
+        export_spec=exp_d,
+        layout_target=hint_layout_target,
         palette=((fig_d or {}).get("theme") or {}).get("_qa_palette"),
+        fig_spec=fig_d,
+        opju_snapshot=snap_d,
     )
     result_out: Dict[str, Any] = {
         "schema_version": 1,
@@ -5241,7 +7017,11 @@ def audit_rendered_deliverables(
         "files": files_meta,
         "graphs": graphs_meta,
     }
-    result_out["visual_report"] = _visual_scorecard(result_out, aesthetics_hints)
+    if spatial_metrics:
+        result_out["spatial_metrics"] = spatial_metrics
+    result_out["visual_report"] = _visual_scorecard(
+        result_out, aesthetics_hints, spatial_context=spatial_metrics
+    )
     if offline_mode:
         result_out["offline_mode"] = True
     if is_compose_layout:

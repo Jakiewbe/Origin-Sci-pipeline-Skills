@@ -628,6 +628,172 @@ def validate_domain_mode_config(
     }
 
 
+def _collect_domain_deliverable_files(
+    payload: Mapping[str, Any],
+    expected_files: Sequence[str],
+) -> List[str]:
+    """Flatten figure outputs and deliverable paths for unified `validator.audit_rendered_deliverables`."""
+    collected: List[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if isinstance(val, (str, Path)):
+            s = str(val).strip()
+            if s:
+                k = s.lower()
+                if k not in seen:
+                    seen.add(k)
+                    collected.append(s)
+        elif isinstance(val, Mapping):
+            for v in val.values():
+                _add(v)
+        elif isinstance(val, (list, tuple)):
+            for v in val:
+                _add(v)
+
+    _add(payload.get("figures"))
+    _add(payload.get("opju"))
+    for fp in expected_files:
+        _add(fp)
+    return collected
+
+
+def _capture_domain_opju_snapshot(saved_opju: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Best-effort read-only Origin snapshot for procedural domain modes after native Origin build."""
+    if not saved_opju or not isinstance(saved_opju, (str, Path)):
+        return None
+    opju_p = Path(saved_opju)
+    if not opju_p.is_file():
+        return None
+    try:
+        sz = opju_p.stat().st_size
+        head = opju_p.read_bytes()[:8]
+    except OSError:
+        return None
+    if sz < 512 or not (head.startswith(b"CPYUA") or head.startswith(b"CPY")):
+        return None
+    sess_fn = getattr(origin_builder, "origin_session", None)
+    open_fn = getattr(origin_builder, "open_working_project", None)
+    snap_fn = getattr(origin_builder, "snapshot_origin_project", None)
+    if not (callable(sess_fn) and callable(open_fn) and callable(snap_fn)):
+        return None
+    try:
+        with sess_fn() as op:
+            open_fn(op, opju_p, readonly=True)
+            snap = snap_fn(op)
+        return dict(snap) if isinstance(snap, Mapping) else None
+    except Exception:
+        return None
+
+
+def _finalize_domain_mode(
+    out_dir: Path,
+    payload: Dict[str, Any],
+    expected_files: List[str],
+    findings: List[Dict[str, str]],
+    *,
+    want_opju_saved: bool,
+    use_origin_native: bool,
+    export_spec: Mapping[str, Any],
+    offline_export_spec: Mapping[str, Any],
+    saved_opju: Optional[str] = None,
+    style: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run unified visual QA (`validator.audit_rendered_deliverables`) before `validator.finalize_audit`."""
+    deliv_files = _collect_domain_deliverable_files(payload, expected_files)
+    domain_fig_hint: Dict[str, Any] = {
+        "mode": str(payload.get("mode") or ""),
+        "theme": dict(style) if isinstance(style, Mapping) else {},
+    }
+    audit_deliv_fn = getattr(validator, "audit_rendered_deliverables", None)
+    rendered_audit: Optional[Dict[str, Any]] = None
+    offline_preview_audit: Optional[Dict[str, Any]] = None
+
+    if use_origin_native:
+        opju_snapshot = _capture_domain_opju_snapshot(saved_opju)
+        if callable(audit_deliv_fn) and (deliv_files or opju_snapshot):
+            try:
+                rendered_audit = audit_deliv_fn(
+                    deliv_files,
+                    fig_spec=domain_fig_hint,
+                    export_spec=export_spec,
+                    opju_snapshot=opju_snapshot,
+                    offline_mode=False,
+                )
+            except Exception as aud_exc:
+                aud_err = {
+                    "level": "ERROR_RENDER_AUDIT",
+                    "code": "ERR_RENDER_AUDIT_EXCEPTION",
+                    "region": "Rendered_Audit",
+                    "detail": str(aud_exc),
+                }
+                findings.append(aud_err)
+                rendered_audit = {
+                    "status": "error",
+                    "passed": False,
+                    "passed_file_integrity": False,
+                    "blocking_errors": [aud_err],
+                    "findings": [aud_err],
+                }
+    else:
+        preview_files = [
+            fp
+            for fp in deliv_files
+            if Path(fp).suffix.lower() in (".png", ".tif", ".tiff", ".jpg", ".jpeg", ".pdf")
+        ]
+        if callable(audit_deliv_fn) and preview_files:
+            offline_exp_for_audit: Dict[str, Any] = {
+                "crop": "tight",
+                "compression": str(offline_export_spec.get("compression") or "lzw"),
+            }
+            if offline_export_spec.get("dpi") is not None:
+                try:
+                    d_val = int(round(float(offline_export_spec["dpi"])))
+                    if d_val > 0:
+                        offline_exp_for_audit["dpi"] = d_val
+                except (TypeError, ValueError):
+                    pass
+            try:
+                offline_preview_audit = audit_deliv_fn(
+                    preview_files,
+                    fig_spec=domain_fig_hint,
+                    export_spec=offline_exp_for_audit,
+                    opju_snapshot=None,
+                    offline_mode=True,
+                )
+            except Exception as aud_exc:
+                aud_err = {
+                    "level": "ERROR_RENDER_AUDIT",
+                    "code": "ERR_RENDER_AUDIT_EXCEPTION",
+                    "region": "Offline_Preview_Audit",
+                    "detail": str(aud_exc),
+                }
+                findings.append(aud_err)
+                offline_preview_audit = {
+                    "status": "error",
+                    "passed": False,
+                    "passed_file_integrity": False,
+                    "blocking_errors": [aud_err],
+                    "findings": [aud_err],
+                }
+        if offline_preview_audit is not None:
+            payload["offline_preview_audit"] = offline_preview_audit
+        rendered_audit = validator.skipped_rendered_audit(
+            reason="offline_preview",
+            offline_preview=offline_preview_audit,
+        )
+
+    return validator.finalize_audit(
+        out_dir,
+        payload,
+        expected_files,
+        findings,
+        do_origin=want_opju_saved,
+        rendered_audit=rendered_audit,
+        native_origin_used=use_origin_native,
+    )
+
+
 def run_domain_mode(
     cfg: Dict[str, Any],
     mode: str,
@@ -674,6 +840,21 @@ def run_domain_mode(
     use_origin_native = not bool(skip_origin)
     want_opju_saved = use_origin_native and bool(exp_spec_dom["build_opju"])
     expected_files: List[str] = []
+    saved_opju: Optional[str] = None
+
+    def _finish(payload_dict: Dict[str, Any]) -> Dict[str, Any]:
+        return _finalize_domain_mode(
+            out_dir,
+            payload_dict,
+            expected_files,
+            findings,
+            want_opju_saved=want_opju_saved,
+            use_origin_native=use_origin_native,
+            export_spec=exp_spec_dom,
+            offline_export_spec=offline_exp_spec_dom,
+            saved_opju=saved_opju if use_origin_native else None,
+            style=style,
+        )
 
     if mode == "deconvolve":
         preset_data, merged_regions = _load_explicit_preset_and_regions(cfg)
@@ -783,8 +964,7 @@ def run_domain_mode(
                 expected_files.extend(figure_outputs[reg].values())
             opju_path = None
 
-        return validator.finalize_audit(
-            out_dir,
+        return _finish(
             {
                 "status": "success",
                 "mode": mode,
@@ -794,11 +974,7 @@ def run_domain_mode(
                 "opju": opju_path,
                 "figures": figure_outputs,
                 "metrics": metrics_digest,
-            },
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+            }
         )
 
     if mode == "batch_deconvolve":
@@ -926,8 +1102,7 @@ def run_domain_mode(
             }
             for e in cohort_aggregates
         ]
-        return validator.finalize_audit(
-            out_dir,
+        return _finish(
             {
                 "status": "success",
                 "mode": mode,
@@ -937,11 +1112,7 @@ def run_domain_mode(
                 "opju": opju_path,
                 "figures": {"panel_grid": grid_figs, "stacked_bar": bar_figs},
                 "cohort_summary": cohort_summary,
-            },
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+            }
         )
 
     if mode == "waterfall":
@@ -1016,13 +1187,8 @@ def run_domain_mode(
             proc_curves, raw_out_dir / f"{title}_原始与偏移汇总.xlsx", x_header=modality, feature_rows=feature_rows or None
         )
         expected_files.extend([*fig_paths.values(), xlsx_path, *([opju_path] if opju_path else [])])
-        return validator.finalize_audit(
-            out_dir,
-            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths, "feature_count": len(feature_rows)},
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+        return _finish(
+            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths, "feature_count": len(feature_rows)}
         )
 
     if mode == "nyquist":
@@ -1051,13 +1217,8 @@ def run_domain_mode(
             opju_path = None
 
         expected_files.extend([*fig_paths.values(), xlsx_path, *([opju_path] if opju_path else [])])
-        return validator.finalize_audit(
-            out_dir,
-            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths},
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+        return _finish(
+            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths}
         )
 
     if mode == "bet_porosity":
@@ -1089,13 +1250,8 @@ def run_domain_mode(
             opju_path = None
 
         expected_files.extend([*fig_paths.values(), xlsx_path, *([opju_path] if opju_path else [])])
-        return validator.finalize_audit(
-            out_dir,
-            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths, "max_adsorbed_cm3_g": round(iso["max_vol_cm3_g"], 2)},
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+        return _finish(
+            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths, "max_adsorbed_cm3_g": round(iso["max_vol_cm3_g"], 2)}
         )
 
     if mode == "particle_size":
@@ -1127,13 +1283,8 @@ def run_domain_mode(
             opju_path = None
 
         expected_files.extend([*fig_paths.values(), xlsx_path, *([opju_path] if opju_path else [])])
-        return validator.finalize_audit(
-            out_dir,
-            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths, "metrics": ps["metrics"]},
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+        return _finish(
+            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths, "metrics": ps["metrics"]}
         )
 
     if mode == "epr_spectrum":
@@ -1168,8 +1319,7 @@ def run_domain_mode(
             opju_path = None
 
         expected_files.extend([*fig_paths.values(), xlsx_path, *([opju_path] if opju_path else [])])
-        return validator.finalize_audit(
-            out_dir,
+        return _finish(
             {
                 "status": "success",
                 "mode": mode,
@@ -1178,11 +1328,7 @@ def run_domain_mode(
                 "figures": fig_paths,
                 "zero_crossing_center": round(epr_m["center_zero_crossing"], 5),
                 "peak_to_peak_width": round(epr_m["peak_to_peak_width"], 5),
-            },
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+            }
         )
 
     if mode == "conductivity":
@@ -1214,13 +1360,8 @@ def run_domain_mode(
             opju_path = None
 
         expected_files.extend([*fig_paths.values(), xlsx_path, *([opju_path] if opju_path else [])])
-        return validator.finalize_audit(
-            out_dir,
-            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths},
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+        return _finish(
+            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths}
         )
 
     if mode == "xy_trend":
@@ -1298,13 +1439,8 @@ def run_domain_mode(
             opju_path = None
 
         expected_files.extend([*fig_paths.values(), xlsx_path, *([opju_path] if opju_path else [])])
-        return validator.finalize_audit(
-            out_dir,
-            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths},
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+        return _finish(
+            {"status": "success", "mode": mode, "xlsx": xlsx_path, "opju": opju_path, "figures": fig_paths}
         )
 
     if mode == "neware_galvanostatic":
@@ -1380,8 +1516,7 @@ def run_domain_mode(
             }
             for it in rate_items
         ]
-        return validator.finalize_audit(
-            out_dir,
+        return _finish(
             {
                 "status": "success",
                 "mode": mode,
@@ -1390,11 +1525,7 @@ def run_domain_mode(
                 "opju": opju_path,
                 "figures": fig_paths,
                 "electrochem_metrics": metrics_out,
-            },
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+            }
         )
 
     if mode == "raw_preview":
@@ -1502,8 +1633,7 @@ def run_domain_mode(
                 expected_files.extend(fig_outputs[reg].values())
             opju_path = None
 
-        return validator.finalize_audit(
-            out_dir,
+        return _finish(
             {
                 "status": "success",
                 "mode": mode,
@@ -1513,11 +1643,7 @@ def run_domain_mode(
                 "opju": opju_path,
                 "figures": fig_outputs,
                 "preview_metrics": preview_metrics,
-            },
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+            }
         )
 
     if mode == "model_sensitivity":
@@ -1640,8 +1766,7 @@ def run_domain_mode(
             expected_files.extend(grid_figs.values())
             opju_path = None
 
-        return validator.finalize_audit(
-            out_dir,
+        return _finish(
             {
                 "status": "success",
                 "mode": mode,
@@ -1653,11 +1778,7 @@ def run_domain_mode(
                 "figures": {"comparison_grid": grid_figs},
                 "model_summaries": model_summaries,
                 "component_sensitivity_ranges": comp_ranges,
-            },
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+            }
         )
 
     if mode == "replot_deconv":
@@ -1724,8 +1845,7 @@ def run_domain_mode(
                 expected_files.extend(fig_outputs[sh_name].values())
             opju_path = None
 
-        return validator.finalize_audit(
-            out_dir,
+        return _finish(
             {
                 "status": "success",
                 "mode": mode,
@@ -1734,11 +1854,7 @@ def run_domain_mode(
                 "opju": opju_path,
                 "figures": fig_outputs,
                 "replot_metrics": replot_digest,
-            },
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+            }
         )
 
     if mode == "composite_figure":
@@ -1891,8 +2007,7 @@ def run_domain_mode(
             opju_path = None
 
         expected_files.extend([*fig_paths.values(), xlsx_path, *([opju_path] if opju_path else [])])
-        return validator.finalize_audit(
-            out_dir,
+        return _finish(
             {
                 "status": "success",
                 "mode": mode,
@@ -1901,11 +2016,7 @@ def run_domain_mode(
                 "opju": opju_path,
                 "figures": fig_paths,
                 "panel_charge_refs": panel_charge_refs,
-            },
-            expected_files,
-            findings,
-            do_origin=want_opju_saved,
-            native_origin_used=use_origin_native,
+            }
         )
 
     raise ValueError(f"Unsupported domain mode: {mode}")
