@@ -1317,6 +1317,33 @@ def snapshot_graph_bindings(op: Any, gp: Any, *, visual_qa: bool = False) -> Dic
                             lx0 = max(0.0, lx0)
                         if base_lx1 <= 100.2:
                             lx1 = min(100.0, lx1)
+                        # Prefer Origin's real live LabTalk rendered bbox (`left/top/width/height / page.width/height`)
+                        # when valid so multi-swatch legends never get underestimated and sliced mid-swatch.
+                        try:
+                            pw_lt = oc.lt_float_safe(op, "page.width")
+                            ph_lt = oc.lt_float_safe(op, "page.height")
+                            ll_lt = oc.lt_float_safe(op, f"{gnm}.left")
+                            lt_lt = oc.lt_float_safe(op, f"{gnm}.top")
+                            lw_lt = oc.lt_float_safe(op, f"{gnm}.width")
+                            lh_lt = oc.lt_float_safe(op, f"{gnm}.height")
+                            if (
+                                pw_lt is not None and ph_lt is not None and pw_lt > 10.0 and ph_lt > 10.0
+                                and ll_lt is not None and lt_lt is not None and lw_lt is not None and lh_lt is not None
+                                and all(math.isfinite(float(v)) for v in (pw_lt, ph_lt, ll_lt, lt_lt, lw_lt, lh_lt))
+                                and float(lw_lt) > 1.0 and float(lh_lt) > 1.0
+                            ):
+                                rl_p = (float(ll_lt) / float(pw_lt)) * 100.0
+                                rt_p = (float(lt_lt) / float(ph_lt)) * 100.0
+                                rw_p = (float(lw_lt) / float(pw_lt)) * 100.0
+                                rh_p = (float(lh_lt) / float(ph_lt)) * 100.0
+                                if 0.5 <= rw_p <= 98.0 and 0.5 <= rh_p <= 90.0 and -5.0 <= rl_p <= 105.0 and -5.0 <= rt_p <= 105.0:
+                                    lx0, ly0, lx1, ly1 = rl_p, rt_p, rl_p + rw_p, rt_p + rh_p
+                                    is_int_lg = (
+                                        (t_pct <= 0.5 * (ly0 + ly1) <= t_pct + h_pct)
+                                        and (min(lx1, l_pct + w_pct) - max(lx0, l_pct) > 2.0)
+                                    )
+                        except Exception:
+                            pass
                         leg_vo = {
                             "name": gnm,
                             "kind": "legend",

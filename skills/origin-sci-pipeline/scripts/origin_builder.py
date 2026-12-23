@@ -2669,7 +2669,22 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                     if not (w_over or h_over):
                         break
                     changed_leg = False
-                    if cur_horiz and w_over and total_leg_ents >= 2:
+                    # If a single-row interior_top legend only mildly overflows width (<=1.28x), gently shrink
+                    # font size first before wrapping to 2 rows (wrapping doubles height and risks hitting top peaks).
+                    if (
+                        cur_horiz
+                        and is_interior_leg
+                        and cur_n_rows == 1
+                        and w_over
+                        and real_w_pct <= max_real_w_pct * 1.28
+                        and fs > min_leg_fs + 0.05
+                    ):
+                        sk_w_1r = (max_real_w_pct * 0.96) / max(real_w_pct, 1e-6)
+                        new_fs_1r = max(min_leg_fs, round(fs * min(0.92, sk_w_1r), 2))
+                        if new_fs_1r < fs - 0.02:
+                            fs = new_fs_1r
+                            changed_leg = True
+                    if not changed_leg and cur_horiz and w_over and total_leg_ents >= 2:
                         # Step A: try wrapping horizontal legend into additional row(s) using real width ratio
                         ratio_cal = max(1.08, real_w_pct / max(max_real_w_pct, 1e-6))
                         tighter_span = max(4.0, cur_max_span / ratio_cal * 0.94)
