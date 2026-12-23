@@ -564,7 +564,77 @@ def test_failed_visual_qa_preserves_preview_outside_sandbox(tmp_path):
     prev_p = Path(res["failed_qa_preview"])
     assert prev_p.is_file(), f"Failed QA preview must survive sandbox cleanup: {prev_p}"
     assert "_qa_previews" in prev_p.parts
+    assert "_failed_preview" in prev_p.name
     assert str((tmp_path / "failed_out").resolve()) in str(prev_p.resolve())
+
+    # Run #2 into the SAME output_dir after fixing must NOT fail with ERR_TARGET_EXISTS_PROTECTED!
+    res2 = rp.cmd_run_config(cfg_p, skip_origin=True, auto_heal=0)
+    assert res2["status"] == "success", res2
+    assert res2.get("error_code") != "ERR_TARGET_EXISTS_PROTECTED"
+
+
+def test_propose_real_hyphenated_sd_pairing_and_replicated_categories(tmp_path):
+    # Exact schema from real cycling_data.csv (hyphenated/compound headers with short *_SD error columns)
+    cycles = np.arange(1, 151)
+    df_cyc = pd.DataFrame(
+        {
+            "Cycle Number": cycles,
+            "Pristine NCM811 (mAh/g)": 197.0 - 0.30 * cycles,
+            "Pristine_SD": np.full(150, 2.2),
+            "Al2O3-Coated NCM811 (mAh/g)": 195.0 - 0.14 * cycles,
+            "Coated_SD": np.full(150, 1.8),
+            "Zr-Doped & Coated NCM811 (mAh/g)": 200.0 - 0.07 * cycles,
+            "Doped_SD": np.full(150, 1.5),
+        }
+    )
+    cyc_p = tmp_path / "cycling_real.csv"
+    df_cyc.to_csv(cyc_p, index=False)
+    cyc_cfg = tmp_path / "cycling_real_cfg.json"
+    rc, res_c = _cli("propose", cyc_p, "-o", cyc_cfg)
+    assert rc == 0
+    rec_c = res_c["chart_recommendation"]
+    assert len(rec_c["paired_error_columns"]) == 3
+    ly_c = rec_c["starter_config"]["panels"][0]["layers"][0]
+    assert len(ly_c["series"]) == 3
+    assert [s["y_err_col"] for s in ly_c["series"]] == ["Pristine_SD", "Coated_SD", "Doped_SD"]
+    assert ly_c["marker_style"] == "none"
+    assert ly_c.get("marker_every") == 8
+    val_c = rp.cmd_validate_config(cyc_cfg)
+    assert val_c["status"] == "valid" and val_c["warning_count"] == 0, val_c
+    run_c = rp.cmd_run_config(cyc_cfg, skip_origin=True, auto_heal=0)
+    assert run_c["status"] == "success", run_c
+
+    # Exact schema from real catalyst_activity.csv (replicated long-format categories -> auto mean +/- SD)
+    rows = []
+    for idx_cat, cat_nm in enumerate(
+        [
+            "Commercial Pt/C (20 wt%)",
+            "Fe-N-C Single Atom (800 C)",
+            "FeCo-N-C Dual Atom (800 C)",
+            "FeCo-N-C Dual Atom (900 C)",
+        ]
+    ):
+        for r_i in range(1, 7):
+            rows.append(
+                {
+                    "Catalyst Sample": cat_nm,
+                    "Replicate": f"R{r_i}",
+                    "Mass Activity (A/mg_Pt)": 0.2 * (idx_cat + 1) + 0.01 * r_i,
+                    "Specific Activity (mA/cm^2)": 0.35 * (idx_cat + 1) + 0.02 * r_i,
+                }
+            )
+    cat_p = tmp_path / "catalyst_real.csv"
+    pd.DataFrame(rows).to_csv(cat_p, index=False)
+    cat_cfg = tmp_path / "catalyst_real_cfg.json"
+    rc2, res_cat = _cli("propose", cat_p, "-o", cat_cfg)
+    assert rc2 == 0
+    rec_cat = res_cat["chart_recommendation"]
+    assert rec_cat["starter_config"].get("meta", {}).get("error_type") == "SD"
+    assert any("replicated" in a.lower() for a in rec_cat["assumptions"])
+    val_cat = rp.cmd_validate_config(cat_cfg)
+    assert val_cat["status"] == "valid" and val_cat["warning_count"] == 0, val_cat
+    run_cat = rp.cmd_run_config(cat_cfg, skip_origin=True, auto_heal=0)
+    assert run_cat["status"] == "success", run_cat
 
 
 def test_doctor_zero_numpy_and_report_and_live_hook(tmp_path):
