@@ -14,6 +14,7 @@ try:
     import importlib.metadata as _importlib_metadata
 except ImportError:  # Python < 3.8
     _importlib_metadata = None  # type: ignore[assignment]
+import json
 import math
 import os
 import re
@@ -22,8 +23,9 @@ import sys
 import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 
 _YEAR_TO_VERSION: Dict[str, float] = {
@@ -493,6 +495,8 @@ class OriginCapabilities:
     originext_version: str = ""
     com_exe: str = ""
     ui_language: str = ""
+    edition: str = ""
+    needs_com_text_shield: bool = True
     detected_via: str = "default"
     verification_status: str = "unknown"
     matrix: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -512,6 +516,8 @@ def build_capabilities(
     originext_version: str = "",
     com_exe: str = "",
     ui_language: str = "",
+    edition: str = "",
+    needs_com_text_shield: bool = True,
     detected_via: str = "default",
     verification_status: Optional[str] = None,
     originpro_installed: Optional[bool] = None,
@@ -585,6 +591,8 @@ def build_capabilities(
         originext_version=str(originext_version or ""),
         com_exe=str(com_exe or ""),
         ui_language=str(ui_language or ""),
+        edition=str(edition or ""),
+        needs_com_text_shield=bool(needs_com_text_shield),
         detected_via=str(detected_via or "default"),
         verification_status=v_status,
         matrix=mat,
@@ -837,6 +845,625 @@ def format_origin_failure_report(
     )
 
 
+def _paths_equal_ci(a: Path, b: Path) -> bool:
+    try:
+        sa = os.path.normcase(os.path.normpath(str(a.resolve() if a.exists() else a)))
+        sb = os.path.normcase(os.path.normpath(str(b.resolve() if b.exists() else b)))
+        return sa == sb
+    except Exception:
+        return str(a).strip().lower() == str(b).strip().lower()
+
+
+def _resolve_live_profile_cache_path() -> Path:
+    """Resolve `%LOCALAPPDATA%\\OriginSci\\live_profile_v1.json` (overridable via `ORIGINSCI_PROFILE_CACHE`)."""
+    override = os.environ.get("ORIGINSCI_PROFILE_CACHE", "").strip()
+    if override:
+        p = Path(override)
+        if p.exists() and p.is_dir():
+            return p / "live_profile_v1.json"
+        if override.endswith(("/", "\\")) or p.suffix.lower() != ".json":
+            return p / "live_profile_v1.json"
+        return p
+    if sys.platform == "win32" or os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return Path(local_app) / "OriginSci" / "live_profile_v1.json"
+        return Path.home() / "AppData" / "Local" / "OriginSci" / "live_profile_v1.json"
+    return Path.home() / ".originsci" / "live_profile_v1.json"
+
+
+def _make_live_profile_cache_key(
+    com_exe: str = "",
+    version_float: float = 0.0,
+    originpro_version: str = "",
+) -> str:
+    raw_exe = str(com_exe or "").strip()
+    if raw_exe:
+        try:
+            p_ex = Path(raw_exe)
+            if p_ex.exists():
+                raw_exe = str(p_ex.resolve())
+        except Exception:
+            pass
+        exe_norm = os.path.normcase(os.path.normpath(raw_exe))
+    else:
+        exe_norm = ""
+    try:
+        vf_num = float(version_float or 0.0)
+        if not math.isfinite(vf_num) or vf_num < 0.0:
+            vf_num = 0.0
+    except (TypeError, ValueError):
+        vf_num = 0.0
+    ver_r = round(vf_num, 2)
+    op_v = str(originpro_version or "").strip()
+    return f"{exe_norm}|{ver_r:.2f}|{op_v}"
+
+
+def load_cached_live_profile(
+    com_exe: str = "",
+    version_float: float = 0.0,
+    originpro_version: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Load a cached live doctor capability profile keyed by `(com_exe_norm, round(version_float, 2), originpro_version)`.
+    Returns `None` on missing cache, corrupt JSON, or version/executable mismatch.
+    """
+    cache_path = _resolve_live_profile_cache_path()
+    if not cache_path.is_file():
+        return None
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or int(payload.get("schema_version") or 0) != 1:
+        return None
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    key = _make_live_profile_cache_key(
+        com_exe=com_exe,
+        version_float=version_float,
+        originpro_version=originpro_version,
+    )
+    entry = entries.get(key)
+    if not isinstance(entry, dict):
+        return None
+    try:
+        stored_vf = round(float(entry.get("version_float") or 0.0), 2)
+        req_vf = round(float(version_float or 0.0), 2)
+        if stored_vf != req_vf:
+            return None
+        if str(entry.get("originpro_version") or "").strip() != str(originpro_version or "").strip():
+            return None
+    except Exception:
+        return None
+    return json.loads(json.dumps(entry))
+
+
+def save_cached_live_profile(profile: Dict[str, Any]) -> Optional[Path]:
+    """Atomically persist a live doctor capability profile to the local JSON cache."""
+    if not isinstance(profile, dict):
+        return None
+    cache_path = _resolve_live_profile_cache_path()
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+
+    existing_entries: Dict[str, Any] = {}
+    if cache_path.is_file():
+        try:
+            old_payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(old_payload, dict) and isinstance(old_payload.get("entries"), dict):
+                existing_entries = dict(old_payload["entries"])
+        except Exception:
+            existing_entries = {}
+
+    com_exe = str(profile.get("com_exe") or profile.get("active_com_server") or "").strip()
+    try:
+        vf_val = float(profile.get("version_float") or 0.0)
+    except (TypeError, ValueError):
+        vf_val = 0.0
+    op_ver = str(profile.get("originpro_version") or "").strip()
+    key = _make_live_profile_cache_key(
+        com_exe=com_exe,
+        version_float=vf_val,
+        originpro_version=op_ver,
+    )
+    entry = dict(profile)
+    entry["com_exe"] = com_exe
+    entry["version_float"] = round(vf_val, 4) if vf_val > 0.0 else 0.0
+    entry["originpro_version"] = op_ver
+    entry["cache_key"] = key
+    existing_entries[key] = entry
+
+    doc = {
+        "schema_version": 1,
+        "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "entries": existing_entries,
+    }
+    tmp_path = cache_path.with_name(f".{cache_path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, cache_path)
+        return cache_path
+    except OSError:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        return None
+
+
+def _apply_cached_profile_to_matrix(
+    matrix: Dict[str, Dict[str, Any]],
+    cached_profile: Dict[str, Any],
+) -> None:
+    """Upgrade matching capability matrix rows with cached live probe evidence."""
+    probes = cached_profile.get("probes")
+    if not isinstance(probes, dict):
+        return
+    ts = str(cached_profile.get("probed_at_utc") or "").strip()
+    suffix = f" (live probe {ts})" if ts else " (cached live probe)"
+
+    probe_to_matrix = (
+        ("save_opju", "save_opju"),
+        ("export_lzw_tiff_pdf", "tiff_lzw"),
+        ("theme_gradient", "theme_oth"),
+        ("layout_compose", "layout_compose"),
+    )
+    for p_key, m_key in probe_to_matrix:
+        pdata = probes.get(p_key)
+        if not isinstance(pdata, dict) or m_key not in matrix:
+            continue
+        pst = str(pdata.get("status") or "").lower()
+        if pst == "pass":
+            matrix[m_key] = CapabilityProbe(
+                "available",
+                "live",
+                f"{str(pdata.get('detail') or p_key + ' passed')}{suffix}",
+            ).to_dict()
+        elif pst == "fail":
+            matrix[m_key] = CapabilityProbe(
+                "unavailable",
+                "live",
+                f"{str(pdata.get('detail') or p_key + ' failed')}{suffix}",
+            ).to_dict()
+
+    if str(cached_profile.get("verification_status") or "") == "live_verified" and "native_python" in matrix:
+        matrix["native_python"] = CapabilityProbe(
+            "available",
+            "live",
+            f"Native Origin COM session verified by live 6-probe check{suffix}.",
+        ).to_dict()
+
+
+def _format_origin_ui_lang(ui_lang: str, *, lang: str = "zh") -> str:
+    code = str(ui_lang or "").strip()
+    if not code:
+        return ""
+    up = code.upper()
+    zh_map = {
+        "C": "中文界面 C",
+        "CHS": "中文界面 C",
+        "ZH": "中文界面 C",
+        "CHINESE": "中文界面 C",
+        "E": "英文界面 E",
+        "EN": "英文界面 E",
+        "ENU": "英文界面 E",
+        "ENGLISH": "英文界面 E",
+        "J": "日文界面 J",
+        "JPN": "日文界面 J",
+        "JAPANESE": "日文界面 J",
+        "G": "德文界面 G",
+        "DEU": "德文界面 G",
+        "GERMAN": "德文界面 G",
+        "K": "韩文界面 K",
+        "KOR": "韩文界面 K",
+        "KOREAN": "韩文界面 K",
+    }
+    en_map = {
+        "C": "Chinese UI C",
+        "CHS": "Chinese UI C",
+        "ZH": "Chinese UI C",
+        "CHINESE": "Chinese UI C",
+        "E": "English UI E",
+        "EN": "English UI E",
+        "ENU": "English UI E",
+        "ENGLISH": "English UI E",
+        "J": "Japanese UI J",
+        "JPN": "Japanese UI J",
+        "JAPANESE": "Japanese UI J",
+        "G": "German UI G",
+        "DEU": "German UI G",
+        "GERMAN": "German UI G",
+        "K": "Korean UI K",
+        "KOR": "Korean UI K",
+        "KOREAN": "Korean UI K",
+    }
+    if lang == "zh":
+        return zh_map.get(up, f"界面语言 {code}")
+    return en_map.get(up, f"UI language {code}")
+
+
+def _infer_origin_edition(
+    folder_path: Optional[Path] = None,
+    reg_entries: Sequence[Dict[str, Any]] = (),
+    active_exe: str = "",
+) -> str:
+    """Infer Origin edition (`OriginPro` / `Origin` / `Learning Edition` / ``) prioritizing folder & active_exe over registry."""
+    local_tokens: List[str] = []
+    if folder_path is not None:
+        local_tokens.append(str(folder_path))
+        local_tokens.append(folder_path.name)
+        try:
+            if folder_path.is_dir():
+                for p_exe in folder_path.glob("Origin*.exe"):
+                    local_tokens.append(p_exe.name)
+        except OSError:
+            pass
+    if active_exe:
+        local_tokens.append(str(active_exe))
+
+    local_blob = " ".join(local_tokens).lower()
+    if any(k in local_blob for k in ("learning edition", "learning_edition", "originle", "student edition", "learning")):
+        return "Learning Edition"
+    if "originpro" in local_blob:
+        return "OriginPro"
+
+    reg_tokens: List[str] = []
+    explicit_pro: Optional[bool] = None
+    for ent in reg_entries:
+        if not isinstance(ent, dict):
+            continue
+        reg_tokens.append(str(ent.get("key") or ""))
+        vals = ent.get("values")
+        if isinstance(vals, dict):
+            for k, v in vals.items():
+                kl = str(k).strip().lower()
+                sv = str(v or "").strip()
+                if kl in ("edition", "product", "productname", "licensetype", "executable path", "installdir", "path", "exe"):
+                    reg_tokens.append(sv)
+                if kl in ("ispro", "pro"):
+                    sv_l = sv.lower()
+                    if sv_l in ("1", "true", "yes", "pro", "originpro"):
+                        explicit_pro = True
+                    elif sv_l in ("0", "false", "no", "standard"):
+                        explicit_pro = False
+
+    reg_blob = " ".join(reg_tokens).lower()
+    if any(k in reg_blob for k in ("learning edition", "learning_edition", "originle", "student edition", "learning")):
+        return "Learning Edition"
+    if explicit_pro is True or "originpro" in reg_blob:
+        return "OriginPro"
+    if explicit_pro is False or "origin standard" in reg_blob:
+        return "Origin"
+    for ent in reg_entries:
+        vals = ent.get("values") if isinstance(ent, dict) else None
+        if isinstance(vals, dict):
+            for k, v in vals.items():
+                if str(k).strip().lower() in ("edition", "product", "productname"):
+                    sv_l = str(v or "").strip().lower()
+                    if sv_l in ("origin", "standard"):
+                        return "Origin"
+                    if "pro" in sv_l:
+                        return "OriginPro"
+    return ""
+
+
+def _detect_bundled_python_in_folder(folder: Path) -> Optional[str]:
+    """Detect Origin's own bundled Python (`<OriginDir>\\Python\\python.exe` or nested `Python3*`)."""
+    try:
+        if not folder.is_dir():
+            return None
+        direct = folder / "Python" / "python.exe"
+        if direct.is_file():
+            return str(direct.resolve())
+        py_root = folder / "Python"
+        if py_root.is_dir():
+            for child in sorted(py_root.glob("Python3*"), reverse=True):
+                cand = child / "python.exe"
+                if cand.is_file():
+                    return str(cand.resolve())
+    except OSError:
+        return None
+    return None
+
+
+def _default_origin_scan_roots() -> List[Path]:
+    """Return standard OriginLab installation roots across C: and D: drives."""
+    return [
+        Path(r"C:\Program Files\OriginLab"),
+        Path(r"C:\Program Files (x86)\OriginLab"),
+        Path(r"D:\Program Files\OriginLab"),
+        Path(r"D:\Program Files (x86)\OriginLab"),
+    ]
+
+
+def _collect_registry_install_dirs(reg_versions: Sequence[Dict[str, Any]]) -> List[Path]:
+    """Extract candidate Origin installation directories from registry `Path`/`InstallDir`/`Exe`/`Executable Path` values."""
+    out: List[Path] = []
+    seen: set[str] = set()
+
+    def _add_dir(raw_path: Path) -> None:
+        key = os.path.normcase(os.path.normpath(str(raw_path)))
+        if key not in seen:
+            seen.add(key)
+            out.append(raw_path)
+
+    for ent in reg_versions:
+        if not isinstance(ent, dict):
+            continue
+        vals = ent.get("values")
+        if not isinstance(vals, dict):
+            continue
+        for k, v in vals.items():
+            kl = str(k).strip().lower()
+            if kl not in (
+                "path",
+                "installdir",
+                "installpath",
+                "dir",
+                "exe",
+                "originexe",
+                "executable",
+                "executable path",
+                "programfolder",
+            ):
+                continue
+            raw_s = str(v or "").strip().strip('"').strip("'")
+            if not raw_s:
+                continue
+            if kl in ("exe", "originexe", "executable") or raw_s.lower().endswith(".exe"):
+                cleaned = _clean_com_server_exe(raw_s)
+                if not cleaned:
+                    continue
+                cand_dir = Path(cleaned).parent
+            else:
+                cand_dir = Path(raw_s)
+            try:
+                if not cand_dir.is_dir():
+                    continue
+                if any(p.is_file() for p in cand_dir.glob("Origin*.exe")):
+                    _add_dir(cand_dir)
+                else:
+                    for sub in sorted(cand_dir.iterdir()):
+                        if sub.is_dir() and any(p.is_file() for p in sub.glob("Origin*.exe")):
+                            _add_dir(sub)
+            except OSError:
+                continue
+    return out
+
+
+def _read_active_com_server_exe() -> str:
+    """Lightweight Windows registry read of active Origin COM LocalServer32 executable."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        import winreg
+    except Exception:
+        return ""
+
+    def _rd(subkey: str) -> str:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, subkey) as k:
+                val, _ = winreg.QueryValueEx(k, "")
+                return str(val or "")
+        except OSError:
+            return ""
+
+    for progid in ("Origin.ApplicationSI", "Origin.Application"):
+        clsid = _rd(f"{progid}\\CLSID")
+        srv_raw = _rd(f"CLSID\\{clsid}\\LocalServer32") if clsid else ""
+        exe_clean = _clean_com_server_exe(srv_raw)
+        if exe_clean:
+            return exe_clean
+    return ""
+
+
+def _scan_windows_origin_registry() -> Tuple[Dict[str, Dict[str, str]], str, List[Dict[str, Any]]]:
+    """Read Origin COM servers and HKLM/HKCU OriginLab version keys without spawning Origin64.exe."""
+    import winreg
+
+    def _read_default(root: Any, subkey: str) -> str:
+        try:
+            with winreg.OpenKey(root, subkey) as k:
+                val, _ = winreg.QueryValueEx(k, "")
+                return str(val or "")
+        except OSError:
+            return ""
+
+    com_servers: Dict[str, Dict[str, str]] = {}
+    active_exe = ""
+    for progid in ("Origin.ApplicationSI", "Origin.Application"):
+        clsid = _read_default(winreg.HKEY_CLASSES_ROOT, f"{progid}\\CLSID")
+        srv_raw = _read_default(winreg.HKEY_CLASSES_ROOT, f"CLSID\\{clsid}\\LocalServer32") if clsid else ""
+        exe_clean = _clean_com_server_exe(srv_raw)
+        if exe_clean and not active_exe:
+            active_exe = exe_clean
+        if clsid or exe_clean:
+            com_servers[progid] = {"clsid": clsid, "raw": srv_raw, "exe": exe_clean}
+
+    allowed_val_names = {
+        "language",
+        "path",
+        "installdir",
+        "installpath",
+        "dir",
+        "exe",
+        "originexe",
+        "executable",
+        "executable path",
+        "programfolder",
+        "version",
+        "edition",
+        "product",
+        "productname",
+        "licensetype",
+        "ispro",
+        "pro",
+    }
+    intl_allowed = {"language", "executable path", "installdir", "installpath", "edition", "productname"}
+
+    reg_versions: List[Dict[str, Any]] = []
+    for root_name, root_key in (("HKLM", winreg.HKEY_LOCAL_MACHINE), ("HKCU", winreg.HKEY_CURRENT_USER)):
+        for base in (r"SOFTWARE\OriginLab", r"SOFTWARE\WOW6432Node\OriginLab"):
+            try:
+                with winreg.OpenKey(root_key, base) as k:
+                    idx = 0
+                    while True:
+                        try:
+                            sub = winreg.EnumKey(k, idx)
+                            idx += 1
+                        except OSError:
+                            break
+                        if not sub.lower().startswith("origin"):
+                            continue
+                        vals: Dict[str, Any] = {}
+                        try:
+                            with winreg.OpenKey(k, sub) as sk:
+                                j = 0
+                                while True:
+                                    try:
+                                        vn, vv, _ = winreg.EnumValue(sk, j)
+                                        j += 1
+                                        if vn.lower() in allowed_val_names:
+                                            vals[vn] = vv
+                                    except OSError:
+                                        break
+                                try:
+                                    with winreg.OpenKey(sk, "International") as ik:
+                                        j2 = 0
+                                        while True:
+                                            try:
+                                                ivn, ivv, _ = winreg.EnumValue(ik, j2)
+                                                j2 += 1
+                                                if ivn.lower() in intl_allowed and ivn not in vals:
+                                                    vals[ivn] = ivv
+                                            except OSError:
+                                                break
+                                except OSError:
+                                    pass
+                        except OSError:
+                            pass
+                        vf_sub = parse_origin_version(sub)
+                        if vf_sub <= 0.0 and vals.get("Version"):
+                            vf_sub = parse_origin_version(vals.get("Version"))
+                        reg_versions.append(
+                            {
+                                "hive": root_name,
+                                "key": f"{base}\\{sub}",
+                                "version_float": vf_sub,
+                                "release_name": version_float_to_release_name(vf_sub),
+                                "values": vals,
+                            }
+                        )
+            except OSError:
+                pass
+    return com_servers, active_exe, reg_versions
+
+
+def _build_doctor_summaries(
+    *,
+    platform_name: str,
+    caps: OriginCapabilities,
+    ready_native: bool,
+    op_inst: bool,
+    ox_inst: bool,
+    active_exe: str,
+    bundled_pythons: Sequence[str],
+    live_profile_cached: bool,
+    live_probes_executed: bool = False,
+    passed_probes: Optional[int] = None,
+    total_probes: int = 6,
+) -> Tuple[str, str]:
+    """Build plain-language Chinese (`summary_zh`) and English (`summary_en`) doctor summaries with copy-pasteable fixes."""
+    mat = caps.matrix or {}
+    total_caps = len(mat) or len(CAPABILITY_MATRIX_KEYS)
+    avail_caps = sum(1 for v in mat.values() if isinstance(v, dict) and v.get("state") == "available")
+
+    if platform_name != "win32":
+        zh = (
+            f"当前系统为 {platform_name}，不支持本机 Windows OriginPro COM；"
+            f"可用 --skip-origin 生成 300 DPI 离线预览、Source_Data.xlsx 与 *_repro_config.json，带回 Windows 重建 .opju。"
+        )
+        en = (
+            f"Current platform is {platform_name} (Windows is required for native OriginPro COM). "
+            "Pass --skip-origin to export 300 DPI offline previews, Source_Data.xlsx, and *_repro_config.json for Windows .opju rebuild."
+        )
+        return zh, en
+
+    display_brand = caps.edition or "Origin"
+    rel_clean = caps.release_name
+    if display_brand == "OriginPro" and rel_clean.startswith("Origin "):
+        rel_display = "OriginPro " + rel_clean[len("Origin "):]
+    elif display_brand == "Learning Edition" and "Learning" not in rel_clean:
+        rel_display = f"{rel_clean} (Learning Edition)"
+    else:
+        rel_display = rel_clean
+
+    lang_zh = _format_origin_ui_lang(caps.ui_language, lang="zh")
+    lang_en = _format_origin_ui_lang(caps.ui_language, lang="en")
+    ver_tag_zh = f"{caps.version_float:g}" if caps.version_float > 0 else "版本未知"
+    ver_tag_en = f"{caps.version_float:g}" if caps.version_float > 0 else "version unknown"
+    meta_zh = f"{ver_tag_zh}，{lang_zh}" if lang_zh else ver_tag_zh
+    meta_en = f"{ver_tag_en}, {lang_en}" if lang_en else ver_tag_en
+
+    if caps.tier == "full_native":
+        tier_zh = "属于 2021–2026+ 一等支持档位 (full_native)"
+        tier_en = "in the 2021–2026+ first-class tier (full_native)"
+    elif caps.tier == "compat_native":
+        tier_zh = "属于 2018–2020b 旧版兼容档位 (compat_native，仍可用，推荐 2021–2026+ 获得完整体验)"
+        tier_en = "in the 2018–2020b legacy compatibility tier (compat_native; 2021–2026+ recommended)"
+    elif caps.tier == "legacy_opj":
+        tier_zh = "属于 9.0–2017 旧版 .opj 兼容档位 (legacy_opj)"
+        tier_en = "in the 9.0–2017 legacy .opj tier (legacy_opj)"
+    else:
+        tier_zh = "版本暂未识别 (unknown)"
+        tier_en = "version not yet identified (unknown)"
+
+    fix_zh = ""
+    fix_en = ""
+    if not op_inst or not ox_inst:
+        py_cmd = f'"{sys.executable}" -m pip install originpro'
+        alt_zh = f'；或改用 Origin 内置 Python：$env:SCIORIGIN_PYTHON = "{bundled_pythons[0]}"' if bundled_pythons else ""
+        alt_en = f' (or use Origin bundled Python: $env:SCIORIGIN_PYTHON = "{bundled_pythons[0]}")' if bundled_pythons else ""
+        fix_zh = f"当前 Python 缺少 originpro/OriginExt，一行修复：{py_cmd}{alt_zh}。"
+        fix_en = f"Active Python lacks originpro/OriginExt. Fix: {py_cmd}{alt_en}."
+    elif not active_exe or not Path(active_exe).exists():
+        exe_hint = active_exe or r"<OriginInstallDir>\Origin64.exe"
+        fix_zh = f'未检测到可用 Origin COM 服务，请以管理员身份运行："{exe_hint}" /regserver（或先加 --skip-origin 出离线预览）。'
+        fix_en = f'Origin COM server is unregistered/missing. Run as Administrator: "{exe_hint}" /regserver (or pass --skip-origin for offline preview).'
+    elif live_probes_executed and passed_probes is not None:
+        shield_zh = "已开启" if caps.needs_com_text_shield else "无需开启"
+        shield_en = "enabled" if caps.needs_com_text_shield else "not needed"
+        fix_zh = f"本机实测完成：{passed_probes}/{total_probes} 项探针通过（状态：{caps.verification_status}，COM 文本防横线保护：{shield_zh}）。"
+        fix_en = f"Live self-check complete: {passed_probes}/{total_probes} probes passed (status: {caps.verification_status}, COM text overline shield: {shield_en})."
+    elif live_profile_cached:
+        shield_zh = "已开启" if caps.needs_com_text_shield else "无需开启"
+        shield_en = "enabled" if caps.needs_com_text_shield else "not needed"
+        fix_zh = f"已命中本机实测缓存档案（状态：{caps.verification_status}，COM 文本防横线保护：{shield_zh}），可直接原生出图。"
+        fix_en = f"Cached live verification profile active (status: {caps.verification_status}, COM text shield: {shield_en}); ready for native rendering."
+    elif ready_native:
+        fix_zh = (
+            "尚未运行本机 6 项实测缓存，可运行 5 秒自检："
+            "powershell -ExecutionPolicy Bypass -File skills/origin-sci-pipeline/scripts/invoke_sciorigin.ps1 doctor --live"
+        )
+        fix_en = (
+            "No cached live profile yet; run a 5-second local check: "
+            "powershell -ExecutionPolicy Bypass -File skills/origin-sci-pipeline/scripts/invoke_sciorigin.ps1 doctor --live"
+        )
+
+    if active_exe or caps.version_float > 0:
+        zh = f"已检测到 {rel_display} ({meta_zh})，{tier_zh}；{avail_caps}/{total_caps} 项接口可用。{fix_zh}"
+        en = f"Detected {rel_display} ({meta_en}), {tier_en}; {avail_caps}/{total_caps} capabilities ready. {fix_en}"
+    else:
+        zh = f"未检测到已安装的 OriginPro（{avail_caps}/{total_caps} 项接口可用）。{fix_zh}"
+        en = f"No installed OriginPro detected ({avail_caps}/{total_caps} capabilities ready). {fix_en}"
+    return zh.strip(), en.strip()
+
+
 def detect_installed_origins() -> Dict[str, Any]:
     """
     Inspect Windows registry, OriginLab install folders, and Python package metadata
@@ -878,7 +1505,7 @@ def detect_installed_origins() -> Dict[str, Any]:
                     ),
                     RemediationHint(
                         "install_python_bridge",
-                        "Install OriginLab Python packages (`pip install originpro`) in the target environment.",
+                        f'Run: "{sys.executable}" -m pip install originpro',
                     ),
                 ),
             )
@@ -910,6 +1537,16 @@ def detect_installed_origins() -> Dict[str, Any]:
             win32com_installed=w32_inst,
         )
         uff_snap = discover_local_origin_assets(max_items=0)
+        summary_zh, summary_en = _build_doctor_summaries(
+            platform_name=sys.platform,
+            caps=caps,
+            ready_native=False,
+            op_inst=op_inst,
+            ox_inst=ox_inst,
+            active_exe="",
+            bundled_pythons=(),
+            live_profile_cached=False,
+        )
         return {
             "schema_version": 1,
             "probe_mode": "static",
@@ -925,115 +1562,111 @@ def detect_installed_origins() -> Dict[str, Any]:
             "active_com_server": None,
             "registry_versions": [],
             "installed_folders": [],
+            "bundled_pythons": [],
             "user_files_dir": uff_snap["user_files_dir"],
             "user_asset_counts": uff_snap["counts"],
+            "live_profile_cached": False,
+            "cached_live_profile": None,
             "capabilities": caps.to_dict(),
             "capability_matrix": caps.matrix,
             "diagnostics": [d.to_dict() for d in diagnostics],
             "ready_for_native_run": False,
             "recommended_execution_mode": "offline_preview",
             "switch_version_hint": None,
+            "summary_zh": summary_zh,
+            "summary_en": summary_en,
         }
 
-    import winreg
+    com_servers, active_exe, reg_versions = _scan_windows_origin_registry()
 
-    def _read_default(root: Any, subkey: str) -> str:
-        try:
-            with winreg.OpenKey(root, subkey) as k:
-                val, _ = winreg.QueryValueEx(k, "")
-                return str(val or "")
-        except OSError:
-            return ""
-
-    com_servers: Dict[str, Dict[str, str]] = {}
-    active_exe = ""
-    for progid in ("Origin.ApplicationSI", "Origin.Application"):
-        clsid = _read_default(winreg.HKEY_CLASSES_ROOT, f"{progid}\\CLSID")
-        srv_raw = _read_default(winreg.HKEY_CLASSES_ROOT, f"CLSID\\{clsid}\\LocalServer32") if clsid else ""
-        exe_clean = _clean_com_server_exe(srv_raw)
-        if exe_clean and not active_exe:
-            active_exe = exe_clean
-        if clsid or exe_clean:
-            com_servers[progid] = {"clsid": clsid, "raw": srv_raw, "exe": exe_clean}
-
-    reg_versions: List[Dict[str, Any]] = []
     ui_lang = ""
-    for root_name, root_key in (("HKLM", winreg.HKEY_LOCAL_MACHINE), ("HKCU", winreg.HKEY_CURRENT_USER)):
-        for base in (r"SOFTWARE\OriginLab", r"SOFTWARE\WOW6432Node\OriginLab"):
-            try:
-                with winreg.OpenKey(root_key, base) as k:
-                    idx = 0
-                    while True:
-                        try:
-                            sub = winreg.EnumKey(k, idx)
-                            idx += 1
-                        except OSError:
-                            break
-                        if not sub.lower().startswith("origin"):
-                            continue
-                        vals: Dict[str, Any] = {}
-                        try:
-                            with winreg.OpenKey(k, sub) as sk:
-                                j = 0
-                                while True:
-                                    try:
-                                        vn, vv, _ = winreg.EnumValue(sk, j)
-                                        j += 1
-                                        if vn.lower() in ("language", "path", "installdir", "dir", "exe", "version"):
-                                            vals[vn] = vv
-                                    except OSError:
-                                        break
-                        except OSError:
-                            pass
-                        vf_sub = parse_origin_version(sub)
-                        if not ui_lang and vals.get("Language"):
-                            ui_lang = str(vals["Language"])
-                        reg_versions.append(
-                            {
-                                "hive": root_name,
-                                "key": f"{base}\\{sub}",
-                                "version_float": vf_sub,
-                                "release_name": version_float_to_release_name(vf_sub),
-                                "values": vals,
-                            }
-                        )
-            except OSError:
-                pass
+    for rv in reg_versions:
+        vals = rv.get("values") if isinstance(rv, dict) else None
+        if isinstance(vals, dict):
+            for k, v in vals.items():
+                if str(k).strip().lower() == "language" and str(v or "").strip():
+                    ui_lang = str(v).strip()
+                    break
+        if ui_lang:
+            break
 
     scan_dirs: List[Path] = []
-    for base_dir in (Path(r"C:\Program Files\OriginLab"), Path(r"C:\Program Files (x86)\OriginLab")):
-        if base_dir.exists():
-            for child in sorted(base_dir.iterdir()):
-                if child.is_dir():
-                    scan_dirs.append(child)
+    for base_dir in _default_origin_scan_roots():
+        try:
+            if base_dir.exists() and base_dir.is_dir():
+                for child in sorted(base_dir.iterdir()):
+                    if child.is_dir():
+                        scan_dirs.append(child)
+        except OSError:
+            pass
+    for reg_dir in _collect_registry_install_dirs(reg_versions):
+        scan_dirs.append(reg_dir)
+    for srv_info in com_servers.values():
+        srv_exe = str((srv_info or {}).get("exe") or "").strip()
+        if srv_exe:
+            p_srv = Path(srv_exe).parent
+            if p_srv.exists():
+                scan_dirs.append(p_srv)
     if active_exe:
         p_act = Path(active_exe).parent
-        if p_act.exists() and all(str(p_act).lower() != str(d).lower() for d in scan_dirs):
+        if p_act.exists():
             scan_dirs.append(p_act)
 
     installed_folders: List[Dict[str, Any]] = []
+    bundled_pythons: List[str] = []
     seen_dirs: set[str] = set()
     for d in scan_dirs:
-        key_d = str(d).lower()
+        try:
+            d_use = d.resolve() if d.exists() else d
+        except OSError:
+            d_use = d
+        key_d = os.path.normcase(os.path.normpath(str(d_use)))
         if key_d in seen_dirs:
             continue
         seen_dirs.add(key_d)
-        exes = sorted(
-            [str(p) for p in d.glob("Origin*.exe") if p.is_file()],
-            key=lambda s: ("64" not in Path(s).name, Path(s).name),
-        )
+        try:
+            exes = sorted(
+                [str(p) for p in d_use.glob("Origin*.exe") if p.is_file()],
+                key=lambda s: ("64" not in Path(s).name, Path(s).name),
+            )
+        except OSError:
+            exes = []
         if not exes:
             continue
-        vf_dir = parse_origin_version(d.name)
+        vf_dir = parse_origin_version(d_use.name)
+        is_act = bool(active_exe and _paths_equal_ci(Path(active_exe).parent, d_use))
+        bundled_py = _detect_bundled_python_in_folder(d_use)
+        folder_ed = _infer_origin_edition(
+            d_use,
+            reg_versions if is_act else (),
+            active_exe if is_act else "",
+        )
         installed_folders.append(
             {
-                "folder": str(d),
+                "folder": str(d_use),
                 "executables": exes,
                 "inferred_version": vf_dir,
                 "release_name": version_float_to_release_name(vf_dir),
-                "is_active_com": bool(active_exe and Path(active_exe).parent == d),
+                "edition": folder_ed,
+                "bundled_python": bundled_py,
+                "is_active_com": is_act,
             }
         )
+        if bundled_py:
+            if is_act:
+                bundled_pythons.insert(0, bundled_py)
+            else:
+                bundled_pythons.append(bundled_py)
+
+    # Deduplicate bundled_pythons while preserving active-COM-first priority
+    dedup_bundled: List[str] = []
+    seen_py: set[str] = set()
+    for bp in bundled_pythons:
+        k_bp = os.path.normcase(os.path.normpath(bp))
+        if k_bp not in seen_py:
+            seen_py.add(k_bp)
+            dedup_bundled.append(bp)
+    bundled_pythons = dedup_bundled
 
     detected_ver = env_ver
     detected_via = "env:SCIORIGIN_ORIGIN_VERSION" if env_ver > 0 else "none"
@@ -1053,18 +1686,62 @@ def detect_installed_origins() -> Dict[str, Any]:
             detected_ver = best_dir
             detected_via = "install_folder"
 
+    active_folder_path = Path(active_exe).parent if active_exe else (
+        Path(installed_folders[0]["folder"]) if installed_folders else None
+    )
+    matched_reg_entries = [
+        rv for rv in reg_versions
+        if isinstance(rv, dict)
+        and (
+            (detected_ver > 0.0 and abs(float(rv.get("version_float") or 0.0) - detected_ver) < 0.03)
+            or (
+                active_folder_path is not None
+                and any(
+                    str(active_folder_path).lower() in str(v or "").lower()
+                    for v in (rv.get("values") or {}).values()
+                )
+            )
+        )
+    ]
+    edition_val = _infer_origin_edition(
+        active_folder_path,
+        matched_reg_entries or reg_versions,
+        active_exe,
+    )
+
+    cached_profile = load_cached_live_profile(
+        com_exe=active_exe,
+        version_float=detected_ver,
+        originpro_version=op_ver,
+    )
+    needs_shield_val = True
+    v_status_override: Optional[str] = None
+    if cached_profile is not None:
+        needs_shield_val = bool(cached_profile.get("needs_com_text_shield", True))
+        if str(cached_profile.get("verification_status") or "") == "live_verified":
+            v_status_override = "live_verified"
+        if not edition_val and cached_profile.get("edition"):
+            edition_val = str(cached_profile["edition"])
+        if not ui_lang and cached_profile.get("ui_language"):
+            ui_lang = str(cached_profile["ui_language"])
+
     caps = build_capabilities(
         detected_ver,
         originpro_version=op_ver,
         originext_version=ox_ver,
         com_exe=active_exe,
         ui_language=ui_lang,
+        edition=edition_val,
+        needs_com_text_shield=needs_shield_val,
         detected_via=detected_via,
+        verification_status=v_status_override,
         originpro_installed=op_inst,
         originext_installed=ox_inst,
         win32com_installed=w32_inst,
         com_servers=com_servers,
     )
+    if cached_profile is not None:
+        _apply_cached_profile_to_matrix(caps.matrix, cached_profile)
 
     switch_hint = None
     if len(installed_folders) > 1:
@@ -1124,7 +1801,7 @@ def detect_installed_origins() -> Dict[str, Any]:
     si_exe = str((com_servers.get("Origin.ApplicationSI") or {}).get("exe") or "").strip()
     app_exe = str((com_servers.get("Origin.Application") or {}).get("exe") or "").strip()
     if (env_ver > 0.0 and com_folder_ver > 0.0 and abs(env_ver - com_folder_ver) >= 0.04) or (
-        si_exe and app_exe and Path(si_exe).parent != Path(app_exe).parent
+        si_exe and app_exe and not _paths_equal_ci(Path(si_exe).parent, Path(app_exe).parent)
     ):
         diagnostics.append(
             OriginDiagnostic(
@@ -1180,6 +1857,16 @@ def detect_installed_origins() -> Dict[str, Any]:
         preferred_version=detected_ver,
         active_exe=active_exe,
     )
+    summary_zh, summary_en = _build_doctor_summaries(
+        platform_name=sys.platform,
+        caps=caps,
+        ready_native=ready_native,
+        op_inst=op_inst,
+        ox_inst=ox_inst,
+        active_exe=active_exe,
+        bundled_pythons=bundled_pythons,
+        live_profile_cached=bool(cached_profile is not None),
+    )
 
     return {
         "schema_version": 1,
@@ -1197,14 +1884,19 @@ def detect_installed_origins() -> Dict[str, Any]:
         "com_servers": com_servers,
         "registry_versions": reg_versions,
         "installed_folders": installed_folders,
+        "bundled_pythons": bundled_pythons,
         "user_files_dir": uff_snap["user_files_dir"],
         "user_asset_counts": uff_snap["counts"],
+        "live_profile_cached": bool(cached_profile is not None),
+        "cached_live_profile": cached_profile,
         "capabilities": caps.to_dict(),
         "capability_matrix": caps.matrix,
         "diagnostics": [d.to_dict() for d in diagnostics],
         "ready_for_native_run": ready_native,
         "recommended_execution_mode": "origin_native" if ready_native else "offline_preview",
         "switch_version_hint": switch_hint,
+        "summary_zh": summary_zh,
+        "summary_en": summary_en,
     }
 
 
@@ -1770,8 +2462,8 @@ def get_session_capabilities() -> OriginCapabilities:
     return build_capabilities(0.0, detected_via="default_unprobed")
 
 
-def detect_live_session_capabilities(op: Any) -> OriginCapabilities:
-    """Probe the running Origin COM session (`@V`, `make_DataRange`) and cache `OriginCapabilities`."""
+def detect_live_session_capabilities(op: Any, *, use_cache: bool = True) -> OriginCapabilities:
+    """Probe the running Origin COM session (`@V`, `make_DataRange`), consult cached live profile, and cache `OriginCapabilities`."""
     vf = 0.0
     via = "default"
     try:
@@ -1803,18 +2495,61 @@ def detect_live_session_capabilities(op: Any) -> OriginCapabilities:
         vf = float(reg_info["capabilities"]["version_float"])
         via = f"registry:{reg_info['capabilities']['detected_via']}"
 
+    op_ver = _pkg_version_safe("originpro")
+    ox_ver = _pkg_version_safe("OriginExt")
+    com_exe_val = (
+        str(reg_info.get("active_com_server") or "")
+        if reg_info
+        else _read_active_com_server_exe()
+    )
+    ui_lang_val = str((reg_info or {}).get("capabilities", {}).get("ui_language") or "")
+    edition_val = str((reg_info or {}).get("capabilities", {}).get("edition") or "")
+    if not edition_val and com_exe_val:
+        edition_val = _infer_origin_edition(Path(com_exe_val).parent, (), com_exe_val)
+
+    cached_profile: Optional[Dict[str, Any]] = None
+    if use_cache:
+        cached_profile = load_cached_live_profile(
+            com_exe=com_exe_val,
+            version_float=vf,
+            originpro_version=op_ver,
+        )
+        if cached_profile is None and com_exe_val:
+            cached_profile = load_cached_live_profile(
+                com_exe="",
+                version_float=vf,
+                originpro_version=op_ver,
+            )
+
+    needs_shield_val = True
+    v_status_override: Optional[str] = None
+    if cached_profile is not None:
+        needs_shield_val = bool(cached_profile.get("needs_com_text_shield", True))
+        if str(cached_profile.get("verification_status") or "") == "live_verified":
+            v_status_override = "live_verified"
+        if not edition_val and cached_profile.get("edition"):
+            edition_val = str(cached_profile["edition"])
+        if not ui_lang_val and cached_profile.get("ui_language"):
+            ui_lang_val = str(cached_profile["ui_language"])
+
     has_dr = bool(hasattr(op, "make_DataRange"))
     is_live = via.startswith("live_")
     caps = build_capabilities(
         vf,
         has_theme_api=True,
         has_make_datarange=has_dr,
-        originpro_version=_pkg_version_safe("originpro"),
-        originext_version=_pkg_version_safe("OriginExt"),
-        com_exe=(reg_info.get("active_com_server") or "") if reg_info else "",
+        originpro_version=op_ver,
+        originext_version=ox_ver,
+        com_exe=com_exe_val,
+        ui_language=ui_lang_val,
+        edition=edition_val,
+        needs_com_text_shield=needs_shield_val,
         detected_via=via,
+        verification_status=v_status_override,
         live_session=is_live,
     )
+    if cached_profile is not None:
+        _apply_cached_profile_to_matrix(caps.matrix, cached_profile)
     _COMPAT_STATE.caps = caps
     if is_live:
         mark_capability_live(
@@ -5768,4 +6503,862 @@ def compose_layout_finalize_svg_tag(
         raise RuntimeError(
             f"ERR_COMPOSE_LAYOUT: Failed to finalize vector SVG tag '{layout_name}.{new_tag_name}' (rc={rc})."
         )
+
+
+# ---------------------------------------------------------------------------
+# v9.5 Live 6-Probe Doctor Verification & Anonymized Compatibility Report
+# ---------------------------------------------------------------------------
+
+_COMPAT_PRIVATE_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)"
+)
+
+
+def _detect_text_overline_in_png(png_bytes: bytes) -> Dict[str, Any]:
+    """
+    Pure Pillow + stdlib pixel check on an exported `GROBJ_TN_TEXT` PNG (`"I   I   I   I   I"` on white canvas).
+    Detects Origin COM's spurious continuous horizontal overline bar above separated glyph stems.
+    """
+    from PIL import Image
+
+    if not png_bytes:
+        return {
+            "status": "unknown",
+            "overline_detected": None,
+            "needs_com_text_shield": True,
+            "detail": "Exported PNG payload was empty; keeping needs_com_text_shield=True safely.",
+        }
+
+    with Image.open(io.BytesIO(png_bytes)) as im_raw:
+        gray = im_raw.convert("L")
+        w, h = gray.size
+        pixels = gray.tobytes()
+
+    if w <= 0 or h <= 0 or len(pixels) != w * h:
+        return {
+            "status": "unknown",
+            "overline_detected": None,
+            "needs_com_text_shield": True,
+            "detail": "Invalid PNG dimensions; keeping needs_com_text_shield=True safely.",
+        }
+
+    dark_thresh = 180
+    x0, y0, x1, y1 = w, h, -1, -1
+    dark_count = 0
+    for y in range(h):
+        row_off = y * w
+        for x in range(w):
+            if pixels[row_off + x] < dark_thresh:
+                dark_count += 1
+                if x < x0:
+                    x0 = x
+                if x > x1:
+                    x1 = x
+                if y < y0:
+                    y0 = y
+                if y > y1:
+                    y1 = y
+
+    ink_w = x1 - x0 + 1
+    ink_h = y1 - y0 + 1
+    if dark_count < 15 or ink_w < 20 or ink_h < 6:
+        return {
+            "status": "unknown",
+            "overline_detected": None,
+            "needs_com_text_shield": True,
+            "ink_bbox": [int(x0), int(y0), int(x1), int(y1)] if dark_count > 0 else None,
+            "detail": f"Rendered text ink too sparse to classify (dark_px={dark_count}, bbox={ink_w}x{ink_h}); keeping shield enabled.",
+        }
+
+    row_covs: List[float] = []
+    row_runs: List[float] = []
+    for y in range(y0, y1 + 1):
+        row_off = y * w
+        dark_in_row = 0
+        best_run = 0
+        cur_run = 0
+        gap_allow = 0
+        for x in range(x0, x1 + 1):
+            if pixels[row_off + x] < dark_thresh:
+                dark_in_row += 1
+                cur_run += 1 + gap_allow if cur_run > 0 else 1
+                gap_allow = 0
+                if cur_run > best_run:
+                    best_run = cur_run
+            else:
+                if cur_run > 0 and gap_allow == 0:
+                    gap_allow = 1
+                else:
+                    cur_run = 0
+                    gap_allow = 0
+        row_covs.append(float(dark_in_row) / float(ink_w))
+        row_runs.append(float(best_run) / float(ink_w))
+
+    top_n = min(len(row_covs), max(3, int(round(ink_h * 0.35))))
+    body_start = min(len(row_covs) - 1, max(top_n, int(round(ink_h * 0.40))))
+    top_runs = row_runs[:top_n]
+    top_covs = row_covs[:top_n]
+    body_covs = row_covs[body_start:]
+    body_runs = row_runs[body_start:]
+
+    best_top_idx = max(range(len(top_runs)), key=lambda i: (top_runs[i], top_covs[i]))
+    max_top_run = top_runs[best_top_idx]
+    max_top_cov = top_covs[best_top_idx]
+    body_covs_sorted = sorted(body_covs) if body_covs else [0.0]
+    median_body_cov = body_covs_sorted[len(body_covs_sorted) // 2]
+    max_body_run = max(body_runs) if body_runs else 0.0
+
+    gap_search_end = min(len(row_covs), max(body_start + 1, int(round(ink_h * 0.55))))
+    has_gap_below_top = any(row_covs[i] <= 0.15 for i in range(best_top_idx + 1, gap_search_end))
+
+    overline = bool(
+        (max_top_run >= 0.72 and max_top_cov >= 0.72 and (has_gap_below_top or median_body_cov <= 0.55))
+        or (max_top_run >= 0.85 and max_body_run <= 0.55)
+    )
+    return {
+        "status": "pass",
+        "overline_detected": overline,
+        "needs_com_text_shield": overline,
+        "ink_size_px": [int(ink_w), int(ink_h)],
+        "max_top_run_ratio": round(float(max_top_run), 3),
+        "max_top_cov_ratio": round(float(max_top_cov), 3),
+        "median_body_cov_ratio": round(float(median_body_cov), 3),
+        "has_gap_below_top": bool(has_gap_below_top),
+        "detail": (
+            "COM overline detected on GROBJ_TN_TEXT; needs_com_text_shield=True (automatic shield stays enabled)."
+            if overline
+            else "Zero COM overline detected on GROBJ_TN_TEXT; needs_com_text_shield=False (shield can be bypassed safely)."
+        ),
+    }
+
+
+def _safe_teardown_probe_op(op: Any) -> None:
+    """Close only the COM handle opened by live doctor probes; never terminates existing Origin64.exe processes."""
+    if op is None:
+        return
+    po_obj = getattr(op, "po", None)
+    if po_obj is not None and not bool(po_obj):
+        return
+    try:
+        if hasattr(op, "new"):
+            op.new()
+    except Exception:
+        pass
+    try:
+        if hasattr(op, "exit"):
+            op.exit()
+    except Exception:
+        pass
+    if po_obj is not None and getattr(po_obj, "_app", None) is not None:
+        try:
+            po_obj._app = None
+        except Exception:
+            pass
+
+
+def _probe_live_save_opju(op: Any, tmp_dir: Path, caps: OriginCapabilities) -> Dict[str, Any]:
+    opju_path = tmp_dir / "doctor_probe_save.opju"
+    try:
+        if opju_path.exists():
+            opju_path.unlink()
+        op.new()
+        wks = op.new_sheet("w")
+        wks.from_list(0, [1.0, 2.0, 3.0], "X")
+        wks.from_list(1, [2.0, 4.0, 6.0], "Y")
+        gp = safe_new_graph(op, template="ORIGIN", lname="DocProbeOpju", caps=caps)
+        gl = gp[0]
+        gl.add_plot(wks, coly=1, colx=0, type="l")
+        op.save(str(opju_path))
+        op.new()
+        if not opju_path.is_file() or opju_path.stat().st_size <= 0:
+            mark_capability_live("save_opju", state="unavailable", detail="save_opju probe produced no file.")
+            return {
+                "status": "fail",
+                "header_ok": False,
+                "size_bytes": 0,
+                "detail": "op.save() did not produce a non-empty .opju file.",
+            }
+        raw_head = opju_path.read_bytes()[:64]
+        header_ok = b"CPYUA" in raw_head
+        sz = int(opju_path.stat().st_size)
+        if header_ok:
+            mark_capability_live(
+                "save_opju",
+                state="available",
+                detail=f"Verified live .opju save with CPYUA Unicode header ({sz} B).",
+            )
+            return {
+                "status": "pass",
+                "header_ok": True,
+                "size_bytes": sz,
+                "detail": f"Saved .opju verified with CPYUA header ({sz} bytes).",
+            }
+        mark_capability_live(
+            "save_opju",
+            state="unavailable",
+            detail="Saved .opju file missing CPYUA header.",
+        )
+        return {
+            "status": "fail",
+            "header_ok": False,
+            "size_bytes": sz,
+            "detail": "Saved file did not contain expected CPYUA Unicode .opju header.",
+        }
+    except Exception as exc:
+        mark_capability_live("save_opju", state="unavailable", detail=f"save_opju probe failed: {exc}")
+        return {
+            "status": "fail",
+            "header_ok": False,
+            "size_bytes": 0,
+            "detail": f"save_opju probe error: {exc}",
+        }
+    finally:
+        try:
+            op.new()
+        except Exception:
+            pass
+
+
+def _probe_live_origin_c_bridge(op: Any) -> Dict[str, Any]:
+    try:
+        _COMPAT_STATE.oc_bridge_state.pop((id(op), "core"), None)
+        compiled = bool(ensure_origin_c_bridge(op))
+        if not compiled:
+            return {
+                "status": "fail",
+                "compiled": False,
+                "executed": False,
+                "detail": "ensure_origin_c_bridge(op) failed to compile Origin C bridge.",
+            }
+        rc = lt_float_safe(op, "sciorigin_enum_operations()")
+        try:
+            op.lt_exec("del -vs __so_ops_list$;")
+        except Exception:
+            pass
+        executed = math.isfinite(rc) and int(round(rc)) >= 0
+        if executed:
+            return {
+                "status": "pass",
+                "compiled": True,
+                "executed": True,
+                "detail": f"Origin C bridge compiled and executed cleanly (ops={int(round(rc))}).",
+            }
+        return {
+            "status": "fail",
+            "compiled": True,
+            "executed": False,
+            "detail": f"Origin C bridge compiled but runtime call returned unexpected rc={rc}.",
+        }
+    except Exception as exc:
+        return {
+            "status": "fail",
+            "compiled": False,
+            "executed": False,
+            "detail": f"origin_c_bridge probe error: {exc}",
+        }
+
+
+def _probe_live_com_text_overline(op: Any, tmp_dir: Path, caps: OriginCapabilities) -> Dict[str, Any]:
+    if importlib.util.find_spec("PIL") is None:
+        return {
+            "status": "unknown",
+            "overline_detected": None,
+            "needs_com_text_shield": True,
+            "detail": "Pillow (PIL) is not installed; skipping PNG pixel inspection and keeping needs_com_text_shield=True safely.",
+        }
+    try:
+        op.new()
+        gp = safe_new_graph(op, template="ORIGIN", lname="DocProbeOvl", caps=caps)
+        safe_set_page_inches(gp, 4.0, 2.0)
+        gl = gp[0]
+        destroy_layer_graph_objects(gl, names=("XB", "YL", "YR", "XT", "Legend"))
+        gn = str(getattr(gp, "name", "") or "DocProbeOvl")
+        op.lt_exec(
+            f'win -a "{gn}"; page.active=1; '
+            "layer.x.showAxes=0; layer.y.showAxes=0; layer.x2.showAxes=0; layer.y2.showAxes=0; "
+            "layer.x.showLabels=0; layer.y.showLabels=0; "
+            "layer.x.ticks=0; layer.y.ticks=0; layer.x2.ticks=0; layer.y2.ticks=0; "
+            "layer.x.grid.show=0; layer.y.grid.show=0; layer.clip=0; "
+            'label -s -n DocOvl "I   I   I   I   I"; '
+            "DocOvl.attach=1; DocOvl.x=0.20; DocOvl.y=0.45; "
+            "DocOvl.box=0; DocOvl.background=0; DocOvl.fsize=28; DocOvl.color=color(1); "
+            "doc -uw;"
+        )
+        exp = safe_expgraph_tif_and_png(
+            op,
+            gp,
+            tmp_dir,
+            "doctor_probe_overline",
+            width_in=4.0,
+            tif_dpi=150,
+            margin_mode=2,
+            export_tif=False,
+            export_png=True,
+            caps=caps,
+            record_receipt=False,
+            enforce_rgb_tif=False,
+        )
+        png_str = str((exp or {}).get("png") or "")
+        png_path = Path(png_str) if png_str else (tmp_dir / "doctor_probe_overline.png")
+        if not png_path.is_file() or png_path.stat().st_size <= 0:
+            return {
+                "status": "fail",
+                "overline_detected": None,
+                "needs_com_text_shield": True,
+                "detail": "Failed to export PNG for COM text overline probe; keeping needs_com_text_shield=True safely.",
+            }
+        return _detect_text_overline_in_png(png_path.read_bytes())
+    except Exception as exc:
+        return {
+            "status": "fail",
+            "overline_detected": None,
+            "needs_com_text_shield": True,
+            "detail": f"com_text_overline probe error ({exc}); keeping needs_com_text_shield=True safely.",
+        }
+    finally:
+        try:
+            op.new()
+        except Exception:
+            pass
+
+
+def _probe_live_theme_gradient(op: Any, caps: OriginCapabilities) -> Dict[str, Any]:
+    try:
+        op.new()
+        wks = op.new_sheet("w")
+        wks.from_list(0, [1.0, 2.0], "Cat")
+        wks.from_list(1, [3.0, 5.0], "Val")
+        gp = safe_new_graph(op, template="COLUMN", lname="DocProbeBar", caps=caps)
+        gl = gp[0]
+        p = gl.add_plot(wks, coly=1, colx=0, type="c")
+        dp_obj = getattr(p, "obj", None)
+        if dp_obj is None or not hasattr(dp_obj, "Theme"):
+            dp_obj = p
+        tr = getattr(dp_obj, "Theme", None)
+        pat = getattr(tr, "Pattern", None) if tr is not None else None
+        fill = getattr(pat, "Fill", None) if pat is not None else None
+        theme_ok = False
+        if tr is not None and fill is not None and hasattr(fill, "SetIntValue"):
+            fill.SetIntValue(1, "ShadingMode")
+            dp_obj.Theme = tr
+            theme_ok = True
+        gp_raw = getattr(gp, "obj", None)
+        has_apply_fmt = bool(
+            (gp_raw is not None and hasattr(gp_raw, "ApplyFormat"))
+            or _COMPAT_STATE.oc_bridge_state.get((id(op), "core")) is True
+        )
+        if theme_ok:
+            mark_capability_live(
+                "theme_oth",
+                state="available",
+                detail=f"Verified DataPlot Theme gradient commit (ApplyFormat={'available' if has_apply_fmt else 'bridge_only'}).",
+            )
+            return {
+                "status": "pass",
+                "theme_treenode_ok": True,
+                "apply_format_available": has_apply_fmt,
+                "detail": f"Bar plot Theme TreeNode gradient verified (ApplyFormat={has_apply_fmt}).",
+            }
+        mark_capability_live(
+            "theme_oth",
+            state="unavailable",
+            detail="Bar plot Theme/Pattern/Fill TreeNode API unavailable.",
+        )
+        return {
+            "status": "fail",
+            "theme_treenode_ok": False,
+            "apply_format_available": has_apply_fmt,
+            "detail": "DataPlot Theme.Pattern.Fill.SetIntValue unavailable on bar plot.",
+        }
+    except Exception as exc:
+        mark_capability_live("theme_oth", state="unavailable", detail=f"theme_gradient probe failed: {exc}")
+        return {
+            "status": "fail",
+            "theme_treenode_ok": False,
+            "apply_format_available": False,
+            "detail": f"theme_gradient probe error: {exc}",
+        }
+    finally:
+        try:
+            op.new()
+        except Exception:
+            pass
+
+
+def _probe_live_layout_compose(op: Any, tmp_dir: Path) -> Dict[str, Any]:
+    try:
+        op.new()
+        _COMPAT_STATE.oc_bridge_state.pop((id(op), "compose_v90"), None)
+        oc_dir = tmp_dir / "compose_oc"
+        ensure_compose_oc_loaded(op, oc_dir)
+        op.lt_exec('win -t layout Layout "DocProbeLay";')
+        lay_name = get_lt_str_safe(op, "%H").strip()
+        if not lay_name:
+            mark_capability_live(
+                "layout_compose",
+                state="unavailable",
+                detail="LayoutPage creation returned empty active window name.",
+            )
+            return {
+                "status": "fail",
+                "compose_oc_loaded": True,
+                "layout_created": False,
+                "detail": "compose_oc loaded, but LayoutPage creation returned empty %H.",
+            }
+        mark_capability_live(
+            "layout_compose",
+            state="available",
+            detail="Verified LayoutPage creation and compose_oc Origin C bridge live.",
+        )
+        return {
+            "status": "pass",
+            "compose_oc_loaded": True,
+            "layout_created": True,
+            "detail": "LayoutPage creation and compose_oc bridge verified cleanly.",
+        }
+    except Exception as exc:
+        mark_capability_live(
+            "layout_compose",
+            state="unavailable",
+            detail=f"layout_compose probe failed: {exc}",
+        )
+        return {
+            "status": "fail",
+            "compose_oc_loaded": False,
+            "layout_created": False,
+            "detail": f"layout_compose probe error: {exc}",
+        }
+    finally:
+        try:
+            op.new()
+        except Exception:
+            pass
+
+
+def _probe_live_export_lzw_tiff_pdf(op: Any, tmp_dir: Path, caps: OriginCapabilities) -> Dict[str, Any]:
+    tif_ok = False
+    tif_mode = ""
+    tif_comp = ""
+    pdf_ok = False
+    has_pil = importlib.util.find_spec("PIL") is not None
+    try:
+        op.new()
+        wks = op.new_sheet("w")
+        wks.from_list(0, [1.0, 2.0, 3.0], "X")
+        wks.from_list(1, [2.0, 3.5, 5.0], "Y")
+        gp = safe_new_graph(op, template="ORIGIN", lname="DocProbeExp", caps=caps)
+        gl = gp[0]
+        gl.add_plot(wks, coly=1, colx=0, type="l")
+        safe_set_page_inches(gp, 3.0, 2.0)
+
+        tif_path: Optional[Path] = None
+        if has_pil:
+            exp_tif = safe_expgraph_tif_and_png(
+                op,
+                gp,
+                tmp_dir,
+                "doctor_probe_export",
+                width_in=2.0,
+                tif_dpi=150,
+                margin_mode=2,
+                export_tif=True,
+                tif_compression="lzw",
+                export_png=False,
+                caps=caps,
+                record_receipt=False,
+                enforce_rgb_tif=True,
+            )
+            tif_str = str((exp_tif or {}).get("tif") or "")
+            tif_path = Path(tif_str) if tif_str else (tmp_dir / "doctor_probe_export.tif")
+            if tif_path.is_file() and tif_path.stat().st_size > 0:
+                from PIL import Image
+
+                with Image.open(io.BytesIO(tif_path.read_bytes())) as im_t:
+                    tif_mode = str(im_t.mode)
+                    tif_comp = str(im_t.info.get("compression") or "")
+                tif_ok = (tif_mode == "RGB") and ("lzw" in tif_comp.lower())
+        else:
+            set_lt_str_safe(op, "__so_dp_ed$", str(tmp_dir))
+            gn = str(getattr(gp, "name", "") or "DocProbeExp")
+            op.lt_exec(
+                f'win -a "{gn}"; '
+                'expGraph type:=tif filename:="doctor_probe_export" path:="%(__so_dp_ed$)" overwrite:=replace '
+                'tr.Margin:=2 tr1.Unit:=0 tr1.Width:=2 tr2.TIF.dotsperinch:=150 tr2.TIF.compression:=LZW -sw;'
+            )
+            try:
+                op.lt_exec("del -vs __so_dp_ed$;")
+            except Exception:
+                pass
+            tif_path = tmp_dir / "doctor_probe_export.tif"
+            if tif_path.is_file() and tif_path.stat().st_size > 4:
+                magic = tif_path.read_bytes()[:4]
+                tif_ok = magic in (b"II*\x00", b"MM\x00*")
+                tif_mode = "unverified_no_pil"
+                tif_comp = "unverified_no_pil"
+
+        pdf_str = safe_expgraph_pdf(
+            op,
+            gp,
+            tmp_dir,
+            "doctor_probe_export",
+            width_in=2.0,
+            margin_mode=2,
+            caps=caps,
+            record_receipt=False,
+        )
+        pdf_path = Path(pdf_str) if pdf_str else (tmp_dir / "doctor_probe_export.pdf")
+        if pdf_path.is_file() and pdf_path.stat().st_size > 16:
+            pdf_raw = pdf_path.read_bytes()
+            pdf_ok = pdf_raw.startswith(b"%PDF-") and (b"%%EOF" in pdf_raw[-1024:])
+
+        both_ok = bool(tif_ok and pdf_ok)
+        mark_capability_live(
+            "tiff_lzw",
+            state="available" if tif_ok else "unavailable",
+            detail=f"Live TIFF export checked (mode={tif_mode}, compression={tif_comp}, pdf_ok={pdf_ok}).",
+        )
+        return {
+            "status": "pass" if both_ok else "fail",
+            "tiff_ok": bool(tif_ok),
+            "tiff_mode": tif_mode,
+            "tiff_compression": tif_comp,
+            "pdf_ok": bool(pdf_ok),
+            "detail": (
+                f"Verified 24-bit {tif_mode} {tif_comp} TIFF and %PDF-/%%EOF vector PDF."
+                if both_ok
+                else f"Export verification incomplete (tiff_ok={tif_ok}, mode={tif_mode}, comp={tif_comp}, pdf_ok={pdf_ok})."
+            ),
+        }
+    except Exception as exc:
+        mark_capability_live("tiff_lzw", state="unavailable", detail=f"export_lzw_tiff_pdf probe failed: {exc}")
+        return {
+            "status": "fail",
+            "tiff_ok": bool(tif_ok),
+            "tiff_mode": tif_mode,
+            "tiff_compression": tif_comp,
+            "pdf_ok": bool(pdf_ok),
+            "detail": f"export_lzw_tiff_pdf probe error: {exc}",
+        }
+    finally:
+        try:
+            op.new()
+        except Exception:
+            pass
+
+
+def _build_anonymized_compat_report(result: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Build a strictly anonymized compatibility report with ZERO user paths, hostnames, or usernames.
+    Only includes Origin release/version/edition/ui_language, originpro/python versions, 6 probe statuses,
+    and `needs_com_text_shield`.
+    """
+    caps = result.get("capabilities") if isinstance(result.get("capabilities"), dict) else {}
+    raw_probes = result.get("probes") if isinstance(result.get("probes"), dict) else {}
+
+    safe_probe_fields = {
+        "save_opju": ("status", "header_ok"),
+        "origin_c_bridge": ("status", "compiled", "executed"),
+        "com_text_overline": ("status", "overline_detected", "needs_com_text_shield"),
+        "theme_gradient": ("status", "theme_treenode_ok", "apply_format_available"),
+        "layout_compose": ("status", "compose_oc_loaded", "layout_created"),
+        "export_lzw_tiff_pdf": ("status", "tiff_ok", "tiff_mode", "tiff_compression", "pdf_ok"),
+    }
+    clean_probes: Dict[str, Dict[str, Any]] = {}
+    for pname, allowed_keys in safe_probe_fields.items():
+        pdata = raw_probes.get(pname) if isinstance(raw_probes.get(pname), dict) else {}
+        entry: Dict[str, Any] = {}
+        for ak in allowed_keys:
+            val = pdata.get(ak)
+            if isinstance(val, str):
+                val = _COMPAT_PRIVATE_PATH_RE.sub("<redacted>", val)
+            entry[ak] = val if ak in pdata else ("unknown" if ak == "status" else None)
+        clean_probes[pname] = entry
+
+    def _clean_str(val: Any) -> str:
+        s = str(val or "").strip()
+        return _COMPAT_PRIVATE_PATH_RE.sub("<redacted>", s)
+
+    return {
+        "schema_version": 1,
+        "report_type": "originsci_anonymized_compat_report",
+        "generated_at_utc": _clean_str(result.get("probed_at_utc") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+        "platform": _clean_str(result.get("platform") or sys.platform),
+        "python_version": ".".join(str(x) for x in sys.version_info[:3]),
+        "origin_release": _clean_str(caps.get("release_name")),
+        "version_float": round(float(caps.get("version_float") or 0.0), 4),
+        "tier": _clean_str(caps.get("tier")),
+        "edition": _clean_str(caps.get("edition")),
+        "ui_language": _clean_str(caps.get("ui_language")),
+        "originpro_version": _clean_str(result.get("originpro_version")),
+        "originext_version": _clean_str(result.get("originext_version")),
+        "verification_status": _clean_str(caps.get("verification_status")),
+        "needs_com_text_shield": bool(result.get("needs_com_text_shield", True)),
+        "passed_probes": int(result.get("passed_probes") or 0),
+        "total_probes": int(result.get("total_probes") or 6),
+        "probes": clean_probes,
+    }
+
+
+def _write_anonymized_report_file(report_path: Union[str, Path], report: Dict[str, Any]) -> str:
+    rp = Path(report_path).expanduser().resolve()
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return str(rp)
+
+
+def run_live_doctor_probes(
+    op_factory: Optional[Callable[[], Any]] = None,
+    *,
+    report_path: Optional[Union[str, Path]] = None,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    """
+    Execute 6 lightweight atomic OriginPro live probes (`save_opju`, `origin_c_bridge`,
+    `com_text_overline`, `theme_gradient`, `layout_compose`, `export_lzw_tiff_pdf`),
+    persist the local capability profile cache, and optionally write an anonymized report JSON.
+    """
+    static_info = detect_installed_origins()
+    static_caps = static_info.get("capabilities") or {}
+    static_exe = str(static_info.get("active_com_server") or "").strip()
+    static_vf = float(static_caps.get("version_float") or 0.0)
+    static_op_ver = str(static_info.get("originpro_version") or "").strip()
+
+    # Fast cache hit when not forced and static identity is populated
+    if (not force_refresh) and (static_vf > 0.0 or static_exe):
+        cached = load_cached_live_profile(
+            com_exe=static_exe,
+            version_float=static_vf,
+            originpro_version=static_op_ver,
+        )
+        if isinstance(cached, dict) and isinstance(cached.get("probes"), dict):
+            probes_c = dict(cached["probes"])
+            passed_c = sum(1 for p in probes_c.values() if isinstance(p, dict) and p.get("status") == "pass")
+            needs_shield_c = bool(cached.get("needs_com_text_shield", True))
+            result_cached = dict(static_info)
+            result_cached.update(
+                {
+                    "status": "ok" if cached.get("verification_status") == "live_verified" else "partial",
+                    "probe_mode": "live_cached",
+                    "live_session_executed": False,
+                    "from_cache": True,
+                    "probed_at_utc": str(cached.get("probed_at_utc") or ""),
+                    "cache_key": str(cached.get("cache_key") or _make_live_profile_cache_key(static_exe, static_vf, static_op_ver)),
+                    "cache_path": str(_resolve_live_profile_cache_path()),
+                    "needs_com_text_shield": needs_shield_c,
+                    "probes": probes_c,
+                    "passed_probes": passed_c,
+                    "total_probes": 6,
+                }
+            )
+            anon_c = _build_anonymized_compat_report(result_cached)
+            result_cached["anonymized_report"] = anon_c
+            result_cached["report_path"] = (
+                _write_anonymized_report_file(report_path, anon_c) if report_path is not None else None
+            )
+            return result_cached
+
+    op: Any = None
+    cm_handle: Any = None
+    owned_com_session = False
+    diagnostics_extra: List[Dict[str, Any]] = []
+
+    try:
+        if op_factory is not None:
+            created = op_factory()
+            if hasattr(created, "__enter__") and hasattr(created, "__exit__") and not hasattr(created, "lt_exec"):
+                cm_handle = created
+                op = cm_handle.__enter__()
+            else:
+                op = created
+        else:
+            import originpro as op_mod
+
+            op = op_mod
+            owned_com_session = True
+            op.set_show(False)
+            op.new()
+    except Exception as exc:
+        diag = format_origin_failure_report(exc, stage="doctor_live", operation="open_origin_session")
+        diagnostics_extra.append(diag.to_dict())
+        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        empty_probes = {
+            name: {"status": "skipped", "detail": f"Origin session unavailable: {exc}"}
+            for name in (
+                "save_opju",
+                "origin_c_bridge",
+                "com_text_overline",
+                "theme_gradient",
+                "layout_compose",
+                "export_lzw_tiff_pdf",
+            )
+        }
+        err_res = dict(static_info)
+        err_res["diagnostics"] = list(static_info.get("diagnostics") or []) + diagnostics_extra
+        err_res.update(
+            {
+                "status": "error",
+                "probe_mode": "live",
+                "live_session_executed": False,
+                "from_cache": False,
+                "probed_at_utc": now_utc,
+                "cache_key": _make_live_profile_cache_key(static_exe, static_vf, static_op_ver),
+                "cache_path": None,
+                "needs_com_text_shield": True,
+                "probes": empty_probes,
+                "passed_probes": 0,
+                "total_probes": 6,
+                "summary_zh": f"实测启动 Origin COM 会话失败（{diag.code}），已跳过 6 项探针。{static_info.get('summary_zh', '')}".strip(),
+                "summary_en": f"Failed to open live Origin COM session ({diag.code}); 6 probes skipped. {static_info.get('summary_en', '')}".strip(),
+            }
+        )
+        anon_e = _build_anonymized_compat_report(err_res)
+        err_res["anonymized_report"] = anon_e
+        err_res["report_path"] = (
+            _write_anonymized_report_file(report_path, anon_e) if report_path is not None else None
+        )
+        return err_res
+
+    probes: Dict[str, Dict[str, Any]] = {}
+    live_caps: Optional[OriginCapabilities] = None
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    try:
+        reset_session_compat_state(preserve_live_op=op)
+        live_caps = detect_live_session_capabilities(op, use_cache=False)
+
+        with tempfile.TemporaryDirectory(prefix="originsci_doctor_") as td_str:
+            tmp_dir = Path(td_str)
+            probes["save_opju"] = _probe_live_save_opju(op, tmp_dir, live_caps)
+            probes["origin_c_bridge"] = _probe_live_origin_c_bridge(op)
+            probes["com_text_overline"] = _probe_live_com_text_overline(op, tmp_dir, live_caps)
+            probes["theme_gradient"] = _probe_live_theme_gradient(op, live_caps)
+            probes["layout_compose"] = _probe_live_layout_compose(op, tmp_dir)
+            probes["export_lzw_tiff_pdf"] = _probe_live_export_lzw_tiff_pdf(op, tmp_dir, live_caps)
+            try:
+                op.new()
+            except Exception:
+                pass
+    finally:
+        if cm_handle is not None:
+            try:
+                cm_handle.__exit__(None, None, None)
+            except Exception:
+                pass
+        elif owned_com_session:
+            _safe_teardown_probe_op(op)
+
+    ovl_probe = probes.get("com_text_overline") or {}
+    needs_shield = bool(ovl_probe.get("needs_com_text_shield", True))
+
+    functional_keys = (
+        "save_opju",
+        "origin_c_bridge",
+        "theme_gradient",
+        "layout_compose",
+        "export_lzw_tiff_pdf",
+    )
+    all_func_passed = all((probes.get(k) or {}).get("status") == "pass" for k in functional_keys)
+    ovl_not_failed = (ovl_probe.get("status") in ("pass", "unknown"))
+    v_status = "live_verified" if (all_func_passed and ovl_not_failed) else "live_partial"
+    passed_count = sum(1 for p in probes.values() if isinstance(p, dict) and p.get("status") == "pass")
+
+    eff_vf = float(live_caps.version_float) if (live_caps and live_caps.version_float > 0.0) else static_vf
+    eff_exe = str((live_caps.com_exe if live_caps else "") or static_exe).strip()
+    eff_ui = str((live_caps.ui_language if live_caps else "") or static_caps.get("ui_language") or "").strip()
+    eff_ed = str((live_caps.edition if live_caps else "") or static_caps.get("edition") or "").strip()
+    eff_op_ver = str((live_caps.originpro_version if live_caps else "") or static_op_ver).strip()
+    eff_ox_ver = str((live_caps.originext_version if live_caps else "") or static_info.get("originext_version") or "").strip()
+
+    final_caps = build_capabilities(
+        eff_vf,
+        has_theme_api=(probes.get("theme_gradient") or {}).get("theme_treenode_ok", True),
+        has_make_datarange=bool(live_caps.supports_make_datarange if live_caps else True),
+        originpro_version=eff_op_ver,
+        originext_version=eff_ox_ver,
+        com_exe=eff_exe,
+        ui_language=eff_ui,
+        edition=eff_ed,
+        needs_com_text_shield=needs_shield,
+        detected_via=(live_caps.detected_via if live_caps else "live_doctor_probes"),
+        verification_status=v_status,
+        originpro_installed=bool(static_info.get("originpro_installed") or op_factory is not None),
+        originext_installed=bool(static_info.get("originext_installed") or op_factory is not None),
+        win32com_installed=bool(static_info.get("win32com_installed")),
+        com_servers=static_info.get("com_servers"),
+        live_session=True,
+    )
+
+    profile_payload: Dict[str, Any] = {
+        "schema_version": 1,
+        "com_exe": eff_exe,
+        "version_float": final_caps.version_float,
+        "release_name": final_caps.release_name,
+        "tier": final_caps.tier,
+        "edition": final_caps.edition,
+        "ui_language": final_caps.ui_language,
+        "originpro_version": eff_op_ver,
+        "originext_version": eff_ox_ver,
+        "verification_status": v_status,
+        "needs_com_text_shield": needs_shield,
+        "all_critical_passed": bool(all_func_passed and ovl_not_failed),
+        "passed_probes": passed_count,
+        "total_probes": 6,
+        "probed_at_utc": now_utc,
+        "probes": probes,
+    }
+    _apply_cached_profile_to_matrix(final_caps.matrix, profile_payload)
+    _COMPAT_STATE.caps = final_caps
+
+    saved_path = save_cached_live_profile(profile_payload)
+    cache_key = _make_live_profile_cache_key(eff_exe, final_caps.version_float, eff_op_ver)
+
+    summary_zh, summary_en = _build_doctor_summaries(
+        platform_name=str(static_info.get("platform") or sys.platform),
+        caps=final_caps,
+        ready_native=bool(v_status == "live_verified" or static_info.get("ready_for_native_run")),
+        op_inst=bool(static_info.get("originpro_installed") or op_factory is not None),
+        ox_inst=bool(static_info.get("originext_installed") or op_factory is not None),
+        active_exe=eff_exe or (str(Path(sys.executable)) if op_factory is not None else ""),
+        bundled_pythons=static_info.get("bundled_pythons") or (),
+        live_profile_cached=bool(saved_path is not None),
+        live_probes_executed=True,
+        passed_probes=passed_count,
+        total_probes=6,
+    )
+
+    result: Dict[str, Any] = dict(static_info)
+    result.update(
+        {
+            "status": "ok" if v_status == "live_verified" else "partial",
+            "probe_mode": "live",
+            "live_session_executed": True,
+            "from_cache": False,
+            "probed_at_utc": now_utc,
+            "cache_key": cache_key,
+            "cache_path": str(saved_path) if saved_path is not None else None,
+            "live_profile_cached": bool(saved_path is not None),
+            "cached_live_profile": profile_payload,
+            "needs_com_text_shield": needs_shield,
+            "capabilities": final_caps.to_dict(),
+            "capability_matrix": final_caps.matrix,
+            "probes": probes,
+            "passed_probes": passed_count,
+            "total_probes": 6,
+            "ready_for_native_run": bool(v_status == "live_verified" or static_info.get("ready_for_native_run")),
+            "recommended_execution_mode": (
+                "origin_native"
+                if (v_status == "live_verified" or static_info.get("ready_for_native_run"))
+                else "offline_preview"
+            ),
+            "summary_zh": summary_zh,
+            "summary_en": summary_en,
+        }
+    )
+    anon = _build_anonymized_compat_report(result)
+    result["anonymized_report"] = anon
+    result["report_path"] = (
+        _write_anonymized_report_file(report_path, anon) if report_path is not None else None
+    )
+    return result
+
 

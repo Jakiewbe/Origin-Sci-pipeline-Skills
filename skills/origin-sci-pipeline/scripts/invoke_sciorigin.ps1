@@ -83,7 +83,7 @@ function Test-SciOriginPython {
     }
 }
 
-$KnownSubCmds = @("run", "run-batch", "validate", "doctor", "check-origin", "list-modes", "list-packs", "list-templates", "extract-style", "init-template", "scan", "inspect", "inspect-opju", "audit-opju", "audit-paper", "deploy", "rollback", "inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit")
+$KnownSubCmds = @("run", "run-batch", "validate", "doctor", "check-origin", "list-modes", "list-packs", "list-templates", "extract-style", "init-template", "scan", "inspect", "propose", "inspect-opju", "audit-opju", "audit-paper", "deploy", "rollback", "inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit")
 $SubCmd = ""
 $SubCmdIdx = -1
 for ($i = 0; $i -lt $PipelineArgs.Count; $i++) {
@@ -178,8 +178,9 @@ if ($SubCmd -eq "init-template" -and $SubCmdIdx -ge 0) {
         }
     }
 }
+$DoctorLive = ($SubCmd -in @("doctor", "check-origin")) -and ($PipelineArgs -contains "--live")
 $NeedsOriginPro = (-not $HasSkipOrigin) -and (-not $HasHelpFlag) -and (
-    ($SubCmd -in @("run", "inspect-opju", "audit-opju", "inspect-project", "apply-edit")) -or $InspectsOriginAsset -or $ExtractsLiveStyle -or $InitsFromLiveAsset
+    ($SubCmd -in @("run", "inspect-opju", "audit-opju", "inspect-project", "apply-edit")) -or $InspectsOriginAsset -or $ExtractsLiveStyle -or $InitsFromLiveAsset -or $DoctorLive
 )
 
 $SelectedPy = $null
@@ -191,30 +192,124 @@ if ($env:SCIORIGIN_PYTHON -and $env:SCIORIGIN_PYTHON.Trim().Length -gt 0) {
     if (-not $PinnedPy) {
         Write-LauncherErrorJson -ErrorCode "ERR_PYTHON_INVALID" `
             -Message "SCIORIGIN_PYTHON could not be resolved to an existing executable: $PinnedRaw" `
-            -Hint "Set SCIORIGIN_PYTHON to an absolute Python 3.10+ executable path (e.g. py311\python.exe) or unset SCIORIGIN_PYTHON for auto-discovery." `
+            -Hint 'Set a valid Python 3.10+ path via: $env:SCIORIGIN_PYTHON = "<path-to-python310+>\python.exe" (or clear it with: Remove-Item Env:SCIORIGIN_PYTHON -ErrorAction SilentlyContinue).' `
             -PythonChecked $PinnedRaw
     }
     $PinnedStatus = Test-SciOriginPython $PinnedPy
     if ($PinnedStatus -eq "invalid") {
         Write-LauncherErrorJson -ErrorCode "ERR_PYTHON_INVALID" `
             -Message "SCIORIGIN_PYTHON does not point to a valid Python 3.10+ interpreter: $PinnedPy" `
-            -Hint "Set SCIORIGIN_PYTHON to a Python 3.10+ executable (e.g. py311\python.exe) or unset SCIORIGIN_PYTHON for auto-discovery." `
+            -Hint 'Point SCIORIGIN_PYTHON to Python 3.10+ via: $env:SCIORIGIN_PYTHON = "<path-to-python310+>\python.exe" (or unset it for auto-discovery: Remove-Item Env:SCIORIGIN_PYTHON -ErrorAction SilentlyContinue).' `
             -PythonChecked $PinnedPy
     }
     if ($NeedsOriginPro -and ($PinnedStatus -ne "originpro")) {
         Write-LauncherErrorJson -ErrorCode "ERR_ORIGINPRO_MISSING" `
             -Message "SCIORIGIN_PYTHON ($PinnedPy) lacks the 'originpro' package required for native OriginPro execution." `
-            -Hint "Install originpro in this Python 3.10+ environment, point SCIORIGIN_PYTHON to an environment with originpro, or explicitly pass --skip-origin for offline preview." `
+            -Hint "Run: & `"$PinnedPy`" -m pip install originpro  (or set `$env:SCIORIGIN_PYTHON = `"<path-to-python-with-originpro>\python.exe`", or pass --skip-origin for offline preview)." `
             -PythonChecked $PinnedPy
     }
     $SelectedPy = $PinnedPy
 } else {
-    # 2. Auto-discovery across active envs, local venvs, user Python3*, conda roots, py launcher, and PATH
+    # 2. Auto-discovery across active envs, local venvs, user Python3*, conda roots, Origin bundled Python, py launcher, and PATH
     $Candidates = @()
     function Add-CandidatePy([string]$RawPath) {
         $resolved = Resolve-SciOriginPythonPath $RawPath
         if ($resolved -and ($script:Candidates -notcontains $resolved)) {
             $script:Candidates += $resolved
+        }
+    }
+
+    function Add-OriginBundledPyFromDir([string]$RawDirOrExe) {
+        if (-not $RawDirOrExe) { return }
+        $clean = $RawDirOrExe.Trim().Trim('"').Trim("'")
+        if (-not $clean) { return }
+        if ($clean -match '(.+?\.exe)\b') {
+            $clean = $Matches[1].Trim().Trim('"')
+        }
+        $targetDir = $clean
+        if ($clean.ToLowerInvariant().EndsWith(".exe")) {
+            if (Test-Path -LiteralPath $clean -PathType Leaf) {
+                try {
+                    $clean = (Resolve-Path -LiteralPath $clean).ProviderPath
+                } catch {}
+            }
+            $targetDir = Split-Path -Parent $clean
+        }
+        if (-not $targetDir -or (-not (Test-Path -LiteralPath $targetDir -PathType Container))) {
+            return
+        }
+        try {
+            $targetDir = (Resolve-Path -LiteralPath $targetDir).ProviderPath
+        } catch {}
+        Add-CandidatePy (Join-Path $targetDir "Python\python.exe")
+        $pySub = Join-Path $targetDir "Python"
+        if (Test-Path -LiteralPath $pySub -PathType Container) {
+            Get-ChildItem -LiteralPath $pySub -Directory -Filter "Python3*" -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending | ForEach-Object {
+                    Add-CandidatePy (Join-Path $_.FullName "python.exe")
+                }
+        }
+    }
+
+    function Add-OriginBundledPythonCandidates {
+        # 2a. COM LocalServer32 (Origin.ApplicationSI / Origin.Application)
+        foreach ($progId in @("Origin.ApplicationSI", "Origin.Application")) {
+            try {
+                $clsid = (Get-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\$progId\CLSID" -ErrorAction SilentlyContinue).'(default)'
+                if ($clsid) {
+                    $srv = (Get-ItemProperty -Path "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\LocalServer32" -ErrorAction SilentlyContinue).'(default)'
+                    if ($srv) { Add-OriginBundledPyFromDir ([string]$srv) }
+                }
+            } catch {}
+        }
+
+        # 2b. Registry HKLM / HKCU Software\OriginLab (and WOW6432Node)
+        $regBases = @(
+            "HKLM:\SOFTWARE\OriginLab",
+            "HKLM:\SOFTWARE\WOW6432Node\OriginLab",
+            "HKCU:\SOFTWARE\OriginLab",
+            "HKCU:\SOFTWARE\WOW6432Node\OriginLab"
+        )
+        $valProps = @("Path", "InstallDir", "InstallPath", "Dir", "Exe", "Executable Path")
+        foreach ($rb in $regBases) {
+            try {
+                if (-not (Test-Path -Path $rb)) { continue }
+                $subKeys = Get-ChildItem -Path $rb -ErrorAction SilentlyContinue
+                foreach ($sk in $subKeys) {
+                    if (-not $sk.PSChildName.ToLowerInvariant().StartsWith("origin")) { continue }
+                    $props = Get-ItemProperty -Path $sk.PSPath -ErrorAction SilentlyContinue
+                    if ($props) {
+                        foreach ($vp in $valProps) {
+                            $v = $props.$vp
+                            if ($v) { Add-OriginBundledPyFromDir ([string]$v) }
+                        }
+                    }
+                    $intlPath = Join-Path $sk.PSPath "International"
+                    if (Test-Path -Path $intlPath) {
+                        $iprops = Get-ItemProperty -Path $intlPath -ErrorAction SilentlyContinue
+                        if ($iprops) {
+                            foreach ($ivp in @("Executable Path", "InstallDir", "InstallPath")) {
+                                $iv = $iprops.$ivp
+                                if ($iv) { Add-OriginBundledPyFromDir ([string]$iv) }
+                            }
+                        }
+                    }
+                }
+            } catch {}
+        }
+
+        # 2c. Standard OriginLab install roots on C:\ and D:\
+        foreach ($origRoot in @(
+            "C:\Program Files\OriginLab",
+            "C:\Program Files (x86)\OriginLab",
+            "D:\Program Files\OriginLab",
+            "D:\Program Files (x86)\OriginLab"
+        )) {
+            if (Test-Path -LiteralPath $origRoot -PathType Container) {
+                Get-ChildItem -LiteralPath $origRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object {
+                    Add-OriginBundledPyFromDir $_.FullName
+                }
+            }
         }
     }
 
@@ -259,6 +354,8 @@ if ($env:SCIORIGIN_PYTHON -and $env:SCIORIGIN_PYTHON.Trim().Length -gt 0) {
         }
     }
 
+    Add-OriginBundledPythonCandidates
+
     $PyLauncher = (Get-Command py -ErrorAction SilentlyContinue)
     if ($PyLauncher) {
         $prevEap = $ErrorActionPreference
@@ -289,16 +386,21 @@ if ($env:SCIORIGIN_PYTHON -and $env:SCIORIGIN_PYTHON.Trim().Length -gt 0) {
 
     if (-not $SelectedPy) {
         if ($NeedsOriginPro) {
+            $InstallHint = if ($FallbackPy310) {
+                "Run: & `"$FallbackPy310`" -m pip install originpro  (or set `$env:SCIORIGIN_PYTHON = `"<path-to-python-with-originpro>\python.exe`", or pass --skip-origin for offline preview)."
+            } else {
+                'Install Python 3.10+ and run: python -m pip install originpro  (or set $env:SCIORIGIN_PYTHON = "<path-to-python-with-originpro>\python.exe", or pass --skip-origin for offline preview).'
+            }
             Write-LauncherErrorJson -ErrorCode "ERR_ORIGINPRO_MISSING" `
                 -Message "No Python 3.10+ environment with 'originpro' was found for native OriginPro execution." `
-                -Hint "Install originpro in Python 3.10+ (e.g. conda env py311), set SCIORIGIN_PYTHON, or explicitly pass --skip-origin for offline preview." `
+                -Hint $InstallHint `
                 -PythonChecked $FallbackPy310
         } elseif ($FallbackPy310) {
             $SelectedPy = $FallbackPy310
         } else {
             Write-LauncherErrorJson -ErrorCode "ERR_PYTHON_NOT_FOUND" `
                 -Message "No usable Python 3.10+ environment was found." `
-                -Hint "Install Python 3.10+ with dependencies (pip install numpy scipy pandas openpyxl pillow matplotlib; plus originpro on Windows) or set SCIORIGIN_PYTHON."
+                -Hint 'Install Python 3.10+ and run: python -m pip install originpro numpy scipy pandas openpyxl pillow matplotlib  (or set $env:SCIORIGIN_PYTHON = "<path-to-python310+>\python.exe").'
         }
     }
 }

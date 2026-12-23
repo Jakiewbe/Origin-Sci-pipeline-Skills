@@ -3,7 +3,7 @@
 </p>
 <p align="center">
   <img src="https://img.shields.io/badge/version-9.4.2-1D4ED8?style=flat-square" alt="Version 9.4.2" />
-  <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
+  <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
   <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
   <img src="https://img.shields.io/badge/agents-WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
@@ -71,8 +71,8 @@
 
 ### 依赖与安装
 
-- **系统与 Origin**：Windows 10/11 加桌面版 OriginPro。OriginPro `2024 / 10.1` 已做过本机实机验证，`2018–2026+` 与 `9.0–2017` 提供对应适配。macOS、Linux 或云端环境加 `--skip-origin` 可导出 300 DPI 离线预览、`_qa_previews` 和 `Source_Data.xlsx`。同时附带 `*_repro_config.json`，带回 Windows 可直接重建 `.opju`。
-- **Python（3.10–3.12）**：把依赖装进同一个 Python 3.10+ 环境。确保它和 `invoke_sciorigin.ps1` 自动发现（或 `SCIORIGIN_PYTHON` 指定）的解释器一致：
+- **系统与 Origin**：Windows 10/11 加桌面版 OriginPro。**OriginPro 2021–2026+ 为一等支持**（`2024 / 10.1` 已全量实机验证；其余 2021–2026+ 版本运行一次 `doctor --live` 即可 5 秒完成本机 6 项实测并自动缓存档案；`2018–2020b` 与旧版 `.opj` 仍保留兼容兜底）。macOS、Linux 或云端环境加 `--skip-origin` 可导出 300 DPI 离线预览、`_qa_previews` 和 `Source_Data.xlsx`，同时附带 `*_repro_config.json`，带回 Windows 可直接重建 `.opju`。
+- **Python（3.10–3.12）**：把依赖装进同一个 Python 3.10+ 环境，`invoke_sciorigin.ps1` 会自动搜索常见 Conda/venv 与 Origin 内置 Python（也可通过 `SCIORIGIN_PYTHON` 锁定）：
   ```powershell
   pip install originpro numpy scipy pandas openpyxl pillow matplotlib
   ```
@@ -96,11 +96,14 @@
 Windows 下优先走 [`invoke_sciorigin.ps1`](./skills/origin-sci-pipeline/scripts/invoke_sciorigin.ps1)。它会自动切 UTF-8、检查 Python `>= 3.10` 并锁定 `SCIORIGIN_PYTHON`。缺 `originpro` 时直接返回 `ERR_ORIGINPRO_MISSING`（退出码 `2`），不会悄悄退回离线模式。
 
 ```powershell
-# 1. 不启动 Origin64.exe，直接检查本机 Origin 版本、COM 接口状态，并列出支持的模式与学科预设
+# 1. 不启动 Origin64.exe 静态自检（含中文摘要与一行修复建议）；加 --live 可 5 秒实测本机 6 项核心能力并缓存档案
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 doctor
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 doctor --live --report .\origin_compat_report.json
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 list-modes
 
-# 2. 只读查看 CSV/Excel 列信息（加 --suggest 可顺带生成配图建议），或查看旧 .opju 的工作表与图页
+# 2. 推荐黄金路径（适合 WorkBuddy / DeepSeek / DSH 等文本 Agent）：一键读取 CSV/Excel 直接起草可运行的 UTF-8 配置
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 propose ".\processed_curves.csv" -o .\csv_task.json
+# 或只读查看表头与配图建议（兼容旧命令），以及查看旧 .opju 的工作表与图页
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect ".\processed_curves.csv" --suggest
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect-opju "D:\Projects\Figure1.opju"
 
@@ -203,16 +206,16 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
   ```
   脚本会集中核对期刊栏宽、字体字号、线宽、共享样品的颜色/线型/标记，以及配置和数据文件的 `SHA-256`，把来源漂移、重名歧义和对应图号写成结构化 JSON。配置来源需声明数据哈希；二进制 `.opju` 需提供同哈希绑定的只读页面快照，这一步不能替代 Origin 原生重开核验。样板复现同样走 `run --stage --batch-id` → `deploy` / `rollback`，手改目标照常受保护。
 
-### 3. 配图建议、自动审图评分与同会话自愈
+### 3. 智能起草（`propose`）、空间摘要（`spatial_digest`）、自动审图与同会话自愈
 
-- **先看表给配图草案**：`inspect table.csv --suggest` 会对 CSV、TSV 和 Excel 首张表返回 `chart_recommendation`。把其中的 `starter_config` 存在数据文件同目录就能直接跑 `validate`。列名和单位照搬表头原文，是否切对数轴、横向条形图或拆面板交给作者决定；缺有效 X、Y 列时草案返回 `null`。MCP 客户端对应调用 `inspect_data(suggest=True)`。
+- **一键起草可运行配置（`propose` 黄金路径）**：面对真实仪器导出的宽表或带误差列数据，直接跑 `propose table.csv -o task.json`（完全兼容 `inspect table.csv --suggest` 与 MCP `inspect_data(suggest=True)`）。它会自动配对 `*_SD` / `*_SE` / `误差` 等误差列、识别单位冲突时拆成双 Y 轴或双面板、按中英文关键词匹配 13 套学科预设、在点数密集时改用纯线并给长分类名加旋转，并把每条推断透明写进 `assumptions` 和 `alternatives`，不改原始数据、也不擅自强切对数轴。WorkBuddy、DSH、DeepSeek 等纯文本/国内模型只要走 `doctor` → `propose data.csv -o task.json` → `run task.json` 三步就能直接出图。
 - **同会话草稿自愈（`--auto-heal 2`）**：`run task.json --auto-heal 2` 会在同一次 Origin 会话里先导出 120 DPI PNG 草稿跑视觉检查，发现排版缺陷后最多自动试改 2 轮白名单补丁，收敛后再一次性保存 `.opju` 和最终印刷文件。配置文件里的 `auto_heal` 可被命令行参数覆盖，默认 `2`，填 `0` 跳过草稿。该机制仅作用于声明式语法及其别名，扩展脚本、存量工程更新和模板工作流不重放；离线模式只检查 Matplotlib 预览。MCP 客户端对应 `render_plot(auto_heal=2)`。
-- **五维评分卡与硬阻断**：每次导出后自动跑 `audit_rendered_deliverables`，结果写入 `quality_audit.json` 的 `visual_report`（含 `layout`、`legend`、`typography`、`data_utilization`、`palette` 五项分值、文字空间诊断和前三条修复建议）。各项满分 100，每个视觉错误扣 40、警告扣 15、最低 0，总分取均值。
-  - **硬阻断项**：透明或带框图例遮挡曲线（`ERR_VISUAL_LEGEND_COLLISION`）、文字内框重叠超过 20%（`ERR_VISUAL_TEXT_OVERLAP`）、文字越框（`ERR_VISUAL_TEXT_OVERFLOW`）、画框占比过小（`ERR_VISUAL_PLOT_AREA_TOO_SMALL`）。
+- **五维评分卡、`spatial_digest` 盲看摘要与硬阻断**：每次导出后自动跑 `audit_rendered_deliverables`，结果写入 `quality_audit.json` 的 `visual_report`（含 `layout`、`legend`、`typography`、`data_utilization`、`palette` 五项分值、**12 行以内的纯文本 `spatial_digest` 空间摘要**和前三条修复建议）。`spatial_digest` 直接汇报画框占比、四边留白、图例落点与最空角落、刻度拥挤比和可直接粘贴的 JSON 补丁，纯文本模型不用看图也能精准微调排版。各项满分 100，每个视觉错误扣 40、警告扣 15、最低 0，总分取均值。
+  - **硬阻断项**：透明或带框图例遮挡曲线（`ERR_VISUAL_LEGEND_COLLISION`）、文字内框重叠超过 20%（`ERR_VISUAL_TEXT_OVERLAP`）、文字越框（`ERR_VISUAL_TEXT_OVERFLOW`）、画框占比过小（`ERR_VISUAL_PLOT_AREA_TOO_SMALL`）以及严重刻度重叠（`ERR_VISUAL_TICK_OVERLAP`）。
   - **提醒与人工复核项**：白底对比度低于 `1.8` 或同面板系列色距 $\Delta E_{76} < 12$ 时给配色提醒；刻度按物理尺寸估算会拥挤时给排版提醒；数据跨度不足轴范围 20%，或正值在线性轴上跨三个数量级时，只建议人工复核轴范围或尺度，绝不擅自改数据或轴刻度。
   - **只进不退保护**：`auto_heal_history` 记录每轮试改，依次比较视觉阻断数、警告数和总分。只有严格变好才采纳，持平或变差立即回退，再尝试下一条可用建议。最终交付文件会重新审计；`export.trim_pad_px: 24` 用于给 `tight_in_page` 留出均匀白边。评分只反映已检查的视觉证据，交稿前仍需核对交付状态、科学审计和最终预览。
 - **批量共享会话出图（`run-batch`）**：`run-batch cfg1.json cfg2.json` 或 `run-batch --manifest batch.json` 会复用单次 Origin 会话连续画完多张图，省掉每张图重复冷启动的耗时。支持 `--continue-on-error` 与 `--stage --batch-id`，汇总返回每张图的 `visual_report` 和会话复用统计。
-- **可选外挂视觉审图（`--visual-critic`）**：默认完全关闭，零外网调用。显式开启 `cmd:<脚本>` 或 `openai_compat`（端点、模型与密钥仅从环境变量读取）时，只发送压缩 JPEG 预览与评分摘要。返回补丁同样走白名单过滤和非退化回退保护，日志与审计文件自动脱敏密钥。
+- **可选外挂 VLM 视觉审图（`--visual-critic`）**：默认完全关闭，零外网调用。需要多模态复核时，支持一行预设开启 `doubao`、`qwen`、`glm`、`gemini`、`openai_compat` 或本地 `cmd:<脚本>`（端点、模型与 API 密钥只从环境变量读取，日志与审计自动脱敏），只发送压缩 JPEG 预览与 `visual_report`。返回补丁同样走白名单过滤和非退化回退保护。
 - **受控底层微调与局部编辑**：需要直接改 Origin 底层属性时，加 `--allow-origin-extension` 由 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) 校验文件 SHA-256、限制 17 项 LabTalk 白名单或在 `python -I -S` 隔离进程中生成补丁。想在已有 `.opju` 上做局部样式精修，可用 [`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) 工作区或可选 MCP 适配器（详见[局部编辑与 MCP](#edit-workspace)）。
 
 ### 4. 内置模式与模块分层
@@ -547,18 +550,27 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 <a id="compatibility"></a>
 
-## OriginPro 版本支持与边界
+## OriginPro 版本支持（2021–2026+ 一等支持）
 
-版本探测和兼容回退由 [`origin_compat.py`](./skills/origin-sci-pipeline/scripts/origin_compat.py) 自动完成，运行 `doctor` 即可查看本机 9 项接口支持状态。
+不用纠结手头的 Origin 是 2021、2022b、2024 还是 2025/2026：[`origin_compat.py`](./skills/origin-sci-pipeline/scripts/origin_compat.py) 已把 **OriginPro 2021–2026+** 设为默认一等支持档位，并自带 5 秒本机 6 项实测自检（`.opju` 保存、Origin C 桥、COM 文本防横线探针、渐变主题、LayoutPage 拼图、LZW TIFF/PDF 导出）。跑一次就会自动把本机实测档案缓存到 `%LOCALAPPDATA%\OriginSci\live_profile_v1.json`，后续出图直接按本机实测结果启用或跳过防横线保护：
 
-| OriginPro 版本 | 工程保存格式 | 兼容档位 | 验证状态 | 说明 |
-| :--- | :---: | :--- | :--- | :--- |
-| **2024 (`10.1`)** | `.opju` | `full_native` | `live_verified` | 本机实机全量验证（含 `compose_figure`、`render_template`、`update_existing`） |
-| **2023 (`10.0`), 2025–2026+ (`10.2+`)** | 仅 `.opju` | `full_native` | `docs_inferred` | Origin 2023 起移除 `.opj` 保存接口，写入 `.opj` 时自动改存 `.opju` 并提示 |
-| **2021–2022b (`9.8–9.95`)** | `.opju` / `.opj` | `full_native` | `docs_inferred` | 支持原生 `originpro`、`.otpu` 模板与 LZW TIFF |
-| **2018–2020b (`9.5–9.75`)** | `.opju` / `.opj` | `compat_native` | `unverified_legacy` | 经 `OriginExt` COM 适配，模板自动回退 `.otp` |
-| **9.0–2017 (`9.0–9.4`)** | 仅 `.opj` | `legacy_opj` | `unverified_legacy` | 经 `win32com` 旧接口导出 `.opj` |
-| **无 Origin (`--skip-origin`)** | 无 | 离线模式 | `live_verified` | 导出 `Source_Data.xlsx`、300 DPI 离线预览 PNG、`_qa_previews` 与可复现 `*_repro_config.json`；`compose_figure` 与 `origin_extension` 需真实 Origin 会话 |
+```powershell
+# 5 秒本机实测（自动缓存档案，不关闭你已打开的 Origin64.exe；--report 输出脱敏 JSON，不含任何用户名或路径）
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 doctor --live --report .\origin_compat_report.json
+```
+
+| OriginPro 版本 | 支持等级 | 工程格式 | 说明 |
+| :--- | :--- | :---: | :--- |
+| **OriginPro 2021–2026+（`9.8–10.3+`）** | **一等支持（`full_native`）** | `.opju` | `2024 (10.1)` 已全量实机验证；其余 2021–2026+ 跑一次 `doctor --live` 即可升级为本机 `live_verified`（2023+ 起写 `.opj` 自动转存 `.opju`） |
+| **无 Origin（`--skip-origin`）** | **全平台离线模式** | 无（附复现配置） | macOS / Linux / 云端直接导出 300 DPI PNG 预览、`_qa_previews`、`Source_Data.xlsx` 和 `*_repro_config.json`，带回 Windows 一键重建 `.opju` |
+
+<details>
+<summary><strong>旧版 Origin 兼容说明（2018–2020b / 9.0–2017，保留兼容兜底）</strong></summary>
+
+- **OriginPro 2018–2020b（`9.5–9.75` · `compat_native`）**：保留 `OriginExt` COM 适配，支持 `.opju`/`.opj` 保存，模板自动回退 `.otp`（未做逐版实机全测，属于旧版兼容兜底）。
+- **Origin 9.0–2017（`9.0–9.4` · `legacy_opj`）**：保留 `win32com` 旧接口导出 `.opj` 与 Pillow 导出兜底；不支持 `.opju` / `.otpu` / 原生 `compose_figure`。
+
+</details>
 
 ---
 
@@ -583,8 +595,8 @@ origin-sci-pipeline/
     ├── SKILL.md                                    # 跨 Agent 技能入口与固定 5 步工作流
     ├── presets/                                    # 通用样式、13 种学科样式、期刊栏宽与图型目录
     └── scripts/                                    # 4 层无环架构（L0 基础 -> L1 几何/I-O -> L2 引擎 -> L3 编排）
-        ├── invoke_sciorigin.ps1                    # Python >=3.10 + originpro 启动脚本（UTF-8、-B 零字节码、缺依赖不静默降级）
-        ├── run_pipeline.py                         # [L3] CLI 编排入口（doctor/inspect/extract-style/audit-opju/audit-paper/validate/run/run-batch/deploy/rollback）
+        ├── invoke_sciorigin.ps1                    # Python >=3.10 + originpro 启动脚本（支持 Conda/Origin 内置 Python、doctor --live、propose、UTF-8/-B）
+        ├── run_pipeline.py                         # [L3] CLI 编排入口（doctor/propose/inspect/extract-style/audit-opju/audit-paper/validate/run/run-batch/deploy/rollback）
         ├── native_workflows.py                     # [L3] 语法出图、render_template、update_existing 与 compose_figure 编排
         ├── domain_workflows.py                     # [L3] 14 种可选表征/谱学/电化学领域工作流编排
         ├── chart_grammar.py                        # [L2] 34 种声明式图型编译器与多维/L 型语法路由
@@ -599,7 +611,7 @@ origin-sci-pipeline/
         ├── layout_solver.py                        # [L1] 多面板 plot_area 求解器、组图 LU 量化与轴标题单位拼接
         ├── origin_project_io.py                    # [L1] PE 文件夹隔离导入、公式/锁保护副本更新与只读重开快照
         ├── parsers.py / fitting.py / stat_engine.py / electrochem_transforms.py   # [L1] 可选解析、分峰、统计与电化学变换
-        ├── origin_compat.py                        # [L0] 零依赖 9 项 doctor 接口检测、版本回退链与缓存 Origin C 桥
+        ├── origin_compat.py                        # [L0] 零依赖 doctor / 6 项 live 探针、本地能力档案缓存、版本回退链与 Origin C 桥
         ├── origin_theme.py                         # [L0] L0–L4 五层样式合并、复现主题选址、色距对比度与独立 export 契约
         ├── tabular_core.py                         # [L0] 零学科表格读取、表头嗅探、严格布尔与 SHA-256 基础工具
         ├── curve_models.py / excel_exporter.py     # [L0] 9 类回归置信带模型与 Source_Data.xlsx 导出器

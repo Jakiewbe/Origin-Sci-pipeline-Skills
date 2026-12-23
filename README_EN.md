@@ -3,7 +3,7 @@
 </p>
 <p align="center">
   <img src="https://img.shields.io/badge/version-9.4.2-1D4ED8?style=flat-square" alt="Version 9.4.2" />
-  <img src="https://img.shields.io/badge/OriginPro-2018--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2018-2026+" />
+  <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
   <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
   <img src="https://img.shields.io/badge/agents-WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
@@ -71,8 +71,8 @@ When scripting or delegating Origin plots to an agent, four failure modes waste 
 
 ### Requirements & Install
 
-- **OS & OriginPro**: Windows 10/11 with desktop OriginPro. OriginPro `2024 / 10.1` is live-verified end-to-end; adapters cover `2018–2026+` and `9.0–2017`. On macOS, Linux, or cloud sandboxes, pass `--skip-origin` to produce 300 DPI offline previews, `_qa_previews`, `Source_Data.xlsx`, and a `*_repro_config.json` ready to rebuild `.opju` on Windows.
-- **Python (3.10–3.12)**: Install dependencies into the same Python 3.10+ interpreter discovered by `invoke_sciorigin.ps1` (or pinned via `SCIORIGIN_PYTHON`):
+- **OS & OriginPro**: Windows 10/11 with desktop OriginPro. **OriginPro 2021–2026+ is first-class supported** (`2024 / 10.1` is live-verified end-to-end; run `doctor --live` once on any 2021–2026+ release for a 5-second 6-probe check and automatic local profile cache; `2018–2020b` and legacy `.opj` stay intact as legacy best-effort). On macOS, Linux, or cloud sandboxes, pass `--skip-origin` to produce 300 DPI offline previews, `_qa_previews`, `Source_Data.xlsx`, and a `*_repro_config.json` ready to rebuild `.opju` on Windows.
+- **Python (3.10–3.12)**: Install dependencies into a Python 3.10+ environment; `invoke_sciorigin.ps1` auto-discovers common Conda/venv setups and Origin's bundled Python (or pin explicitly with `SCIORIGIN_PYTHON`):
   ```powershell
   pip install originpro numpy scipy pandas openpyxl pillow matplotlib
   ```
@@ -96,11 +96,14 @@ After cloning, use `install_skill.ps1` (stages into a temp directory and verifie
 On Windows, run through [`invoke_sciorigin.ps1`](./skills/origin-sci-pipeline/scripts/invoke_sciorigin.ps1). It enables UTF-8, checks Python `>= 3.10`, locks `SCIORIGIN_PYTHON`, and never silently falls back to `--skip-origin` (missing `originpro` returns structured JSON `ERR_ORIGINPRO_MISSING` with exit code `2`).
 
 ```powershell
-# 1. Inspect local Origin version and 9 interface checks without launching Origin64.exe; list all modes and presets
+# 1. Static check without launching Origin64.exe (plain summary + 1-line fix); add --live for a 5-second 6-probe live check + cache
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 doctor
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 doctor --live --report .\origin_compat_report.json
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 list-modes
 
-# 2. Read-only inspection of CSV/Excel columns (add --suggest for a starter config) or an existing .opju
+# 2. Golden Path (ideal for WorkBuddy / DeepSeek / DSH / text-only agents): inspect CSV/Excel and write a runnable UTF-8 config in 1 command
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 propose ".\processed_curves.csv" -o .\csv_task.json
+# Or inspect raw columns with suggestions (backwards-compatible) / inspect an existing .opju
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect ".\processed_curves.csv" --suggest
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 inspect-opju "D:\Projects\Figure1.opju"
 
@@ -203,16 +206,16 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
   ```
   It checks journal column width, font family/sizes, line widths, shared-sample colors/line styles/markers, and config/data `SHA-256` hashes, reporting source drift, ambiguous names, and affected figure IDs in structured JSON. Config entries require declared data hashes; binary `.opju` entries require a hash-bound read-only page snapshot, and this audit does not replace native Origin reopen verification. Staged samples still follow `run --stage --batch-id` → `deploy` / `rollback` with manual-edit protection intact.
 
-### 3. Chart Recommendations, Visual Scorecard & Auto-Heal
+### 3. Smart Proposals (`propose`), Spatial Digest, Visual Scorecard & Auto-Heal
 
-- **Starter config from table inspection**: `inspect table.csv --suggest` returns `chart_recommendation` for CSV, TSV, and the first sheet of Excel files. Save `starter_config` next to the data file and run `validate`. Column names and units stay verbatim from headers; log axes, horizontal bars, and panel splits are left for the author to confirm (`null` starter if X/Y columns cannot be inferred). MCP exposes this via `inspect_data(suggest=True)`.
+- **One-command starter config (`propose` Golden Path)**: Run `propose table.csv -o task.json` (also wired to `inspect table.csv --suggest` and MCP `inspect_data(suggest=True)`) on real messy CSV/Excel tables. It auto-pairs `*_SD` / `*_SE` error columns instead of plotting them as extra curves, splits mismatched physical Y units into dual-Y or 2-panel layouts, matches all 13 discipline presets, applies pure-line defaults for dense curves and tick rotation for long categories, and lists every assumption transparently under `assumptions` and `alternatives` without altering raw values or forcing log scales. Text-only and domestic agents (WorkBuddy, DSH, DeepSeek) only need `doctor` → `propose data.csv -o task.json` → `run task.json`.
 - **Same-session draft auto-heal (`--auto-heal 2`)**: `run task.json --auto-heal 2` renders a 120 DPI PNG draft inside one shared Origin COM session, tries up to 2 allowlisted layout/style patches when visual defects appear, and writes the final `.opju` and print deliverables once converged. The CLI flag overrides `auto_heal` in config (default `2`; `0` skips drafts). It applies to declarative grammar modes and aliases; extension scripts, `update_existing`, and templates are not replayed. Offline runs check Matplotlib previews only. MCP exposes `render_plot(auto_heal=2)`.
-- **Five-dimension scorecard & hard gates**: Every render runs `audit_rendered_deliverables` and writes `visual_report` into `quality_audit.json` (`layout`, `legend`, `typography`, `data_utilization`, `palette` subscores, text spatial summary, and top 3 actions). Each subscore starts at 100 (`-40` per visual error, `-15` per warning, floor `0`; total score is the average).
-  - **Blocking checks**: Transparent or framed legend covering data (`ERR_VISUAL_LEGEND_COLLISION`), text core overlap `> 20%` (`ERR_VISUAL_TEXT_OVERLAP`), text outside frame/page (`ERR_VISUAL_TEXT_OVERFLOW`), and shrunk plot area (`ERR_VISUAL_PLOT_AREA_TOO_SMALL`).
+- **Five-dimension scorecard, `spatial_digest` & hard gates**: Every render runs `audit_rendered_deliverables` and writes `visual_report` into `quality_audit.json` (`layout`, `legend`, `typography`, `data_utilization`, `palette` subscores, a compact **<=12-line plain-text `spatial_digest`**, and top 3 actions). `spatial_digest` summarizes plot-area coverage, four-edge margins, legend coordinates & cleanest empty corner, tick-crowding ratio, and concrete JSON patches so text-only agents can inspect and refine figure geometry without multimodal vision. Each subscore starts at 100 (`-40` per visual error, `-15` per warning, floor `0`; total score is the average).
+  - **Blocking checks**: Transparent or framed legend covering data (`ERR_VISUAL_LEGEND_COLLISION`), text core overlap `> 20%` (`ERR_VISUAL_TEXT_OVERLAP`), text outside frame/page (`ERR_VISUAL_TEXT_OVERFLOW`), shrunk plot area (`ERR_VISUAL_PLOT_AREA_TOO_SMALL`), and severe unrotated X-tick overlap (`ERR_VISUAL_TICK_OVERLAP`).
   - **Warnings & manual advisories**: White-background contrast `< 1.8` or pairwise panel $\Delta E_{76} < 12$ triggers palette warnings; tick crowding is estimated from physical font width; data spanning `< 20%` of axis range or positive data spanning 3+ decades on a linear axis only advises manual review without altering scientific data or axis scales.
   - **Monotonic rollback protection**: `auto_heal_history` logs every round and ranks candidates by `(visual errors, warnings, -score)`. Only strict improvements are accepted; ties or regressions roll back and move to the next candidate hint. Final deliverables are re-audited, and `export.trim_pad_px: 24` adds uniform padding under `tight_in_page`. Scores reflect checked visual evidence only and do not replace scientific review or final visual inspection.
 - **Shared-session batch rendering (`run-batch`)**: `run-batch cfg1.json cfg2.json` or `run-batch --manifest batch.json` renders multiple figures inside one shared headless Origin COM session, avoiding repeated cold starts. Supports `--continue-on-error` and `--stage --batch-id`, returning per-figure `visual_report` summaries and session reuse stats.
-- **Opt-in external visual critic (`--visual-critic`)**: Disabled by default (zero network or subprocess calls). When explicitly enabled via `cmd:<adapter>` or `openai_compat` (endpoint, model, and API key read from environment variables only), sends only a compressed JPEG preview (`<=960 px`, `<=180 KB`) and `visual_report`. Returned patches pass through the same allowlist and non-regression rollback gate, with credentials redacted from logs and receipts.
+- **Opt-in external VLM critic (`--visual-critic`)**: Disabled by default (zero network or subprocess calls). Opt in with one-word presets `doubao`, `qwen`, `glm`, `gemini`, `openai_compat`, or local `cmd:<adapter>` (endpoint, model, and API key read from environment variables only with automatic redaction); sends only a compressed JPEG preview (`<=960 px`, `<=180 KB`) and `visual_report`, with all returned patches filtered through the same allowlist and non-regression rollback gate.
 - **Controlled extensions & local edits**: Low-level LabTalk tweaks require `--allow-origin-extension`; [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) enforces file `SHA-256`, a 17-property allowlist, or isolated `python -I -S` patch generation. For targeted edits on existing `.opju` files, use [`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) or the optional MCP adapter (see [Local Edits & MCP](#edit-workspace)).
 
 ### 4. Modes & Module Layout
@@ -547,18 +550,27 @@ Reproduce Plates 1–7 locally with `python .\examples\generate_synthetic_galler
 
 <a id="compatibility"></a>
 
-## OriginPro Version Support & Boundaries
+## OriginPro Version Support (2021–2026+ First-Class)
 
-Version probing and fallback handling live in [`origin_compat.py`](./skills/origin-sci-pipeline/scripts/origin_compat.py). Run `doctor` to inspect all 9 capability checks on your machine.
+[`origin_compat.py`](./skills/origin-sci-pipeline/scripts/origin_compat.py) treats **OriginPro 2021–2026+** as first-class (`full_native`) and ships a 5-second local 6-probe self-check (`save_opju`, `origin_c_bridge`, `com_text_overline`, `theme_gradient`, `layout_compose`, `export_lzw_tiff_pdf`). Running it once caches your machine's verified capability profile under `%LOCALAPPDATA%\OriginSci\live_profile_v1.json` (including automatic `needs_com_text_shield` detection) so future runs skip guesswork:
 
-| OriginPro Version | Project Format | Tier | Verification | Notes |
-| :--- | :---: | :--- | :--- | :--- |
-| **2024 (`10.1`)** | `.opju` | `full_native` | `live_verified` | Full live verification (`compose_figure`, `render_template`, `update_existing`) |
-| **2023 (`10.0`), 2025–2026+ (`10.2+`)** | `.opju` only | `full_native` | `docs_inferred` | `.opj` save removed since 2023; `.opj` targets automatically save as `.opju` with notice |
-| **2021–2022b (`9.8–9.95`)** | `.opju` / `.opj` | `full_native` | `docs_inferred` | Native `originpro`, `.otpu` templates, and LZW TIFF |
-| **2018–2020b (`9.5–9.75`)** | `.opju` / `.opj` | `compat_native` | `unverified_legacy` | `OriginExt` COM adapter; templates fall back to `.otp` |
-| **9.0–2017 (`9.0–9.4`)** | `.opj` only | `legacy_opj` | `unverified_legacy` | Legacy `win32com` export to `.opj` |
-| **No Origin (`--skip-origin`)** | None | Offline mode | `live_verified` | Emits `Source_Data.xlsx`, 300 DPI PNG preview, `_qa_previews`, and `*_repro_config.json`; `compose_figure` and `origin_extension` require live Origin |
+```powershell
+# 5-second local live self-check (never closes open Origin64.exe windows; --report writes an anonymized JSON with zero user paths)
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 doctor --live --report .\origin_compat_report.json
+```
+
+| OriginPro Release | Support Level | Project Format | Notes |
+| :--- | :--- | :---: | :--- |
+| **OriginPro 2021–2026+ (`9.8–10.3+`)** | **First-class (`full_native`)** | `.opju` | `2024 (10.1)` is live-verified end-to-end; run `doctor --live` once on any 2021–2026+ build to upgrade locally to `live_verified` (2023+ redirects `.opj` saves to `.opju`) |
+| **No Origin (`--skip-origin`)** | **Cross-platform offline** | None (+ repro config) | Exports 300 DPI PNG previews, `_qa_previews`, `Source_Data.xlsx`, and `*_repro_config.json` on macOS/Linux/cloud to rebuild `.opju` back on Windows |
+
+<details>
+<summary><strong>Legacy Origin compatibility note (2018–2020b / 9.0–2017, best-effort fallback)</strong></summary>
+
+- **OriginPro 2018–2020b (`9.5–9.75` · `compat_native`)**: Legacy `OriginExt` COM compatibility remains intact (`.opju`/`.opj`, automatic `.otp` template fallback; best-effort without per-release live CI).
+- **Origin 9.0–2017 (`9.0–9.4` · `legacy_opj`)**: Legacy `win32com` export to `.opj` with Pillow export fallback remains intact; `.opju`, `.otpu`, and native `compose_figure` require Origin 2018+ (2021+ recommended).
+
+</details>
 
 ---
 
@@ -583,8 +595,8 @@ origin-sci-pipeline/
     ├── SKILL.md                                    # Cross-agent skill instructions & 5-step SOP
     ├── presets/                                    # Base styles, 13 discipline presets, journal specs & chart catalog
     └── scripts/                                    # 4-layer DAG (L0 base -> L1 geometry/I-O -> L2 engines -> L3 workflows)
-        ├── invoke_sciorigin.ps1                    # Windows launcher (Python >=3.10 + originpro, UTF-8, -B, no silent fallback)
-        ├── run_pipeline.py                         # [L3] CLI entrypoint (doctor/inspect/extract-style/audit-opju/audit-paper/validate/run/run-batch/deploy/rollback)
+        ├── invoke_sciorigin.ps1                    # Windows launcher (Conda/Origin bundled Python discovery, doctor --live, propose, UTF-8, -B, no silent fallback)
+        ├── run_pipeline.py                         # [L3] CLI entrypoint (doctor/propose/inspect/extract-style/audit-opju/audit-paper/validate/run/run-batch/deploy/rollback)
         ├── native_workflows.py                     # [L3] Declarative plotting, render_template, update_existing, and compose_figure
         ├── domain_workflows.py                     # [L3] 14 optional characterization/spectroscopy/electrochemistry workflows
         ├── chart_grammar.py                        # [L2] 34 declarative chart compilers and mode/alias routing
@@ -599,7 +611,7 @@ origin-sci-pipeline/
         ├── layout_solver.py                        # [L1] Multi-panel plot-area solver, integer LU quantization & axis unit formatting
         ├── origin_project_io.py                    # [L1] PE folder isolation, formula/lock-safe copy updates & read-only reopen snapshots
         ├── parsers.py / fitting.py / stat_engine.py / electrochem_transforms.py   # [L1] Optional parsing, fitting, stats & transforms
-        ├── origin_compat.py                        # [L0] Zero-dependency 9-check doctor probe, version fallbacks & cached Origin C bridge
+        ├── origin_compat.py                        # [L0] Zero-dependency doctor, 6-probe live verification, local profile cache, version fallbacks & Origin C bridge
         ├── origin_theme.py                         # [L0] L0–L4 style resolution, contrast/ΔE76 color checks & export contracts
         ├── tabular_core.py                         # [L0] Zero-discipline table reader, header sniffer, strict booleans & SHA-256 helpers
         ├── curve_models.py / excel_exporter.py     # [L0] 9 regression CI band models & Source_Data.xlsx writer
