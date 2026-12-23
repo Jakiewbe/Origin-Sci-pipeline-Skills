@@ -5340,6 +5340,27 @@ def _edit_reconcile_axis_audit_gsnap(
                         (ax == "x" and vo_name in ("XB", "XT")) or (ax == "y" and vo_name in ("YL", "YR"))
                     ):
                         vo_axes[ax] = round(float(axis_center), 4)
+                # Also seed visible auto-linked placeholder axis titles (`%(?Y)` / `%(?X)`) that are omitted from
+                # `visual_objects` prior to decoupling, so a later title edit reconciles the phantom UNITS_SCALE
+                # shift introduced by this limits edit without masking genuine standalone collisions.
+                if _num_seq(rect, 4):
+                    fl_r, ft_r, fw_r, fh_r = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+                    ax_titles_base = base_layer.get("axis_titles") if isinstance(base_layer.get("axis_titles"), dict) else {}
+                    ax_titles_cur = lay.get("axis_titles") if isinstance(lay.get("axis_titles"), dict) else {}
+                    placeholder_defaults = (
+                        (("YL", max(2.0, fl_r - 8.5)), ("YR", min(98.0, fl_r + fw_r + 8.5)))
+                        if ax == "x"
+                        else (("XB", min(98.0, ft_r + fh_r + 8.5)), ("XT", max(2.0, ft_r - 8.5)))
+                    )
+                    for p_name, p_default_val in placeholder_defaults:
+                        if p_name in lay_rec and ax in lay_rec[p_name]:
+                            continue
+                        t_meta = ax_titles_base.get(p_name) or ax_titles_cur.get(p_name)
+                        if not isinstance(t_meta, dict) or not bool(t_meta.get("show", True)):
+                            continue
+                        raw_t = str(t_meta.get("raw_text") or "").strip()
+                        if raw_t.startswith("%(?"):
+                            lay_rec.setdefault(p_name, {})[ax] = round(float(p_default_val), 4)
             if not lay_rec:
                 page_targets.pop(t_lay_key, None)
 

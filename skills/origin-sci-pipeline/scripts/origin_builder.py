@@ -49,6 +49,7 @@ class OriginSessionContext:
     custom_y_label_layers: Dict[Tuple[str, int], float] = field(default_factory=dict)
     tilted_cat_x_layers: set[Tuple[str, int]] = field(default_factory=set)
     horiz_cat_x_layers: set[Tuple[str, int]] = field(default_factory=set)
+    cat_x_max_em: Dict[Tuple[str, int], float] = field(default_factory=dict)
     flushed_pages: set[str] = field(default_factory=set)
     page_target_inches: Dict[str, Tuple[float, float]] = field(default_factory=dict)
     graph_render_meta: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -63,6 +64,7 @@ class OriginSessionContext:
         self.custom_y_label_layers.clear()
         self.tilted_cat_x_layers.clear()
         self.horiz_cat_x_layers.clear()
+        self.cat_x_max_em.clear()
         self.flushed_pages.clear()
         self.page_target_inches.clear()
         self.graph_render_meta.clear()
@@ -85,6 +87,7 @@ _PENDING_LEGENDS = _SESSION_CTX.pending_legends
 _CUSTOM_Y_LABEL_LAYERS = _SESSION_CTX.custom_y_label_layers
 _TILTED_CAT_X_LAYERS = _SESSION_CTX.tilted_cat_x_layers
 _HORIZ_CAT_X_LAYERS = _SESSION_CTX.horiz_cat_x_layers
+_CAT_X_MAX_EM = _SESSION_CTX.cat_x_max_em
 _FLUSHED_PAGES = _SESSION_CTX.flushed_pages
 _PAGE_TARGET_INCHES = _SESSION_CTX.page_target_inches
 _GRAPH_RENDER_META = _SESSION_CTX.graph_render_meta
@@ -142,8 +145,10 @@ def register_custom_y_label_layer(gp: Any, layer_num_1based: int, extra_gap: flo
         _CUSTOM_Y_LABEL_LAYERS[key] = max(_CUSTOM_Y_LABEL_LAYERS.get(key, 0.0), float(extra_gap))
 
 
-def register_categorical_x_layer(gp: Any, layer_num_1based: int, *, tilted: bool = False) -> None:
-    """Record native categorical X-axis label orientation on `(gp.name, layer_num_1based)` for `XB` clearance."""
+def register_categorical_x_layer(
+    gp: Any, layer_num_1based: int, *, tilted: bool = False, max_em: float = 0.0
+) -> None:
+    """Record native categorical X-axis label orientation and max em span on `(gp.name, layer_num_1based)` for `XB` clearance."""
     if gp is None:
         return
     key = (gp.name, int(layer_num_1based))
@@ -153,6 +158,8 @@ def register_categorical_x_layer(gp: Any, layer_num_1based: int, *, tilted: bool
     else:
         _HORIZ_CAT_X_LAYERS.add(key)
         _TILTED_CAT_X_LAYERS.discard(key)
+    if math.isfinite(float(max_em)) and float(max_em) > 0.0:
+        _CAT_X_MAX_EM[key] = max(_CAT_X_MAX_EM.get(key, 0.0), float(max_em))
 
 
 def compute_nice_linear_step(lo: float, hi: float, max_ticks: int = 6) -> Optional[float]:
@@ -349,6 +356,7 @@ def _assert_shared_session_isolated(op: Any, stage: str) -> None:
             "custom_y_label_layers",
             "tilted_cat_x_layers",
             "horiz_cat_x_layers",
+            "cat_x_max_em",
             "flushed_pages",
             "page_target_inches",
             "graph_render_meta",
@@ -1053,7 +1061,7 @@ def render_categorical_x_labels_clean(
         f"layer.x.label.pt={comp_pt:.4f}; layer.x.label.bold={bold_i}; "
         f"layer.x.label.color={c_use}; layer.x.label.rotate={rot_deg};"
     )
-    register_categorical_x_layer(gp, layer_num_1based, tilted=is_tilted)
+    register_categorical_x_layer(gp, layer_num_1based, tilted=is_tilted, max_em=max_em_cat)
     return is_tilted
 
 
@@ -1651,7 +1659,26 @@ def _apply_native_grobj_on_layer(
                 tgt_t_pct = y_page_use - 0.5 * obj_h_pct
                 if obj_name == "XB" and u_c_cur != 7:
                     x_rot_deg = abs(float(oc.lt_float_safe(op, "layer.x.label.rotate") or 0.0))
-                    min_gap_in = ((2.15 if x_rot_deg >= 15.0 else 1.48) * tk_pt_est + 0.32 * float(physical_pt)) / 72.0
+                    x_tk_raw = oc.lt_float_safe(op, "layer.x.label.pt")
+                    x_tk_pt = (
+                        _read_physical_layer_pt(op, gp, lay_n, float(x_tk_raw), rcache)
+                        if (x_tk_raw is not None and math.isfinite(float(x_tk_raw)) and float(x_tk_raw) > 0.0)
+                        else tk_pt_est
+                    )
+                    x_tk_eff = max(tk_pt_est, min(28.0, float(x_tk_pt)))
+                    x_tcode = oc.lt_float_safe(op, "layer.x.ticks")
+                    x_out_add = 0.75 if (x_tcode is not None and math.isfinite(float(x_tcode)) and int(round(float(x_tcode))) in (2, 3)) else 0.0
+                    if x_rot_deg >= 10.0:
+                        cat_em = float(_CAT_X_MAX_EM.get((gp.name, int(lay_n)), 0.0))
+                        if cat_em > 0.0:
+                            rad_x = math.radians(x_rot_deg)
+                            rot_drop_em = 1.25 * cat_em * math.sin(rad_x) + 1.85 * math.cos(rad_x) + 1.35
+                            x_mult = max(2.15, min(9.2, rot_drop_em))
+                        else:
+                            x_mult = 2.15
+                    else:
+                        x_mult = 1.48
+                    min_gap_in = ((x_mult + x_out_add) * x_tk_eff + 0.35 * float(physical_pt)) / 72.0
                     min_xb_top = (t_p + h_p) + (min_gap_in / max(ph_in, 1.0)) * 100.0
                     tgt_t_pct = max(tgt_t_pct, min_xb_top)
                 elif obj_name == "XT" and u_c_cur != 7:
@@ -1659,11 +1686,23 @@ def _apply_native_grobj_on_layer(
                     max_xt_bot = t_p - (min_gap_in / max(ph_in, 1.0)) * 100.0
                     tgt_t_pct = min(tgt_t_pct, max_xt_bot - obj_h_pct)
                 elif obj_name == "YL" and u_c_cur != 7 and y_sl_cur != 0:
-                    min_gap_in = ((2.25 if pw_in < 5.0 else 1.85) * tk_pt_est + 0.35 * float(physical_pt)) / 72.0
+                    y_tk_raw = oc.lt_float_safe(op, "layer.y.label.pt")
+                    y_tk_pt = (
+                        _read_physical_layer_pt(op, gp, lay_n, float(y_tk_raw), rcache)
+                        if (y_tk_raw is not None and math.isfinite(float(y_tk_raw)) and float(y_tk_raw) > 0.0)
+                        else tk_pt_est
+                    )
+                    y_tk_eff = max(tk_pt_est, min(28.0, float(y_tk_pt)))
+                    y_tcode = oc.lt_float_safe(op, "layer.y.ticks")
+                    y_out_add = 0.90 if (y_tcode is not None and math.isfinite(float(y_tcode)) and int(round(float(y_tcode))) in (2, 3)) else 0.0
+                    y_mult = (3.15 if pw_in < 5.0 else 2.25) + y_out_add
+                    min_gap_in = (y_mult * y_tk_eff + 0.45 * float(physical_pt)) / 72.0
                     max_yl_r = l_p - (min_gap_in / max(pw_in, 1.0)) * 100.0
                     tgt_l_pct = min(tgt_l_pct, max_yl_r - obj_w_pct)
                 elif obj_name == "YR" and u_c_cur != 7:
-                    min_gap_in = ((2.25 if pw_in < 5.0 else 1.85) * tk_pt_est + 0.35 * float(physical_pt)) / 72.0
+                    y2_tcode = oc.lt_float_safe(op, "layer.y2.ticks")
+                    y2_out_add = 0.90 if (y2_tcode is not None and math.isfinite(float(y2_tcode)) and int(round(float(y2_tcode))) in (2, 3)) else 0.0
+                    min_gap_in = (((2.55 if pw_in < 5.0 else 2.05) + y2_out_add) * tk_pt_est + 0.40 * float(physical_pt)) / 72.0
                     min_yr_l = (l_p + w_p) + (min_gap_in / max(pw_in, 1.0)) * 100.0
                     tgt_l_pct = max(tgt_l_pct, min_yr_l)
                 tgt_l_pct = max(0.6, min(max(0.6, 99.4 - obj_w_pct), tgt_l_pct))

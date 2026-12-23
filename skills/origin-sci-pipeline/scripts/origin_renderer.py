@@ -3070,7 +3070,22 @@ def _plot_layer_into_glayer(
 
         if s.y_err is not None and len(s.y_err) == n_pts and any(abs(v) > 0 for v in s.y_err):
             c_map["err"] = len(col_specs)
-            col_specs.append(("E", f"{s.name}_Err", list(s.y_err)))
+            raw_me = getattr(s, "marker_every", None)
+            if raw_me is None:
+                raw_me = getattr(layer, "marker_every", None)
+            err_stride = (
+                int(raw_me)
+                if isinstance(raw_me, int) and not isinstance(raw_me, bool) and raw_me > 1 and n_pts > raw_me * 2
+                else 1
+            )
+            if err_stride > 1:
+                err_disp = [
+                    float(v) if (i % err_stride == 0 or i == n_pts - 1) else float("nan")
+                    for i, v in enumerate(s.y_err)
+                ]
+            else:
+                err_disp = list(s.y_err)
+            col_specs.append(("E", f"{s.name}_Err", err_disp))
         if s.y_low is not None and s.y_high is not None and len(s.y_low) == n_pts and len(s.y_high) == n_pts:
             c_map["up"] = len(col_specs)
             col_specs.append(("Y", f"{s.name}_Upper", list(s.y_high)))

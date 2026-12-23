@@ -769,6 +769,29 @@ def solve_figure_layout_inches(
     if layout.shared_y_title:
         m_left = max(m_left, m_left + 0.12 * font_scale)
 
+    # Reserve bottom clearance when bottom-row panels carry rotated or long categorical X tick labels
+    max_rot_drop_in = 0.0
+    tk_pt_ls = max(5.5, float(rs.get("tick_label_pt", axis_pt * 0.85)))
+    for p in panels:
+        if p.row + p.row_span != nrows:
+            continue
+        x_tp = getattr(p.x_axis, "tick_policy", None) if p.x_axis is not None else None
+        raw_rot_p = x_tp.get("rotation") if isinstance(x_tp, dict) else None
+        rot_p = abs(float(raw_rot_p)) if isinstance(raw_rot_p, (int, float)) and math.isfinite(float(raw_rot_p)) else 0.0
+        cats_p: List[str] = list(getattr(p.x_axis, "categories", None) or [])
+        if not cats_p:
+            for ly_p in getattr(p, "layers", ()) or ():
+                if getattr(ly_p, "categories", None):
+                    cats_p = [str(c) for c in ly_p.categories]
+                    break
+        if cats_p:
+            max_em_p = max((estimate_origin_rich_text_em(str(c)) for c in cats_p), default=0.0)
+            if rot_p >= 12.0 or max_em_p >= 6.5:
+                eff_rot = rot_p if rot_p >= 12.0 else 28.0
+                rad_p = math.radians(min(60.0, eff_rot))
+                drop_pt = max_em_p * tk_pt_ls * math.sin(rad_p) + 1.25 * tk_pt_ls * math.cos(rad_p) + 2.1 * axis_pt
+                max_rot_drop_in = max(max_rot_drop_in, drop_pt / 72.0)
+
     # Gracefully scale auto-margins if explicit canvas is significantly more compact than runtime_spec canvas
     if page_w_in < 0.72 * rs_pw:
         m_left = min(m_left, page_w_in * 0.22)
@@ -776,6 +799,8 @@ def solve_figure_layout_inches(
     if page_h_in < 0.72 * rs_ph:
         m_top = min(m_top, page_h_in * 0.12)
         m_bottom = min(m_bottom, page_h_in * 0.22)
+    if max_rot_drop_in > 0.0:
+        m_bottom = max(m_bottom, min(page_h_in * 0.30, max_rot_drop_in))
 
     if layout.margins_mm:
         if "left" in layout.margins_mm:
@@ -796,6 +821,16 @@ def solve_figure_layout_inches(
 
     row_gap_in = float(layout.gap_mm[0]) / MM_PER_INCH
     col_gap_in = float(layout.gap_mm[1]) / MM_PER_INCH
+    # When ncols > 1 uses the default 5.0 mm gap and inner columns have independent Y-axis labels,
+    # auto-widen col_gap_in so Panel (b)'s Y ticks + rotated YL title never collide into Panel (a).
+    if (
+        ncols > 1
+        and abs(float(layout.gap_mm[1]) - 5.0) <= 1e-6
+        and layout.share_y == "none"
+        and layout.inner_y_labels != "hide"
+        and any(p.col > 0 and p.y1_axis is not None and bool(str(p.y1_axis.label or "").strip()) for p in panels)
+    ):
+        col_gap_in = max(col_gap_in, min(page_w_in * 0.14, max(0.55, 1.65 * font_scale)))
 
     avail_w_in = page_w_in - m_left - m_right - col_gap_in * (ncols - 1)
     avail_h_in = page_h_in - m_top - m_bottom - legend_band_in - row_gap_in * (nrows - 1)
