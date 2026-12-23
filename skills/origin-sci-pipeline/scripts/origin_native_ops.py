@@ -1998,6 +1998,93 @@ def _build_svg_tag_markup(
     return svg_body, tag_w_lu, tag_h_lu
 
 
+@contextlib.contextmanager
+def _shield_layout_native_tags_for_com_export(
+    op: Any,
+    layout_name: str,
+    lay_com: Any,
+    tag_shield_items: Sequence[Dict[str, Any]],
+    tag_svg_dir: Path,
+    oc_dir: Path,
+):
+    """
+    Transiently shield native editable `GROBJ_TN_TEXT` panel tags (`Tag_<pid>`) on a `LayoutPage`
+    during external COM `expGraph` when `ob._needs_com_text_shield()` is True, substituting
+    temporary zero-overline SVG overlays at identical logical-unit rectangles and unconditionally
+    destroying the temporary SVGs + restoring the native text tags (`show=1`, `MO_TOP`) in `finally`.
+    The saved `.opju` therefore ALWAYS contains pure editable native `GROBJ_TN_TEXT` tags (zero SVG paths).
+    """
+    if not tag_shield_items or not ob._needs_com_text_shield():
+        yield
+        return
+
+    hidden_tags: List[str] = []
+    created_tmp_objs: List[str] = []
+    try:
+        tag_svg_dir.mkdir(parents=True, exist_ok=True)
+        for idx_s, item in enumerate(tag_shield_items, start=1):
+            t_name = str(item["tag_object_name"])
+            tmp_name = f"_TmpShTag_{idx_s}"
+            svg_path = tag_svg_dir / f"{tmp_name}.svg"
+            svg_path.write_text(str(item["svg_body"]), encoding="utf-8")
+
+            oc.set_lt_str_safe(op, "__so_tsvg$", str(svg_path))
+            op.lt_exec(
+                f'win -a "{layout_name}"; string __so_tso$ = ""; '
+                f'insertImg2g ipg:="{layout_name}" fname:="%(__so_tsvg$)" type:=img xyp:=page oname:=__so_tso$;'
+            )
+            raw_svg_obj = oc.get_lt_str_safe(op, "__so_tso$").strip()
+            try:
+                op.lt_exec("del -vs __so_tsvg$; del -vs __so_tso$;")
+            except Exception:
+                pass
+            if not raw_svg_obj:
+                continue
+            oc.compose_layout_finalize_svg_tag(
+                op,
+                layout_name,
+                raw_svg_obj,
+                tmp_name,
+                str(item["meta_str"]),
+                list(item["shield_rect_lu"]),
+                oc_dir,
+            )
+            created_tmp_objs.append(tmp_name)
+            op.lt_exec(f'win -a "{layout_name}"; {t_name}.show = 0;')
+            hidden_tags.append(t_name)
+        yield
+    finally:
+        restore_errs: List[str] = []
+        for tmp_name in reversed(created_tmp_objs):
+            destroyed = False
+            try:
+                if lay_com is not None and hasattr(lay_com, "Layers"):
+                    lay0 = lay_com.Layers(0)
+                    g_objs = getattr(lay0, "GraphObjects", None)
+                    if g_objs is not None:
+                        for go_i in list(g_objs):
+                            if str(getattr(go_i, "Name", "") or "").strip().lower() == tmp_name.lower():
+                                go_i.Destroy()
+                                destroyed = True
+                                break
+            except Exception:
+                pass
+            try:
+                op.lt_exec(f'win -a "{layout_name}"; if (exist({tmp_name}, 16)) {{ label -r {tmp_name}; }};')
+                destroyed = True
+            except Exception as exc_d:
+                if not destroyed:
+                    restore_errs.append(f"Failed to remove temp tag shield '{tmp_name}': {exc_d}")
+        for t_name in hidden_tags:
+            try:
+                op.lt_exec(f'win -a "{layout_name}"; {t_name}.show = 1;')
+                oc.compose_layout_bring_to_front(op, layout_name, t_name, oc_dir)
+            except Exception as exc_r:
+                restore_errs.append(f"Failed to restore native tag '{t_name}': {exc_r}")
+        if restore_errs:
+            raise RuntimeError("ERR_EXPORT_RESTORE_FAILED: " + "; ".join(restore_errs))
+
+
 def compose_figure_origin(
     cfg: Dict[str, Any],
     out_dir: str | Path,
@@ -2642,12 +2729,17 @@ def compose_figure_origin(
                             }
                         )
 
-                # 3f-Pass 2: Create ALL panel tags strictly AFTER all panels & raise via MoveObject(MO_TOP)
-                # Use crisp zero-overline native vector SVG (`GROBJ_TN_PATHS`, oc_type_id=34) so panel tags
-                # never inherit OriginPro 2024's `GROBJ_TN_TEXT` horizontal overline artifact and always
-                # render cleanly ON TOP of `insertImg2g` PNG/TIFF images!
+                # 3f-Pass 2: Create ALL panel tags strictly AFTER all panels & raise via MoveObject(MO_TOP).
+                # Default backend is true editable native `GraphObject` text (`GROBJ_TN_TEXT`, `oc_type_id=2`)
+                # so users can double-click edit `(a)/(b)` directly in Origin GUI; transient SVG shielding
+                # is applied ONLY during COM `expGraph` when `ob._needs_com_text_shield()` is True and
+                # unconditionally removed before `.opju` save. Legacy `"svg_vector"` remains opt-in only.
+                tag_backend_req = str(pt_eff.get("backend") or "grobj_text").strip().lower()
                 tag_svg_dir = oc_dir / "tag_svgs"
                 tag_svg_dir.mkdir(parents=True, exist_ok=True)
+                lay_com = op.po.Pages(actual_layout_name)
+                native_tag_shield_items: List[Dict[str, Any]] = []
+
                 for td_item in deferred_tags:
                     pid = td_item["panel_id"]
                     tag_text = td_item["tag_text"]
@@ -2674,40 +2766,42 @@ def compose_figure_origin(
                     tx_lu = max(0, min(tx_lu, max(0, page_w_lu - tag_w_lu)))
                     ty_lu = max(0, min(ty_lu, max(0, page_h_lu - tag_h_lu)))
 
-                    svg_inserted = False
-                    try:
-                        svg_path = tag_svg_dir / f"{tag_obj_name}.svg"
-                        svg_path.write_text(svg_body, encoding="utf-8")
+                    safe_meta_txt = tag_text.replace(";", ",")
+                    safe_meta_font = tag_font.replace(";", ",")
+                    meta_str = f"SCITAG;{safe_meta_txt};{safe_meta_font};{1 if tag_bold else 0};{tag_size_pt:.3f};{tag_color_norm}"
 
-                        oc.set_lt_str_safe(op, "__so_tsvg$", str(svg_path))
-                        op.lt_exec(
-                            f'win -a "{actual_layout_name}"; string __so_tso$ = ""; '
-                            f'insertImg2g ipg:="{actual_layout_name}" fname:="%(__so_tsvg$)" type:=img xyp:=page oname:=__so_tso$;'
-                        )
-                        raw_svg_obj = oc.get_lt_str_safe(op, "__so_tso$").strip()
+                    svg_inserted = False
+                    if tag_backend_req == "svg_vector":
                         try:
-                            op.lt_exec("del -vs __so_tsvg$; del -vs __so_tso$;")
-                        except Exception:
-                            pass
-                        if raw_svg_obj:
-                            safe_meta_txt = tag_text.replace(";", ",")
-                            safe_meta_font = tag_font.replace(";", ",")
-                            meta_str = f"SCITAG;{safe_meta_txt};{safe_meta_font};{1 if tag_bold else 0};{tag_size_pt:.3f};{tag_color_norm}"
-                            oc.compose_layout_finalize_svg_tag(
-                                op,
-                                actual_layout_name,
-                                raw_svg_obj,
-                                tag_obj_name,
-                                meta_str,
-                                [tx_lu, ty_lu, tag_w_lu, tag_h_lu],
-                                oc_dir,
+                            svg_path = tag_svg_dir / f"{tag_obj_name}.svg"
+                            svg_path.write_text(svg_body, encoding="utf-8")
+
+                            oc.set_lt_str_safe(op, "__so_tsvg$", str(svg_path))
+                            op.lt_exec(
+                                f'win -a "{actual_layout_name}"; string __so_tso$ = ""; '
+                                f'insertImg2g ipg:="{actual_layout_name}" fname:="%(__so_tsvg$)" type:=img xyp:=page oname:=__so_tso$;'
                             )
-                            svg_inserted = True
-                    except Exception:
-                        svg_inserted = False
+                            raw_svg_obj = oc.get_lt_str_safe(op, "__so_tso$").strip()
+                            try:
+                                op.lt_exec("del -vs __so_tsvg$; del -vs __so_tso$;")
+                            except Exception:
+                                pass
+                            if raw_svg_obj:
+                                oc.compose_layout_finalize_svg_tag(
+                                    op,
+                                    actual_layout_name,
+                                    raw_svg_obj,
+                                    tag_obj_name,
+                                    meta_str,
+                                    [tx_lu, ty_lu, tag_w_lu, tag_h_lu],
+                                    oc_dir,
+                                )
+                                svg_inserted = True
+                        except Exception:
+                            svg_inserted = False
 
                     if not svg_inserted:
-                        # Fallback for older Origin versions without SVG `insertImg2g`: native `label -s` + MO_TOP
+                        # Primary path: native editable `GraphObject` text (`GROBJ_TN_TEXT`, `oc_type_id=2`) + MO_TOP
                         safe_tag_lt = tag_text.replace('"', '""')
                         tag_payload_lt = f"\\b({safe_tag_lt})" if tag_bold else safe_tag_lt
                         font_clause = f"{tag_obj_name}.font = {tag_font_id}; " if tag_font_id > 0 else ""
@@ -2717,47 +2811,84 @@ def compose_figure_origin(
                             f"{font_clause}"
                             f"{tag_obj_name}.fsize = {tag_size_pt:.3f}; "
                             f"{tag_obj_name}.color = color({tag_r},{tag_g},{tag_b}); "
+                            f"{tag_obj_name}.box = 0; "
                             f"{tag_obj_name}.background = 0; "
                             f"{tag_obj_name}.attach = 1; "
                             f"{tag_obj_name}.left = {tx_lu}; "
                             f"{tag_obj_name}.top = {ty_lu};"
                         )
                         try:
+                            if lay_com is not None and hasattr(lay_com, "Layers"):
+                                go_tag = lay_com.Layers(0).GraphObjects(tag_obj_name)
+                                if go_tag is not None:
+                                    tr_t = go_tag.Theme
+                                    tr_t.SetIntValue(0, "Event")
+                                    tr_t.SetStrValue(f"// {meta_str}", "Script")
+                                    go_tag.Theme = tr_t
+                        except Exception:
+                            pass
+                        try:
                             oc.compose_layout_bring_to_front(op, actual_layout_name, tag_obj_name, oc_dir)
                         except Exception:
                             pass
+                        shield_rect_lu = [tx_lu, ty_lu, tag_w_lu, tag_h_lu]
+                        try:
+                            rx_lu, ry_lu, rw_lu, rh_lu = oc.compose_layout_get_obj_rect(
+                                op, actual_layout_name, tag_obj_name, oc_dir
+                            )
+                            if rw_lu > 0 and rh_lu > 0:
+                                tx_lu, ty_lu = int(rx_lu), int(ry_lu)
+                                shield_rect_lu = [int(rx_lu), int(ry_lu), max(int(rw_lu), tag_w_lu), max(int(rh_lu), tag_h_lu)]
+                        except Exception:
+                            pass
+                        native_tag_shield_items.append(
+                            {
+                                "tag_object_name": tag_obj_name,
+                                "svg_body": svg_body,
+                                "meta_str": meta_str,
+                                "shield_rect_lu": shield_rect_lu,
+                            }
+                        )
 
                     p_rec["tag_object_name"] = tag_obj_name
                     p_rec["tag_anchor_lu"] = [tx_lu, ty_lu]
                     p_rec["tag_backend"] = "svg_vector" if svg_inserted else "grobj_text"
+                    p_rec["tag_metadata"] = meta_str
 
                 # 3g. Export Publication Figures from LayoutPage (`ob.export_origin_publication_figures` + 24-bit RGB LZW TIFF guard!)
-                lay_com = op.po.Pages(actual_layout_name)
                 lay_adapter = _ComposeLayoutPageAdapter(actual_layout_name, lay_com)
                 target_w_mm = float(exp_spec.get("target_width_mm") or final_plan["canvas_mm"]["width_mm"])
                 target_w_in = target_w_mm / 25.4
-                exp_figs = ob.export_origin_publication_figures(
+                with _shield_layout_native_tags_for_com_export(
                     op,
-                    lay_adapter,
-                    out_p,
-                    file_stem,
-                    width_in=target_w_in,
-                    make_qa_preview=make_qa_preview,
-                    export_pdf=export_pdf,
-                    tif_dpi=tif_dpi,
-                    margin_mode=margin_mode,
-                    trim_pad_px=exp_spec.get("trim_pad_px"),
-                    export_tif=export_tif,
-                    tif_compression=tif_compression,
-                    export_png=export_png,
-                    prepare_page="preserve",
-                    activate_cmd=f'pe_cd /; win -a "{actual_layout_name}";',
-                    qa_jpeg_quality=82,
-                    linked_graphs=[
-                        (str(r.get("pe_folder") or "/"), str(r["graph_name"]))
-                        for r in imported_graph_records
-                    ],
-                )
+                    actual_layout_name,
+                    lay_com,
+                    native_tag_shield_items,
+                    tag_svg_dir,
+                    oc_dir,
+                ):
+                    exp_figs = ob.export_origin_publication_figures(
+                        op,
+                        lay_adapter,
+                        out_p,
+                        file_stem,
+                        width_in=target_w_in,
+                        make_qa_preview=make_qa_preview,
+                        export_pdf=export_pdf,
+                        tif_dpi=tif_dpi,
+                        margin_mode=margin_mode,
+                        trim_pad_px=exp_spec.get("trim_pad_px"),
+                        export_tif=export_tif,
+                        tif_compression=tif_compression,
+                        export_png=export_png,
+                        prepare_page="preserve",
+                        activate_cmd=f'pe_cd /; win -a "{actual_layout_name}";',
+                        qa_jpeg_quality=82,
+                        linked_graphs=[
+                            (str(r.get("pe_folder") or "/"), str(r["graph_name"]))
+                            for r in imported_graph_records
+                        ],
+                    )
                 figures_out.update(exp_figs)
                 for fk in ("tif", "png", "pdf"):
                     if exp_figs.get(fk):
