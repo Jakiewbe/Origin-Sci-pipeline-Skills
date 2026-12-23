@@ -1285,6 +1285,13 @@ def _extract_primary_plot_preview(job_dir: Path, payload: Dict[str, Any]) -> Tup
     """Locate primary rendered QA preview image inside job_dir (with traversal check)."""
     job_real = job_dir.resolve()
     candidates: List[Path] = []
+    for fk in ("failed_qa_preview",):
+        fv = payload.get(fk)
+        if isinstance(fv, str) and fv.strip():
+            candidates.append(Path(fv.strip()))
+    for fp_item in payload.get("failed_qa_previews") or []:
+        if isinstance(fp_item, str) and fp_item.strip():
+            candidates.append(Path(fp_item.strip()))
     figs = payload.get("figures")
     if isinstance(figs, dict):
         qa = figs.get("qa_preview_jpg")
@@ -1456,11 +1463,26 @@ def list_plot_catalog(query: str = "", include_templates: bool = False) -> CallT
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="list_plot_catalog", params=params, t0=t0)
 
 
+def _rewrite_starter_data_paths(cfg_obj: Any, rel_dp: str) -> None:
+    """Rewrite table paths inside a proposed starter_config (or alternative) to the authorized relative `data_path`."""
+    if not isinstance(cfg_obj, dict):
+        return
+    for panel in cfg_obj.get("panels") or []:
+        if not isinstance(panel, dict):
+            continue
+        if isinstance(panel.get("data"), dict) and "source" in panel["data"]:
+            panel["data"]["source"] = rel_dp
+        for layer in panel.get("layers") or []:
+            if isinstance(layer, dict) and "input_file" in layer:
+                layer["input_file"] = rel_dp
+
+
 @server.tool(
     name="inspect_data",
     description=(
         "Inspect a CSV, TSV, Excel, XY text, or instrument data file under an authorized input root (`data_path` "
-        "relative path) without launching Origin. Set suggest=True for chart_recommendation and a portable starter_config."
+        "relative path) without launching Origin. Set suggest=True for the upgraded `propose` recommendation "
+        "(auto-paired error bars, incompatible-unit splitting, journal_spec, `assumptions`, `alternatives`, and portable `starter_config`)."
     ),
 )
 def inspect_data(data_path: str, suggest: bool = False) -> CallToolResult:
@@ -1477,15 +1499,14 @@ def inspect_data(data_path: str, suggest: bool = False) -> CallToolResult:
             )
         src = _resolve_input_file(dp, allowed_exts=_ALLOWED_INSPECT_DATA_EXTS, label="data_path")
         payload = _run_cli(["inspect", str(src), "--skip-origin", *(["--suggest"] if suggest else [])])
+        rel_dp = dp.replace("\\", "/")
         if suggest:
-            starter = (payload.get("chart_recommendation") or {}).get("starter_config") or {}
-            for panel in starter.get("panels", []):
-                if "data" in panel:
-                    panel["data"]["source"] = dp.replace("\\", "/")
-                for layer in panel.get("layers", []):
-                    if "input_file" in layer:
-                        layer["input_file"] = dp.replace("\\", "/")
-        payload.setdefault("data_path", dp.replace("\\", "/"))
+            rec = payload.get("chart_recommendation") or {}
+            _rewrite_starter_data_paths(rec.get("starter_config"), rel_dp)
+            for alt in rec.get("alternatives") or []:
+                if isinstance(alt, dict) and isinstance(alt.get("starter_config"), dict):
+                    _rewrite_starter_data_paths(alt["starter_config"], rel_dp)
+        payload.setdefault("data_path", rel_dp)
         return _tool_result(payload, tool="inspect_data", params=params, t0=t0, relativize_roots=(ws_root, roots))
     except McpToolError as exc:
         return _tool_error(exc.code, exc.detail, tool="inspect_data", params=params, t0=t0)
@@ -1703,6 +1724,19 @@ def render_plot(
         payload["previews_rel"] = previews_ws_rel
         payload["image_included"] = img_ok
 
+        vr_obj = payload.get("visual_report")
+        if not isinstance(vr_obj, dict) and isinstance(payload.get("quality_audit"), dict):
+            vr_obj = payload["quality_audit"].get("visual_report")
+        raw_digest = vr_obj.get("spatial_digest") if isinstance(vr_obj, dict) else None
+        if isinstance(raw_digest, list):
+            digest_text = "\n".join(str(line) for line in raw_digest if str(line).strip()).strip()
+        elif isinstance(raw_digest, str):
+            digest_text = raw_digest.strip()
+        else:
+            digest_text = ""
+        if digest_text:
+            payload["spatial_digest"] = digest_text[:1200]
+
         clean_payload = _relativize_payload_paths(payload, ws_root=ws_root, input_roots=roots)
         ok = status in ("success", "ok")
         summary = {
@@ -1712,10 +1746,14 @@ def render_plot(
             "execution_mode": payload.get("execution_mode"),
             "opju_rel": opju_rel,
             "image_included": img_ok,
+            "has_spatial_digest": bool(clean_payload.get("spatial_digest")),
             "cli_exit_code": payload.get("cli_exit_code"),
         }
         _record_call("render_plot", params, summary, time.time() - t0)
         content: List[Any] = [TextContent(type="text", text=json.dumps(clean_payload, ensure_ascii=False))]
+        clean_digest = str(clean_payload.get("spatial_digest") or "").strip()
+        if clean_digest:
+            content.append(TextContent(type="text", text=f"Spatial Digest:\n{clean_digest}"))
         if img_ok and primary_prev is not None:
             content.append(Image(path=str(primary_prev)).to_image_content())
         return CallToolResult(content=content, is_error=not ok)

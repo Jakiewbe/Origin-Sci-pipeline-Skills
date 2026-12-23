@@ -13,10 +13,10 @@ in a short-lived CLI child process launched with the configured scientific Pytho
 | Tool | Inputs | Returns / limits | Lock |
 | --- | --- | --- | :---: |
 | `list_plot_catalog` | optional `query`, `include_templates` | Supported `chart_grammar`/domain modes, `journal_specs`, and optional sanitized local Origin User Files templates/themes/palettes (host paths stripped). | Lock-free |
-| `inspect_data` | `data_path` (relative to authorized input root) | Columns, row count, column types/bounds, sample rows, and units for CSV/TSV/Excel/XY/instrument files. | Lock-free |
+| `inspect_data` | `data_path` (relative to authorized input root), optional `suggest` | Columns, row count, column types/bounds, sample rows, and units for CSV/TSV/Excel/XY/instrument files. With `suggest=True`, returns the upgraded `propose` payload (auto-paired `y_err_col`, incompatible-unit dual-Y / multi-panel splitting, `journal_spec`, `assumptions`, `alternatives`, and portable `starter_config`). | Lock-free |
 | `scaffold_plot_config` | `mode` (default `chart_grammar`), optional `data_path`, `data_contract` | Clean starter `config` JSON dict with `data_path` pre-wired (forbidden keys omitted). | Lock-free |
-| `validate_plot_config` | `config` dict, optional `journal_spec` | Dry-run contract & schema validation without launching OriginPro. | Lock-free |
-| `render_plot` | `config` dict, optional `job_id`, `journal_spec`, `skip_origin`, `include_preview` | Copy-first isolated execution under workspace `_plots/<job_id>/` (duplicate `job_id` rejected with `ERR_JOB_EXISTS`). Returns `plot_job_id`, `opju_rel`, `figures`, `quality_audit`, and attached QA preview image. | Native lock when `skip_origin=False` |
+| `validate_plot_config` | `config` dict, optional `journal_spec` | Dry-run contract & schema validation without launching OriginPro; returns structured `error_code`, `field_path`, `valid_values` suggestions, and `fix_hint` on errors. | Lock-free |
+| `render_plot` | `config` dict, optional `job_id`, `journal_spec`, `skip_origin`, `include_preview`, `auto_heal` | Copy-first isolated execution under workspace `_plots/<job_id>/` (duplicate `job_id` rejected with `ERR_JOB_EXISTS`). Returns `plot_job_id`, `opju_rel`, `figures`, `quality_audit`, `visual_report`, top-level + text-summary `spatial_digest` (for blind/text-only MCP clients), and attached QA preview image. | Native lock when `skip_origin=False` |
 
 ### Interactive `.opju` Editing Tools (5) — Copy-First Revisions & Undo
 
