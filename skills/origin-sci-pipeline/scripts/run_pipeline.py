@@ -732,6 +732,22 @@ def _pair_error_columns(
     paired_records: List[Dict[str, str]] = []
     unpaired_err_cols: List[Dict[str, Any]] = []
 
+    def _header_tokens(col_name_str: str) -> List[str]:
+        base_s, _, _ = _parse_header_label_unit(col_name_str)
+        return [t.lower() for t in re.split(r"[\s\-_/&+,()（）【】\[\]]+", base_s) if t.strip()]
+
+    def _stem_matches_col(stem_str: str, vc_obj: Dict[str, Any]) -> bool:
+        s_nk = _norm_match_key(stem_str)
+        v_base, _, _ = _parse_header_label_unit(vc_obj["name"])
+        v_nk = _norm_match_key(v_base)
+        if s_nk and len(s_nk) >= 2 and (v_nk.startswith(s_nk) or s_nk.startswith(v_nk)):
+            return True
+        s_toks = [t.lower() for t in re.split(r"[\s\-_/&+,()（）【】\[\]]+", stem_str) if len(t.strip()) >= 2]
+        if not s_toks:
+            return False
+        v_toks = set(_header_tokens(vc_obj["name"]))
+        return all(st in v_toks for st in s_toks)
+
     last_val_col: Optional[Dict[str, Any]] = None
     for c, is_err, stem, kind in classified:
         if not is_err:
@@ -742,14 +758,31 @@ def _pair_error_columns(
             nk = _norm_match_key(stem)
             nk_sm = _norm_match_key(_strip_mean_suffix(stem))
             matched_val = val_key_map.get(nk) or val_key_map.get(nk_sm)
+            if matched_val is not None and matched_val["name"] in paired_map:
+                matched_val = None
+            if (
+                matched_val is None
+                and last_val_col is not None
+                and last_val_col["name"] not in paired_map
+                and _stem_matches_col(stem, last_val_col)
+            ):
+                matched_val = last_val_col
             if matched_val is None:
-                # Prefix match fallback (e.g., `Pristine_SD` matching `Pristine_Capacity (mAh/g)`)
+                # Global prefix match fallback (e.g., `Pristine_SD` matching `Pristine_Capacity (mAh/g)`)
                 for vc in value_cols:
                     if vc["name"] in paired_map:
                         continue
                     v_base, _, _ = _parse_header_label_unit(vc["name"])
                     v_nk = _norm_match_key(v_base)
                     if nk and len(nk) >= 2 and (v_nk.startswith(nk) or nk.startswith(v_nk)):
+                        matched_val = vc
+                        break
+            if matched_val is None:
+                # Token-in-header fallback (e.g., `Coated_SD` -> `Al2O3-Coated NCM811 (mAh/g)`)
+                for vc in value_cols:
+                    if vc["name"] in paired_map:
+                        continue
+                    if _stem_matches_col(stem, vc):
                         matched_val = vc
                         break
         elif last_val_col is not None and last_val_col["name"] not in paired_map:
@@ -981,15 +1014,19 @@ def _recommend_table_chart(
     _, x_unit, _ = _parse_header_label_unit(x_name)
 
     cat_vals: List[str] = []
+    unique_cat_vals: List[str] = []
     max_cat_len = 0
     total_cat_chars = 0
+    has_replicated_categories = False
     if category is not None:
         cat_vals = df[tc.resolve_column(df, x_name)].dropna().astype(str).tolist()
-        max_cat_len = max((len(v) for v in cat_vals), default=0)
-        total_cat_chars = sum(len(v) for v in cat_vals)
+        unique_cat_vals = list(dict.fromkeys(cat_vals))
+        max_cat_len = max((len(v) for v in unique_cat_vals), default=0)
+        total_cat_chars = sum(len(v) for v in unique_cat_vals)
+        has_replicated_categories = bool(unique_cat_vals and len(unique_cat_vals) < len(cat_vals))
     long_names = bool(category and max_cat_len > 14)
     crowded_cat_x = bool(
-        category and (max_cat_len > 12 or total_cat_chars > 42 or (len(cat_vals) >= 6 and max_cat_len > 8))
+        category and (max_cat_len > 12 or total_cat_chars > 42 or (len(unique_cat_vals) >= 6 and max_cat_len > 8))
     )
 
     log_axes: List[str] = []
@@ -1063,10 +1100,12 @@ def _recommend_table_chart(
             ly["y_axis"] = y_axis
         if "bar" in mk:
             ly["clean_sample_prefix"] = False
-            if len(cols_subset) > 1 or len(cat_vals) > 4:
+            if len(cols_subset) > 1 or len(unique_cat_vals) > 4:
                 ly["show_value_labels"] = False
         elif high_density:
             ly["marker_style"] = "none"
+            if any(c["name"] in paired_err_map for c in cols_subset):
+                ly["marker_every"] = max(2, (n_pts_per_curve + 19) // 20)
         return ly
 
     panels: List[Dict[str, Any]] = []
@@ -1108,7 +1147,7 @@ def _recommend_table_chart(
                 ("corner_upper_left", -0.01, 0.44, 0.62, 1.01),
                 ("corner_lower_right", 0.56, 1.01, -0.01, 0.38),
             )
-            best_corner = "interior_top"
+            best_corner = "corner_upper_right"
             best_hits = len(nx) + 1
             for cname, cx0, cx1, cy0, cy1 in corners:
                 hits = sum(1 for px, py in zip(nx, ny) if cx0 <= px <= cx1 and cy0 <= py <= cy1)
@@ -1117,6 +1156,9 @@ def _recommend_table_chart(
                 if hits < best_hits:
                     best_hits = hits
                     best_corner = cname
+            total_leg_chars = sum(len(_parse_header_label_unit(c_sub["name"])[0]) for c_sub in cols_subset)
+            if len(cols_subset) >= 3 and total_leg_chars > 36 and (js_norm is None or "single" in js_norm):
+                return best_corner
             return "interior_top" if best_hits > 0 else best_corner
         except Exception:
             return None
@@ -1260,10 +1302,17 @@ def _recommend_table_chart(
 
     if high_density:
         sparse_step = max(5, n_pts_per_curve // 12)
-        assumptions.append(
-            f"High point density (N={n_pts_per_curve} > 40): defaulted to pure line (marker_style='none') to prevent dense symbol clutter; "
-            f"override with marker_style='circle_solid' and marker_every={sparse_step}."
-        )
+        if paired_err_records:
+            err_thin_step = max(2, (n_pts_per_curve + 19) // 20)
+            assumptions.append(
+                f"High point density (N={n_pts_per_curve} > 40) with paired error bars: defaulted to pure line "
+                f"(marker_style='none', marker_every={err_thin_step}) to prevent dense error-bar ink overload."
+            )
+        else:
+            assumptions.append(
+                f"High point density (N={n_pts_per_curve} > 40): defaulted to pure line (marker_style='none') to prevent dense symbol clutter; "
+                f"override with marker_style='circle_solid' and marker_every={sparse_step}."
+            )
         alternatives.append(
             {
                 "id": "sparse_markers",
@@ -1276,7 +1325,7 @@ def _recommend_table_chart(
     if crowded_cat_x:
         rot_applied = panels[0]["x_axis"].get("tick_policy", {}).get("rotation", 35)
         assumptions.append(
-            f"Long/crowded categorical X labels (max {max_cat_len} chars, {len(cat_vals)} items): set x_axis.tick_policy.rotation={rot_applied} "
+            f"Long/crowded categorical X labels (max {max_cat_len} chars, {len(unique_cat_vals)} unique items): set x_axis.tick_policy.rotation={rot_applied} "
             "to prevent overlap; adjust rotation or use shorter labels/horizontal layout."
         )
         alternatives.append(
@@ -1286,6 +1335,12 @@ def _recommend_table_chart(
                 "when_to_use": "Use if rotated X-axis category names still consume too much vertical margin.",
                 "patch": {"journal_spec": "nature_double_183mm", "x_axis": {"tick_policy": {"rotation": 45}}},
             }
+        )
+
+    if has_replicated_categories:
+        assumptions.append(
+            f"Detected replicated categorical rows ({len(cat_vals)} rows across {len(unique_cat_vals)} unique '{x_name}' categories): "
+            "bars auto-aggregate replicates as mean +/- SD (declared in meta.error_type='SD')."
         )
 
     if log_axes:
@@ -1315,6 +1370,11 @@ def _recommend_table_chart(
         for alt in alternatives:
             if isinstance(alt, dict) and isinstance(alt.get("starter_config"), dict):
                 alt["starter_config"].setdefault("meta", dict(starter["meta"]))
+    elif has_replicated_categories:
+        starter["meta"] = {"error_type": "SD"}
+        for alt in alternatives:
+            if isinstance(alt, dict) and isinstance(alt.get("starter_config"), dict):
+                alt["starter_config"].setdefault("meta", {"error_type": "SD"})
     if layout_cfg is not None:
         starter["layout"] = layout_cfg
     starter["panels"] = panels
@@ -4359,9 +4419,14 @@ def _preserve_failed_qa_previews(
             continue
         if not src_real.is_file() or src_real.is_symlink():
             continue
-        dst = qa_dst_dir / src_real.name
-        if dst.exists():
-            dst = qa_dst_dir / f"{src_real.stem}_failed{src_real.suffix}"
+        # Always write failed QA previews to a non-colliding `*_failed_preview.<ext>` filename
+        # so re-running into the same `output_dir` never trips `ERR_TARGET_EXISTS_PROTECTED`.
+        raw_stem = src_real.stem
+        for _qa_suf in ("_offline_preview", "_failed_preview", "_preview", "_failed"):
+            if raw_stem.lower().endswith(_qa_suf):
+                raw_stem = raw_stem[: -len(_qa_suf)]
+                break
+        dst = qa_dst_dir / f"{raw_stem}_failed_preview{src_real.suffix}"
         try:
             if dst.is_symlink():
                 continue
