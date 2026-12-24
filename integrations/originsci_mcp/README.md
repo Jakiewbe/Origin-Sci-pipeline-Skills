@@ -1,94 +1,93 @@
-# OriginSci MCP adapter (optional, v0.2.0)
+# OriginSci MCP adapter (optional, v0.3.0)
 
-Standalone loopback MCP stdio server that exposes **10 tools** covering both **from-scratch scientific plotting**
-and **interactive `.opju` editing** to MCP clients (OpenCode, Hermes, Claude Code, or any MCP client).
+Standalone loopback MCP stdio / Streamable HTTP server that exposes **15 high-level tools** covering **from-scratch scientific plotting**,
+**style extraction**, **legacy project & manuscript auditing**, **PowerPoint OLE export**, and **interactive `.opju` editing** to MCP clients
+(OpenCode, Hermes, Claude Desktop/Code, Cursor, Codex, Antigravity).
 It is an **optional adapter**: the ordinary CLI (`skills/origin-sci-pipeline/scripts/run_pipeline.py`) works without
-`mcp` installed, and the adapter never imports `originpro` or touches OriginPro COM itself — every native step runs
-in a short-lived CLI child process launched with the configured scientific Python interpreter.
+`mcp` installed, and the adapter never imports `originpro` or touches OriginPro COM directly — every native step runs
+in a lazily spawned persistent Origin worker (default ON, auto-restarts on fault, stderr logged to
+`<WORKSPACE_ROOT>/_mcp_logs/worker.log`) or a short-lived CLI child process launched with the scientific Python.
 
-## Tools (10)
+## Tools (15)
 
-### Plotting Tools (5) — From-Scratch & Template Workflows
+### Plotting, Style Extraction, Auditing & PPT OLE Export Tools (10)
 
 | Tool | Inputs | Returns / limits | Lock |
 | --- | --- | --- | :---: |
-| `list_plot_catalog` | optional `query`, `include_templates` | Supported `chart_grammar`/domain modes, `journal_specs`, and optional sanitized local Origin User Files templates/themes/palettes (host paths stripped). | Lock-free |
-| `inspect_data` | `data_path` (relative to authorized input root), optional `suggest` | Columns, row count, column types/bounds, sample rows, and units for CSV/TSV/Excel/XY/instrument files. With `suggest=True`, returns the upgraded `propose` payload (auto-paired `y_err_col`, incompatible-unit dual-Y / multi-panel splitting, `journal_spec`, `assumptions`, `alternatives`, and portable `starter_config`). | Lock-free |
+| `list_plot_catalog` | optional `query`, `include_templates`, `include_doctor` | Supported `chart_grammar`/domain modes, `journal_specs`, optional sanitized local templates/themes/palettes, and optional static OriginPro `doctor` summary (zero `Origin64.exe` spawn). | Lock-free |
+| `inspect_data` | `data_path` (relative to authorized input root), optional `suggest` | Columns, row count, column types/bounds, sample rows, and units for CSV/TSV/Excel/XY/instrument files. | Lock-free |
+| `propose_plot` | `data_path` (relative to input root), optional `journal_spec`, `style_preset`, `sheet` | Smart publication-ready starter proposal: auto-pairs `*_SD`/`*_SE`/`*_err`, splits incompatible units into dual-Y or 2 panels, infers discipline style, and emits portable `starter_config` ready for `render_plot`. | Lock-free |
 | `scaffold_plot_config` | `mode` (default `chart_grammar`), optional `data_path`, `data_contract` | Clean starter `config` JSON dict with `data_path` pre-wired (forbidden keys omitted). | Lock-free |
-| `validate_plot_config` | `config` dict, optional `journal_spec` | Dry-run contract & schema validation without launching OriginPro; returns structured `error_code`, `field_path`, `valid_values` suggestions, and `fix_hint` on errors. | Lock-free |
-| `render_plot` | `config` dict, optional `job_id`, `journal_spec`, `skip_origin`, `include_preview`, `auto_heal` | Copy-first isolated execution under workspace `_plots/<job_id>/` (duplicate `job_id` rejected with `ERR_JOB_EXISTS`). Returns `plot_job_id`, `opju_rel`, `figures`, `quality_audit`, `visual_report`, top-level + text-summary `spatial_digest` (for blind/text-only MCP clients), and attached QA preview image. | Native lock when `skip_origin=False` |
+| `validate_plot_config` | `config` dict, optional `journal_spec` | Dry-run contract & schema validation without launching OriginPro; returns structured `error_code`, `field_path`, `valid_values`, and `fix_hint`. Accepts `_styles/<style_id>/*.json` from `extract_style`. | Lock-free |
+| `render_plot` | `config` dict, optional `job_id`, `journal_spec`, `skip_origin`, `include_preview`, `auto_heal` | Copy-first isolated execution under workspace `_plots/<job_id>/` (duplicate `job_id` rejected with `ERR_JOB_EXISTS`). Returns `plot_job_id`, `opju_rel`, `figures`, `quality_audit`, `visual_report`, `spatial_digest`, and attached QA preview image. | Native lock when `skip_origin=False` |
+| `extract_style` | `source_paths` (1..8 relative `.otpu`/`.otp`/`.oth`/`.pal`/`.opju`), optional `style_id`, `journal_spec`, `graph`, `skip_origin` | Extracts portable `style_preset.json` & `paper_style.json` under workspace `_styles/<style_id>/` and returns `_styles/...` relative refs directly usable in `render_plot`. | Native lock unless offline-only or `skip_origin=True` |
+| `audit_opju` | `target_path` (relative `.opju`/`.opj` file or directory), optional `skip_origin`, `strict` | Read-only triage & health audit (`native_clean`, `manual_preserve`, `surgical_update`, `safe_redraw`, `open_error`) plus 300 DPI RGB LZW TIFF checks. | Native lock when `skip_origin=False` |
+| `audit_paper` | `manifest_path` (relative `paper_manifest.json` under input root) | Read-only cross-figure consistency audit (fonts, sizes, column width, SHA-256 drift, canonical sample identity) with strict preflight path confinement on every referenced file. | Lock-free |
+| `export_ppt` | `project_path` **or** `plot_job_id` **or** `workspace_id` (+ optional `revision`), optional `pages`, `slide_size`, `template_path`, `export_id` | Copy-first export of OriginPro graph/layout pages into a `.pptx` deck as native editable OLE objects (`CopyPage(name, 4)` + `PasteSpecial(10)`). Writes to `_exports/<export_id>/` and verifies `ppt/embeddings/oleObject*.bin`. | Native lock |
 
 ### Interactive `.opju` Editing Tools (5) — Copy-First Revisions & Undo
 
 | Tool | Inputs | Returns / limits | Lock |
 | --- | --- | --- | :---: |
-| `inspect_project` | `project_path` (relative to input root) **or** `plot_job_id` (from `render_plot`) **or** existing `workspace_id`, optional `workspace_id` | Copy-first snapshot into revision `r0`: pages, curves (`objects`), layer legends (`legends`), layer axes (`axes`), data bindings, editable flags + rejection reasons, preview refs. Seamlessly hands off freshly rendered plots via `plot_job_id`. | Native lock on cold `r0`; lock-free on warm read |
-| `preview_graph` | `workspace_id`, `revision`, `page_ref` | Stored full-page thumbnail (`<=960 px` QA JPEG) as an MCP image block plus `preview_rel` relative to workspace root. | Lock-free |
-| `plan_edit` | `workspace_id`, `base_revision`, `target_ref`, plus either `changes` (`[{property, expected, value}]`, all 3 keys required by schema) or `copy_from` (`{source_ref, [source_workspace_id], [source_revision], [properties]}`) | Validated plan: target binding, old/new values, predicted linked objects, source provenance (for `copy_from`), rejection reasons, `plan_id`. Writes no project file. | Lock-free |
-| `apply_edit` | `workspace_id`, `plan_id`, `request_id` | Runs the native edit on a staged copy, reopens it read-only from disk, diffs every page/layer/curve/legend/axis, audits and localizes preview changes, commits new revision + receipt, and returns compact **`current_refs`** for chaining the next `plan_edit` without re-calling `inspect_project`. | Native lock |
-| `undo_edit` | `workspace_id`, `expect_current_revision`, `request_id` | Repoints the current revision to the verified parent, returning updated **`current_refs`**. Repeated calls with the same `request_id` replay the receipt and never step back twice. | Native lock |
+| `inspect_project` | `project_path` **or** `plot_job_id` **or** `from_active_origin=True` (saved live OriginPro GUI window) **or** existing `workspace_id`, optional `workspace_id` | Copy-first snapshot into revision `r0`: pages, curves & solid-fill bars (`objects`), layer legends (`legends`), layer X/Y/dual-Y/dual-X axes and `XB`/`YL`/`XT`/`YR` titles (`axes`), data bindings, editable flags, and preview refs. | Native lock on cold `r0`; lock-free on warm read |
+| `preview_graph` | `workspace_id`, `revision`, `page_ref` | Stored full-page thumbnail (`<=960 px` QA JPEG) as an MCP image block plus `preview_rel`. | Lock-free |
+| `plan_edit` | `workspace_id`, `base_revision`, `target_ref`, plus either `changes` (`[{property, expected, value}]`) or `copy_from` | Validated plan: target binding, old/new values, predicted linked objects, rejection reasons, `plan_id`. Writes no project file. | Lock-free |
+| `apply_edit` | `workspace_id`, `plan_id`, `request_id` | Runs the native edit on a staged copy, reopens it read-only from disk, diffs every page/layer/curve/legend/axis, commits new revision + receipt, and returns compact `current_refs`. | Native lock |
+| `undo_edit` | `workspace_id`, `expect_current_revision`, `request_id` | Repoints the current revision to the verified parent, returning updated `current_refs`. Idempotent per `request_id`. | Native lock |
 
-Supported edit targets & properties:
-- **Curves** (`line`, `scatter`, `line_symbol`): `line_color` (`#RRGGBB`, pure `#000000` rejected with `#010101` hint because Origin remaps index 0), `line_width_pt` (0.25–20 pt, 1/500 pt steps), `line_style` (`solid|dash|dot|dash_dot`), `symbol_color` (`#RRGGBB`), `symbol_size_pt` (1–48 pt). Ungrouped, solid-color, unlocked worksheet columns only.
-- **Legends** (`-legend`): `position_preset` (`top_right|top_left|bottom_right|bottom_left`), `anchor_page_pct` (`[x_pct, y_pct]`), `font_size_pt` (4–72 pt). Single live non-rotated left/top-aligned 2D layer legend without inline font overrides.
-- **Axes & Titles** (`-axis-x` / `-axis-y`): `limits` (`[lo, hi]`), `title_text`, `title_font_size_pt` (4–72 pt). Unlinked linear/`log10` 2D axes (`XB` 0 deg / `YL` 90 deg without inline font overrides).
-- **Selective Style Copy** (`plan_edit(..., copy_from=...)` / CLI `plan-edit --copy-from-ref ...`): copies compatible curve styles, legend font/position, or `title_font_size_pt` across graph pages or inspected workspaces while explicitly excluding data, axis `limits`, and `title_text` (unavailable/non-editable targets fail with `ERR_PLOT_GROUPED`, `ERR_PLOT_COLOR_MAPPED`, `ERR_AXIS_LINKED`, `ERR_COPY_PROPERTY_FORBIDDEN`, etc.).
+## Quick Install & Zero-Friction Setup
 
-## Install
-
-Requires Windows + a scientific Python that imports `originpro` (OriginPro COM automation) for the CLI child, and a
-separate interpreter with `mcp==2.3.0` for the adapter itself (Python 3.11 verified):
+Requires Windows + a scientific Python that imports `originpro` for OriginPro COM automation. Keep the lightweight
+MCP adapter isolated via `uvx` or a dedicated `mcp_venv`:
 
 ```powershell
-# dedicated venv for the adapter (keeps the scientific environment untouched)
+# Option A: zero-venv launch with uvx (from repository root)
+uvx --from . originsci-mcp init --input-root "D:\LabData" --save --format uvx
+uvx --from . originsci-mcp doctor
+
+# Option B: editable install in a dedicated venv (keeps scientific Python untouched)
 <python> -m venv mcp_venv
-mcp_venv\Scripts\python.exe -m pip install -r integrations\originsci_mcp\requirements.txt
+mcp_venv\Scripts\python.exe -m pip install -e .
+mcp_venv\Scripts\originsci-mcp.exe init --input-root "D:\LabData" --save
+
+# Option C: Streamable HTTP transport (for macOS/Linux/WSL clients via SSH port forwarding)
+uvx --from . originsci-mcp serve --transport streamable-http --host 127.0.0.1 --port 8765 --auth-token "<SECRET>"
+uvx --from . originsci-mcp init --format http
 ```
 
-Environment variables for the server process:
+`originsci-mcp init --save` auto-discovers your `originpro` scientific Python (Conda, venv, or Origin bundled Python),
+writes defaults to `%LOCALAPPDATA%\OriginSci\mcp_env.json`, and prints ready-to-paste client configs for Claude Desktop,
+Cursor, Codex, OpenCode, and Antigravity without modifying global client files.
+
+## Environment variables
+
+Explicit environment variables always take precedence over `%LOCALAPPDATA%\OriginSci\mcp_env.json`:
 
 | Variable | Meaning |
 | --- | --- |
 | `ORIGINSCI_MCP_INPUT_ROOT` | One or more `;`-separated authorized input directories (read-only inputs). |
-| `ORIGINSCI_MCP_WORKSPACE_ROOT` | Directory that owns all `_plots/` render jobs and edit workspaces (`revisions/`, `plans/`, `requests/`, `_mcp_logs/calls.jsonl`). |
-| `ORIGINSCI_PYTHON` | Scientific interpreter with `originpro` (falls back to `SCIORIGIN_PYTHON`, then the adapter interpreter). |
+| `ORIGINSCI_MCP_WORKSPACE_ROOT` | Directory owning `_plots/`, `_styles/`, edit workspaces, and `_mcp_logs/`. |
+| `ORIGINSCI_PYTHON` | Scientific interpreter with `originpro` (falls back to `SCIORIGIN_PYTHON`, then `mcp_env.json`, then adapter Python). |
 | `ORIGINSCI_MCP_LOCK_WAIT_S` | Optional wait in seconds for the single native-operation lock (default `0` -> immediate `ERR_MCP_BUSY`). |
-| `ORIGINSCI_MCP_PERSISTENT_WORKER` | Set to `1` to reuse one shared headless OriginPro COM worker across consecutive native calls (default `0`, short-lived subprocess per call). |
+| `ORIGINSCI_MCP_PERSISTENT_WORKER` | Defaults to `1` (lazily spawns one shared headless OriginPro COM worker with stderr logged to `_mcp_logs/worker.log` and auto-exits cleanly on fault). Set to `0` to force short-lived subprocesses. |
 | `ORIGINSCI_MCP_WORKER_IDLE_S` | Idle timeout in seconds before the persistent worker calls `op.exit()` and shuts down cleanly (default `120`). |
+| `SCIORIGIN_MODAL_WATCHDOG` | Defaults to `1`: monitors only newly spawned owned `Origin64.exe` PIDs for blocking Win32 modal dialogs (`#32770`) and fails fast with `ERR_ORIGIN_MODAL_BLOCKED` without touching pre-existing user Origin processes. Set to `0` to disable. |
 
 ## Security limits
 
 - Only structured fields are accepted; unknown/extra arguments are rejected with `ERR_UNKNOWN_FIELD`.
-- Plotting configs disallow `origin_extension`, `writeback`, `delivery`, and `visual_critic` (`ERR_FORBIDDEN_CONFIG_KEY`), force all outputs
-  into a fresh `ws_root/_plots/<job_id>/` directory (`ERR_JOB_EXISTS` on collisions), and validate every input file path.
-- Input paths must be relative, without `..`, drive letters, leading slashes or symlinked/junction components, and must
-  resolve under an authorized input root; workspaces are created only under `ORIGINSCI_MCP_WORKSPACE_ROOT`.
-- Read-only/offline tools (`list_plot_catalog`, `inspect_data`, `scaffold_plot_config`, `validate_plot_config`,
-  `preview_graph`, `plan_edit`, warm `inspect_project`) run lock-free and never hit `ERR_MCP_BUSY`; OriginPro COM-native
-  mutations (`apply_edit`, `undo_edit`, cold `inspect_project`, native `render_plot`) share the inter-process single-flight
-  lock in the workspace root.
-- Tool payloads relativize or drop host-absolute paths; protocol bytes use stdout exclusively; diagnostics and call logs
-  go to stderr and `<WORKSPACE_ROOT>/_mcp_logs/calls.jsonl`.
-
-## Client configuration
-
-See [`hermes_config_example.yaml`](hermes_config_example.yaml) or configure your MCP client (e.g., OpenCode `opencode.json`)
-pointing to `mcp_venv\Scripts\python.exe -B integrations\originsci_mcp\server.py`. No global client configuration is modified by this repository.
+- Plotting configs disallow `origin_extension`, `writeback`, `delivery`, and `visual_critic` (`ERR_FORBIDDEN_CONFIG_KEY`),
+  force outputs into fresh `ws_root/_plots/<job_id>/` or `ws_root/_styles/<style_id>/`, and validate every input path.
+- `audit_paper` pre-validates every file reference inside `paper_manifest.json` (`paper_style`, `figures[*].source`,
+  `snapshot`, `data_sha256`, and nested config data paths) against authorized input roots before invoking the CLI.
+- Input paths must be relative, without `..`, drive letters, leading slashes, or symlink/junction components.
+- Tool payloads relativize or drop host-absolute paths; protocol bytes use stdout exclusively; diagnostics go to stderr
+  and `<WORKSPACE_ROOT>/_mcp_logs/{calls.jsonl,worker.log}`.
 
 ## Protocol test client
-
-A dependency-free stdio JSON-RPC client lives at `tests/originsci_edit/mcp_stdio_client.py`:
 
 ```powershell
 $env:ORIGINSCI_MCP_PYTHON = '<MCP_VENV>\Scripts\python.exe'
 $env:ORIGINSCI_PYTHON = '<SCIENCE_PYTHON_WITH_ORIGINPRO>'
 <science_python> -B tests\originsci_edit\run_edit_tests.py --suite protocol
 ```
-
-`--suite offline,cli` runs the COM-free state-machine, fault-injection and CLI contract tests;
-`--suite native` runs the real OriginPro chain (S1 colour/width + undo, S2 boundary rejections, S3 Chinese path).
-
-## Disable / uninstall
-
-Remove the `originsci` MCP server entry from your client config (or set `enabled: false`), then delete `mcp_venv`.
-The OriginSci CLI and its tests remain fully functional without the adapter.

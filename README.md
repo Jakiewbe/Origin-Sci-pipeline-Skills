@@ -2,7 +2,7 @@
   <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.5.0-1D4ED8?style=flat-square" alt="Version 9.5.0" />
+  <img src="https://img.shields.io/badge/version-9.6.0-1D4ED8?style=flat-square" alt="Version 9.6.0" />
   <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
   <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
@@ -89,7 +89,7 @@
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，装至 `.claude/skills/`） | 同上，先 `validate` 再 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端直接上传 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（装至 `.trae/skills/`；全部工作区目录一次装齐可传 `-Target AllWorkspace`） | Windows 本地 Origin 直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成 `dist/origin-sci-pipeline-v9.5.0-skill.zip` 并拖拽上传 | 云端 Linux 加 `--skip-origin` 出离线预览和 `*_repro_config.json`，带回 Windows 生成 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成 `dist/origin-sci-pipeline-v9.6.0-skill.zip` 并拖拽上传 | 云端 Linux 加 `--skip-origin` 出离线预览和 `*_repro_config.json`，带回 Windows 生成 `.opju` |
 
 ### 常用命令
 
@@ -183,7 +183,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## 核心能力（v9.5.0）
+## 核心能力（v9.6.0）
 
 <p align="center">
   <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 五层样式覆盖顺序与跨 OPJU 原生拼图流程" width="100%" />
@@ -216,7 +216,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
   - **只进不退保护**：`auto_heal_history` 记录每轮试改，依次比较视觉阻断数、警告数和总分。只有严格变好才采纳，持平或变差立即回退，再尝试下一条可用建议。最终交付文件会重新审计；`export.trim_pad_px: 24` 用于给 `tight_in_page` 留出均匀白边。评分只反映已检查的视觉证据，交稿前仍需核对交付状态、科学审计和最终预览。
 - **批量共享会话出图（`run-batch`）**：`run-batch cfg1.json cfg2.json` 或 `run-batch --manifest batch.json` 会复用单次 Origin 会话连续画完多张图，省掉每张图重复冷启动的耗时。支持 `--continue-on-error` 与 `--stage --batch-id`，汇总返回每张图的 `visual_report` 和会话复用统计。
 - **可选外挂 VLM 视觉审图（`--visual-critic`）**：默认完全关闭，零外网调用。需要多模态复核时，支持一行预设开启 `doubao`、`qwen`、`glm`、`gemini`、`openai_compat` 或本地 `cmd:<脚本>`（端点、模型与 API 密钥只从环境变量读取，日志与审计自动脱敏），只发送压缩 JPEG 预览与 `visual_report`。返回补丁同样走白名单过滤和非退化回退保护。
-- **受控底层微调与局部编辑**：需要直接改 Origin 底层属性时，加 `--allow-origin-extension` 由 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) 校验文件 SHA-256、限制 17 项 LabTalk 白名单或在 `python -I -S` 隔离进程中生成补丁。想在已有 `.opju` 上做局部样式精修，可用 [`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) 工作区或可选 MCP 适配器（详见[局部编辑与 MCP](#edit-workspace)）。
+- **受控底层微调、PPT 嵌入式 OLE 与局部编辑**：需要直接改 Origin 底层属性时，加 `--allow-origin-extension` 由 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) 校验文件 SHA-256、限制 17 项 LabTalk 白名单或在 `python -I -S` 隔离进程中生成补丁。汇报与答辩场景可直接跑 `export-ppt <file.opju> -o <slides.pptx>`（或 MCP `export_ppt`），将原生图页以双击可编辑的 `Origin95.Graph` OLE 对象嵌入 PowerPoint 幻灯片。后台 COM 会话自带 Win32 归属进程模态弹窗守护，避免授权或提示框无限卡死且不触碰已有 Origin 窗口。想在已有 `.opju` 或当前打开的 Origin 窗口上做局部精修，可用 [`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) 工作区（D1–D6）或可选 MCP 适配器（详见[局部编辑与 MCP](#edit-workspace)）。
 
 ### 4. 内置模式与模块分层
 
@@ -580,10 +580,11 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # 插件清单 (v9.5.0)
+├── plugin.json                                     # 插件清单 (v9.6.0)
+├── pyproject.toml                                  # 可选 MCP CLI 打包清单（uvx originsci-mcp serve|init|doctor）
 ├── README.md                                       # 中文文档（默认首页）
 ├── README_EN.md                                    # English documentation
-├── integrations/originsci_mcp/                     # 可选 MCP stdio 适配器（v0.2.0 · 10 工具：从零绘图 + 局部编辑，普通 CLI 零依赖）
+├── integrations/originsci_mcp/                     # 可选 MCP 适配器（v0.3.0 · 15 工具 · stdio & Streamable HTTP · 默认常驻 Worker）
 ├── assets/
 │   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.4 实体光影版）
 │   ├── hero_banner.svg                             # 顶部门头图纯矢量版本（v9.4）
@@ -604,9 +605,9 @@ origin-sci-pipeline/
         ├── plotter.py                              # [L2] 无 Origin 高质量离线预览渲染器（mathtext 零缺字告警）
         ├── origin_extension.py                     # [L2] 受控 L3 扩展沙箱（SHA-256 锁定、17 项白名单、-I -S 隔离）
         ├── origin_builder.py                       # [L2] Origin 会话状态（含共享会话）、出版级导出与原生绘图原语
-        ├── origin_edit_engine.py                   # [L2] 局部编辑工作区引擎（D1–D4 曲线/图例/坐标轴编辑与跨图样式复制）
+        ├── origin_edit_engine.py                   # [L2] 局部编辑工作区引擎（D1–D6 曲线/柱状图/图例/双Y双X轴编辑、活动窗口只读快照与跨图样式复制）
         ├── origin_domain_builders.py               # [L2] 12 个过程式表征/电化学工程构建器
-        ├── origin_native_ops.py                    # [L2] render_template、update_existing、compose_figure 与 L3 扩展应用
+        ├── origin_native_ops.py                    # [L2] render_template、update_existing、compose_figure、export_ppt OLE 与 L3 扩展应用
         ├── origin_renderer.py                      # [L2] 声明式图型原生渲染引擎与面板图例/布局绑定
         ├── layout_solver.py                        # [L1] 多面板 plot_area 求解器、组图 LU 量化与轴标题单位拼接
         ├── origin_project_io.py                    # [L1] PE 文件夹隔离导入、公式/锁保护副本更新与只读重开快照
@@ -624,33 +625,35 @@ origin-sci-pipeline/
 
 <a id="edit-workspace"></a>
 
-## 已有 .opju 局部编辑工作区（D1–D4）与可选 MCP 适配器
+## 已有 .opju 局部编辑工作区（D1–D6）、PPT OLE 与可选 MCP 适配器
 
-如果手头已经有画好的 `.opju`，只想改几条曲线颜色、挪一下图例或把某张图的风格抄到另一张图上，可以直接用局部编辑工作区。导入 `--workspace` 时会先复制为初始版本 `r0`，源工程全程只读。每次 `apply-edit` 在暂存副本里跑完修改后，会重开磁盘工程核对每一页的结构、数据绑定、公式与锁，再生成前后局部高亮预览。改错了用 `undo-edit` 直接切回上一版。
+如果手头已经有画好的 `.opju`（或 Origin 窗口里正开着已保存的工程），只想改曲线颜色、柱子填充、双 Y/双 X 轴或把某张图的风格抄到另一张图上，可以直接用局部编辑工作区。导入 `--workspace` 时会先复制为初始版本 `r0`，源工程与打开的 Origin 窗口全程只读。每次 `apply-edit` 在暂存副本里跑完修改后，会重开磁盘工程核对每一页的结构、数据绑定、公式与锁，再生成前后局部高亮预览。改错了用 `undo-edit` 直接切回上一版。
 
 - **D1 曲线样式**（2D 非分组、实色、未锁定列 `line` / `scatter` / `line_symbol`）：`line_color`（`#RRGGBB`，拒绝纯黑 `#000000` 并提示改用 `#010101`，避免 Origin 把索引 0 重映射）、`line_width_pt`（0.25–20 pt）、`line_style`（`solid|dash|dot|dash_dot`）、`symbol_color`（`#RRGGBB`）、`symbol_size_pt`（1–48 pt）。
 - **D2 图例编辑**（单层活动、未旋转、左/上对齐且无内联字体覆盖的 2D 图例，引用后缀 `-legend`）：`position_preset`（`top_right|top_left|bottom_right|bottom_left`）、`anchor_page_pct`（`[x_pct, y_pct]`）、`font_size_pt`（4–72 pt）。
-- **D3 坐标轴与标题**（非联动线性 / `log10` 2D 轴 `XB`/`YL`，引用后缀 `-axis-x` / `-axis-y`）：`limits`（`[lo, hi]`）、`title_text`、`title_font_size_pt`（4–72 pt）。
-- **D4 跨图 / 跨工程样式复制**（`plan-edit --copy-from-ref` / MCP `plan_edit(..., copy_from=...)`）：把同工程跨页或同工作区根下另一张图的曲线样式、图例字号/位置或轴标题字号抄过来，明确不复制数据、`limits` 和 `title_text`。遇到分组图、色标映射或联动轴时，直接返回 `ERR_PLOT_GROUPED`、`ERR_PLOT_COLOR_MAPPED`、`ERR_AXIS_LINKED`、`ERR_COPY_PROPERTY_FORBIDDEN` 等错误码。
+- **D3 & D6 坐标轴与标题（含双 Y `YR` / 双 X `XT`）**（非联动线性 / `log10` 2D 轴，引用后缀 `-axis-x` / `-axis-y`）：支持主轴 `XB`/`YL` 与右侧/顶部独立副轴 `YR`/`XT` 的 `limits`（`[lo, hi]`）、`title_text`、`title_font_size_pt`（4–72 pt）。
+- **D4 跨图 / 跨工程样式复制**（`plan-edit --copy-from-ref` / MCP `plan_edit(..., copy_from=...)`）：把同工程跨页或同工作区根下另一张图的曲线、柱状图、图例或轴标题字号抄过来，明确不复制数据、`limits` 和 `title_text`。
+- **D5 实色柱状图编辑**（非渐变实色 2D `bar` / `column`）：支持 `fill_color`、`border_color`、`border_width_pt` 与跨柱样式复制；遇到渐变填充自动返回 `ERR_PLOT_GRADIENT_FILL` 拦停。
+- **活动 Origin 窗口只读快照与 PPT 嵌入式 OLE**：`inspect-project --from-active-origin`（MCP `inspect_project(from_active_origin=True)`）可通过 COM 读取当前已保存的 Origin 窗口路径并复制到隔离工作区，未保存工程返回 `ERR_ACTIVE_ORIGIN_UNSAVED`；`export-ppt <file.opju> -o <slides.pptx>`（MCP `export_ppt`）将图页以可双击编辑的原生 `Origin95.Graph` OLE 嵌入 PowerPoint。
 
 ```powershell
-# 1. 导入工程到工作区 r0（只读复制，输出图页、曲线、图例、坐标轴及可编辑状态）
+# 1. 导入工程到工作区 r0（或加 --from-active-origin 读取当前已保存的 Origin 窗口）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py inspect-project "D:\Data\Figure.opju" --workspace "D:\Work\ws1"
 # 2. 导出单页预览（ref 来自上一步输出）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py preview-graph --workspace "D:\Work\ws1" --revision r0 --page w<8hex>-r0-g1
-# 3. 生成绑定版本的修改计划（不写工程，提前拦截不支持的对象和字段）
+# 3. 生成绑定版本的修改计划（支持 D1–D6 与跨图样式复制 --copy-from-ref）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g1-l1-p2 --changes '[{\"property\":\"line_color\",\"expected\":\"#FF0000\",\"value\":\"#174A83\"}]'
-# 4. 或生成跨图样式复制计划（不复制数据、limits 和 title_text）
-python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g2-l1-p1 --copy-from-ref w<8hex>-r0-g1-l1-p2
-# 5. 执行修改（暂存副本改完后重开磁盘工程做 diff 和视觉核对，通过才提交 r1）
+# 4. 执行修改（暂存副本改完后重开磁盘工程做 diff 和视觉核对，通过才提交 r1）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py apply-edit --workspace "D:\Work\ws1" --plan-id pl-<16 hex> --request-id req-001
-# 6. 撤销修改（切回已校验的父版本，历史修订全部保留）
+# 5. 撤销修改（切回已校验的父版本，历史修订全部保留）
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspace "D:\Work\ws1" --expect-current r1 --request-id undo-001
+# 6. 将 .opju 图页以原生可编辑 OLE 对象导出至 PowerPoint（支持 --pages 指定子集、--aspect 16:9|4:3）
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py export-ppt "D:\Data\Figure.opju" -o "D:\Work\Slides.pptx"
 ```
 
-需要对接 MCP 客户端时，可启用可选 stdio 适配器 [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md)（`v0.2.0`）。它暴露 10 个受限工具。绘图工具 5 个：`list_plot_catalog`、`inspect_data`、`scaffold_plot_config`、`validate_plot_config`、`render_plot`。`.opju` 编辑工具 5 个：`inspect_project`、`preview_graph`、`plan_edit`、`apply_edit`、`undo_edit`。
+需要对接 MCP 客户端（Claude Desktop / Cursor / VS Code / Cline 等）时，支持直接用 `uvx --from . originsci-mcp init` / `doctor` / `serve` 零配置接入，详见 [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md)（`v0.3.0`）。它暴露 15 个受限工具：绘图与审计 9 个（`list_plot_catalog`、`inspect_data`、`propose_plot`、`extract_style`、`scaffold_plot_config`、`validate_plot_config`、`render_plot`、`audit_opju`、`audit_paper`）、`.opju` 编辑 5 个（`inspect_project`、`preview_graph`、`plan_edit`、`apply_edit`、`undo_edit`）以及 PPT OLE 导出 1 个（`export_ppt`）。
 
-`render_plot` 画完后可用 `plot_job_id` 直接交给 `inspect_project` 接着精修。只读和离线工具无锁并发，`apply_edit` 和 `undo_edit` 会直接返回更新后的 `current_refs` 方便连续改图。涉及 OriginPro 写入的操作用进程间互斥锁串行保护，并禁用 `origin_extension`、`writeback`、`delivery` 和 `visual_critic`。需要连续提速时可设 `ORIGINSCI_MCP_PERSISTENT_WORKER=1` 启用空闲自动退出的常驻原生 worker（默认关闭）。平时只用 CLI 不需要安装 `mcp`。样例生成脚本见 `examples\build_edit_samples.py`（`--out-dir verified_demos\edit_samples`）。回归测试见 `tests/originsci_edit/run_edit_tests.py`。
+`v0.3.0` 默认懒启动空闲自动退出的常驻原生 Worker（`ORIGINSCI_MCP_PERSISTENT_WORKER=1`），并在空闲时通过跨进程让锁信号在 0.25 秒内自动让出 Origin COM 锁，避免阻塞 CLI 或多实例；支持 `--transport streamable-http`（非本机绑定强制 Bearer Token 鉴权）。平时只用 CLI 不需要安装 `mcp`。样例生成脚本见 `examples\build_edit_samples.py`，回归测试见 `tests/originsci_edit/run_edit_tests.py` 与 `tests/test_v96_phase1.py` / `tests/test_v96_phase2.py`。
 
 ---
 

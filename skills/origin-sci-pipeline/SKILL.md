@@ -1,9 +1,9 @@
 ---
 name: origin-sci-pipeline
-description: OriginPro plotting (v9.5): CSV/Excel to editable .opju/.opj and journal TIFF/PDF, smart propose, .otpu/.oth reuse, safe edits, cross-OPJU composition & offline previews. 触发词：科研绘图、论文出图、OriginPro、.opju、跨OPJU组图、拼版、模板复用、统计显著性、XPS/Raman/XRD/FTIR/EIS/生存曲线/火山图。
+description: OriginPro plotting (v9.6): CSV/Excel to editable .opju/.opj, journal TIFF/PDF & PowerPoint OLE, smart propose, .otpu/.oth reuse, safe D1-D6 edits, cross-OPJU composition & offline previews. 触发词：科研绘图、论文出图、OriginPro、.opju、PPT导出、跨OPJU组图、拼版、模板复用、统计显著性、XPS/Raman/XRD/FTIR/EIS/生存曲线/火山图。
 ---
 
-# OriginSci v9.5 — 3-Step Golden Path (三步快速出图)
+# OriginSci v9.6 — 3-Step Golden Path (三步快速出图)
 
 > **Entry** (`<RUN>`): Windows `powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>/scripts/invoke_sciorigin.ps1"` | Cross-platform/offline `python3 -B "<SKILL_DIR>/scripts/run_pipeline.py"` (`--skip-origin` only if Origin unavailable).
 
@@ -28,7 +28,7 @@ description: OriginPro plotting (v9.5): CSV/Excel to editable .opju/.opj and jou
 ## Key Contracts & Interactive `.opju` Editing
 - **Journal width**: `export.crop: "page"` keeps exact column width (`tight_in_page` trims margins, `trim_pad_px: 24`). **Waterfall**: `mode: "waterfall"`, `x_window`, `reference_sticks`.
 - **Safe `.opju` update (`update_existing`)**: Copy-first (`writeback.enabled: false`); writeback under `rescale: "preserve"` needs `clipping: "error"` + `writeback: {"enabled": true, "expected_sha256": "<sha256>"}`.
-- **Edit curves/legends/axes** (`inspect-project`/`preview-graph`/`plan-edit`/`apply-edit`/`undo-edit`): Copy-first in `--workspace`, scoped refs, `plan-edit --copy-from-ref` style copy (excludes data/`limits`/`title_text`), reopen-verified diff & undo.
+- **Edit curves/bars/legends/axes & PPT OLE** (`inspect-project [--from-active-origin]`/`preview-graph`/`plan-edit`/`apply-edit`/`undo-edit`/`export-ppt`): Copy-first in `--workspace` (D1–D6 incl. bars & dual-Y/X), scoped refs, `--copy-from-ref`, reopen-verified diff & undo.
 
 ## Execution Honesty & Guardrails
 - Claim `.opju` delivery ONLY when `status == "success"`, `execution_mode == "origin_native"`, and `opju` is non-empty; inspect `_qa_previews/*_preview.jpg` (or read `visual_report.spatial_digest`) and note if visual check was skipped.

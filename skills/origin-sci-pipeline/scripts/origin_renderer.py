@@ -48,6 +48,7 @@ apply_origin_extension_plan = _onops.apply_origin_extension_plan
 render_template_origin = _onops.render_template_origin
 update_existing_origin = _onops.update_existing_origin
 compose_figure_origin = _onops.compose_figure_origin
+export_opju_to_ppt_ole = _onops.export_opju_to_ppt_ole
 
 
 # ---------------------------------------------------------------------------

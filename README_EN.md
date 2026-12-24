@@ -2,7 +2,7 @@
   <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — Headless OriginPro scientific plotting, template reuse, and cross-OPJU composition" width="100%" />
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.5.0-1D4ED8?style=flat-square" alt="Version 9.5.0" />
+  <img src="https://img.shields.io/badge/version-9.6.0-1D4ED8?style=flat-square" alt="Version 9.6.0" />
   <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
   <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
@@ -89,7 +89,7 @@ After cloning, use `install_skill.ps1` (stages into a temp directory and verifie
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode` (or `-Scope Global` into `.claude/skills/`) | Same as above; run `validate` before `run` |
 | **WorkBuddy / CodeBuddy (Tencent)** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy` (or `-Target CodeBuddy`), or upload the generated `.zip` | Resolves script directory automatically via `${CODEBUDDY_SKILL_DIR}` |
 | **Trae (ByteDance)** | `.\install_skill.ps1 -Scope Workspace -Target Trae` (installs to `.trae/skills/`; use `-Target AllWorkspace` for all targets) | Native Origin output on Windows |
-| **Doubao Agent / Coze (Cloud / Desktop)** | Run `python .\package_skill_zip.py` to build `dist/origin-sci-pipeline-v9.5.0-skill.zip` and upload | Pass `--skip-origin` in Linux sandboxes, then rebuild `.opju` on Windows from `*_repro_config.json` |
+| **Doubao Agent / Coze (Cloud / Desktop)** | Run `python .\package_skill_zip.py` to build `dist/origin-sci-pipeline-v9.6.0-skill.zip` and upload | Pass `--skip-origin` in Linux sandboxes, then rebuild `.opju` on Windows from `*_repro_config.json` |
 
 ### Common Commands
 
@@ -183,7 +183,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## Capabilities (v9.5.0)
+## Capabilities (v9.6.0)
 
 <p align="center">
   <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 five-layer style precedence and cross-OPJU LayoutPage composition flow" width="100%" />
@@ -216,7 +216,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
   - **Monotonic rollback protection**: `auto_heal_history` logs every round and ranks candidates by `(visual errors, warnings, -score)`. Only strict improvements are accepted; ties or regressions roll back and move to the next candidate hint. Final deliverables are re-audited, and `export.trim_pad_px: 24` adds uniform padding under `tight_in_page`. Scores reflect checked visual evidence only and do not replace scientific review or final visual inspection.
 - **Shared-session batch rendering (`run-batch`)**: `run-batch cfg1.json cfg2.json` or `run-batch --manifest batch.json` renders multiple figures inside one shared headless Origin COM session, avoiding repeated cold starts. Supports `--continue-on-error` and `--stage --batch-id`, returning per-figure `visual_report` summaries and session reuse stats.
 - **Opt-in external VLM critic (`--visual-critic`)**: Disabled by default (zero network or subprocess calls). Opt in with one-word presets `doubao`, `qwen`, `glm`, `gemini`, `openai_compat`, or local `cmd:<adapter>` (endpoint, model, and API key read from environment variables only with automatic redaction); sends only a compressed JPEG preview (`<=960 px`, `<=180 KB`) and `visual_report`, with all returned patches filtered through the same allowlist and non-regression rollback gate.
-- **Controlled extensions & local edits**: Low-level LabTalk tweaks require `--allow-origin-extension`; [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) enforces file `SHA-256`, a 17-property allowlist, or isolated `python -I -S` patch generation. For targeted edits on existing `.opju` files, use [`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) or the optional MCP adapter (see [Local Edits & MCP](#edit-workspace)).
+- **Controlled extensions, PowerPoint OLE & local edits**: Low-level LabTalk tweaks require `--allow-origin-extension`; [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py) enforces file `SHA-256`, a 17-property allowlist, or isolated `python -I -S` patch generation. For talks and defenses, run `export-ppt <file.opju> -o <slides.pptx>` (or MCP `export_ppt`) to embed native double-click-editable `Origin95.Graph` OLE objects into PowerPoint slides. Headless COM sessions include a Win32 owned-PID modal dialog watchdog that catches blocking popups without touching existing user Origin windows. For targeted edits on existing `.opju` files or an active Origin window, use [`origin_edit_engine.py`](./skills/origin-sci-pipeline/scripts/origin_edit_engine.py) (D1–D6) or the optional MCP adapter (see [Local Edits & MCP](#edit-workspace)).
 
 ### 4. Modes & Module Layout
 
@@ -580,10 +580,11 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # Plugin manifest (v9.5.0)
+├── plugin.json                                     # Plugin manifest (v9.6.0)
+├── pyproject.toml                                  # Optional MCP CLI package (uvx originsci-mcp serve|init|doctor)
 ├── README.md                                       # Chinese documentation (default landing page)
 ├── README_EN.md                                    # English documentation
-├── integrations/originsci_mcp/                     # Optional MCP stdio adapter (v0.2.0 · 10 tools: plotting + editing; CLI needs no mcp)
+├── integrations/originsci_mcp/                     # Optional MCP adapter (v0.3.0 · 15 tools · stdio & Streamable HTTP · default persistent worker)
 ├── assets/
 │   ├── hero_banner.jpg                             # Top hero banner (v9.4)
 │   ├── hero_banner.svg                             # Vector hero banner (v9.4)
@@ -604,9 +605,9 @@ origin-sci-pipeline/
         ├── plotter.py                              # [L2] Offline Matplotlib preview renderer
         ├── origin_extension.py                     # [L2] Controlled L3 extension sandbox (SHA-256 lock, 17-property allowlist, python -I -S)
         ├── origin_builder.py                       # [L2] Origin session lifecycle (incl. shared session), print exports & native primitives
-        ├── origin_edit_engine.py                   # [L2] Copy-first .opju edit workspace engine (D1–D4 edits & style copy)
+        ├── origin_edit_engine.py                   # [L2] Copy-first .opju edit workspace engine (D1–D6 curves/bars/legends/dual-Y/X, active window snapshot & style copy)
         ├── origin_domain_builders.py               # [L2] 12 procedural characterization/electrochemistry builders
-        ├── origin_native_ops.py                    # [L2] render_template, update_existing, compose_figure & L3 extension application
+        ├── origin_native_ops.py                    # [L2] render_template, update_existing, compose_figure, export_ppt OLE & L3 extension application
         ├── origin_renderer.py                      # [L2] Native Origin renderer for ChartSpec and panel legends/layouts
         ├── layout_solver.py                        # [L1] Multi-panel plot-area solver, integer LU quantization & axis unit formatting
         ├── origin_project_io.py                    # [L1] PE folder isolation, formula/lock-safe copy updates & read-only reopen snapshots
@@ -624,33 +625,35 @@ The repo root also includes `install_skill.ps1`, `package_skill_zip.py`, `exampl
 
 <a id="edit-workspace"></a>
 
-## Copy-First .opju Edit Workspace (D1–D4) & Optional MCP Adapter
+## Copy-First .opju Edit Workspace (D1–D6), PowerPoint OLE & Optional MCP Adapter
 
-When you already have an `.opju` file and only want to tweak curve colors, shift a legend, adjust axis limits, or copy styles across graphs, use the copy-first edit workspace. Importing into `--workspace` copies the source into revision `r0` (source stays read-only). Each `apply-edit` mutates a staged copy, reopens the saved file from disk, diffs every page/layer/binding/formula/lock, and renders localized before/after previews. `undo-edit` switches back to the verified parent revision.
+When you already have an `.opju` file (or a saved project open in Origin) and only want to tweak curves, solid bars, dual-Y/X axes, or copy styles across graphs, use the copy-first edit workspace. Importing into `--workspace` copies the source into revision `r0` (source file and active Origin window stay read-only). Each `apply-edit` mutates a staged copy, reopens the saved file from disk, diffs every page/layer/binding/formula/lock, and renders localized before/after previews. `undo-edit` switches back to the verified parent revision.
 
 - **D1 Curves** (ungrouped, solid-color, unlocked 2D `line` / `scatter` / `line_symbol`): `line_color` (`#RRGGBB`; rejects `#000000` with `#010101` hint to avoid Origin index-0 remapping), `line_width_pt` (0.25–20 pt), `line_style` (`solid|dash|dot|dash_dot`), `symbol_color` (`#RRGGBB`), `symbol_size_pt` (1–48 pt).
 - **D2 Legends** (single live, non-rotated, left/top-aligned 2D legend without inline font overrides; suffix `-legend`): `position_preset` (`top_right|top_left|bottom_right|bottom_left`), `anchor_page_pct` (`[x_pct, y_pct]`), `font_size_pt` (4–72 pt).
-- **D3 Axes & Titles** (unlinked linear / `log10` 2D axes `XB`/`YL`; suffix `-axis-x` / `-axis-y`): `limits` (`[lo, hi]`), `title_text`, `title_font_size_pt` (4–72 pt).
-- **D4 Selective Style Copy** (`plan-edit --copy-from-ref` / MCP `plan_edit(..., copy_from=...)`): Copies compatible curve styles, legend font/position, or axis title font size across pages or inspected workspaces under the same root, explicitly excluding data, `limits`, and `title_text`. Unsupported targets fail cleanly with `ERR_PLOT_GROUPED`, `ERR_PLOT_COLOR_MAPPED`, `ERR_AXIS_LINKED`, or `ERR_COPY_PROPERTY_FORBIDDEN`.
+- **D3 & D6 Axes & Titles (incl. Dual-Y `YR` / Dual-X `XT`)** (unlinked linear / `log10` 2D axes; suffix `-axis-x` / `-axis-y`): supports primary `XB`/`YL` as well as independent right/top `YR`/`XT` `limits` (`[lo, hi]`), `title_text`, and `title_font_size_pt` (4–72 pt).
+- **D4 Selective Style Copy** (`plan-edit --copy-from-ref` / MCP `plan_edit(..., copy_from=...)`): Copies compatible curve, bar, legend, or axis title font styles across pages or inspected workspaces under the same root, explicitly excluding data, `limits`, and `title_text`.
+- **D5 Solid-Fill Bar / Column Plots** (non-gradient 2D `bar` / `column`): supports `fill_color`, `border_color`, `border_width_pt`, and cross-bar style copy; gradient bars are rejected cleanly with `ERR_PLOT_GRADIENT_FILL`.
+- **Active Origin Window Snapshot & PowerPoint OLE Export**: `inspect-project --from-active-origin` (MCP `inspect_project(from_active_origin=True)`) reads the active saved Origin window via COM without mutating or closing it (`ERR_ACTIVE_ORIGIN_UNSAVED` if unsaved); `export-ppt <file.opju> -o <slides.pptx>` (MCP `export_ppt`) embeds live double-click-editable `Origin95.Graph` OLE objects into PowerPoint slides.
 
 ```powershell
-# 1. Inspect project into workspace r0 (read-only copy; lists pages, curves, legends, axes, editability & previews)
+# 1. Inspect project into workspace r0 (or pass --from-active-origin to snapshot the open saved Origin window)
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py inspect-project "D:\Data\Figure.opju" --workspace "D:\Work\ws1"
 # 2. Export page preview (page ref comes from inspect-project)
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py preview-graph --workspace "D:\Work\ws1" --revision r0 --page w<8hex>-r0-g1
-# 3. Build a revision-bound edit plan (writes no project file; rejects unsupported targets or invalid fields)
+# 3. Build a revision-bound edit plan (supports D1–D6 edits and --copy-from-ref style copy)
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g1-l1-p2 --changes '[{\"property\":\"line_color\",\"expected\":\"#FF0000\",\"value\":\"#174A83\"}]'
-# 4. Or build a selective cross-graph/workspace style copy plan (excludes data, limits, and title_text)
-python -B skills\origin-sci-pipeline\scripts\run_pipeline.py plan-edit --workspace "D:\Work\ws1" --base-revision r0 --target w<8hex>-r0-g2-l1-p1 --copy-from-ref w<8hex>-r0-g1-l1-p2
-# 5. Apply plan (staged copy -> native Origin edit -> reopen from disk -> diff & audit -> commit r1)
+# 4. Apply plan (staged copy -> native Origin edit -> reopen from disk -> diff & audit -> commit r1)
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py apply-edit --workspace "D:\Work\ws1" --plan-id pl-<16 hex> --request-id req-001
-# 6. Undo to verified parent revision while keeping history intact
+# 5. Undo to verified parent revision while keeping history intact
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspace "D:\Work\ws1" --expect-current r1 --request-id undo-001
+# 6. Export .opju graph pages as live editable PowerPoint OLE objects (--pages filter, --aspect 16:9|4:3)
+python -B skills\origin-sci-pipeline\scripts\run_pipeline.py export-ppt "D:\Data\Figure.opju" -o "D:\Work\Slides.pptx"
 ```
 
-For MCP clients, an optional stdio adapter is documented in [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md) (`v0.2.0`). It exposes 10 constrained tools: **5 plotting tools** (`list_plot_catalog`, `inspect_data`, `scaffold_plot_config`, `validate_plot_config`, `render_plot`) and **5 `.opju` editing tools** (`inspect_project`, `preview_graph`, `plan_edit`, `apply_edit`, `undo_edit`).
+For MCP clients (Claude Desktop, Cursor, VS Code, Cline), install and configure via `uvx --from . originsci-mcp init` / `doctor` / `serve` (see [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md), `v0.3.0`). It exposes **15 constrained tools**: 9 plotting & audit tools (`list_plot_catalog`, `inspect_data`, `propose_plot`, `extract_style`, `scaffold_plot_config`, `validate_plot_config`, `render_plot`, `audit_opju`, `audit_paper`), 5 `.opju` editing tools (`inspect_project`, `preview_graph`, `plan_edit`, `apply_edit`, `undo_edit`), and 1 PowerPoint OLE tool (`export_ppt`).
 
-Outputs from `render_plot` hand off to `inspect_project` via `plot_job_id`; read-only and offline tools run lock-free, and `apply_edit` / `undo_edit` return updated `current_refs` for chained edits. Native Origin writes are serialized by an inter-process workspace lock with `origin_extension`, `writeback`, `delivery`, and `visual_critic` disabled. Set `ORIGINSCI_MCP_PERSISTENT_WORKER=1` to reuse one shared headless Origin worker with idle auto-shutdown (off by default). Standard CLI usage requires no `mcp` package. Sample builders live at `examples\build_edit_samples.py` (`--out-dir verified_demos\edit_samples`), and edit/protocol tests live at `tests/originsci_edit/run_edit_tests.py`.
+`v0.3.0` enables the idle-auto-shutdown persistent native worker by default (`ORIGINSCI_MCP_PERSISTENT_WORKER=1`) with a cross-process COM lock yield doorbell (~0.25s handover to CLI or another MCP process), and adds `--transport streamable-http` (mandatory Bearer auth for non-loopback binds). Standard CLI usage requires no `mcp` package. Sample builders live at `examples\build_edit_samples.py`, and regression tests live at `tests/originsci_edit/run_edit_tests.py`, `tests/test_v96_phase1.py`, and `tests/test_v96_phase2.py`.
 
 ---
 

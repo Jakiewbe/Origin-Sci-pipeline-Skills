@@ -1288,7 +1288,7 @@ class TestD1LineStyleAndScatter(_Base):
             ({"theme_symbol_type": 2}, "ERR_PLOT_SYMBOL_UNSUPPORTED"),
             ({"theme_symbol_size_unit": 1}, "ERR_PLOT_SYMBOL_SIZE_DYNAMIC"),
             ({"solid_symbol_color_hex": None}, "ERR_PLOT_COLOR_NOT_SOLID"),
-            ({"kind": "pattern"}, "ERR_PLOT_KIND_UNSUPPORTED"),
+            ({"kind": "contour"}, "ERR_PLOT_KIND_UNSUPPORTED"),
         ]
         for patch, code in cases:
             p = dict(base_scatter, **patch)

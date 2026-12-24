@@ -1,29 +1,31 @@
 #!/usr/bin/env python3
-"""OriginSci MCP adapter (optional standalone component).
+"""OriginSci MCP adapter (optional standalone component, v0.3.0).
 
-Exposes 10 loopback tools over MCP stdio by invoking the existing OriginSci CLI
-(`skills/origin-sci-pipeline/scripts/run_pipeline.py`) as short-lived child processes.
-The adapter never touches OriginPro COM directly; the CLI subprocess does, with the configured
-scientific Python interpreter. Protocol bytes go to stdout only; diagnostics go to stderr and to
-`<ORIGINSCI_MCP_WORKSPACE_ROOT>/_mcp_logs/calls.jsonl`.
+Exposes 14 loopback tools over MCP stdio by invoking the existing OriginSci CLI
+(`skills/origin-sci-pipeline/scripts/run_pipeline.py`) via a lazily spawned persistent
+Origin worker (default ON, auto-restarts on fault, stderr logged to `_mcp_logs/worker.log`)
+or short-lived child processes. The adapter never touches OriginPro COM directly.
 
-Tools (10):
-  Plotting (from-scratch & template):
-    list_plot_catalog, inspect_data, scaffold_plot_config, validate_plot_config, render_plot
-  Interactive .opju editing (copy-first revisions):
+Tools (14):
+  Plotting, style extraction & auditing (9):
+    list_plot_catalog, inspect_data, propose_plot, scaffold_plot_config,
+    validate_plot_config, render_plot, extract_style, audit_opju, audit_paper
+  Interactive .opju editing (5):
     inspect_project, preview_graph, plan_edit, apply_edit, undo_edit
 
 Environment:
   ORIGINSCI_MCP_INPUT_ROOT      one or more ';'-separated authorized input directories (read-only inputs)
-  ORIGINSCI_MCP_WORKSPACE_ROOT  directory that owns all plot jobs & edit workspaces (created if missing)
-  ORIGINSCI_PYTHON              interpreter that has originpro/OriginPro COM (default: this interpreter)
+  ORIGINSCI_MCP_WORKSPACE_ROOT  directory that owns all plot jobs, extracted styles & edit workspaces
+  ORIGINSCI_PYTHON              interpreter that has originpro/OriginPro COM (falls back to mcp_env.json)
   ORIGINSCI_MCP_LOCK_WAIT_S     optional seconds to wait for the single native-operation lock (default 0 = fail busy)
+  ORIGINSCI_MCP_PERSISTENT_WORKER  "1" (default) to lazily reuse one Origin worker; "0" to force short-lived child
 """
 from __future__ import annotations
 
 import contextlib
 import atexit
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -45,10 +47,17 @@ except Exception as exc:  # pragma: no cover - import-time environment error
     print(f"[originsci-mcp] fatal: mcp >= 2.3 (MCPServer) is required: {exc}", file=sys.stderr)
     raise
 
+try:
+    from . import env_config as _env_cfg
+except ImportError:
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import env_config as _env_cfg  # type: ignore[no-redef]
+
 SERVER_NAME = "originsci"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 HERE = Path(__file__).resolve().parent
-REPO_ROOT = HERE.parents[1]
+REPO_ROOT = _env_cfg.resolve_repo_root(Path(__file__))
 RUN_PIPELINE = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts" / "run_pipeline.py"
 PRESET_DIR = REPO_ROOT / "skills" / "origin-sci-pipeline" / "presets"
 
@@ -128,6 +137,18 @@ _CONFIG_SCALAR_PATH_KEYS = frozenset({
 _CONFIG_LIST_PATH_KEYS = frozenset({"files", "replicates", "sources", "opju_files"})
 _CONFIG_MIXED_LIST_PATH_KEYS = frozenset({"curves", "series", "datasets"})
 _ALLOWED_PROJECT_EXTS: FrozenSet[str] = frozenset({".opju", ".opj"})
+_ALLOWED_STYLE_SOURCE_EXTS: FrozenSet[str] = frozenset({".otpu", ".otp", ".oth", ".pal", ".opu", ".opju", ".opj"})
+_OFFLINE_STYLE_SOURCE_EXTS: FrozenSet[str] = frozenset({".pal", ".opu"})
+_PERSISTENT_WORKER_CMDS: FrozenSet[str] = frozenset({
+    "run",
+    "inspect-project",
+    "apply-edit",
+    "undo-edit",
+    "audit-opju",
+    "extract-style",
+    "export-ppt",
+})
+_PERSISTENT_RETRY_READONLY_CMDS: FrozenSet[str] = frozenset({"inspect-project", "audit-opju"})
 _ALLOWED_INSPECT_DATA_EXTS: FrozenSet[str] = frozenset({
     ".csv",
     ".tsv",
@@ -182,7 +203,8 @@ class ChangeItem(BaseModel):
     property: str = Field(
         description=(
             "Target property name (e.g. line_color, line_width_pt, line_style, symbol_color, symbol_size_pt, "
-            "position_preset, anchor_page_pct, font_size_pt, limits, title_text, title_font_size_pt)."
+            "fill_color, border_color, border_width_pt, position_preset, anchor_page_pct, font_size_pt, "
+            "limits, title_text, title_font_size_pt)."
         )
     )
     expected: Any = Field(
@@ -260,10 +282,15 @@ def _assert_no_symlink_components(raw_path: Path, label: str) -> None:
 
 
 def _input_roots() -> List[Path]:
-    raw = os.environ.get("ORIGINSCI_MCP_INPUT_ROOT", "").strip()
-    if not raw:
+    if "ORIGINSCI_MCP_INPUT_ROOT" in os.environ:
+        raw = os.environ.get("ORIGINSCI_MCP_INPUT_ROOT", "").strip()
+        parts = [p.strip() for p in re.split(r"[;]", raw) if p.strip()]
+    else:
+        saved = _env_cfg.load_saved_env_config()
+        saved_roots = saved.get("input_roots")
+        parts = [str(p).strip() for p in saved_roots if str(p).strip()] if isinstance(saved_roots, list) else []
+    if not parts:
         raise McpToolError("ERR_MCP_NOT_CONFIGURED", "ORIGINSCI_MCP_INPUT_ROOT is not set")
-    parts = [p.strip() for p in re.split(r"[;]", raw) if p.strip()]
     roots: List[Path] = []
     for part in parts:
         raw_p = Path(os.path.expandvars(part))
@@ -278,7 +305,11 @@ def _input_roots() -> List[Path]:
 
 
 def _workspace_root() -> Path:
-    raw = os.environ.get("ORIGINSCI_MCP_WORKSPACE_ROOT", "").strip()
+    if "ORIGINSCI_MCP_WORKSPACE_ROOT" in os.environ:
+        raw = os.environ.get("ORIGINSCI_MCP_WORKSPACE_ROOT", "").strip()
+    else:
+        saved = _env_cfg.load_saved_env_config()
+        raw = str(saved.get("workspace_root") or "").strip()
     if not raw:
         raise McpToolError("ERR_MCP_NOT_CONFIGURED", "ORIGINSCI_MCP_WORKSPACE_ROOT is not set")
     raw_p = Path(os.path.expandvars(raw))
@@ -301,6 +332,32 @@ def _plots_root(ws_root: Path) -> Path:
         p.resolve().relative_to(ws_root.resolve())
     except ValueError as exc:
         raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "_plots escapes the workspace root") from exc
+    return p
+
+
+def _styles_root(ws_root: Path) -> Path:
+    _assert_no_symlink_components(ws_root, "workspace root")
+    p = ws_root / "_styles"
+    if _is_symlink_or_junction(p):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "_styles directory is a symlink or junction")
+    p.mkdir(parents=True, exist_ok=True)
+    try:
+        p.resolve().relative_to(ws_root.resolve())
+    except ValueError as exc:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "_styles escapes the workspace root") from exc
+    return p
+
+
+def _exports_root(ws_root: Path) -> Path:
+    _assert_no_symlink_components(ws_root, "workspace root")
+    p = ws_root / "_exports"
+    if _is_symlink_or_junction(p):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "_exports directory is a symlink or junction")
+    p.mkdir(parents=True, exist_ok=True)
+    try:
+        p.resolve().relative_to(ws_root.resolve())
+    except ValueError as exc:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "_exports escapes the workspace root") from exc
     return p
 
 
@@ -423,43 +480,171 @@ def _resolve_input_project(rel: str) -> Path:
     return _resolve_input_file(rel, allowed_exts=_ALLOWED_PROJECT_EXTS, label="project_path")
 
 
+def _resolve_input_target(rel: str, *, allowed_file_exts: FrozenSet[str], label: str = "target_path") -> Path:
+    """Resolve a relative file OR directory strictly under authorized input roots (no symlinks/junctions)."""
+    s = str(rel or "").strip()
+    if not s:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be a non-empty relative path under an authorized input root")
+    if "\x00" in s:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "null byte in path")
+    if os.path.isabs(s) or Path(s).drive or s.startswith(("/", "\\")):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "absolute paths are not accepted; pass a path relative to an authorized input root")
+    norm = s.replace("\\", "/")
+    segs = norm.split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "path traversal segments are not allowed")
+    for root in _input_roots():
+        cur = root
+        symlink = False
+        for seg in segs:
+            cur = cur / seg
+            try:
+                if _is_symlink_or_junction(cur):
+                    symlink = True
+                    break
+            except OSError:
+                symlink = True
+                break
+        if symlink:
+            continue
+        try:
+            real = cur.resolve(strict=True)
+        except OSError:
+            continue
+        if not _verify_real_under_root(real, root.resolve()):
+            continue
+        if real.is_dir():
+            return real
+        if real.is_file():
+            if real.suffix.lower() not in allowed_file_exts:
+                raise McpToolError("ERR_INVALID_ARGUMENT", f"unsupported file extension for {label}: {real.suffix}")
+            return real
+    raise McpToolError("ERR_SOURCE_NOT_FOUND", f"target not found under authorized input roots: {rel}")
+
+
+def _resolve_workspace_style_json(rel: str, *, label: str) -> Optional[Path]:
+    """Allow referencing extracted style JSONs stored under `ws_root/_styles/<style_id>/<file>.json`."""
+    norm = str(rel or "").strip().replace("\\", "/")
+    segs = norm.split("/")
+    if len(segs) != 3 or segs[0] != "_styles":
+        return None
+    if any(seg in ("", ".", "..") for seg in segs):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} path traversal segments are not allowed")
+    _validate_id(segs[1], "style_id")
+    if Path(segs[2]).suffix.lower() != ".json":
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must point to a .json file")
+    ws_root = _workspace_root()
+    sroot = _styles_root(ws_root)
+    cand = sroot / segs[1] / segs[2]
+    _assert_no_symlink_components(cand, label)
+    try:
+        real = cand.resolve(strict=True)
+    except OSError as exc:
+        raise McpToolError("ERR_SOURCE_NOT_FOUND", f"extracted style file not found: {rel}") from exc
+    if not _verify_real_under_root(real, sroot.resolve()) or not real.is_file():
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} escapes _styles root")
+    return real
+
+
 def _cli_python() -> str:
-    raw = os.environ.get("ORIGINSCI_PYTHON") or os.environ.get("SCIORIGIN_PYTHON") or sys.executable
+    raw = os.environ.get("ORIGINSCI_PYTHON") or os.environ.get("SCIORIGIN_PYTHON")
+    if not raw:
+        saved = _env_cfg.load_saved_env_config()
+        saved_py = saved.get("originsci_python")
+        if isinstance(saved_py, str) and saved_py.strip():
+            raw = saved_py.strip()
+    raw = raw or sys.executable
     p = os.path.expandvars(str(raw))
     if not Path(p).is_file():
         raise McpToolError("ERR_MCP_NOT_CONFIGURED", f"CLI python interpreter not found: {p}")
     return p
 
 
+def _persistent_worker_enabled() -> bool:
+    if "ORIGINSCI_MCP_PERSISTENT_WORKER" in os.environ:
+        raw = str(os.environ.get("ORIGINSCI_MCP_PERSISTENT_WORKER", "")).strip().lower()
+        return raw not in ("0", "false", "no", "off", "")
+    saved = _env_cfg.load_saved_env_config()
+    if "persistent_worker" in saved:
+        return bool(saved["persistent_worker"])
+    return True
+
+
+_WORKER_LOG_MAX_BYTES = 1024 * 1024
+
+
 class _PersistentCliWorker:
-    """One bounded NDJSON CLI worker. The worker owns the shared Origin session."""
+    """One lazily spawned bounded NDJSON CLI worker owning a shared Origin session with stderr log diagnostics."""
 
     def __init__(self) -> None:
         self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._stderr_fh: Optional[Any] = None
+        self._stderr_path: Optional[Path] = None
         self._lock = threading.Lock()
 
     def _close_locked(self) -> None:
         proc = self._proc
         self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin:
-                proc.stdin.write(b'{"op":"shutdown"}\n')
-                proc.stdin.flush()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=15.0)
-        except Exception:
+        fh = self._stderr_fh
+        self._stderr_fh = None
+        if proc is not None:
             try:
-                proc.kill()
+                if proc.stdin:
+                    proc.stdin.write(b'{"op":"shutdown"}\n')
+                    proc.stdin.flush()
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=15.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if fh is not None:
+            try:
+                fh.close()
             except Exception:
                 pass
 
-    def _ensure_locked(self) -> subprocess.Popen[bytes]:
+    def _open_stderr_log_locked(self) -> Tuple[Any, Optional[Path]]:
+        try:
+            ws_root = _workspace_root()
+            log_dir = ws_root / "_mcp_logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_p = log_dir / "worker.log"
+            if log_p.is_file() and log_p.stat().st_size > _WORKER_LOG_MAX_BYTES:
+                backup = log_dir / "worker.log.1"
+                try:
+                    os.replace(log_p, backup)
+                except OSError:
+                    pass
+            fh = open(log_p, "ab")
+            return fh, log_p
+        except Exception:
+            return subprocess.DEVNULL, None
+
+    def _read_stderr_tail(self, log_p: Optional[Path], start_offset: int) -> str:
+        if log_p is None or not log_p.is_file():
+            return ""
+        try:
+            data = log_p.read_bytes()
+            chunk = data[max(0, start_offset):][-1500:]
+            txt = chunk.decode("utf-8", errors="replace").strip()
+            if not txt:
+                return ""
+            roots_pair = _safe_relativize_roots()
+            if roots_pair is not None:
+                txt = _scrub_host_paths_in_text(txt, ws_root=roots_pair[0], input_roots=roots_pair[1])
+            return txt
+        except OSError:
+            return ""
+
+    def _ensure_locked(self) -> Tuple[subprocess.Popen[bytes], Optional[Path], int]:
         if self._proc is not None and self._proc.poll() is None:
-            return self._proc
+            offset = self._stderr_path.stat().st_size if (self._stderr_path and self._stderr_path.is_file()) else 0
+            return self._proc, self._stderr_path, offset
         self._close_locked()
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)
@@ -467,23 +652,29 @@ class _PersistentCliWorker:
         env["ORIGINSCI_MCP_WORKER_CHILD"] = "1"
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        stderr_target, log_p = self._open_stderr_log_locked()
+        self._stderr_fh = stderr_target if stderr_target is not subprocess.DEVNULL else None
+        self._stderr_path = log_p
+        offset = log_p.stat().st_size if (log_p and log_p.is_file()) else 0
         self._proc = subprocess.Popen(
             [_cli_python(), "-B", str(RUN_PIPELINE), "mcp-worker"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=stderr_target,
             cwd=str(REPO_ROOT),
             env=env,
         )
-        return self._proc
+        return self._proc, log_p, offset
 
     def request(self, args: List[str], *, timeout_s: float = 900.0) -> Dict[str, Any]:
         import queue
 
         with self._lock:
-            proc = self._ensure_locked()
-            request_id = uuid.uuid4().hex
+            log_p: Optional[Path] = None
+            offset = 0
             try:
+                proc, log_p, offset = self._ensure_locked()
+                request_id = uuid.uuid4().hex
                 if proc.stdin is None or proc.stdout is None:
                     raise OSError("worker pipes unavailable")
                 proc.stdin.write((json.dumps({"id": request_id, "args": args}, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -500,9 +691,9 @@ class _PersistentCliWorker:
                 try:
                     raw = result_q.get(timeout=timeout_s)
                 except queue.Empty:
-                    raise TimeoutError("persistent worker timed out")
+                    raise TimeoutError(f"persistent worker timed out after {timeout_s}s")
                 if not raw:
-                    raise RuntimeError("persistent worker exited")
+                    raise RuntimeError("persistent worker exited unexpectedly")
                 obj = json.loads(raw.decode("utf-8"))
                 if not isinstance(obj, dict) or obj.get("id") != request_id or not isinstance(obj.get("result"), dict):
                     raise ValueError("persistent worker protocol error")
@@ -512,7 +703,11 @@ class _PersistentCliWorker:
                 return out
             except Exception as exc:
                 self._close_locked()
-                return {"status": "error", "error_code": "ERR_MCP_WORKER", "detail": str(exc)[:240]}
+                tail = self._read_stderr_tail(log_p, offset)
+                detail = str(exc)[:240]
+                if tail:
+                    detail = f"{detail} | worker stderr: {tail[-400:]}"
+                return {"status": "error", "error_code": "ERR_MCP_WORKER", "detail": detail}
 
     def close(self) -> None:
         with self._lock:
@@ -581,12 +776,15 @@ def _native_lock(ws_root: Path) -> Iterator[None]:
 def _run_cli(args: List[str], *, timeout_s: float = 900.0, use_persistent_worker: bool = False) -> Dict[str, Any]:
     if (
         use_persistent_worker
-        and os.environ.get("ORIGINSCI_MCP_PERSISTENT_WORKER", "0") == "1"
+        and _persistent_worker_enabled()
         and os.environ.get("ORIGINSCI_MCP_WORKER_CHILD") != "1"
         and args
-        and args[0] in {"run", "inspect-project", "apply-edit", "undo-edit"}
+        and args[0] in _PERSISTENT_WORKER_CMDS
     ):
-        return _PERSISTENT_WORKER.request([str(a) for a in args], timeout_s=timeout_s)
+        res = _PERSISTENT_WORKER.request([str(a) for a in args], timeout_s=timeout_s)
+        if res.get("error_code") != "ERR_MCP_WORKER" or args[0] not in _PERSISTENT_RETRY_READONLY_CMDS:
+            return res
+        _log(f"persistent worker failed for read-only cmd {args[0]}; falling back to short-lived subprocess")
     cmd = [_cli_python(), "-B", str(RUN_PIPELINE)] + [str(a) for a in args]
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
@@ -770,7 +968,7 @@ def _tool_result(
     relativize_roots: Optional[Tuple[Path, List[Path]]] = None,
 ) -> CallToolResult:
     status = str(payload.get("status") or "error")
-    ok = status in ("success", "ok", "valid")
+    ok = status in ("success", "ok", "valid", "review")
     summary = {
         "status": status,
         "error_code": payload.get("error_code"),
@@ -866,6 +1064,9 @@ def _build_compact_current_refs(ws_dir: Path, rev: str) -> Optional[Dict[str, An
                     "line_style": pl.get("line_style"),
                     "symbol_color": pl.get("symbol_color"),
                     "symbol_size_pt": pl.get("symbol_size_pt"),
+                    "fill_color": pl.get("fill_color"),
+                    "border_color": pl.get("border_color"),
+                    "border_width_pt": pl.get("border_width_pt"),
                     "editable": bool(pl.get("editable")),
                 })
     return {
@@ -1069,16 +1270,20 @@ def _sanitize_style_or_paper_json_file(
     """Validate an authorized theme/paper_style JSON file recursively (UTF-8-SIG, cycle/depth bounded) and stage it."""
     if depth >= _MAX_STYLE_JSON_DEPTH:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} exceeds maximum theme nesting depth ({_MAX_STYLE_JSON_DEPTH})")
-    resolved = (
-        _resolve_relative_to_base_inside_roots(
-            raw_ref,
-            base_dir=base_dir,
-            allowed_exts=frozenset({".json"}),
-            label=label,
+    ws_style = _resolve_workspace_style_json(raw_ref, label=label)
+    if ws_style is not None:
+        resolved = ws_style
+    else:
+        resolved = (
+            _resolve_relative_to_base_inside_roots(
+                raw_ref,
+                base_dir=base_dir,
+                allowed_exts=frozenset({".json"}),
+                label=label,
+            )
+            if base_dir is not None
+            else _resolve_input_file(raw_ref, allowed_exts=frozenset({".json"}), label=label)
         )
-        if base_dir is not None
-        else _resolve_input_file(raw_ref, allowed_exts=frozenset({".json"}), label=label)
-    )
     norm_key = os.path.normcase(str(resolved))
     seen = visited or frozenset()
     if norm_key in seen:
@@ -1386,9 +1591,10 @@ server = StrictMCPServer(
     name=SERVER_NAME,
     version=SERVER_VERSION,
     instructions=(
-        "OriginSci scientific plotting and interactive .opju editing (OriginPro). "
-        "From-scratch plotting flow: list_plot_catalog -> inspect_data -> scaffold_plot_config -> "
-        "validate_plot_config -> render_plot (returns plot_job_id, opju_rel, and optional visual preview). "
+        "OriginSci scientific plotting, style extraction, paper auditing, and interactive .opju editing (OriginPro). "
+        "Golden path for new data: propose_plot -> validate_plot_config -> render_plot (returns plot_job_id, opju_rel, "
+        "spatial_digest, and QA preview). Reuse group templates via extract_style (returns _styles/<id>/*.json usable "
+        "in render_plot). Triage legacy projects with audit_opju and audit cross-figure consistency with audit_paper. "
         "To refine a plotted figure, pass plot_job_id to inspect_project(plot_job_id=...)! "
         "Interactive .opju editing flow: inspect_project -> preview_graph -> plan_edit -> apply_edit -> undo_edit. "
         "apply_edit and undo_edit include `current_refs` with updated revision object refs and values, so you can "
@@ -1400,7 +1606,7 @@ server = StrictMCPServer(
 
 
 # ---------------------------------------------------------------------------
-# From-scratch & template plotting tools (5)
+# From-scratch plotting, style extraction & auditing tools (9)
 # ---------------------------------------------------------------------------
 
 
@@ -1408,13 +1614,22 @@ server = StrictMCPServer(
     name="list_plot_catalog",
     description=(
         "List supported OriginSci chart_grammar/domain modes, style_presets, journal_specs, and optionally sanitized local "
-        "Origin User Files templates/themes/palettes. Case-insensitive filtering via `query`. Runs offline without Origin."
+        "Origin User Files templates/themes/palettes (`include_templates=True`) or static OriginPro environment status "
+        "(`include_doctor=True`). Case-insensitive filtering via `query`. Runs offline without launching Origin64.exe."
     ),
 )
-def list_plot_catalog(query: str = "", include_templates: bool = False) -> CallToolResult:
+def list_plot_catalog(
+    query: str = "",
+    include_templates: bool = False,
+    include_doctor: bool = False,
+) -> CallToolResult:
     t0 = time.time()
     q = str(query or "").strip()
-    params = {"query": q, "include_templates": bool(include_templates)}
+    params = {
+        "query": q,
+        "include_templates": bool(include_templates),
+        "include_doctor": bool(include_doctor),
+    }
     try:
         ws_root = _workspace_root()
         roots = _input_roots()
@@ -1456,6 +1671,17 @@ def list_plot_catalog(query: str = "", include_templates: bool = False) -> CallT
                 out[cat] = items
             if "matched_counts" in tpay:
                 out["template_matched_counts"] = tpay.get("matched_counts")
+        if include_doctor:
+            dpay = _run_cli(["doctor"])
+            out["doctor"] = {
+                "status": dpay.get("status") or ("ok" if dpay.get("ready_for_native_run") else "partial"),
+                "ready_for_native_run": dpay.get("ready_for_native_run"),
+                "recommended_execution_mode": dpay.get("recommended_execution_mode"),
+                "originpro_installed": dpay.get("originpro_installed"),
+                "live_profile_cached": dpay.get("live_profile_cached"),
+                "summary_zh": dpay.get("summary_zh"),
+                "summary_en": dpay.get("summary_en"),
+            }
         return _tool_result(out, tool="list_plot_catalog", params=params, t0=t0, relativize_roots=(ws_root, roots))
     except McpToolError as exc:
         return _tool_error(exc.code, exc.detail, tool="list_plot_catalog", params=params, t0=t0)
@@ -1467,6 +1693,8 @@ def _rewrite_starter_data_paths(cfg_obj: Any, rel_dp: str) -> None:
     """Rewrite table paths inside a proposed starter_config (or alternative) to the authorized relative `data_path`."""
     if not isinstance(cfg_obj, dict):
         return
+    if isinstance(cfg_obj.get("data"), dict) and "source" in cfg_obj["data"]:
+        cfg_obj["data"]["source"] = rel_dp
     for panel in cfg_obj.get("panels") or []:
         if not isinstance(panel, dict):
             continue
@@ -1475,6 +1703,314 @@ def _rewrite_starter_data_paths(cfg_obj: Any, rel_dp: str) -> None:
         for layer in panel.get("layers") or []:
             if isinstance(layer, dict) and "input_file" in layer:
                 layer["input_file"] = rel_dp
+
+
+@server.tool(
+    name="propose_plot",
+    description=(
+        "Smart publication-ready starter config proposal from a CSV, TSV, or Excel table under an authorized input root "
+        "(`data_path` relative path). Auto-pairs error-bar columns (`*_SD`/`*_SE`/`*_err`), splits incompatible physical "
+        "units into dual-Y or 2 panels, infers discipline style_preset and journal_spec, and returns a portable "
+        "`starter_config` ready for `validate_plot_config` / `render_plot`. Runs offline without Origin."
+    ),
+)
+def propose_plot(
+    data_path: str,
+    journal_spec: str = "",
+    style_preset: str = "",
+    sheet: str = "0",
+) -> CallToolResult:
+    t0 = time.time()
+    dp = str(data_path or "").strip()
+    js = str(journal_spec or "").strip()
+    sp = str(style_preset or "").strip()
+    sh = str(sheet if sheet is not None else "0").strip() or "0"
+    params = {"data_path": dp, "journal_spec": js, "style_preset": sp, "sheet": sh}
+    try:
+        ws_root = _workspace_root()
+        roots = _input_roots()
+        if dp and Path(dp.replace("\\", "/")).suffix.lower() in _ALLOWED_PROJECT_EXTS:
+            raise McpToolError(
+                "ERR_INVALID_ARGUMENT",
+                "propose_plot expects tabular CSV/TSV/Excel data, not .opju/.opj; use inspect_project or audit_opju",
+            )
+        src = _resolve_input_file(dp, allowed_exts=_ALLOWED_INSPECT_DATA_EXTS, label="data_path")
+        if js:
+            js = _validate_id(js, "journal_spec")
+        if sp:
+            if not _is_builtin_preset_name(sp):
+                raise McpToolError("ERR_INVALID_ARGUMENT", f"style_preset must be a valid built-in preset identifier: {sp!r}")
+        if len(sh) > 128 or "\x00" in sh:
+            raise McpToolError("ERR_INVALID_ARGUMENT", "sheet must be a bounded sheet name or 0-based index")
+        cli_args = ["propose", str(src), "--sheet", sh]
+        if js:
+            cli_args.extend(["--journal-spec", js])
+        if sp:
+            cli_args.extend(["--style-preset", sp])
+        payload = _run_cli(cli_args)
+        rel_dp = dp.replace("\\", "/")
+        rec = payload.get("chart_recommendation") if isinstance(payload.get("chart_recommendation"), dict) else {}
+        starter = rec.get("starter_config")
+        if isinstance(starter, dict):
+            starter.pop("output_dir", None)
+            _rewrite_starter_data_paths(starter, rel_dp)
+        for alt in rec.get("alternatives") or []:
+            if isinstance(alt, dict) and isinstance(alt.get("starter_config"), dict):
+                alt["starter_config"].pop("output_dir", None)
+                _rewrite_starter_data_paths(alt["starter_config"], rel_dp)
+        payload.setdefault("data_path", rel_dp)
+        if "status" not in payload and isinstance(rec, dict) and starter is not None:
+            payload["status"] = "ok"
+        return _tool_result(payload, tool="propose_plot", params=params, t0=t0, relativize_roots=(ws_root, roots))
+    except McpToolError as exc:
+        return _tool_error(exc.code, exc.detail, tool="propose_plot", params=params, t0=t0)
+    except Exception as exc:  # pragma: no cover - defensive
+        return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="propose_plot", params=params, t0=t0)
+
+
+@server.tool(
+    name="extract_style",
+    description=(
+        "Extract a portable `style_preset` JSON and `paper_style.json` (fonts, plot-area ratio, margins, stroke ratios, "
+        "and palette) from 1..8 local Origin `.otpu`/`.otp`/`.oth`/`.pal`/`.opju` assets under authorized input roots. "
+        "Outputs are written under workspace `_styles/<style_id>/` and returned as `_styles/...` relative paths that "
+        "can be passed directly into `render_plot` / `validate_plot_config`."
+    ),
+)
+def extract_style(
+    source_paths: List[str],
+    style_id: str = "",
+    journal_spec: str = "",
+    graph: str = "",
+    skip_origin: bool = False,
+) -> CallToolResult:
+    t0 = time.time()
+    raw_sources = list(source_paths) if isinstance(source_paths, list) else []
+    sid_raw = str(style_id or "").strip()
+    js = str(journal_spec or "").strip()
+    gr = str(graph or "").strip()
+    params = {
+        "source_paths": raw_sources,
+        "style_id": sid_raw,
+        "journal_spec": js,
+        "graph": gr,
+        "skip_origin": bool(skip_origin),
+    }
+    try:
+        ws_root = _workspace_root()
+        roots = _input_roots()
+        sroot = _styles_root(ws_root)
+        if not raw_sources or len(raw_sources) > 8:
+            raise McpToolError("ERR_INVALID_ARGUMENT", "source_paths must contain between 1 and 8 relative asset paths")
+        resolved_sources: List[Path] = []
+        for idx, raw_sp in enumerate(raw_sources):
+            if not isinstance(raw_sp, str) or not raw_sp.strip():
+                raise McpToolError("ERR_INVALID_ARGUMENT", f"source_paths[{idx}] must be a non-empty relative path")
+            resolved_sources.append(
+                _resolve_input_file(raw_sp, allowed_exts=_ALLOWED_STYLE_SOURCE_EXTS, label=f"source_paths[{idx}]")
+            )
+        if js:
+            js = _validate_id(js, "journal_spec")
+        if gr and (len(gr) > 128 or "\x00" in gr):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "graph selector must be a bounded graph name or 0-based index")
+        sid = _validate_id(sid_raw, "style_id") if sid_raw else f"style_{uuid.uuid4().hex[:10]}"
+        out_dir = sroot / sid
+        if out_dir.exists():
+            raise McpToolError("ERR_STYLE_EXISTS", f"style_id {sid!r} already exists; choose a new style_id")
+        _assert_no_symlink_components(out_dir, "style output directory")
+        out_dir.mkdir(parents=True, exist_ok=False)
+        style_out = out_dir / "style_preset.json"
+        paper_out = out_dir / "paper_style.json"
+
+        needs_native = (not bool(skip_origin)) and any(
+            p.suffix.lower() not in _OFFLINE_STYLE_SOURCE_EXTS for p in resolved_sources
+        )
+        cli_args = [
+            "extract-style",
+            *[str(p) for p in resolved_sources],
+            "-o",
+            str(style_out),
+            "--paper-style-out",
+            str(paper_out),
+            "--preset-id",
+            sid,
+        ]
+        if js:
+            cli_args.extend(["--journal-spec", js])
+        if gr:
+            cli_args.extend(["--graph", gr])
+        if skip_origin:
+            cli_args.append("--skip-origin")
+
+        if needs_native:
+            with _native_lock(ws_root):
+                payload = _run_cli(cli_args, use_persistent_worker=True)
+        else:
+            payload = _run_cli(cli_args, use_persistent_worker=False)
+
+        if payload.get("status") not in ("success", "ok"):
+            shutil.rmtree(out_dir, ignore_errors=True)
+            return _tool_result(payload, tool="extract_style", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        payload["style_id"] = sid
+        if style_out.is_file():
+            payload["style_file_rel"] = f"_styles/{sid}/style_preset.json"
+        if paper_out.is_file():
+            payload["paper_style_rel"] = f"_styles/{sid}/paper_style.json"
+        return _tool_result(payload, tool="extract_style", params=params, t0=t0, relativize_roots=(ws_root, roots))
+    except McpToolError as exc:
+        return _tool_error(exc.code, exc.detail, tool="extract_style", params=params, t0=t0)
+    except Exception as exc:  # pragma: no cover - defensive
+        return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="extract_style", params=params, t0=t0)
+
+
+@server.tool(
+    name="audit_opju",
+    description=(
+        "Read-only triage & health audit across a legacy `.opju`/`.opj` file or directory tree under an authorized "
+        "input root (`target_path` relative path). Classifies projects into `native_clean`, `manual_preserve`, "
+        "`surgical_update`, `safe_redraw`, or `open_error` and checks 300 DPI RGB LZW TIFF exports. "
+        "Set `skip_origin=True` for lock-free TIFF-only audit."
+    ),
+)
+def audit_opju(target_path: str, skip_origin: bool = False, strict: bool = False) -> CallToolResult:
+    t0 = time.time()
+    tp = str(target_path or "").strip()
+    params = {"target_path": tp, "skip_origin": bool(skip_origin), "strict": bool(strict)}
+    try:
+        ws_root = _workspace_root()
+        roots = _input_roots()
+        target = _resolve_input_target(tp, allowed_file_exts=_ALLOWED_PROJECT_EXTS, label="target_path")
+        cli_args = ["audit-opju", str(target)]
+        if skip_origin:
+            cli_args.append("--skip-origin")
+        if strict:
+            cli_args.append("--strict")
+        if skip_origin:
+            payload = _run_cli(cli_args, use_persistent_worker=False)
+        else:
+            with _native_lock(ws_root):
+                payload = _run_cli(cli_args, use_persistent_worker=True)
+        return _tool_result(payload, tool="audit_opju", params=params, t0=t0, relativize_roots=(ws_root, roots))
+    except McpToolError as exc:
+        return _tool_error(exc.code, exc.detail, tool="audit_opju", params=params, t0=t0)
+    except Exception as exc:  # pragma: no cover - defensive
+        return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="audit_opju", params=params, t0=t0)
+
+
+def _preflight_audit_paper_manifest(manifest_path: Path) -> None:
+    """Confine every relative file reference inside a paper_manifest.json strictly within authorized input roots."""
+    try:
+        raw_bytes = manifest_path.read_bytes()
+    except OSError as exc:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"cannot read manifest: {exc}") from exc
+    if len(raw_bytes) > _MAX_CONFIG_BYTES:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"manifest exceeds maximum size ({_MAX_CONFIG_BYTES} bytes)")
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"manifest is not valid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise McpToolError("ERR_INVALID_ARGUMENT", "manifest must be a JSON object")
+
+    base_dir = manifest_path.parent
+    ps = doc.get("paper_style")
+    if isinstance(ps, str) and ps.strip() and not _is_builtin_preset_name(ps.strip()):
+        _resolve_relative_to_base_inside_roots(
+            ps.strip(),
+            base_dir=base_dir,
+            allowed_exts=frozenset({".json"}),
+            label="manifest.paper_style",
+        )
+    sp = doc.get("style_preset")
+    if isinstance(sp, str) and sp.strip() and not _is_builtin_preset_name(sp.strip()):
+        _resolve_relative_to_base_inside_roots(
+            sp.strip(),
+            base_dir=base_dir,
+            allowed_exts=frozenset({".json"}),
+            label="manifest.style_preset",
+        )
+
+    figures = doc.get("figures")
+    if not isinstance(figures, list):
+        return
+    for idx, entry in enumerate(figures):
+        if not isinstance(entry, dict):
+            continue
+        src_val = entry.get("source")
+        if isinstance(src_val, str) and src_val.strip():
+            src_resolved = _resolve_relative_to_base_inside_roots(
+                src_val.strip(),
+                base_dir=base_dir,
+                allowed_exts=frozenset({".json", ".opju", ".opj"}),
+                label=f"manifest.figures[{idx}].source",
+            )
+            if src_resolved.suffix.lower() == ".json":
+                try:
+                    sub_cfg = json.loads(src_resolved.read_bytes().decode("utf-8-sig"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    sub_cfg = None
+                if isinstance(sub_cfg, dict):
+                    data_blk = sub_cfg.get("data")
+                    if isinstance(data_blk, dict) and isinstance(data_blk.get("source"), str) and data_blk["source"].strip():
+                        _resolve_relative_to_base_inside_roots(
+                            data_blk["source"].strip(),
+                            base_dir=src_resolved.parent,
+                            allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS,
+                            label=f"manifest.figures[{idx}].source.data.source",
+                        )
+                    for sub_k in ("paper_style", "style_preset", "input_file"):
+                        sv = sub_cfg.get(sub_k)
+                        if isinstance(sv, str) and sv.strip() and not _is_builtin_preset_name(sv.strip()):
+                            _resolve_relative_to_base_inside_roots(
+                                sv.strip(),
+                                base_dir=src_resolved.parent,
+                                allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS,
+                                label=f"manifest.figures[{idx}].source.{sub_k}",
+                            )
+        snap_val = entry.get("snapshot")
+        if isinstance(snap_val, str) and snap_val.strip():
+            _resolve_relative_to_base_inside_roots(
+                snap_val.strip(),
+                base_dir=base_dir,
+                allowed_exts=frozenset({".json"}),
+                label=f"manifest.figures[{idx}].snapshot",
+            )
+        d_hashes = entry.get("data_sha256")
+        if isinstance(d_hashes, dict):
+            for data_ref in d_hashes.keys():
+                if isinstance(data_ref, str) and data_ref.strip():
+                    _resolve_relative_to_base_inside_roots(
+                        data_ref.strip(),
+                        base_dir=base_dir,
+                        allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS,
+                        label=f"manifest.figures[{idx}].data_sha256",
+                    )
+
+
+@server.tool(
+    name="audit_paper",
+    description=(
+        "Read-only cross-figure paper consistency audit (`paper_manifest.json` relative path under an authorized "
+        "input root). Checks font family, axis/tick/legend sizes, column width, SHA-256 source/data drift, and "
+        "canonical sample color/line/marker identity across all figures in a manuscript. Runs lock-free without Origin."
+    ),
+)
+def audit_paper(manifest_path: str) -> CallToolResult:
+    t0 = time.time()
+    mp = str(manifest_path or "").strip()
+    params = {"manifest_path": mp}
+    try:
+        ws_root = _workspace_root()
+        roots = _input_roots()
+        resolved = _resolve_input_file(mp, allowed_exts=frozenset({".json"}), label="manifest_path")
+        _preflight_audit_paper_manifest(resolved)
+        payload = _run_cli(["audit-paper", str(resolved)], use_persistent_worker=False)
+        return _tool_result(payload, tool="audit_paper", params=params, t0=t0, relativize_roots=(ws_root, roots))
+    except McpToolError as exc:
+        return _tool_error(exc.code, exc.detail, tool="audit_paper", params=params, t0=t0)
+    except Exception as exc:  # pragma: no cover - defensive
+        return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="audit_paper", params=params, t0=t0)
 
 
 @server.tool(
@@ -1765,6 +2301,139 @@ def render_plot(
 
 # ---------------------------------------------------------------------------
 # Interactive .opju edit-workspace tools (5)
+@server.tool(
+    name="export_ppt",
+    description=(
+        "Copy-first export OriginPro graph/layout pages into a Microsoft PowerPoint `.pptx` file as native editable "
+        "OLE objects (double-click inside PowerPoint to edit in OriginPro). Accepts `project_path` (relative to input root), "
+        "`plot_job_id` (from `render_plot`), or `workspace_id` (plus optional `revision`) from an edit workspace. "
+        "Writes to workspace `_exports/<export_id>/` and never modifies the source project."
+    ),
+)
+def export_ppt(
+    project_path: str = "",
+    plot_job_id: str = "",
+    workspace_id: str = "",
+    revision: str = "",
+    pages: Optional[List[str]] = None,
+    slide_size: str = "16:9",
+    template_path: str = "",
+    export_id: str = "",
+) -> CallToolResult:
+    t0 = time.time()
+    pp = str(project_path or "").strip()
+    pjid = str(plot_job_id or "").strip()
+    wid_in = str(workspace_id or "").strip()
+    rev_in = str(revision or "").strip()
+    tpl_in = str(template_path or "").strip()
+    eid_in = str(export_id or "").strip()
+    ssz = str(slide_size or "16:9").strip()
+    req_pages = [str(p).strip() for p in pages if str(p).strip()] if isinstance(pages, list) else []
+    params = {
+        "project_path": pp,
+        "plot_job_id": pjid,
+        "workspace_id": wid_in,
+        "revision": rev_in,
+        "pages": req_pages or None,
+        "slide_size": ssz,
+        "template_path": tpl_in,
+        "export_id": eid_in,
+    }
+    try:
+        ws_root = _workspace_root()
+        roots = _input_roots()
+        eroot = _exports_root(ws_root)
+        sources_set = sum(1 for v in (pp, pjid, wid_in) if v)
+        if sources_set != 1:
+            raise McpToolError(
+                "ERR_INVALID_ARGUMENT",
+                "provide exactly one of project_path, plot_job_id, or workspace_id",
+            )
+        if ssz not in ("16:9", "4:3"):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "slide_size must be '16:9' or '4:3'")
+        if len(req_pages) > 64 or any(len(p) > 128 or "," in p or "\x00" in p for p in req_pages):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "pages must contain bounded Origin page names without commas")
+
+        if pp:
+            src = _resolve_input_project(pp)
+            stem = Path(pp).stem
+        elif pjid:
+            pjid = _validate_id(pjid, "plot_job_id")
+            job_dir = _plots_root(ws_root) / pjid
+            mpath = job_dir / "plot_manifest.json"
+            if not mpath.is_file():
+                raise McpToolError("ERR_JOB_NOT_FOUND", f"plot job {pjid!r} not found")
+            pmeta = json.loads(mpath.read_text(encoding="utf-8"))
+            opju_rel = str(pmeta.get("opju_rel") or "").strip()
+            if not opju_rel:
+                raise McpToolError("ERR_NO_OPJU_OUTPUT", f"plot job {pjid!r} produced no .opju file")
+            cand = (ws_root / opju_rel).resolve()
+            _assert_no_symlink_components(ws_root / opju_rel, "plot job opju")
+            if not _verify_real_under_root(cand, job_dir.resolve()):
+                raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"plot job opju escapes {pjid!r}")
+            src = _assert_under_input_roots(str(cand))
+            stem = pjid
+        else:
+            wid = _validate_id(wid_in, "workspace_id")
+            ws_dir = _workspace_dir(wid, ws_root)
+            wjson = ws_dir / "workspace.json"
+            if not wjson.is_file():
+                raise McpToolError("ERR_WORKSPACE_MISSING", f"workspace {wid!r} does not exist")
+            wmeta = json.loads(wjson.read_text(encoding="utf-8"))
+            rev = _validate_rev(rev_in, "revision") if rev_in else str(wmeta.get("current_revision") or "").strip()
+            if not rev or rev not in (wmeta.get("revisions") or {}):
+                raise McpToolError("ERR_REVISION_MISSING", f"revision {rev!r} not found in workspace {wid!r}")
+            rev_dir = ws_dir / "revisions" / rev
+            opju_cands = sorted(rev_dir.glob("*.opju")) + sorted(rev_dir.glob("*.opj"))
+            if not opju_cands:
+                raise McpToolError("ERR_SOURCE_NOT_FOUND", f"no .opju/.opj file stored for {wid}/{rev}")
+            src = opju_cands[0].resolve()
+            if not _verify_real_under_root(src, ws_dir.resolve()):
+                raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "revision project escapes workspace")
+            stem = f"{wid}_{rev}"
+
+        tpl_resolved: Optional[Path] = None
+        if tpl_in:
+            tpl_resolved = _resolve_input_file(
+                tpl_in,
+                allowed_exts=frozenset({".pptx", ".potx"}),
+                label="template_path",
+            )
+
+        eid = _validate_id(eid_in, "export_id") if eid_in else f"ppt_{uuid.uuid4().hex[:10]}"
+        out_dir = eroot / eid
+        if out_dir.exists():
+            raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
+        _assert_no_symlink_components(out_dir, "export output directory")
+        out_dir.mkdir(parents=True, exist_ok=False)
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:48] or "origin_figures"
+        out_pptx = out_dir / f"{safe_stem}.pptx"
+
+        cli_args = ["export-ppt", str(src), "-o", str(out_pptx), "--slide-size", ssz]
+        if req_pages:
+            cli_args.extend(["--pages", ",".join(req_pages)])
+        if tpl_resolved is not None:
+            cli_args.extend(["--template-pptx", str(tpl_resolved)])
+
+        with _native_lock(ws_root):
+            payload = _run_cli(cli_args, use_persistent_worker=True)
+
+        if payload.get("status") != "success":
+            shutil.rmtree(out_dir, ignore_errors=True)
+            return _tool_result(payload, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        payload["export_id"] = eid
+        if out_pptx.is_file():
+            payload["pptx_rel"] = f"_exports/{eid}/{out_pptx.name}"
+        return _tool_result(payload, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
+    except McpToolError as exc:
+        return _tool_error(exc.code, exc.detail, tool="export_ppt", params=params, t0=t0)
+    except Exception as exc:  # pragma: no cover - defensive
+        return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="export_ppt", params=params, t0=t0)
+
+
+# ---------------------------------------------------------------------------
+# Interactive .opju editing tools (5)
 # ---------------------------------------------------------------------------
 
 
@@ -1772,28 +2441,101 @@ def render_plot(
     name="inspect_project",
     description=(
         "Copy-first inspect an Origin .opju/.opj project (`project_path` relative to an authorized input root, OR "
-        "`plot_job_id` from a prior render_plot run) into an edit workspace, or re-read an existing `workspace_id`. "
+        "`plot_job_id` from a prior render_plot run, OR `from_active_origin=True` to snapshot the saved currently-open "
+        "OriginPro GUI window without modifying or closing it) into an edit workspace, or re-read an existing `workspace_id`. "
         "Returns revision ids, graph pages, curves (`objects`), layer legends (`legends`), layer X/Y axes and titles "
         "(`axes`), data bindings, editable flags with rejection reasons, and preview references. Never edits the source."
     ),
 )
-def inspect_project(project_path: str = "", workspace_id: str = "", plot_job_id: str = "") -> CallToolResult:
+def inspect_project(
+    project_path: str = "",
+    workspace_id: str = "",
+    plot_job_id: str = "",
+    from_active_origin: bool = False,
+) -> CallToolResult:
     t0 = time.time()
     pp = str(project_path or "").strip()
     wid_in = str(workspace_id or "").strip()
     pjid = str(plot_job_id or "").strip()
-    params = {"project_path": pp, "workspace_id": wid_in, "plot_job_id": pjid}
+    from_active = bool(from_active_origin)
+    params = {
+        "project_path": pp,
+        "workspace_id": wid_in,
+        "plot_job_id": pjid,
+        "from_active_origin": from_active,
+    }
     try:
         ws_root = _workspace_root()
-        if pp and pjid:
-            raise McpToolError("ERR_INVALID_ARGUMENT", "provide either project_path or plot_job_id, not both")
-        if not pp and not pjid and not wid_in:
+        src_modes = sum(1 for flag in (bool(pp), bool(pjid), from_active) if flag)
+        if src_modes > 1:
             raise McpToolError(
                 "ERR_INVALID_ARGUMENT",
-                "provide project_path (relative to input root), plot_job_id (from render_plot), or an existing workspace_id",
+                "provide at most one of project_path, plot_job_id, or from_active_origin=True",
+            )
+        if src_modes == 0 and not wid_in:
+            raise McpToolError(
+                "ERR_INVALID_ARGUMENT",
+                "provide project_path (relative to input root), plot_job_id (from render_plot), "
+                "from_active_origin=True, or an existing workspace_id",
             )
 
-        if pp or pjid:
+        if from_active:
+            probe_code = (
+                "import json, sys; sys.path.insert(0, sys.argv[1]); "
+                "import origin_compat as oc; print(json.dumps(oc.inspect_active_origin_readonly(), ensure_ascii=False))"
+            )
+            try:
+                probe_proc = subprocess.run(
+                    [_cli_python(), "-B", "-c", probe_code, str(RUN_PIPELINE.parent)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                    check=False,
+                )
+                probe_obj = json.loads((probe_proc.stdout or "").strip() or "{}")
+            except Exception as exc:
+                raise McpToolError("ERR_ACTIVE_ORIGIN_PROBE", f"failed to inspect active OriginPro window: {exc}") from exc
+            if not isinstance(probe_obj, dict) or probe_obj.get("status") != "ok":
+                return _tool_result(
+                    probe_obj if isinstance(probe_obj, dict) and probe_obj else {
+                        "status": "error",
+                        "error_code": "ERR_ACTIVE_ORIGIN_NOT_FOUND",
+                        "detail": "No saved active OriginPro project found.",
+                    },
+                    tool="inspect_project",
+                    params=params,
+                    t0=t0,
+                    relativize_roots=_safe_relativize_roots(),
+                )
+            active_path_raw = str(probe_obj.get("project_path") or "").strip()
+            allow_unscoped = str(os.environ.get("ORIGINSCI_MCP_ALLOW_ACTIVE_ORIGIN", "0")).strip().lower() in ("1", "true", "yes")
+            if allow_unscoped:
+                cand_a = Path(active_path_raw)
+                _assert_no_symlink_components(cand_a, "active Origin project")
+                src = cand_a.resolve(strict=True)
+                if not src.is_file() or src.suffix.lower() not in _ALLOWED_PROJECT_EXTS:
+                    raise McpToolError("ERR_SOURCE_NOT_FOUND", "active Origin project path is not a readable .opju/.opj file")
+            else:
+                src = _assert_under_input_roots(active_path_raw)
+            default_stem = src.stem
+            if wid_in:
+                wid = _validate_id(wid_in, "workspace_id")
+            else:
+                slug = re.sub(r"[^A-Za-z0-9]+", "-", default_stem).strip("-")[:24] or "active"
+                wid = f"{slug}-{hashlib.sha256(str(src).encode('utf-8')).hexdigest()[:8]}"
+            ws_dir = _workspace_dir(wid, ws_root)
+            with _native_lock(ws_root):
+                payload = _run_cli(
+                    ["inspect-project", str(src), "--workspace", str(ws_dir), "--workspace-id", wid],
+                    use_persistent_worker=True,
+                )
+            if isinstance(payload, dict):
+                payload["active_origin_snapshot"] = {
+                    "from_active_origin": True,
+                    "active_window": probe_obj.get("active_window"),
+                    "modified": False,
+                }
+        elif pp or pjid:
             if pjid:
                 pjid = _validate_id(pjid, "plot_job_id")
                 plots_root = _plots_root(ws_root)
@@ -2144,12 +2886,94 @@ def undo_edit(workspace_id: str, expect_current_revision: str, request_id: str) 
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="undo_edit", params=params, t0=t0)
 
 
-def main() -> None:
+_LOOPBACK_HOSTS: FrozenSet[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def create_streamable_http_app(*, auth_token: Optional[str] = None) -> Any:
+    """Build the Starlette ASGI app for Streamable HTTP (`/mcp`) with optional constant-time Bearer Token auth."""
+    inner_app = server.streamable_http_app()
+    expected = str(auth_token or "").strip()
+    if not expected:
+        return inner_app
+
+    async def _bearer_auth_asgi(scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            headers = {
+                (k.decode("latin-1").lower() if isinstance(k, bytes) else str(k).lower()): (
+                    v.decode("latin-1") if isinstance(v, bytes) else str(v)
+                )
+                for k, v in (scope.get("headers") or ())
+            }
+            auth_hdr = headers.get("authorization", "").strip()
+            provided = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+            if not provided or not hmac.compare_digest(provided, expected):
+                body = json.dumps(
+                    {
+                        "status": "error",
+                        "error_code": "ERR_MCP_UNAUTHORIZED",
+                        "detail": "Missing or invalid Bearer token in Authorization header.",
+                    }
+                ).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 401,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"www-authenticate", b"Bearer"),
+                            (b"content-length", str(len(body)).encode("ascii")),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+        await inner_app(scope, receive, send)
+
+    return _bearer_auth_asgi
+
+
+def main(
+    *,
+    transport: str = "stdio",
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    auth_token: Optional[str] = None,
+) -> None:
     if not RUN_PIPELINE.is_file():
         _log(f"fatal: CLI entrypoint not found: {RUN_PIPELINE}")
         raise SystemExit(2)
+    eff_transport = str(transport or "stdio").strip().lower()
+    if eff_transport == "streamable-http":
+        eff_host = str(host or "127.0.0.1").strip()
+        eff_port = int(port)
+        eff_token = str(auth_token if auth_token is not None else os.environ.get("ORIGINSCI_MCP_HTTP_TOKEN", "")).strip()
+        if eff_host not in _LOOPBACK_HOSTS and not eff_token:
+            _log(
+                f"fatal: ERR_MCP_HTTP_AUTH_REQUIRED: refusing to bind streamable-http on non-loopback host {eff_host!r} "
+                "without --auth-token or ORIGINSCI_MCP_HTTP_TOKEN"
+            )
+            raise SystemExit(2)
+        try:
+            import uvicorn
+        except Exception as exc:
+            _log(f"fatal: uvicorn is required for streamable-http transport: {exc}")
+            raise SystemExit(2)
+        app = create_streamable_http_app(auth_token=eff_token or None)
+        _log(
+            f"starting {SERVER_NAME} {SERVER_VERSION} over streamable-http at http://{eff_host}:{eff_port}/mcp "
+            f"(auth={'bearer' if eff_token else 'loopback-open'}, CLI: {RUN_PIPELINE})"
+        )
+        try:
+            uvicorn.run(app, host=eff_host, port=eff_port, log_level="warning")
+        finally:
+            _PERSISTENT_WORKER.close()
+        return
+
     _log(f"starting {SERVER_NAME} {SERVER_VERSION} over stdio (CLI: {RUN_PIPELINE})")
-    server.run(transport="stdio")
+    try:
+        server.run(transport="stdio")
+    finally:
+        _PERSISTENT_WORKER.close()
 
 
 if __name__ == "__main__":

@@ -83,6 +83,9 @@ _EDIT_ALLOWED_PROPERTIES = (
     "line_style",
     "symbol_color",
     "symbol_size_pt",
+    "fill_color",
+    "border_color",
+    "border_width_pt",
 )
 _EDIT_LEGEND_PROPERTIES = (
     "position_preset",
@@ -99,6 +102,7 @@ _EDIT_AXIS_TITLE_PROPERTIES = ("title_text", "title_font_size_pt")
 _EDIT_ALL_ALLOWED_PROPERTIES = _EDIT_ALLOWED_PROPERTIES + _EDIT_LEGEND_PROPERTIES + _EDIT_AXIS_PROPERTIES
 _EDIT_AXIS_NAMES = ("x", "y")
 _EDIT_AXIS_TITLE_OBJ: Dict[str, str] = {"x": "XB", "y": "YL"}
+_EDIT_AXIS_TITLE_CANDIDATES: Dict[str, Tuple[str, ...]] = {"x": ("XB", "XT"), "y": ("YL", "YR")}
 _EDIT_AXIS_SUPPORTED_SCALES = ("linear", "log10")
 _EDIT_AXIS_FONT_MIN_PT = 4.0
 _EDIT_AXIS_FONT_MAX_PT = 72.0
@@ -112,7 +116,16 @@ _EDIT_AXIS_LIMIT_READBACK_ZERO_SPAN_TOL = 1e-7
 _EDIT_AXIS_LIMIT_READBACK_SPAN_CAP_TOL = 1e-4
 _EDIT_COPY_ALLOWED_KEYS = frozenset({"source_ref", "source_workspace", "source_revision", "properties"})
 _EDIT_COPY_FORBIDDEN_PROPERTIES = frozenset({"limits", "title_text"})
-_EDIT_COPY_CURVE_PROPS = ("line_color", "line_width_pt", "line_style", "symbol_color", "symbol_size_pt")
+_EDIT_COPY_CURVE_PROPS = (
+    "line_color",
+    "line_width_pt",
+    "line_style",
+    "symbol_color",
+    "symbol_size_pt",
+    "fill_color",
+    "border_color",
+    "border_width_pt",
+)
 _EDIT_COPY_LEGEND_AUTO_PROPS = ("font_size_pt", "position_preset")
 _EDIT_COPY_LEGEND_ALL_PROPS = ("font_size_pt", "position_preset", "anchor_page_pct")
 _EDIT_COPY_AXIS_PROPS = ("title_font_size_pt",)
@@ -149,11 +162,12 @@ _EDIT_LEGACY_LEGEND_META_KEYS = frozenset(
         "capture_error",
     }
 )
-_EDIT_EDITABLE_KINDS = ("line", "scatter", "line_symbol")
+_EDIT_EDITABLE_KINDS = ("line", "scatter", "line_symbol", "pattern")
 _EDIT_KIND_PROPERTIES: Dict[str, Tuple[str, ...]] = {
     "line": ("line_color", "line_width_pt", "line_style"),
     "scatter": ("symbol_color", "symbol_size_pt"),
     "line_symbol": ("line_color", "line_width_pt", "line_style", "symbol_color", "symbol_size_pt"),
+    "pattern": ("fill_color", "border_color", "border_width_pt"),
 }
 _EDIT_LINE_STYLE_TO_CODE: Dict[str, int] = {
     "solid": 0,
@@ -215,6 +229,7 @@ _EDIT_DIFF_PLOT_KEYS = (
     "primary_color",
     "fill_color",
     "border_color",
+    "border_width_pt",
     "shading_mode",
     "line_style_code",
     "symbol_color",
@@ -507,6 +522,8 @@ def _edit_plot_kind_from_nodes(nodes: Sequence[str]) -> str:
     ns = {str(n).lower() for n in nodes}
     if not ns:
         return "unknown"
+    if "pattern" in ns and ("spacing" in ns or ("line" not in ns and "symbol" not in ns)):
+        return "pattern"
     if "line" in ns and "symbol" in ns:
         return "line_symbol"
     if "line" in ns:
@@ -544,6 +561,12 @@ def _edit_plot_live_state(dp: Any) -> Dict[str, Any]:
         "theme_symbol_interior": None,
         "theme_symbol_shape": None,
         "solid_symbol_color_hex": None,
+        "theme_pattern_fill_color_int": None,
+        "theme_pattern_shading_mode": None,
+        "theme_pattern_border_color_int": None,
+        "theme_pattern_border_width_pt": None,
+        "solid_fill_color_hex": None,
+        "solid_border_color_hex": None,
     }
     nodes = _edit_plot_theme_nodes(dp)
     st["theme_nodes"] = nodes
@@ -614,6 +637,30 @@ def _edit_plot_live_state(dp: Any) -> Dict[str, Any]:
                 and ot.normalize_hex(st["color_rgb"]) == "#000000"
             ):
                 st["solid_symbol_color_hex"] = "#000000"
+    pat_node = _edit_theme_child(th, "Pattern") if th is not None else None
+    if pat_node is not None:
+        fill_node = _edit_theme_child(pat_node, "Fill")
+        if fill_node is not None:
+            f_col = _edit_theme_node_int(fill_node, "FillColor")
+            st["theme_pattern_fill_color_int"] = f_col
+            st["theme_pattern_shading_mode"] = _edit_theme_node_int(fill_node, "ShadingMode")
+            if f_col is not None and f_col >= 0:
+                try:
+                    st["solid_fill_color_hex"] = oc.decode_origin_color_hex(f_col)
+                except Exception:
+                    st["solid_fill_color_hex"] = None
+        bdr_node = _edit_theme_child(pat_node, "Border")
+        if bdr_node is not None:
+            b_col = _edit_theme_node_int(bdr_node, "Color")
+            st["theme_pattern_border_color_int"] = b_col
+            if b_col is not None and b_col >= 0:
+                try:
+                    st["solid_border_color_hex"] = oc.decode_origin_color_hex(b_col)
+                except Exception:
+                    st["solid_border_color_hex"] = None
+            bw_d = _edit_theme_node_double(bdr_node, "Width")
+            if bw_d is not None and math.isfinite(bw_d) and bw_d > 0.0:
+                st["theme_pattern_border_width_pt"] = round(float(bw_d), 2)
     return st
 
 
@@ -684,8 +731,36 @@ def _edit_resolve_plot_props(kind: str, style_rec: Dict[str, Any], live: Dict[st
         if isinstance(st_sz, (int, float)) and not isinstance(st_sz, bool) and float(st_sz) > 0:
             symbol_size_pt = round(float(st_sz), 2)
 
+    fill_color: Optional[str] = None
+    border_color: Optional[str] = None
+    border_width_pt: Optional[float] = None
+    if kind == "pattern":
+        fill_color = (
+            live.get("solid_fill_color_hex")
+            if isinstance(live.get("solid_fill_color_hex"), str)
+            else (style_rec.get("fill_color") if isinstance(style_rec.get("fill_color"), str) else live_color)
+        )
+        border_color = (
+            live.get("solid_border_color_hex")
+            if isinstance(live.get("solid_border_color_hex"), str)
+            else (style_rec.get("border_color") if isinstance(style_rec.get("border_color"), str) else None)
+        )
+        raw_bw = live.get("theme_pattern_border_width_pt")
+        if raw_bw is None:
+            raw_bw = style_rec.get("border_width_pt")
+        if isinstance(raw_bw, (int, float)) and not isinstance(raw_bw, bool) and math.isfinite(float(raw_bw)) and float(raw_bw) > 0.0:
+            border_width_pt = round(float(raw_bw), 2)
+    else:
+        fill_color = style_rec.get("fill_color") if isinstance(style_rec.get("fill_color"), str) else None
+        border_color = style_rec.get("border_color") if isinstance(style_rec.get("border_color"), str) else None
+        raw_bw = style_rec.get("border_width_pt")
+        if isinstance(raw_bw, (int, float)) and not isinstance(raw_bw, bool) and math.isfinite(float(raw_bw)) and float(raw_bw) > 0.0:
+            border_width_pt = round(float(raw_bw), 2)
+
     if kind == "scatter":
         primary_color = symbol_color
+    elif kind == "pattern":
+        primary_color = fill_color
     elif has_line:
         primary_color = line_color
     else:
@@ -701,6 +776,9 @@ def _edit_resolve_plot_props(kind: str, style_rec: Dict[str, Any], live: Dict[st
         "symbol_size_pt": symbol_size_pt,
         "symbol_interior": symbol_interior,
         "symbol_shape": symbol_shape,
+        "fill_color": fill_color,
+        "border_color": border_color,
+        "border_width_pt": border_width_pt,
         "primary_color": primary_color,
     }
 
@@ -934,11 +1012,22 @@ def _edit_axis_live_state(
         g_objs = []
     for go in g_objs:
         nm = str(getattr(go, "Name", "") or "").strip()
-        if nm in ("XB", "YL") and nm not in by_name:
+        if nm in ("XB", "YL", "XT", "YR") and nm not in by_name:
             by_name[nm] = go
     titles: Dict[str, Dict[str, Any]] = {}
-    for axis_name, gnm in _EDIT_AXIS_TITLE_OBJ.items():
-        go = by_name.get(gnm)
+    for axis_name, cand_names in _EDIT_AXIS_TITLE_CANDIDATES.items():
+        gnm = cand_names[0]
+        go = None
+        for cname in cand_names:
+            cobj = by_name.get(cname)
+            if cobj is not None:
+                if go is None:
+                    go = cobj
+                    gnm = cname
+                if _edit_grobj_show_flag(op, cobj, cname):
+                    go = cobj
+                    gnm = cname
+                    break
         if go is None:
             titles[axis_name] = {
                 "name": gnm,
@@ -1300,13 +1389,14 @@ def _edit_plot_gates(
     kind = str(plot_out.get("kind") or "unknown")
     has_line = kind in ("line", "line_symbol")
     has_symbol = kind in ("scatter", "line_symbol")
+    has_pattern = kind == "pattern"
     if kind == "unknown":
         reasons.append({"code": "ERR_PLOT_KIND_UNKNOWN", "detail": "Curve type could not be read from the plot theme."})
     elif kind not in _EDIT_EDITABLE_KINDS:
         reasons.append(
             {
                 "code": "ERR_PLOT_KIND_UNSUPPORTED",
-                "detail": f"Only plain 2D line, scatter, or line_symbol plots are editable; this curve is '{kind}'.",
+                "detail": f"Only plain 2D line, scatter, line_symbol, or solid-fill pattern (bar) plots are editable; this plot is '{kind}'.",
             }
         )
     if bool(plot_out.get("is_error_bar")):
@@ -1324,6 +1414,8 @@ def _edit_plot_gates(
                 "theme_symbol_size_unit",
             ]
         )
+    if has_pattern:
+        req_keys.extend(["fill_color", "border_color", "border_width_pt"])
     unknown = [k for k in req_keys if plot_out.get(k) is None]
     if unknown:
         reasons.append(
@@ -1390,6 +1482,31 @@ def _edit_plot_gates(
                         "detail": "Line color could not be normalized for verification.",
                     }
                 )
+    if has_pattern:
+        sh_mode = plot_out.get("theme_pattern_shading_mode")
+        if sh_mode is None:
+            sh_mode = plot_out.get("shading_mode")
+        if isinstance(sh_mode, int) and sh_mode != 0:
+            reasons.append(
+                {
+                    "code": "ERR_PLOT_GRADIENT_FILL",
+                    "detail": f"Bar/pattern plot uses gradient fill (ShadingMode={sh_mode}); only solid-fill bars are editable.",
+                }
+            )
+        if plot_out.get("theme_pattern_fill_color_int") is None and plot_out.get("solid_fill_color_hex") is None:
+            reasons.append(
+                {
+                    "code": "ERR_PLOT_COLOR_NOT_SOLID",
+                    "detail": "Bar fill color is not a direct solid RGB value.",
+                }
+            )
+        if plot_out.get("theme_pattern_border_color_int") is None and plot_out.get("solid_border_color_hex") is None:
+            reasons.append(
+                {
+                    "code": "ERR_PLOT_COLOR_NOT_SOLID",
+                    "detail": "Bar border color is not a direct solid RGB value.",
+                }
+            )
     if has_symbol:
         if plot_out.get("solid_symbol_color_hex") is None:
             reasons.append(
@@ -1447,6 +1564,7 @@ def _edit_plot_gates(
     if (
         not has_line
         and not has_symbol
+        and not has_pattern
         and plot_out.get("theme_line_color_int") is None
         and plot_out.get("solid_symbol_color_hex") is None
     ):
@@ -2018,9 +2136,10 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "x_long_name": str(col_index.get((book, sheet, x_col), {}).get("long_name") or ""),
                     "y_long_name": str(col_rec.get("long_name") or ""),
                     "primary_color": resolved["primary_color"],
-                    "fill_color": s.get("fill_color"),
-                    "border_color": s.get("border_color"),
-                    "shading_mode": s.get("shading_mode"),
+                    "fill_color": resolved["fill_color"],
+                    "border_color": resolved["border_color"],
+                    "border_width_pt": resolved["border_width_pt"],
+                    "shading_mode": lv.get("theme_pattern_shading_mode") if lv.get("theme_pattern_shading_mode") is not None else s.get("shading_mode"),
                     "line_style_code": resolved["line_style_code"],
                     "symbol_color": resolved["symbol_color"],
                     "symbol_code": s.get("symbol_code"),
@@ -2038,6 +2157,12 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "theme_symbol_type": lv.get("theme_symbol_type"),
                     "theme_symbol_size_unit": lv.get("theme_symbol_size_unit"),
                     "solid_symbol_color_hex": lv.get("solid_symbol_color_hex"),
+                    "theme_pattern_fill_color_int": lv.get("theme_pattern_fill_color_int"),
+                    "theme_pattern_shading_mode": lv.get("theme_pattern_shading_mode"),
+                    "theme_pattern_border_color_int": lv.get("theme_pattern_border_color_int"),
+                    "theme_pattern_border_width_pt": lv.get("theme_pattern_border_width_pt"),
+                    "solid_fill_color_hex": lv.get("solid_fill_color_hex"),
+                    "solid_border_color_hex": lv.get("solid_border_color_hex"),
                     "legend_swatch": _edit_legend_has_plot_swatch(legend_raw, lnum, pnum),
                     "source_column": src_prot,
                 }
@@ -2080,6 +2205,9 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                     "line_style": resolved["line_style"],
                     "symbol_color": resolved["symbol_color"],
                     "symbol_size_pt": resolved["symbol_size_pt"],
+                    "fill_color": resolved["fill_color"],
+                    "border_color": resolved["border_color"],
+                    "border_width_pt": resolved["border_width_pt"],
                     "editable": bool(plot_out["editable"]),
                     "editable_properties": plot_out["editable_properties"],
                     "reject_reasons": [r["code"] for r in reasons],
@@ -2146,7 +2274,17 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
             layer_is_2d = bool(layer.get("is_2d_cartesian"))
             layer_is_overlay = bool(layer.get("is_typography_overlay"))
             for ax_name in _EDIT_AXIS_NAMES:
-                gnm = _EDIT_AXIS_TITLE_OBJ[ax_name]
+                t_live = ((axis_live.get("titles") or {}).get(ax_name)) if isinstance(axis_live.get("titles"), dict) else {}
+                if not isinstance(t_live, dict):
+                    t_live = {}
+                gnm = str(t_live.get("name") or "").strip()
+                if not gnm:
+                    for cname in _EDIT_AXIS_TITLE_CANDIDATES[ax_name]:
+                        if isinstance(axis_titles_snap.get(cname), dict) and axis_titles_snap.get(cname):
+                            gnm = cname
+                            break
+                if not gnm:
+                    gnm = _EDIT_AXIS_TITLE_OBJ[ax_name]
                 ax_ref = f"{p_ref}-l{lnum}-axis-{ax_name}"
                 ax_scale = str(layer.get(f"{ax_name}_scale") or "linear").strip().lower()
                 raw_lims = layer.get(f"{ax_name}lim") or []
@@ -2169,9 +2307,6 @@ def _edit_build_inventory(revision: str, capture: Dict[str, Any], *, scope_token
                 if ax_limits is not None and ax_limits[0] > ax_limits[1]:
                     ax_invert = True
                 opp_synced = _edit_axis_opposite_synced(axes_map, ax_name, ax_limits)
-                t_live = ((axis_live.get("titles") or {}).get(ax_name)) if isinstance(axis_live.get("titles"), dict) else {}
-                if not isinstance(t_live, dict):
-                    t_live = {}
                 t_snap = axis_titles_snap.get(gnm) if isinstance(axis_titles_snap.get(gnm), dict) else {}
                 t_present = bool(t_live.get("present")) if "present" in t_live else bool(t_snap)
                 t_show = bool(t_live.get("show")) if "show" in t_live else bool(t_snap.get("show"))
@@ -2457,6 +2592,16 @@ def _edit_expected_target_diff_values(plan: Dict[str, Any]) -> Dict[str, Any]:
                 out["primary_color"] = val
         elif prop == "symbol_size_pt":
             out["symbol_size_pt"] = val
+        elif prop == "fill_color":
+            out["fill_color"] = val
+            out["primary_color"] = val
+            out["line_color"] = val
+        elif prop == "border_color":
+            out["border_color"] = val
+        elif prop == "border_width_pt":
+            out["border_width_pt"] = val
+            out["line_width_pt"] = val
+            out["line_width_raw_units"] = round(float(val) * 500.0, 3)
     return out
 
 
@@ -3072,7 +3217,7 @@ def _edit_validate_changes(
         if prop in seen_props:
             return [], {"code": "ERR_DUPLICATE_CHANGE", "detail": f"Property {prop!r} appears more than once."}
         seen_props.add(str(prop))
-        if prop in ("line_color", "symbol_color"):
+        if prop in ("line_color", "symbol_color", "fill_color", "border_color"):
             exp_n, err_e = _edit_normalize_hex(ch.get("expected"), "expected", allow_pure_black=True)
             if err_e:
                 return [], {"code": err_e.split(":", 1)[0], "detail": err_e}
@@ -3092,7 +3237,7 @@ def _edit_validate_changes(
                     ),
                 }
             norm.append({"property": str(prop), "expected": exp_n, "value": val_n})
-        elif prop == "line_width_pt":
+        elif prop in ("line_width_pt", "border_width_pt"):
             exp_w, err_we = _edit_number_pt(ch.get("expected"), "expected")
             if err_we:
                 return [], {"code": err_we.split(":", 1)[0], "detail": err_we}
@@ -3101,17 +3246,17 @@ def _edit_validate_changes(
                 return [], {"code": err_wv.split(":", 1)[0], "detail": err_wv}
             assert exp_w is not None and val_w is not None
             if math.isclose(exp_w, val_w, rel_tol=0.0, abs_tol=1e-9):
-                return [], {"code": "ERR_NO_OP", "detail": "line_width_pt expected value equals requested value (no-op)."}
-            observed_w = target_ref.get("line_width_pt")
+                return [], {"code": "ERR_NO_OP", "detail": f"{prop} expected value equals requested value (no-op)."}
+            observed_w = target_ref.get(prop)
             if not isinstance(observed_w, (int, float)) or isinstance(observed_w, bool) or abs(float(observed_w) - exp_w) > 0.005:
                 return [], {
                     "code": "ERR_EXPECTED_VALUE_MISMATCH",
                     "detail": (
-                        f"line_width_pt expected={exp_w} does not match the inspected value "
+                        f"{prop} expected={exp_w} does not match the inspected value "
                         f"{observed_w if observed_w is not None else 'unknown'} of {target_ref.get('ref')}."
                     ),
                 }
-            norm.append({"property": "line_width_pt", "expected": exp_w, "value": val_w})
+            norm.append({"property": str(prop), "expected": exp_w, "value": val_w})
         elif prop == "line_style":
             if target_ref.get("line_style") is None:
                 return [], {
@@ -3500,6 +3645,10 @@ def _edit_plan_target_from_ref(inventory: Dict[str, Any], target_ref: str) -> Op
         "line_style_code": plot.get("line_style_code"),
         "symbol_color": plot.get("symbol_color"),
         "symbol_size_pt": plot.get("symbol_size_pt"),
+        "fill_color": plot.get("fill_color"),
+        "border_color": plot.get("border_color"),
+        "border_width_pt": plot.get("border_width_pt"),
+        "shading_mode": plot.get("shading_mode"),
         "group_state": plot.get("group_state"),
         "colorinc": plot.get("colorinc"),
         "colormap": plot.get("colormap"),
@@ -3662,6 +3811,9 @@ def _edit_compact_plot(pl: Dict[str, Any]) -> Dict[str, Any]:
         "line_style": ls,
         "symbol_color": pl.get("symbol_color"),
         "symbol_size_pt": pl.get("symbol_size_pt"),
+        "fill_color": pl.get("fill_color"),
+        "border_color": pl.get("border_color"),
+        "border_width_pt": pl.get("border_width_pt"),
         "group_state": pl.get("group_state"),
         "colorinc": pl.get("colorinc"),
         "colormap": pl.get("colormap"),
@@ -3800,6 +3952,9 @@ def _edit_build_inspect_payload(
                         "line_style": cp.get("line_style"),
                         "symbol_color": pl.get("symbol_color"),
                         "symbol_size_pt": pl.get("symbol_size_pt"),
+                        "fill_color": pl.get("fill_color"),
+                        "border_color": pl.get("border_color"),
+                        "border_width_pt": pl.get("border_width_pt"),
                         "editable": cp["editable"],
                         "editable_properties": cp["editable_properties"],
                         "reject_reasons": cp["reject_reasons"],
@@ -4057,7 +4212,7 @@ def edit_preview_graph(workspace_dir: str | Path, revision: str, page_ref: str) 
 
 def _edit_object_family(kind: Any) -> str:
     k = str(kind or "").strip().lower()
-    if k in ("line", "scatter", "line_symbol"):
+    if k in ("line", "scatter", "line_symbol", "pattern"):
         return "curve"
     if k == "legend":
         return "legend"
@@ -4123,6 +4278,32 @@ def _edit_copy_source_style_values(
                 values["symbol_size_pt"] = round(float(ss), 4)
             else:
                 unavailable["symbol_size_pt"] = "source curve symbol_size_pt is unavailable"
+        if kind == "pattern":
+            sh_mode = src_target.get("shading_mode")
+            if not color_solid_ok or (isinstance(sh_mode, int) and sh_mode != 0):
+                unavailable["fill_color"] = "source bar fill_color is gradient or color-mapped, not a single solid color"
+            else:
+                fc = src_target.get("fill_color")
+                try:
+                    values["fill_color"] = ot.normalize_hex(str(fc)) if fc else None
+                except Exception:
+                    values["fill_color"] = None
+                if values.get("fill_color") is None:
+                    values.pop("fill_color", None)
+                    unavailable["fill_color"] = "source bar fill_color is unavailable"
+            bc = src_target.get("border_color")
+            try:
+                values["border_color"] = ot.normalize_hex(str(bc)) if bc else None
+            except Exception:
+                values["border_color"] = None
+            if values.get("border_color") is None:
+                values.pop("border_color", None)
+                unavailable["border_color"] = "source bar border_color is unavailable"
+            bw = src_target.get("border_width_pt")
+            if isinstance(bw, (int, float)) and not isinstance(bw, bool) and math.isfinite(float(bw)) and float(bw) > 0.0:
+                values["border_width_pt"] = round(float(bw), 4)
+            else:
+                unavailable["border_width_pt"] = "source bar border_width_pt is unavailable"
         return values, unavailable
 
     if family == "legend":
@@ -4871,6 +5052,29 @@ def _edit_apply_live_changes(
             parts.append(f"set __so_ed_rp -w {int(round(float(ch_map['line_width_pt']) * 500.0))};")
         if "line_style" in ch_map:
             parts.append(f"set __so_ed_rp -d {int(_EDIT_LINE_STYLE_TO_CODE[str(ch_map['line_style'])])};")
+    elif kind == "pattern":
+        dp = gl.plot_list()[int(plot_num) - 1]
+        dp_obj = getattr(dp, "obj", None)
+        tr = getattr(dp_obj, "Theme", None) if dp_obj is not None else None
+        pat = getattr(tr, "Pattern", None) if tr is not None else None
+        if pat is None:
+            raise ValueError("ERR_PLOT_READBACK_UNKNOWN: Bar plot lacks Theme.Pattern node.")
+        if "fill_color" in ch_map:
+            fill_node = getattr(pat, "Fill", None)
+            if fill_node is None:
+                raise ValueError("ERR_PLOT_READBACK_UNKNOWN: Bar plot lacks Theme.Pattern.Fill node.")
+            fill_node.SetIntValue(int(ot.hex_to_origin_rgb_int(str(ch_map["fill_color"]))), "FillColor")
+            fill_node.SetIntValue(0, "ShadingMode")
+        if "border_color" in ch_map or "border_width_pt" in ch_map:
+            bdr_node = getattr(pat, "Border", None)
+            if bdr_node is None:
+                raise ValueError("ERR_PLOT_READBACK_UNKNOWN: Bar plot lacks Theme.Pattern.Border node.")
+            if "border_color" in ch_map:
+                bdr_node.SetIntValue(int(ot.hex_to_origin_rgb_int(str(ch_map["border_color"]))), "Color")
+            if "border_width_pt" in ch_map:
+                bdr_node.SetDoubleValue(float(ch_map["border_width_pt"]), "Width")
+        dp_obj.Theme = tr
+        return
     else:
         raise ValueError(f"ERR_PLOT_KIND_UNSUPPORTED: Unsupported curve kind {kind!r}.")
     parts.append("del -v __so_ed_rp;")
@@ -4884,18 +5088,18 @@ def _edit_verify_readback(plan: Dict[str, Any], style_rec: Dict[str, Any], live:
     ok = True
     for ch in plan.get("changes") or []:
         prop = str(ch.get("property") or "")
-        if prop in ("line_color", "symbol_color"):
+        if prop in ("line_color", "symbol_color", "fill_color", "border_color"):
             got = resolved.get(prop)
             good = isinstance(got, str) and ot.normalize_hex(got) == ch.get("value")
             checks.append({"property": prop, "expected": ch.get("value"), "observed": got, "ok": bool(good)})
-        elif prop == "line_width_pt":
-            got = resolved.get("line_width_pt")
+        elif prop in ("line_width_pt", "border_width_pt"):
+            got = resolved.get(prop)
             good = (
                 isinstance(got, (int, float))
                 and not isinstance(got, bool)
                 and abs(float(got) - float(ch.get("value"))) <= 0.02
             )
-            checks.append({"property": "line_width_pt", "expected": ch.get("value"), "observed": got, "ok": bool(good)})
+            checks.append({"property": prop, "expected": ch.get("value"), "observed": got, "ok": bool(good)})
         elif prop == "line_style":
             got = resolved.get("line_style")
             good = isinstance(got, str) and got == ch.get("value")
@@ -5071,12 +5275,14 @@ def _edit_apply_axis_live_changes(
     layer_num: int,
     axis_name: str,
     changes: Sequence[Dict[str, Any]],
+    *,
+    title_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     import origin_builder as ob
 
     ob.activate_layer(op, gp, layer_num)
     gl = gp[layer_num - 1]
-    gnm = _EDIT_AXIS_TITLE_OBJ[axis_name]
+    gnm = str(title_name or _EDIT_AXIS_TITLE_OBJ[axis_name])
     ch_map = {str(ch.get("property") or ""): ch.get("value") for ch in changes}
     meta: Dict[str, Any] = {"axis": axis_name, "title_name": gnm}
 
@@ -5236,12 +5442,12 @@ def _edit_target_applied(plan: Dict[str, Any], cand_inv: Dict[str, Any]) -> bool
         return False
     for ch in plan.get("changes") or []:
         prop = str(ch.get("property") or "")
-        if prop in ("line_color", "symbol_color"):
+        if prop in ("line_color", "symbol_color", "fill_color", "border_color"):
             got = found.get(prop)
             if not isinstance(got, str) or ot.normalize_hex(got) != ch.get("value"):
                 return False
-        elif prop == "line_width_pt":
-            got = found.get("line_width_pt")
+        elif prop in ("line_width_pt", "border_width_pt"):
+            got = found.get(prop)
             if not isinstance(got, (int, float)) or isinstance(got, bool) or abs(float(got) - float(ch.get("value"))) > 0.02:
                 return False
         elif prop == "line_style":
@@ -5292,17 +5498,23 @@ def _edit_reconcile_axis_audit_gsnap(
     page_targets: Dict[str, Dict[str, Dict[str, float]]] = copy.deepcopy(norm_prior.get(page_short_name) or {})
 
     target_meta = (plan.get("target") or {}) if isinstance(plan, dict) else {}
-    is_limits_edit_for_page = (
+    is_axis_edit_for_page = (
         isinstance(plan, dict)
         and isinstance(base_inv, dict)
         and str(target_meta.get("kind") or "") == "axis"
         and int(target_meta.get("page_index") or 0) == int(page_index)
         and str(target_meta.get("axis") or "") in ("x", "y")
-        and any(isinstance(ch, dict) and ch.get("property") == "limits" for ch in (plan.get("changes") or []))
     )
-    if is_limits_edit_for_page:
+    is_limits_edit_for_page = is_axis_edit_for_page and any(
+        isinstance(ch, dict) and ch.get("property") == "limits" for ch in (plan.get("changes") or [])
+    )
+    is_title_edit_for_page = is_axis_edit_for_page and any(
+        isinstance(ch, dict) and ch.get("property") in ("title_text", "title_font_size_pt") for ch in (plan.get("changes") or [])
+    )
+    if is_limits_edit_for_page or is_title_edit_for_page:
         ax = str(target_meta.get("axis") or "")
         target_lnum = int(target_meta.get("layer_num") or 0)
+        target_title_nm = str(target_meta.get("title_name") or _EDIT_AXIS_TITLE_OBJ.get(ax, ""))
         if target_lnum > 0:
             base_layer = _edit_find_layer_entry(base_inv, int(page_index), target_lnum) or {}
             base_vos = base_layer.get("visual_objects") or []
@@ -5321,46 +5533,70 @@ def _edit_reconcile_axis_audit_gsnap(
                     continue
                 rect = lay.get("rect_page_pct") if _num_seq(lay.get("rect_page_pct"), 4) else base_layer.get("rect_page_pct")
                 axis_center = (float(rect[dim_idx]) + 0.5 * float(rect[dim_idx + 2])) if _num_seq(rect, 4) else None
-                for vo in lay.get("visual_objects") or []:
-                    if (
-                        not isinstance(vo, dict)
-                        or str(vo.get("kind") or "").lower() != "axis_title"
-                        or str(vo.get("name") or "") not in ("XB", "YL", "XT", "YR")
-                    ):
-                        continue
-                    vo_name = str(vo.get("name") or "")
-                    vo_axes = lay_rec.setdefault(vo_name, {})
-                    if ax in vo_axes:
-                        # Priority 1: preserve the original pre-drift baseline across repeated limits edits.
-                        continue
-                    b_vo = base_by_name.get(vo_name)
-                    if isinstance(b_vo, dict) and _num_seq(b_vo.get("anchor_page_pct"), 2):
-                        vo_axes[ax] = round(float(b_vo["anchor_page_pct"][dim_idx]), 4)
-                    elif axis_center is not None and (
-                        (ax == "x" and vo_name in ("XB", "XT")) or (ax == "y" and vo_name in ("YL", "YR"))
-                    ):
-                        vo_axes[ax] = round(float(axis_center), 4)
-                # Also seed visible auto-linked placeholder axis titles (`%(?Y)` / `%(?X)`) that are omitted from
-                # `visual_objects` prior to decoupling, so a later title edit reconciles the phantom UNITS_SCALE
-                # shift introduced by this limits edit without masking genuine standalone collisions.
+                if is_limits_edit_for_page:
+                    for vo in lay.get("visual_objects") or []:
+                        if (
+                            not isinstance(vo, dict)
+                            or str(vo.get("kind") or "").lower() != "axis_title"
+                            or str(vo.get("name") or "") not in ("XB", "YL", "XT", "YR")
+                        ):
+                            continue
+                        vo_name = str(vo.get("name") or "")
+                        vo_axes = lay_rec.setdefault(vo_name, {})
+                        if ax in vo_axes:
+                            continue
+                        b_vo = base_by_name.get(vo_name)
+                        if isinstance(b_vo, dict) and _num_seq(b_vo.get("anchor_page_pct"), 2):
+                            vo_axes[ax] = round(float(b_vo["anchor_page_pct"][dim_idx]), 4)
+                        elif axis_center is not None and (
+                            (ax == "x" and vo_name in ("XB", "XT")) or (ax == "y" and vo_name in ("YL", "YR"))
+                        ):
+                            vo_axes[ax] = round(float(axis_center), 4)
                 if _num_seq(rect, 4):
                     fl_r, ft_r, fw_r, fh_r = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
                     ax_titles_base = base_layer.get("axis_titles") if isinstance(base_layer.get("axis_titles"), dict) else {}
                     ax_titles_cur = lay.get("axis_titles") if isinstance(lay.get("axis_titles"), dict) else {}
-                    placeholder_defaults = (
-                        (("YL", max(2.0, fl_r - 8.5)), ("YR", min(98.0, fl_r + fw_r + 8.5)))
-                        if ax == "x"
-                        else (("XB", min(98.0, ft_r + fh_r + 8.5)), ("XT", max(2.0, ft_r - 8.5)))
-                    )
-                    for p_name, p_default_val in placeholder_defaults:
-                        if p_name in lay_rec and ax in lay_rec[p_name]:
-                            continue
-                        t_meta = ax_titles_base.get(p_name) or ax_titles_cur.get(p_name)
-                        if not isinstance(t_meta, dict) or not bool(t_meta.get("show", True)):
-                            continue
-                        raw_t = str(t_meta.get("raw_text") or "").strip()
-                        if raw_t.startswith("%(?"):
-                            lay_rec.setdefault(p_name, {})[ax] = round(float(p_default_val), 4)
+                    if is_limits_edit_for_page:
+                        placeholder_defaults = (
+                            (("YL", max(2.0, fl_r - 8.5)), ("YR", min(98.0, fl_r + fw_r + 8.5)))
+                            if ax == "x"
+                            else (("XB", min(98.0, ft_r + fh_r + 8.5)), ("XT", max(2.0, ft_r - 8.5)))
+                        )
+                        for p_name, p_default_val in placeholder_defaults:
+                            if p_name in lay_rec and ax in lay_rec[p_name]:
+                                continue
+                            t_meta = ax_titles_base.get(p_name) or ax_titles_cur.get(p_name)
+                            if not isinstance(t_meta, dict) or not bool(t_meta.get("show", True)):
+                                continue
+                            raw_t = str(t_meta.get("raw_text") or "").strip()
+                            if raw_t.startswith("%(?"):
+                                lay_rec.setdefault(p_name, {})[ax] = round(float(p_default_val), 4)
+                    # When decoupling an auto-linked opposite/template placeholder (`YR`/`XT`/`YL`/`XB` with `%(?...`)
+                    # whose cached UNITS_SCALE anchor lies far outside the page (e.g. Origin doubley template YR x=471%),
+                    # reconcile its perpendicular anchor to the frame edge while preserving real rendered bbox span.
+                    if is_title_edit_for_page and target_title_nm in ("XB", "YL", "XT", "YR"):
+                        b_tmeta = ax_titles_base.get(target_title_nm) if isinstance(ax_titles_base.get(target_title_nm), dict) else {}
+                        was_placeholder = str(b_tmeta.get("raw_text") or "").strip().startswith("%(?")
+                        if was_placeholder:
+                            perp_ax = "x" if target_title_nm in ("YL", "YR") else "y"
+                            perp_idx = 0 if perp_ax == "x" else 1
+                            perp_default = {
+                                "YL": max(2.0, fl_r - 8.5),
+                                "YR": min(98.0, fl_r + fw_r + 8.5),
+                                "XB": min(98.0, ft_r + fh_r + 8.5),
+                                "XT": max(2.0, ft_r - 8.5),
+                            }[target_title_nm]
+                            for vo in lay.get("visual_objects") or []:
+                                if (
+                                    isinstance(vo, dict)
+                                    and str(vo.get("kind") or "").lower() == "axis_title"
+                                    and str(vo.get("name") or "") == target_title_nm
+                                    and _num_seq(vo.get("anchor_page_pct"), 2)
+                                ):
+                                    obs_p = float(vo["anchor_page_pct"][perp_idx])
+                                    if obs_p < -2.5 or obs_p > 102.5:
+                                        lay_rec.setdefault(target_title_nm, {})[perp_ax] = round(float(perp_default), 4)
+                                    break
             if not lay_rec:
                 page_targets.pop(t_lay_key, None)
 
@@ -5709,7 +5945,7 @@ def _edit_target_page_allowed_regions(
         except (TypeError, ValueError):
             pass
     for ch in changes:
-        if ch.get("property") == "line_width_pt":
+        if ch.get("property") in ("line_width_pt", "border_width_pt"):
             try:
                 max_w_pt = max(max_w_pt, float(ch.get("value")))
             except (TypeError, ValueError):
@@ -5725,7 +5961,15 @@ def _edit_target_page_allowed_regions(
     ylim = target_layer.get("ylim")
     y_bounds = target_plot.get("y_data_bounds")
     band: List[float]
-    if (
+    if str(target_plot.get("kind") or "") == "pattern":
+        # Column/bar bodies extend from baseline (0 or axis bottom) to data max and span bar width horizontally.
+        band = [
+            max(0.0, x0 - pad_x_pct),
+            max(0.0, y0 - pad_y_pct),
+            min(100.0, x1 + pad_x_pct),
+            min(100.0, y1 + pad_y_pct),
+        ]
+    elif (
         isinstance(ylim, (list, tuple))
         and len(ylim) == 2
         and isinstance(y_bounds, (list, tuple))
@@ -5885,28 +6129,53 @@ def _edit_axis_allowed_regions(
             except (TypeError, ValueError):
                 pass
     props = {str(ch.get("property") or "") for ch in changes}
+    ax_objs = target_layer.get("axis_objects") if isinstance(target_layer.get("axis_objects"), dict) else {}
+    ax_entry = ax_objs.get(axis_name) if isinstance(ax_objs.get(axis_name), dict) else {}
+    title_nm = str(ax_entry.get("title_name") or _EDIT_AXIS_TITLE_OBJ.get(axis_name, ""))
     regions: List[List[float]] = []
     if "limits" in props:
         regions.append([max(0.0, x0 - 1.2), max(0.0, y0 - 1.2), min(100.0, x1 + 1.2), min(100.0, y1 + 1.2)])
         if axis_name == "x":
-            regions.append([max(0.0, x0 - 4.5), y1, min(100.0, x1 + 4.5), min(100.0, y1 + 7.5)])
-            regions.append([max(0.0, x0 - 3.0), max(0.0, y0 - 2.5), min(100.0, x1 + 3.0), y0])
+            if title_nm == "XT":
+                regions.append([max(0.0, x0 - 4.5), max(0.0, y0 - 7.5), min(100.0, x1 + 4.5), y0])
+                regions.append([max(0.0, x0 - 3.0), y1, min(100.0, x1 + 3.0), min(100.0, y1 + 2.5)])
+            else:
+                regions.append([max(0.0, x0 - 4.5), y1, min(100.0, x1 + 4.5), min(100.0, y1 + 7.5)])
+                regions.append([max(0.0, x0 - 3.0), max(0.0, y0 - 2.5), min(100.0, x1 + 3.0), y0])
         elif axis_name == "y":
-            regions.append([max(0.0, x0 - 10.0), max(0.0, y0 - 2.5), x0, min(100.0, y1 + 2.5)])
-            regions.append([x1, max(0.0, y0 - 2.0), min(100.0, x1 + 2.5), min(100.0, y1 + 2.0)])
+            if title_nm == "YR":
+                regions.append([x1, max(0.0, y0 - 2.5), min(100.0, x1 + 10.0), min(100.0, y1 + 2.5)])
+                regions.append([max(0.0, x0 - 2.5), max(0.0, y0 - 2.0), x0, min(100.0, y1 + 2.0)])
+            else:
+                regions.append([max(0.0, x0 - 10.0), max(0.0, y0 - 2.5), x0, min(100.0, y1 + 2.5)])
+                regions.append([x1, max(0.0, y0 - 2.0), min(100.0, x1 + 2.5), min(100.0, y1 + 2.0)])
     if "title_text" in props or "title_font_size_pt" in props:
         if axis_name == "x":
-            bx0, by0, bx1, by1 = max(0.0, x0 - 15.0), min(100.0, y1 + 0.5), min(100.0, x1 + 15.0), 100.0
-            for ox0, oy0, ox1, _oy1 in other_rects:
-                if ox1 > bx0 and ox0 < bx1 and oy0 >= y1:
-                    by1 = min(by1, max(by0 + 1.0, oy0 - 0.5))
-            regions.append([bx0, by0, bx1, by1])
+            if title_nm == "XT":
+                tx0, ty0, tx1, ty1 = max(0.0, x0 - 15.0), 0.0, min(100.0, x1 + 15.0), max(0.0, y0 - 0.5)
+                for ox0, oy0, ox1, oy1 in other_rects:
+                    if ox1 > tx0 and ox0 < tx1 and oy1 <= y0:
+                        ty0 = max(ty0, min(ty1 - 1.0, oy1 + 0.5))
+                regions.append([tx0, ty0, tx1, ty1])
+            else:
+                bx0, by0, bx1, by1 = max(0.0, x0 - 15.0), min(100.0, y1 + 0.5), min(100.0, x1 + 15.0), 100.0
+                for ox0, oy0, ox1, _oy1 in other_rects:
+                    if ox1 > bx0 and ox0 < bx1 and oy0 >= y1:
+                        by1 = min(by1, max(by0 + 1.0, oy0 - 0.5))
+                regions.append([bx0, by0, bx1, by1])
         elif axis_name == "y":
-            lx0, ly0, lx1, ly1 = 0.0, max(0.0, y0 - 12.0), max(0.0, x0 - 0.5), min(100.0, y1 + 12.0)
-            for _ox0, oy0, ox1, oy1 in other_rects:
-                if oy1 > ly0 and oy0 < ly1 and ox1 <= x0:
-                    lx0 = max(lx0, min(lx1 - 1.0, ox1 + 0.5))
-            regions.append([lx0, ly0, lx1, ly1])
+            if title_nm == "YR":
+                rx0, ry0, rx1, ry1 = min(100.0, x1 + 0.5), max(0.0, y0 - 12.0), 100.0, min(100.0, y1 + 12.0)
+                for ox0, oy0, _ox1, oy1 in other_rects:
+                    if oy1 > ry0 and oy0 < ry1 and ox0 >= x1:
+                        rx1 = min(rx1, max(rx0 + 1.0, ox0 - 0.5))
+                regions.append([rx0, ry0, rx1, ry1])
+            else:
+                lx0, ly0, lx1, ly1 = 0.0, max(0.0, y0 - 12.0), max(0.0, x0 - 0.5), min(100.0, y1 + 12.0)
+                for _ox0, oy0, ox1, oy1 in other_rects:
+                    if oy1 > ly0 and oy0 < ly1 and ox1 <= x0:
+                        lx0 = max(lx0, min(lx1 - 1.0, ox1 + 0.5))
+                regions.append([lx0, ly0, lx1, ly1])
     if not regions:
         return None, "no axis pixel regions computed for requested changes"
     return regions, None
@@ -6226,7 +6495,7 @@ def _edit_execute_staged_change(
                     out["error_code"], out["detail"] = pre_err_ax
                     return out
                 out["stage"] = "apply"
-                _edit_apply_axis_live_changes(op, gp, lnum, ax_name, plan.get("changes") or [])
+                _edit_apply_axis_live_changes(op, gp, lnum, ax_name, plan.get("changes") or [], title_name=gnm)
                 live_lay_after = (pio.snapshot_graph_bindings(op, gp).get("layers") or [])[lnum - 1]
                 live_ax_after = _edit_axis_live_state(op, gp, gl, lnum, live_lay_after, pw_in=pw_in, ph_in=ph_in)
                 rb_ok, rb_checks = _edit_verify_axis_readback(plan, live_lay_after, live_ax_after, ax_name)
@@ -6271,6 +6540,7 @@ def _edit_execute_staged_change(
                 colormap_low = str(live.get("colormap") or "").strip().lower()
                 has_line = live_kind in ("line", "line_symbol")
                 has_symbol = live_kind in ("scatter", "line_symbol")
+                has_pattern = live_kind == "pattern"
                 if live_kind not in _EDIT_EDITABLE_KINDS or live_kind != planned_kind:
                     pre_err = (
                         "ERR_TARGET_NOT_EDITABLE",
@@ -6293,6 +6563,17 @@ def _edit_execute_staged_change(
                         f"Live line state is not editable (solid_color={live.get('theme_line_color_int')!r}, "
                         f"line_connect={live.get('theme_line_connect')!r}).",
                     )
+                elif has_pattern and (
+                    (isinstance(live.get("theme_pattern_shading_mode"), int) and live.get("theme_pattern_shading_mode") != 0)
+                    or live.get("solid_fill_color_hex") is None
+                    or live.get("solid_border_color_hex") is None
+                ):
+                    pre_err = (
+                        "ERR_TARGET_NOT_EDITABLE",
+                        "Live bar/pattern state is not a solid-fill plot with readable fill/border colors "
+                        f"(shading={live.get('theme_pattern_shading_mode')!r}, fill={live.get('solid_fill_color_hex')!r}, "
+                        f"border={live.get('solid_border_color_hex')!r}).",
+                    )
                 elif has_symbol and (
                     live.get("solid_symbol_color_hex") is None
                     or live.get("theme_symbol_fill_color_int") != -9
@@ -6308,7 +6589,7 @@ def _edit_execute_staged_change(
                 else:
                     for ch in plan.get("changes") or []:
                         prop = str(ch.get("property") or "")
-                        if prop in ("line_color", "symbol_color"):
+                        if prop in ("line_color", "symbol_color", "fill_color", "border_color"):
                             cur_c = cur_props.get(prop)
                             if not isinstance(cur_c, str) or ot.normalize_hex(cur_c) != ch.get("expected"):
                                 pre_err = (
@@ -6316,12 +6597,12 @@ def _edit_execute_staged_change(
                                     f"Live {prop} {cur_c!r} differs from expected {ch.get('expected')!r} before editing.",
                                 )
                                 break
-                        elif prop == "line_width_pt":
-                            cur_w = cur_props.get("line_width_pt")
+                        elif prop in ("line_width_pt", "border_width_pt"):
+                            cur_w = cur_props.get(prop)
                             if not isinstance(cur_w, (int, float)) or isinstance(cur_w, bool) or abs(float(cur_w) - float(ch.get("expected"))) > 0.005:
                                 pre_err = (
                                     "ERR_EXPECTED_VALUE_MISMATCH",
-                                    f"Live line_width_pt {cur_w!r} differs from expected {ch.get('expected')!r} before editing.",
+                                    f"Live {prop} {cur_w!r} differs from expected {ch.get('expected')!r} before editing.",
                                 )
                                 break
                         elif prop == "line_style":
@@ -7376,7 +7657,19 @@ def add_edit_subparsers(sub: Any) -> None:
         "inspect-project",
         help="Copy-first inspect an Origin project into an edit workspace (creates revision r0 with object refs and previews)",
     )
-    p_einspect.add_argument("project", help="Path to the user .opju/.opj project (read-only; the source file is never modified)")
+    p_einspect.add_argument(
+        "project",
+        nargs="?",
+        default=None,
+        help="Path to the user .opju/.opj project (read-only; optional when --from-active-origin is set)",
+    )
+    p_einspect.add_argument(
+        "--from-active-origin",
+        dest="from_active_origin",
+        action="store_true",
+        default=False,
+        help="Read-only snapshot from the currently saved active OriginPro GUI window (never modifies or closes it)",
+    )
     p_einspect.add_argument("--workspace", required=True, help="Workspace directory that stores revision snapshots, plans and receipts")
     p_einspect.add_argument(
         "--workspace-id",
@@ -7417,11 +7710,30 @@ def add_edit_subparsers(sub: Any) -> None:
 def dispatch_edit_cli_args(args: Any) -> Dict[str, Any]:
     """Execute one parsed edit workspace CLI command and return its JSON-serializable payload."""
     if args.cmd == "inspect-project":
-        return inspect_edit_project(
-            args.project,
+        proj_arg = getattr(args, "project", None)
+        active_meta: Optional[Dict[str, Any]] = None
+        if bool(getattr(args, "from_active_origin", False)):
+            if proj_arg:
+                raise ValueError("ERR_INVALID_ARGUMENT: Pass either a project path or --from-active-origin, not both.")
+            probe = oc.inspect_active_origin_readonly()
+            if probe.get("status") != "ok":
+                return probe
+            proj_arg = str(probe["project_path"])
+            active_meta = {
+                "from_active_origin": True,
+                "active_window": probe.get("active_window"),
+                "modified": False,
+            }
+        elif not proj_arg:
+            raise ValueError("ERR_INVALID_ARGUMENT: project path is required unless --from-active-origin is set.")
+        res = inspect_edit_project(
+            proj_arg,
             args.workspace,
             workspace_id=args.workspace_id,
         )
+        if active_meta is not None and isinstance(res, dict):
+            res["active_origin_snapshot"] = active_meta
+        return res
     if args.cmd == "preview-graph":
         return edit_preview_graph(args.workspace, args.revision, args.page)
     if args.cmd == "plan-edit":

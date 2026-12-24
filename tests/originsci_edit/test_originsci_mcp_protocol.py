@@ -67,10 +67,13 @@ class _McpBase(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def _start(self, *, cli_python: str | None = None) -> StdioMcpClient:
+    def _start(self, *, cli_python: str | None = None, persistent_worker: str | None = None) -> StdioMcpClient:
         env = dict(os.environ)
         env["ORIGINSCI_MCP_INPUT_ROOT"] = str(self.input_root)
         env["ORIGINSCI_MCP_WORKSPACE_ROOT"] = str(self.ws_root)
+        env["ORIGINSCI_MCP_NO_SAVED_ENV"] = "1"
+        if persistent_worker is not None:
+            env["ORIGINSCI_MCP_PERSISTENT_WORKER"] = persistent_worker
         cp = cli_python or _cli_python()
         if cp:
             env["ORIGINSCI_PYTHON"] = cp
@@ -91,11 +94,16 @@ class TestMcpProtocolAndGuardrails(_McpBase):
                 names,
                 [
                     "apply_edit",
+                    "audit_opju",
+                    "audit_paper",
+                    "export_ppt",
+                    "extract_style",
                     "inspect_data",
                     "inspect_project",
                     "list_plot_catalog",
                     "plan_edit",
                     "preview_graph",
+                    "propose_plot",
                     "render_plot",
                     "scaffold_plot_config",
                     "undo_edit",
@@ -1218,6 +1226,87 @@ class TestMcpNativeFlow(_McpBase):
                 )
             )
             self.assertEqual(pl_ax_chain["status"], "success", pl_ax_chain)
+        finally:
+            c.close()
+
+    def test_08_phase1_new_tools_offline_and_guardrails(self):
+        """Verify propose_plot, extract_style (offline .pal -> render_plot), audit_opju, audit_paper, and doctor."""
+        csv_rel = "phase1_data.csv"
+        (self.input_root / csv_rel).write_text(
+            "Time (s),Voltage (V),Voltage_SD\n0,1.0,0.05\n1,1.4,0.06\n2,1.9,0.04\n3,2.3,0.05\n",
+            encoding="utf-8",
+        )
+        pal_rel = "lab_palette.pal"
+        (self.input_root / pal_rel).write_text(
+            "JASC-PAL\n0100\n3\n23 74 131\n192 57 43\n46 134 193\n",
+            encoding="utf-8",
+        )
+        triage_dir = self.input_root / "triage_box"
+        triage_dir.mkdir(exist_ok=True)
+        outside_secret = self.tmp / "outside_escape.json"
+        outside_secret.write_text('{"secret": true}\n', encoding="utf-8")
+        bad_manifest_rel = "bad_manifest.json"
+        (self.input_root / bad_manifest_rel).write_text(
+            json.dumps({
+                "journal_spec": "nature_single_89mm",
+                "paper_style": "../outside_escape.json",
+                "sample_registry": {},
+                "figures": [],
+            }),
+            encoding="utf-8",
+        )
+
+        c = self._start()
+        try:
+            c.initialize()
+            # 1. list_plot_catalog with include_doctor=True (offline static doctor)
+            cat_doc = text_payload(c.call_tool("list_plot_catalog", {"query": "chart_grammar", "include_doctor": True}))
+            self.assertEqual(cat_doc["status"], "ok")
+            self.assertIsInstance(cat_doc.get("doctor"), dict)
+            self.assertIn("recommended_execution_mode", cat_doc["doctor"])
+
+            # 2. propose_plot (auto-pairs Voltage_SD -> y_err_col, returns portable starter_config)
+            prop_r = c.call_tool("propose_plot", {"data_path": csv_rel, "journal_spec": "nature_single_89mm"})
+            self.assertFalse(prop_r.get("isError"), prop_r)
+            prop = text_payload(prop_r)
+            starter = ((prop.get("chart_recommendation") or {}).get("starter_config") or {})
+            self.assertTrue(starter, prop)
+            self.assertNotIn("output_dir", starter)
+
+            # 3. extract_style offline from .pal -> _styles/<id>/style_preset.json -> validate_plot_config
+            ext_r = c.call_tool(
+                "extract_style",
+                {"source_paths": [pal_rel], "style_id": "lab_pal_v1", "skip_origin": True},
+            )
+            self.assertFalse(ext_r.get("isError"), ext_r)
+            ext = text_payload(ext_r)
+            self.assertEqual(ext.get("style_id"), "lab_pal_v1")
+            self.assertEqual(ext.get("style_file_rel"), "_styles/lab_pal_v1/style_preset.json")
+            starter["style_preset"] = ext["style_file_rel"]
+            val_r = c.call_tool("validate_plot_config", {"config": starter, "journal_spec": "nature_single_89mm"})
+            self.assertFalse(val_r.get("isError"), val_r)
+
+            # Duplicate style_id must be rejected
+            dup_r = c.call_tool("extract_style", {"source_paths": [pal_rel], "style_id": "lab_pal_v1", "skip_origin": True})
+            self.assertTrue(dup_r.get("isError"))
+            self.assertEqual(text_payload(dup_r).get("error_code"), "ERR_STYLE_EXISTS")
+
+            # 4. audit_opju offline directory scan
+            aud_r = c.call_tool("audit_opju", {"target_path": "triage_box", "skip_origin": True})
+            self.assertFalse(aud_r.get("isError"), aud_r)
+
+            # 5. audit_paper rejects traversal inside manifest.paper_style before calling CLI
+            bad_p = c.call_tool("audit_paper", {"manifest_path": bad_manifest_rel})
+            self.assertTrue(bad_p.get("isError"))
+            self.assertEqual(text_payload(bad_p).get("error_code"), "ERR_PATH_OUTSIDE_ROOT")
+
+            # 6. export_ppt rejects missing/multi source and invalid slide_size before COM
+            bad_ppt = c.call_tool("export_ppt", {})
+            self.assertTrue(bad_ppt.get("isError"))
+            self.assertEqual(text_payload(bad_ppt).get("error_code"), "ERR_INVALID_ARGUMENT")
+            bad_ppt2 = c.call_tool("export_ppt", {"project_path": "../escape.opju"})
+            self.assertTrue(bad_ppt2.get("isError"))
+            self.assertIn(text_payload(bad_ppt2).get("error_code"), ("ERR_PATH_OUTSIDE_ROOT", "ERR_SOURCE_NOT_FOUND"))
         finally:
             c.close()
 

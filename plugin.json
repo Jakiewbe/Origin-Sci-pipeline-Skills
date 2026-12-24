@@ -1,8 +1,8 @@
 {
   "name": "origin-sci-pipeline",
-  "displayName": "OriginSci v9.5 · 跨 Agent OriginPro 原生出图与全学科科研套件",
-  "version": "9.5.0",
-  "description": "面向全科研领域与国内外主流 AI Agent 的 OriginPro 原生出图与可选分析套件（v9.5）：支持 3 步 Golden Path 工作流（doctor --live / propose -o / run --auto-heal）、自动误差棒配对与异量纲拆图、实测尺寸原生图例与可编辑 compose 面板标号、纯文本空间摘要（spatial_digest）与相对尺度自动视觉修复、L0–L4 五层样式解析与 paper_style.json、模板复用（render_template）与副本安全更新（update_existing）、存量 .opju 局部编辑工作区（D1–D4 与自产 .opju 编辑互通）及可选 MCP 适配器、无 Origin 环境下的高质量离线预览与可复现 repro_config.json，以及按需懒加载的 6 大学科包与 51 种模式（普通 CSV 零学科依赖）。",
+  "displayName": "OriginSci v9.6 · 跨 Agent OriginPro 原生出图与全学科科研套件",
+  "version": "9.6.0",
+  "description": "面向全科研领域与国内外主流 AI Agent 的 OriginPro 原生出图与可选分析套件（v9.6）：支持 3 步 Golden Path 工作流（doctor --live / propose -o / run --auto-heal）、自动误差棒配对与异量纲拆图、实测尺寸原生图例与可编辑 compose 面板标号、纯文本空间摘要（spatial_digest）与相对尺度自动视觉修复、L0–L4 五层样式解析与 paper_style.json、模板复用（render_template）与副本安全更新（update_existing）、存量 .opju 局部编辑工作区（D1–D6 含柱状图与双 Y/X 轴、活动窗口只读快照）、PowerPoint 嵌入式 OLE 导出（export-ppt）及 15 工具 uvx/Streamable HTTP MCP 适配器（默认常驻 Worker + 模态弹窗守护）、无 Origin 环境高质量离线预览，以及按需懒加载的 6 大学科包与 51 种模式。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "运行 doctor --live 与 propose data.csv -o task.json 自检本机 OriginPro 2021–2026+ 环境并一键起稿配置",

@@ -21,11 +21,13 @@ import re
 import shlex
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 
 _YEAR_TO_VERSION: Dict[str, float] = {
@@ -701,6 +703,22 @@ def format_origin_failure_report(
     op_low = str(operation or "").strip().lower()
     hr = _extract_hresult_hex(exc)
     rel = (caps.release_name if caps is not None else get_session_capabilities().release_name)
+
+    if isinstance(exc, OriginModalBlockedError):
+        return OriginDiagnostic(
+            code="ERR_ORIGIN_MODAL_BLOCKED",
+            severity="error",
+            stage=str(stage),
+            operation=str(operation),
+            detail=msg,
+            hresult=hr,
+            hints=(
+                RemediationHint(
+                    "resolve_origin_modal_dialog",
+                    "OriginPro displayed a blocking modal dialog (e.g. license, activation, or corrupt-file prompt). Inspect the reported dialog title/text and resolve it in OriginPro GUI before retrying.",
+                ),
+            ),
+        )
 
     if isinstance(exc, (ModuleNotFoundError, ImportError)) and (
         "originpro" in msg_low or "originext" in msg_low
@@ -7360,5 +7378,485 @@ def run_live_doctor_probes(
         _write_anonymized_report_file(report_path, anon) if report_path is not None else None
     )
     return result
+
+
+# =============================================================================
+# Win32 Modal Dialog Watchdog (scoped strictly to newly spawned owned Origin PIDs)
+# =============================================================================
+
+_ORIGIN_EXE_NAMES: Tuple[str, ...] = ("origin64.exe", "origin.exe")
+
+
+class OriginModalBlockedError(RuntimeError):
+    """Raised when a blocking Win32 modal dialog stalls an owned headless OriginPro process."""
+
+    code: str = "ERR_ORIGIN_MODAL_BLOCKED"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        pid: Optional[int] = None,
+        dialogs: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.pid = int(pid) if pid is not None else None
+        self.dialogs: List[Dict[str, Any]] = [dict(d) for d in (dialogs or ())]
+
+
+def list_origin_process_pids() -> Set[int]:
+    """Return currently running Origin64.exe / Origin.exe PIDs on Windows (empty set on non-Windows)."""
+    if os.name != "nt":
+        return set()
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap and snap != INVALID_HANDLE_VALUE:
+            pids: Set[int] = set()
+            try:
+                entry = _PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                ok = bool(kernel32.Process32FirstW(snap, ctypes.byref(entry)))
+                while ok:
+                    exe_name = str(entry.szExeFile or "").strip().lower()
+                    if exe_name in _ORIGIN_EXE_NAMES:
+                        pids.add(int(entry.th32ProcessID))
+                    ok = bool(kernel32.Process32NextW(snap, ctypes.byref(entry)))
+            finally:
+                kernel32.CloseHandle(snap)
+            return pids
+    except Exception:
+        pass
+
+    # Fallback: tasklist CSV (locale-independent numeric PID in column 2)
+    try:
+        import csv
+        import subprocess
+
+        pids_fb: Set[int] = set()
+        for img in ("Origin64.exe", "Origin.exe"):
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {img}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            for row in csv.reader((proc.stdout or "").splitlines()):
+                if len(row) >= 2 and row[0].strip().lower() == img.lower():
+                    try:
+                        pids_fb.add(int(row[1].strip()))
+                    except ValueError:
+                        pass
+        return pids_fb
+    except Exception:
+        return set()
+
+
+def find_modal_dialogs_for_pids(target_pids: Sequence[int]) -> List[Dict[str, Any]]:
+    """
+    Enumerate visible Win32 modal dialog windows (`#32770`) belonging strictly to `target_pids`.
+    Returns a list of dicts `{hwnd, pid, class_name, title, body_text}`.
+    """
+    pid_set = {int(p) for p in target_pids if isinstance(p, int) and p > 0}
+    if os.name != "nt" or not pid_set:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        user32.EnumChildWindows.restype = wintypes.BOOL
+        user32.EnumChildWindows.argtypes = [wintypes.HWND, WNDENUMPROC, wintypes.LPARAM]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        # InternalGetWindowText reads kernel window text buffer directly without sending WM_GETTEXT (zero cross-process re-entrancy/hang)
+        user32.InternalGetWindowText.restype = ctypes.c_int
+        user32.InternalGetWindowText.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+        def _get_text(hwnd: int, max_chars: int = 256) -> str:
+            buf = ctypes.create_unicode_buffer(max_chars)
+            n = int(user32.InternalGetWindowText(hwnd, buf, max_chars) or 0)
+            return buf.value[:n].strip() if n > 0 else ""
+
+        def _get_class(hwnd: int) -> str:
+            buf = ctypes.create_unicode_buffer(128)
+            n = int(user32.GetClassNameW(hwnd, buf, 128) or 0)
+            return buf.value[:n].strip() if n > 0 else ""
+
+        dialogs: List[Dict[str, Any]] = []
+
+        def _enum_top(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid_out = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_out))
+            pid_val = int(pid_out.value)
+            if pid_val not in pid_set:
+                return True
+            cls_name = _get_class(hwnd)
+            if cls_name != "#32770":
+                return True
+            title = _get_text(hwnd, 256)
+            child_texts: List[str] = []
+
+            def _enum_child(chwnd: int, _clparam: int) -> bool:
+                if len(child_texts) >= 8:
+                    return False
+                c_cls = _get_class(chwnd).lower()
+                if c_cls in ("static", "edit", "directuihwnd"):
+                    txt = _get_text(chwnd, 256)
+                    if txt and txt not in child_texts:
+                        child_texts.append(txt)
+                return True
+
+            child_cb = WNDENUMPROC(_enum_child)
+            user32.EnumChildWindows(hwnd, child_cb, 0)
+            body = " | ".join(child_texts)[:300]
+            dialogs.append(
+                {
+                    "hwnd": int(hwnd),
+                    "pid": pid_val,
+                    "class_name": cls_name,
+                    "title": title,
+                    "body_text": body,
+                }
+            )
+            return True
+
+        top_cb = WNDENUMPROC(_enum_top)
+        user32.EnumWindows(top_cb, 0)
+        return dialogs
+    except Exception:
+        return []
+
+
+def _terminate_owned_origin_pid(pid: int) -> bool:
+    """Terminate a single strictly owned Origin64.exe PID via Win32 TerminateProcess."""
+    if os.name != "nt" or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_TERMINATE = 0x0001
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.TerminateProcess.restype = wintypes.BOOL
+        kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.TerminateProcess(handle, 1))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _modal_watchdog_env_enabled() -> bool:
+    raw = str(os.environ.get("SCIORIGIN_MODAL_WATCHDOG", "1") or "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+class OriginModalWatchdog:
+    """
+    Background Win32 modal-dialog watchdog scoped strictly to newly spawned owned Origin PIDs.
+    Never inspects or terminates pre-existing user Origin64.exe processes.
+    """
+
+    def __init__(
+        self,
+        target_pids: Sequence[int],
+        *,
+        poll_interval_s: float = 0.5,
+        confirm_s: float = 2.0,
+        terminate_on_block: bool = True,
+        enabled: Optional[bool] = None,
+        dialog_finder: Optional[Callable[[Sequence[int]], List[Dict[str, Any]]]] = None,
+        terminator: Optional[Callable[[int], bool]] = None,
+    ) -> None:
+        self._target_pids: Tuple[int, ...] = tuple(sorted({int(p) for p in target_pids if isinstance(p, int) and p > 0}))
+        self._poll_interval_s = max(0.02, float(poll_interval_s))
+        self._confirm_s = max(0.0, float(confirm_s))
+        self._terminate_on_block = bool(terminate_on_block)
+        self._enabled = _modal_watchdog_env_enabled() if enabled is None else bool(enabled)
+        self._dialog_finder = dialog_finder or find_modal_dialogs_for_pids
+        self._terminator = terminator or _terminate_owned_origin_pid
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._blocked_error: Optional[OriginModalBlockedError] = None
+        self._terminated_pids: List[int] = []
+
+    @property
+    def blocked_error(self) -> Optional[OriginModalBlockedError]:
+        with self._lock:
+            return self._blocked_error
+
+    @property
+    def terminated_pids(self) -> List[int]:
+        with self._lock:
+            return list(self._terminated_pids)
+
+    def check_blocked(self) -> None:
+        err = self.blocked_error
+        if err is not None:
+            raise err
+
+    def start(self) -> "OriginModalWatchdog":
+        if not self._enabled or not self._target_pids:
+            return self
+        if self._dialog_finder is find_modal_dialogs_for_pids and os.name != "nt":
+            return self
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name="sciorigin-modal-watchdog", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        th = self._thread
+        self._thread = None
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=max(1.0, self._poll_interval_s * 3.0))
+
+    def __enter__(self) -> "OriginModalWatchdog":
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.stop()
+        return False
+
+    def _run(self) -> None:
+        first_seen_mono: Optional[float] = None
+        while not self._stop_event.is_set():
+            try:
+                dialogs = self._dialog_finder(self._target_pids) or []
+            except Exception:
+                dialogs = []
+            if dialogs:
+                now = time.monotonic()
+                if first_seen_mono is None:
+                    first_seen_mono = now
+                if now - first_seen_mono >= self._confirm_s:
+                    first_dlg = dialogs[0]
+                    blk_pid = int(first_dlg.get("pid") or self._target_pids[0])
+                    summary_parts: List[str] = []
+                    for d in dialogs[:3]:
+                        t = str(d.get("title") or "").strip()
+                        b = str(d.get("body_text") or "").strip()
+                        seg = f"title={t!r}" if t else "title=''"
+                        if b:
+                            seg += f" text={b[:160]!r}"
+                        summary_parts.append(seg)
+                    msg = (
+                        f"ERR_ORIGIN_MODAL_BLOCKED: Owned OriginPro process (PID {blk_pid}) blocked by modal dialog "
+                        f"for >= {self._confirm_s:.1f}s: {'; '.join(summary_parts)}"
+                    )
+                    err = OriginModalBlockedError(msg, pid=blk_pid, dialogs=dialogs)
+                    with self._lock:
+                        if self._blocked_error is None:
+                            self._blocked_error = err
+                    try:
+                        record_session_diagnostic(
+                            format_origin_failure_report(err, stage="runtime", operation="modal_watchdog")
+                        )
+                    except Exception:
+                        pass
+                    if self._terminate_on_block and blk_pid in self._target_pids:
+                        try:
+                            if self._terminator(blk_pid):
+                                with self._lock:
+                                    self._terminated_pids.append(blk_pid)
+                        except Exception:
+                            pass
+                    return
+            else:
+                first_seen_mono = None
+            self._stop_event.wait(self._poll_interval_s)
+
+
+# =============================================================================
+# Read-only Active OriginPro Window Discovery & PowerPoint COM Probing (v9.6)
+# =============================================================================
+
+def is_powerpoint_com_available() -> bool:
+    """Return True when Microsoft PowerPoint COM (`PowerPoint.Application`) is registered on Windows."""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"PowerPoint.Application\CLSID"):
+            return True
+    except OSError:
+        return False
+
+
+def inspect_active_origin_readonly() -> Dict[str, Any]:
+    """
+    Read-only inspection of a currently open interactive OriginPro window via
+    `win32com.client.GetActiveObject("Origin.ApplicationSI")`.
+
+    Hard safety guarantees:
+    - Never launches a new Origin64.exe process.
+    - Never calls `op.new()`, `op.exit()`, `Save`, or mutates any window/project state.
+    - Refuses projects with unsaved in-memory changes (`ERR_ACTIVE_ORIGIN_UNSAVED`) instead of
+      touching the user's live window, guiding the user to press Ctrl+S first.
+    """
+    if os.name != "nt":
+        return {
+            "status": "error",
+            "error_code": "ERR_ACTIVE_ORIGIN_UNSUPPORTED_OS",
+            "detail": "Active OriginPro window inspection is only supported on Windows.",
+        }
+    try:
+        import pythoncom
+        import win32com.client
+    except Exception as exc:
+        return {
+            "status": "error",
+            "error_code": "ERR_PYWIN32_MISSING",
+            "detail": f"pywin32 is required for active Origin window inspection: {exc}",
+        }
+
+    co_init = False
+    app = None
+    try:
+        try:
+            pythoncom.CoInitialize()
+            co_init = True
+        except Exception:
+            pass
+        try:
+            app = win32com.client.GetActiveObject("Origin.ApplicationSI")
+        except Exception as exc:
+            return {
+                "status": "error",
+                "error_code": "ERR_ACTIVE_ORIGIN_NOT_FOUND",
+                "detail": f"No running OriginPro GUI instance found via Origin.ApplicationSI: {exc}",
+            }
+
+        def _lt_str(expr: str) -> str:
+            try:
+                val = app.LTStr(expr)
+                return str(val or "").strip()
+            except Exception:
+                return ""
+
+        def _lt_num(expr: str) -> Optional[float]:
+            try:
+                val = app.LTVar(expr)
+                if val is None:
+                    return None
+                f = float(val)
+                return f if math.isfinite(f) else None
+            except Exception:
+                return None
+
+        proj_dir = _lt_str("%X")
+        proj_name = _lt_str("%G")
+        active_win = _lt_str("%H")
+        mod_val = _lt_num("doc.modified")
+        modified = bool(mod_val is not None and mod_val != 0.0)
+
+        resolved_path: Optional[Path] = None
+        if proj_dir and proj_name:
+            cand_dir = Path(proj_dir)
+            base_name = proj_name
+            candidates = [cand_dir / base_name]
+            if not Path(base_name).suffix:
+                candidates.extend([cand_dir / f"{base_name}.opju", cand_dir / f"{base_name}.opj"])
+            for cand in candidates:
+                try:
+                    if cand.is_file():
+                        resolved_path = cand.resolve()
+                        break
+                except OSError:
+                    continue
+
+        if resolved_path is None:
+            return {
+                "status": "error",
+                "error_code": "ERR_ACTIVE_ORIGIN_UNSAVED",
+                "detail": (
+                    "The active OriginPro project has not been saved to disk yet. "
+                    "Please press Ctrl+S in OriginPro to save an .opju file, then retry."
+                ),
+                "active_window": active_win or None,
+                "modified": True,
+            }
+        if modified:
+            return {
+                "status": "error",
+                "error_code": "ERR_ACTIVE_ORIGIN_UNSAVED",
+                "detail": (
+                    f"Active OriginPro project '{resolved_path.name}' has unsaved changes. "
+                    "To protect your live OriginPro window, please press Ctrl+S in OriginPro first and retry."
+                ),
+                "project_path": str(resolved_path),
+                "active_window": active_win or None,
+                "modified": True,
+            }
+        return {
+            "status": "ok",
+            "project_path": str(resolved_path),
+            "active_window": active_win or None,
+            "modified": False,
+        }
+    finally:
+        app = None
+        if co_init:
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
+
+
 
 

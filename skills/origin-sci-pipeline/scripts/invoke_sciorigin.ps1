@@ -83,7 +83,7 @@ function Test-SciOriginPython {
     }
 }
 
-$KnownSubCmds = @("run", "run-batch", "validate", "doctor", "check-origin", "list-modes", "list-packs", "list-templates", "extract-style", "init-template", "scan", "inspect", "propose", "inspect-opju", "audit-opju", "audit-paper", "deploy", "rollback", "inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit")
+$KnownSubCmds = @("run", "run-batch", "validate", "doctor", "check-origin", "list-modes", "list-packs", "list-templates", "extract-style", "init-template", "scan", "inspect", "propose", "inspect-opju", "audit-opju", "audit-paper", "export-ppt", "deploy", "rollback", "inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit")
 $SubCmd = ""
 $SubCmdIdx = -1
 for ($i = 0; $i -lt $PipelineArgs.Count; $i++) {
@@ -180,7 +180,7 @@ if ($SubCmd -eq "init-template" -and $SubCmdIdx -ge 0) {
 }
 $DoctorLive = ($SubCmd -in @("doctor", "check-origin")) -and ($PipelineArgs -contains "--live")
 $NeedsOriginPro = (-not $HasSkipOrigin) -and (-not $HasHelpFlag) -and (
-    ($SubCmd -in @("run", "inspect-opju", "audit-opju", "inspect-project", "apply-edit")) -or $InspectsOriginAsset -or $ExtractsLiveStyle -or $InitsFromLiveAsset -or $DoctorLive
+    ($SubCmd -in @("run", "inspect-opju", "audit-opju", "export-ppt", "inspect-project", "apply-edit")) -or $InspectsOriginAsset -or $ExtractsLiveStyle -or $InitsFromLiveAsset -or $DoctorLive
 )
 
 $SelectedPy = $null

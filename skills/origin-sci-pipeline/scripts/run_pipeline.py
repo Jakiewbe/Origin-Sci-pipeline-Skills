@@ -364,11 +364,24 @@ def _run_mcp_worker() -> None:
     edit_cmds = {"inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit"}
     try:
         with origin_builder.shared_origin_session(strict_isolation=True):
+            last_yield_seen_ns = origin_builder.get_origin_lock_yield_mtime_ns()
+            idle_started = time.monotonic()
             while True:
-                try:
-                    line = requests.get(timeout=idle_s)
-                except queue.Empty:
-                    break
+                line = None
+                wait_poll_s = min(0.25, idle_s)
+                while True:
+                    remaining = idle_s - (time.monotonic() - idle_started)
+                    if remaining <= 0:
+                        break
+                    try:
+                        line = requests.get(timeout=min(wait_poll_s, remaining))
+                        break
+                    except queue.Empty:
+                        cur_yield_ns = origin_builder.get_origin_lock_yield_mtime_ns()
+                        if cur_yield_ns > last_yield_seen_ns:
+                            print("[mcp-worker] yielding idle Origin COM session to waiting process", file=sys.stderr, flush=True)
+                            line = None
+                            break
                 if line is None:
                     break
                 req: Any = None
@@ -400,7 +413,16 @@ def _run_mcp_worker() -> None:
                         json.dumps({"id": req_id, "cli_exit_code": exit_code, "result": payload}, ensure_ascii=False),
                         flush=True,
                     )
+                    if not origin_builder.get_shared_origin_session_stats().get("healthy", True):
+                        # Exit cleanly after emitting the response so the parent MCP adapter spawns a fresh worker.
+                        print("[mcp-worker] shared Origin session marked unhealthy; exiting for fresh respawn", file=sys.stderr, flush=True)
+                        break
                 except Exception as exc:
+                    err_code = (
+                        "ERR_ORIGIN_MODAL_BLOCKED"
+                        if isinstance(exc, origin_compat.OriginModalBlockedError)
+                        else "ERR_WORKER_PROTOCOL"
+                    )
                     print(
                         json.dumps(
                             {
@@ -408,7 +430,7 @@ def _run_mcp_worker() -> None:
                                 "cli_exit_code": 2,
                                 "result": {
                                     "status": "error",
-                                    "error_code": "ERR_WORKER_PROTOCOL",
+                                    "error_code": err_code,
                                     "detail": str(exc)[:240],
                                 },
                             },
@@ -416,6 +438,9 @@ def _run_mcp_worker() -> None:
                         ),
                         flush=True,
                     )
+                    if isinstance(exc, (AssertionError, origin_compat.OriginModalBlockedError)) or not origin_builder.get_shared_origin_session_stats().get("healthy", True):
+                        print(f"[mcp-worker] terminating after fatal session error ({err_code}): {exc}", file=sys.stderr, flush=True)
+                        break
                 finally:
                     try:
                         os.chdir(initial_cwd)
@@ -425,6 +450,8 @@ def _run_mcp_worker() -> None:
                         origin_builder.set_active_style(None)
                     except Exception:
                         pass
+                    last_yield_seen_ns = origin_builder.get_origin_lock_yield_mtime_ns()
+                    idle_started = time.monotonic()
     finally:
         sys.argv = original_argv
         try:
@@ -4973,6 +5000,17 @@ def main() -> None:
     p_aud_opju.add_argument("--skip-origin", dest="skip_origin", action="store_true", default=False, help="Offline TIFF-only 300 DPI/RGB/LZW audit without launching OriginPro")
     p_aud_opju.add_argument("--strict", dest="strict", action="store_true", default=False, help="Exit with error status when any OPJU or TIFF issue is detected")
 
+    p_ppt = sub.add_parser(
+        "export-ppt",
+        help="Copy-first export OriginPro graph/layout pages from a .opju/.opj into a PowerPoint .pptx as editable OLE objects",
+    )
+    p_ppt.add_argument("target", help="Path to source .opju or .opj project file (read-only)")
+    p_ppt.add_argument("-o", "--output", dest="output", required=True, help="Output .pptx file path")
+    p_ppt.add_argument("--pages", dest="pages", default=None, help="Optional comma-separated graph/layout page names (default: all GraphPages)")
+    p_ppt.add_argument("--slide-size", dest="slide_size", choices=["16:9", "4:3"], default="16:9", help="Slide aspect ratio when not using --template-pptx (default: 16:9)")
+    p_ppt.add_argument("--template-pptx", dest="template_pptx", default=None, help="Optional existing .pptx/.potx template to append slides onto (copy-first)")
+    p_ppt.add_argument("--overwrite", dest="overwrite", action="store_true", default=False, help="Allow overwriting an existing output .pptx")
+
     sub.add_parser("list-modes", help="List all supported pipeline & declarative chart grammar modes")
     sub.add_parser("list-packs", help="List pluggable cross-science domain packs and supported extensions")
 
@@ -5149,6 +5187,17 @@ def main() -> None:
                 args.target,
                 skip_origin=bool(args.skip_origin),
                 strict=bool(args.strict),
+            )
+        elif args.cmd == "export-ppt":
+            raw_pages = str(getattr(args, "pages", None) or "").strip()
+            pages_list = [p.strip() for p in raw_pages.split(",") if p.strip()] if raw_pages else None
+            out = origin_renderer.export_opju_to_ppt_ole(
+                args.target,
+                args.output,
+                pages=pages_list,
+                slide_size=str(getattr(args, "slide_size", "16:9") or "16:9"),
+                template_pptx=getattr(args, "template_pptx", None),
+                overwrite=bool(getattr(args, "overwrite", False)),
             )
         elif args.cmd == "deploy":
             out = origin_builder.deploy_staged_batch(
@@ -5327,7 +5376,7 @@ def main() -> None:
         sys.exit(2)
     if args.cmd == "propose" and isinstance(out, dict) and out.get("status") == "error":
         sys.exit(2)
-    if args.cmd in ("run", "run-batch", "deploy", "rollback", "audit-opju", "audit-paper") and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
+    if args.cmd in ("run", "run-batch", "deploy", "rollback", "audit-opju", "audit-paper", "export-ppt") and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
         sys.exit(2)
     if args.cmd in ("inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit") and isinstance(out, dict) and out.get("status") != "success":
         sys.exit(2)

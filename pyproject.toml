@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "originsci-mcp"
+version = "0.3.0"
+description = "OriginSci MCP adapter & zero-friction CLI launcher for publication-grade OriginPro scientific plotting and safe .opju editing."
+readme = "integrations/originsci_mcp/README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["originpro", "originlab", "mcp", "scientific-plotting", "model-context-protocol", "opju"]
+dependencies = [
+    "mcp>=2.3.0,<3.0.0",
+]
+
+[project.scripts]
+originsci-mcp = "originsci_mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["integrations/originsci_mcp"]
+exclude = [
+    "**/__pycache__",
+    "**/*.pyc",
+    "**/*.pyo",
+]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "pyproject.toml",
+    "LICENSE",
+    "plugin.json",
+    "integrations/originsci_mcp/**",
+    "skills/origin-sci-pipeline/**",
+]
+exclude = [
+    "**/__pycache__",
+    "**/*.pyc",
+    "**/*.pyo",
+    "dist/**",
+    "verified_demos/**",
+    "docs/**",
+    "progress.md",
+]

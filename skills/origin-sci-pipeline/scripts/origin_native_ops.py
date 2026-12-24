@@ -28,6 +28,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -3072,6 +3073,285 @@ def compose_figure_origin(
             "warnings": list(warnings_out),
             "findings": list(findings),
         }
+
+
+def export_opju_to_ppt_ole(
+    source_opju: str | Path,
+    output_pptx: str | Path,
+    *,
+    pages: Optional[Sequence[str]] = None,
+    slide_size: str = "16:9",
+    template_pptx: Optional[str | Path] = None,
+    overwrite: bool = False,
+    margin_pt: float = 48.0,
+) -> Dict[str, Any]:
+    """
+    Copy-first export of OriginPro graph/layout pages into a Microsoft PowerPoint `.pptx`
+    deck as native editable OLE objects (`op.po.CopyPage(name, 4)` + `PasteSpecial(DataType=10)`).
+
+    Guarantees:
+    - Never modifies `source_opju` or `template_pptx`.
+    - Refuses to overwrite an existing `output_pptx` unless `overwrite=True`.
+    - Verifies `Shape.Type == 7` (msoEmbeddedOLEObject), `OLEFormat.ProgID`, and `ppt/embeddings/oleObject*.bin`
+      inside the saved `.pptx` zip before claiming `ppt_mode == "origin_ole"`.
+    """
+    import zipfile
+
+    src_p = Path(source_opju).resolve()
+    if not src_p.is_file() or src_p.suffix.lower() not in (".opju", ".opj"):
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_SOURCE_NOT_FOUND",
+            "detail": f"Source Origin project not found or unsupported extension: {src_p}",
+        }
+
+    out_p = Path(output_pptx).resolve()
+    if out_p.suffix.lower() != ".pptx":
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_INVALID_ARGUMENT",
+            "detail": f"Output path must end with .pptx: {out_p}",
+        }
+    if out_p.exists() and not overwrite:
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+            "detail": f"Target PPTX already exists ({out_p.name}); pass overwrite=True or choose a fresh path.",
+        }
+
+    tpl_p: Optional[Path] = None
+    if template_pptx is not None and str(template_pptx).strip():
+        tpl_p = Path(template_pptx).resolve()
+        if not tpl_p.is_file() or tpl_p.suffix.lower() not in (".pptx", ".potx"):
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": "ERR_SOURCE_NOT_FOUND",
+                "detail": f"Template PPTX not found: {tpl_p}",
+            }
+
+    norm_size = str(slide_size or "16:9").strip()
+    if norm_size == "16:9":
+        slide_w_pt, slide_h_pt = 960.0, 540.0
+    elif norm_size == "4:3":
+        slide_w_pt, slide_h_pt = 720.0, 540.0
+    else:
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_INVALID_ARGUMENT",
+            "detail": f"Unsupported slide_size {slide_size!r}; expected '16:9' or '4:3'.",
+        }
+
+    if os.name != "nt":
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_POWERPOINT_UNSUPPORTED_OS",
+            "detail": "Native PowerPoint OLE export requires Windows with OriginPro and Microsoft PowerPoint.",
+        }
+    if not oc.is_powerpoint_com_available():
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_POWERPOINT_NOT_INSTALLED",
+            "detail": "Microsoft PowerPoint COM (PowerPoint.Application) is not registered on this host.",
+        }
+
+    try:
+        import pythoncom
+        import win32com.client
+    except Exception as exc:
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_PYWIN32_MISSING",
+            "detail": f"pywin32 is required for PowerPoint OLE automation: {exc}",
+        }
+
+    requested_pages = [str(p).strip() for p in (pages or ()) if str(p).strip()]
+    margin = max(12.0, min(120.0, float(margin_pt)))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="sciorigin_ppt_ole_"))
+    work_opju = tmp_dir / f"copy_{src_p.name}"
+    tmp_pptx = tmp_dir / "staged_export.pptx"
+    slides_receipt: List[Dict[str, Any]] = []
+    session_entered = False
+
+    try:
+        shutil.copy2(src_p, work_opju)
+        work_tpl: Optional[Path] = None
+        if tpl_p is not None:
+            work_tpl = tmp_dir / f"tpl_{tpl_p.name}"
+            shutil.copy2(tpl_p, work_tpl)
+
+        ppt = None
+        pres = None
+        s_state: Dict[str, Any] = {"entered": False}
+        with _tracked_origin_session(s_state) as op:
+            session_entered = bool(s_state.get("entered"))
+            ob.open_working_project(op, work_opju)
+            graph_pages = [str(getattr(p, "name", "") or "").strip() for p in op.pages("g")]
+            layout_pages = [str(getattr(p, "name", "") or "").strip() for p in op.pages("l")]
+            graph_pages = [n for n in graph_pages if n]
+            layout_pages = [n for n in layout_pages if n]
+            all_available = graph_pages + layout_pages
+
+            if requested_pages:
+                avail_ci = {n.casefold(): n for n in all_available}
+                selected_pages: List[str] = []
+                missing_pages: List[str] = []
+                for req in requested_pages:
+                    hit = avail_ci.get(req.casefold())
+                    if hit:
+                        if hit not in selected_pages:
+                            selected_pages.append(hit)
+                    else:
+                        missing_pages.append(req)
+                if missing_pages:
+                    return {
+                        "status": "error",
+                        "execution_mode": "origin_native",
+                        "error_code": "ERR_PAGE_NOT_FOUND",
+                        "detail": f"Requested page(s) not found in {src_p.name}: {missing_pages}; available: {all_available}",
+                    }
+            else:
+                selected_pages = graph_pages if graph_pages else layout_pages
+
+            if not selected_pages:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_NO_GRAPH_PAGES",
+                    "detail": f"No GraphPage or LayoutPage found in {src_p.name}.",
+                }
+
+            try:
+                # Reuse the active Origin STA COM apartment (never call CoUninitialize inside origin_session).
+                try:
+                    ppt = win32com.client.DispatchEx("PowerPoint.Application")
+                except Exception as exc_disp:
+                    if "-2147221008" in str(exc_disp):
+                        pythoncom.CoInitialize()
+                        ppt = win32com.client.DispatchEx("PowerPoint.Application")
+                    else:
+                        raise
+                if work_tpl is not None:
+                    pres = ppt.Presentations.Open(str(work_tpl), ReadOnly=0, Untitled=-1, WithWindow=0)
+                    slide_w_pt = float(pres.PageSetup.SlideWidth)
+                    slide_h_pt = float(pres.PageSetup.SlideHeight)
+                else:
+                    pres = ppt.Presentations.Add(WithWindow=0)
+                    pres.PageSetup.SlideWidth = slide_w_pt
+                    pres.PageSetup.SlideHeight = slide_h_pt
+
+                max_w = max(120.0, slide_w_pt - 2.0 * margin)
+                max_h = max(100.0, slide_h_pt - 2.0 * margin)
+
+                for page_name in selected_pages:
+                    copied = bool(op.po.CopyPage(page_name, 4))
+                    if not copied:
+                        raise RuntimeError(f"ERR_ORIGIN_OLE_COPY_FAILED: CopyPage({page_name!r}, 4) returned False.")
+                    slide_idx = int(pres.Slides.Count) + 1
+                    slide = pres.Slides.Add(slide_idx, 12)  # ppLayoutBlank = 12
+                    shp_range = slide.Shapes.PasteSpecial(DataType=10)  # ppPasteOLEObject = 10
+                    shp = shp_range.Item(1)
+                    shp_type = int(shp.Type)
+                    prog_id = str(shp.OLEFormat.ProgID or "")
+                    if shp_type != 7 or not prog_id:
+                        raise RuntimeError(
+                            f"ERR_PPT_OLE_VERIFY_FAILED: Inserted shape for {page_name!r} is not an embedded OLE object "
+                            f"(Type={shp_type}, ProgID={prog_id!r})."
+                        )
+                    shp.LockAspectRatio = -1
+                    cur_w = max(1.0, float(shp.Width))
+                    cur_h = max(1.0, float(shp.Height))
+                    scale = min(max_w / cur_w, max_h / cur_h)
+                    new_w = cur_w * scale
+                    new_h = cur_h * scale
+                    shp.Width = new_w
+                    shp.Left = (slide_w_pt - new_w) / 2.0
+                    shp.Top = (slide_h_pt - new_h) / 2.0
+                    slides_receipt.append(
+                        {
+                            "slide_index": slide_idx,
+                            "page_name": page_name,
+                            "shape_type": shp_type,
+                            "ole_progid": prog_id,
+                            "width_pt": round(new_w, 2),
+                            "height_pt": round(new_h, 2),
+                        }
+                    )
+
+                pres.SaveAs(str(tmp_pptx))
+            finally:
+                if pres is not None:
+                    try:
+                        pres.Close()
+                    except Exception:
+                        pass
+                    pres = None
+                if ppt is not None:
+                    try:
+                        ppt.Quit()
+                    except Exception:
+                        pass
+                    ppt = None
+                # Clear clipboard OLE DataObject so Origin64.exe holds zero external COM references on op.exit().
+                try:
+                    import win32clipboard
+
+                    win32clipboard.OpenClipboard()
+                    try:
+                        win32clipboard.EmptyClipboard()
+                    finally:
+                        win32clipboard.CloseClipboard()
+                except Exception:
+                    pass
+
+        # Independent zip-level verification that real OLE objects were embedded inside the saved .pptx
+        with zipfile.ZipFile(tmp_pptx, "r") as zf:
+            ole_bins = sorted(n for n in zf.namelist() if n.startswith("ppt/embeddings/") and n.endswith(".bin"))
+        if len(ole_bins) < len(slides_receipt):
+            return {
+                "status": "error",
+                "execution_mode": "origin_native",
+                "error_code": "ERR_PPT_OLE_VERIFY_FAILED",
+                "detail": (
+                    f"Expected at least {len(slides_receipt)} embedded OLE binaries in PPTX, found {len(ole_bins)}: {ole_bins}"
+                ),
+            }
+
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        staged_final = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.pptx")
+        shutil.copy2(tmp_pptx, staged_final)
+        os.replace(staged_final, out_p)
+
+        return {
+            "status": "success",
+            "execution_mode": "origin_native",
+            "ppt_mode": "origin_ole",
+            "pptx": str(out_p),
+            "pptx_size_bytes": int(out_p.stat().st_size),
+            "pptx_sha256": tc.sha256_file(out_p),
+            "slide_size": norm_size if tpl_p is None else f"{round(slide_w_pt)}x{round(slide_h_pt)}pt",
+            "slides_added": len(slides_receipt),
+            "embedded_ole_count": len(ole_bins),
+            "slides": slides_receipt,
+            "session_entered": session_entered,
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "execution_mode": "origin_native" if session_entered else "error",
+            "error_code": "ERR_PPT_OLE_EXPORT",
+            "detail": str(exc),
+            "session_entered": session_entered,
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 # ---------------------------------------------------------------------------
 # Backward-compatible Edit Workspace re-exports (SSOT lives in origin_edit_engine.py)
 # ---------------------------------------------------------------------------
