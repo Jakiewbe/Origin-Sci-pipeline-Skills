@@ -826,6 +826,29 @@ def _infer_panel_xy_bounds(
             )
             y_bounds = (y_bounds[0], max(float(ry_sig["to"]), req_top))
 
+    # Explicit non-data-altering visual headroom (e.g., user config or auto-heal `y_headroom_pct`)
+    req_hr_pct = getattr(target_ax, "y_headroom_pct", None)
+    if (
+        req_hr_pct is not None
+        and float(req_hr_pct) > 0.0
+        and target_ax.limits is None
+        and target_ax.scale != "log10"
+        and ys
+    ):
+        data_top = max(ys)
+        data_span = max(data_top - y_bounds[0], y_bounds[1] - y_bounds[0], 1e-6)
+        req_hr_top = data_top + (float(req_hr_pct) / 100.0) * data_span
+        if y_bounds[1] < req_hr_top:
+            ry_hr = ot.compute_nice_axis_range(
+                y_bounds[0],
+                req_hr_top,
+                axis_kind="quantitative",
+                zero_anchor=(y_bounds[0] == 0.0),
+                zero_breath_frac=0.0,
+                top_legend_headroom=False,
+            )
+            y_bounds = (y_bounds[0], max(float(ry_hr["to"]), req_hr_top))
+
     return x_bounds, y_bounds
 
 
@@ -1218,7 +1241,7 @@ def _should_auto_promote_crowded_interior_top(
     `_infer_panel_xy_bounds` when `panel.y1_axis.limits is None` and `legend_style` was not explicit.
     """
     leg_st = (panel.legend_style or "").strip().lower()
-    if leg_st in ("none", "above_frame", "outside_right", "interior_top", "interior_top_dual"):
+    if leg_st in ("none", "above_frame", "shared_band", "outside_right", "interior_top", "interior_top_dual"):
         return False
     if panel.y1_axis.limits is not None or bool(panel.meta.get("explicit_legend_style")) or panel.equal_aspect:
         return False
@@ -1255,11 +1278,32 @@ def _configure_panel_main_legend(
 ) -> str:
     """Configure or remove native `Legend` on Layer 1 under one shared placement & font-scaling rule."""
     n_leg = len(all_leg)
-    want_leg = ((panel.legend_style or "").strip().lower() != "none") and bool(all_leg)
+    leg_st_norm = (panel.legend_style or "").strip().lower()
+    want_leg = (leg_st_norm != "none") and bool(all_leg)
     if not want_leg:
         ob.activate_layer(op, gp, 1)
         gl.lt_exec("label -r Legend;")
         return "none"
+    if leg_st_norm in ("shared_band", "above_frame"):
+        fs_band = (18.5 if n_leg >= 6 else 20.0) if (n_leg >= 5 and page_h_in >= 4.8) else float(base_legend_pt)
+        band_h = max(6.5, float(rect_pct[1]) - 2.6)
+        band_w = min(92.0, max(float(rect_pct[2]) + 18.0, 82.0))
+        plot_cx = float(rect_pct[0]) + 0.5 * float(rect_pct[2])
+        band_left = max(4.0, min(96.0 - band_w, plot_cx - 0.5 * band_w))
+        band_rect = (band_left, 1.6, band_w, band_h)
+        ob.configure_custom_legend(
+            gl,
+            all_leg,
+            fontsize=fs_band,
+            horizontal=True,
+            pos_mode="shared_band",
+            layer_rect_pct=band_rect,
+            use_explicit_rect=True,
+            op=op,
+            gp=gp,
+            layer_num_1based=1,
+        )
+        return "shared_band"
     if use_interior_top:
         fs_top = (18.5 if n_leg >= 6 else 20.0) if (n_leg >= 5 and page_h_in >= 4.8) else float(base_legend_pt)
         ob.configure_custom_legend(
@@ -7932,6 +7976,18 @@ def _render_single_panel_page(
             float(spec["box_rect_w_in"]),
             float(spec["box_rect_h_in"]),
         )
+    if str(panel.legend_style or "").strip().lower() in ("shared_band", "above_frame") and not has_linked_top:
+        est_n_series = sum(len(ly.series) for ly in panel.layers)
+        min_top_frac = 0.195 if (pw < 5.0 and est_n_series >= 3) else 0.155
+        min_top_in = round(ph * min_top_frac, 4)
+        if box_in[1] < min_top_in:
+            delta_top = min_top_in - box_in[1]
+            box_in = (
+                box_in[0],
+                min_top_in,
+                box_in[2],
+                round(max(ph * 0.45, box_in[3] - delta_top), 4),
+            )
     ob.set_graph_page_inches(gp, pw, ph)
     rect_for_leg = ot.rect_in_to_page_pct(*box_in, pw, ph)
 
@@ -10125,6 +10181,7 @@ def render_figure_spec_origin(
     export_pdf: Optional[bool] = None,
     *,
     origin_extension: Optional[Dict[str, Any]] = None,
+    draft_gate: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Render a validated `FigureSpec` natively in OriginPro (2018-2026+ native & <2018 `.opj` fallback):
@@ -10314,22 +10371,7 @@ def render_figure_spec_origin(
                 ext_receipt = apply_origin_extension_plan(op, ext_gps, origin_extension)
                 ext_failed = ext_receipt.get("status") in ("rejected", "failed")
 
-            if ext_failed:
-                saved_opju = None
-                opju_snapshot = None
-            else:
-                if export_images:
-                    primary_figures = ob.export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
-                    all_exported_files.extend(primary_figures.values())
-                    for pid, sub_stem, gp_sub in standalone_pages:
-                        p_figs = ob.export_origin_publication_figures(op, gp_sub, out_p, sub_stem, **exp_kw)
-                        panel_figures[pid] = p_figs
-                        all_exported_files.extend(p_figs.values())
-
-                op.pe.cd(root_pe)
-                saved_opju = ob._safe_save_opju(op, opju_target) if spec.build_opju else None
-
-                # Capture uniform post-render `opju_snapshot` inside the same COM session
+            def _capture_live_snapshot(project_path_val: Optional[str]) -> Dict[str, Any]:
                 snap_entries: List[Dict[str, Any]] = []
                 ordered_snap_targets: List[Tuple[str, str]] = [(gp_main.name, "primary")]
                 for _pid, _sub_stem, gp_sub in standalone_pages:
@@ -10348,14 +10390,106 @@ def render_figure_spec_origin(
                             "axis_targets": list(meta_g.get("axis_targets") or []),
                         }
                     )
-                opju_snapshot = _build_opju_snapshot(
+                return _build_opju_snapshot(
                     capture="live_post_render",
-                    project_path=saved_opju,
+                    project_path=project_path_val,
                     reopen_verified=None,
                     primary_graph=gp_main.name,
                     graph_entries=snap_entries,
                     exports=oc.get_session_export_receipts(),
                 )
+
+            draft_audit_res: Optional[Dict[str, Any]] = None
+            draft_only_exit = False
+            finalized_in_place = False
+            if ext_failed:
+                saved_opju = None
+                opju_snapshot = None
+            else:
+                if draft_gate is not None:
+                    d_dir = Path(draft_gate["draft_dir"]).resolve()
+                    d_dir.mkdir(parents=True, exist_ok=True)
+                    d_spec = dict(draft_gate["draft_export_spec"])
+                    d_exp_kw = {
+                        **exp_kw,
+                        "make_qa_preview": bool(d_spec.get("make_qa_preview", False)),
+                        "export_pdf": bool(d_spec.get("export_pdf", False)),
+                        "tif_dpi": int(d_spec.get("dpi", 120)),
+                        "margin_mode": int(d_spec.get("margin_mode", exp_kw["margin_mode"])),
+                        "trim_pad_px": d_spec.get("trim_pad_px", exp_kw.get("trim_pad_px")),
+                        "export_tif": bool(d_spec.get("export_tif", False)),
+                        "tif_compression": str(d_spec.get("compression", exp_kw["tif_compression"])),
+                        "export_png": bool(d_spec.get("export_png", True)),
+                    }
+                    draft_files: List[str] = []
+                    if not standalone_pages:
+                        # Share ONE COM text-shield lifecycle and ONE snapshot across draft + in-place final export
+                        # to avoid repeated shield layer add/destroy churn on the same GraphPage.
+                        ob.flush_page_overlays(op, gp_main)
+                        ob._strip_hidden_offcanvas_axis_titles(gp_main)
+                        tgt_wh_dg = ob._PAGE_TARGET_INCHES.get(str(getattr(gp_main, "name", "") or ""))
+                        if tgt_wh_dg is not None:
+                            oc.safe_set_page_inches(gp_main, float(tgt_wh_dg[0]), float(tgt_wh_dg[1]))
+                        draft_snapshot = _capture_live_snapshot(None)
+                        shared_shield_cm = (
+                            ob._shield_native_grobj_texts_for_com_export(op, gp_main)
+                            if ob._needs_com_text_shield(oc.get_session_capabilities())
+                            else contextlib.nullcontext()
+                        )
+                        with shared_shield_cm:
+                            d_primary = ob.export_origin_publication_figures(
+                                op, gp_main, d_dir, stem, skip_text_shield=True, **d_exp_kw
+                            )
+                            draft_files.extend(d_primary.values())
+                            draft_audit_res, finalize_now = draft_gate["audit_and_decide"](draft_files, draft_snapshot)
+                            if finalize_now:
+                                finalized_in_place = True
+                                oc.clear_session_export_receipts()
+                                if export_images:
+                                    primary_figures = ob.export_origin_publication_figures(
+                                        op, gp_main, out_p, stem, skip_text_shield=True, **exp_kw
+                                    )
+                                    all_exported_files.extend(primary_figures.values())
+                            else:
+                                draft_only_exit = True
+                                saved_opju = None
+                                all_exported_files = draft_files
+                                opju_snapshot = draft_snapshot
+                        if finalized_in_place:
+                            op.pe.cd(root_pe)
+                            saved_opju = ob._safe_save_opju(op, opju_target) if spec.build_opju else None
+                            opju_snapshot = dict(draft_snapshot)
+                            opju_snapshot["project_path"] = saved_opju
+                            opju_snapshot["exports"] = oc.get_session_export_receipts()
+                    else:
+                        d_primary = ob.export_origin_publication_figures(op, gp_main, d_dir, stem, **d_exp_kw)
+                        draft_files.extend(d_primary.values())
+                        for _pid, sub_stem, gp_sub in standalone_pages:
+                            d_sub = ob.export_origin_publication_figures(op, gp_sub, d_dir, sub_stem, **d_exp_kw)
+                            draft_files.extend(d_sub.values())
+                        draft_snapshot = _capture_live_snapshot(None)
+                        draft_audit_res, finalize_now = draft_gate["audit_and_decide"](draft_files, draft_snapshot)
+                        if not finalize_now:
+                            draft_only_exit = True
+                            saved_opju = None
+                            all_exported_files = draft_files
+                            opju_snapshot = draft_snapshot
+                        else:
+                            finalized_in_place = True
+                            oc.clear_session_export_receipts()
+
+                if not draft_only_exit and not (finalized_in_place and not standalone_pages):
+                    if export_images:
+                        primary_figures = ob.export_origin_publication_figures(op, gp_main, out_p, stem, **exp_kw)
+                        all_exported_files.extend(primary_figures.values())
+                        for pid, sub_stem, gp_sub in standalone_pages:
+                            p_figs = ob.export_origin_publication_figures(op, gp_sub, out_p, sub_stem, **exp_kw)
+                            panel_figures[pid] = p_figs
+                            all_exported_files.extend(p_figs.values())
+
+                    op.pe.cd(root_pe)
+                    saved_opju = ob._safe_save_opju(op, opju_target) if spec.build_opju else None
+                    opju_snapshot = _capture_live_snapshot(saved_opju)
 
             caps_final = oc.get_session_capabilities()
             compat_warns = oc.get_session_compat_warnings()
@@ -10376,6 +10510,10 @@ def render_figure_spec_origin(
             "diagnostics": session_diags,
         },
     }
+    if draft_gate is not None:
+        result_out["draft_only"] = draft_only_exit
+        result_out["draft_audit"] = draft_audit_res
+        result_out["finalized_in_place"] = finalized_in_place
     if ext_receipt is not None:
         result_out["origin_extension"] = ext_receipt
         if ext_failed:

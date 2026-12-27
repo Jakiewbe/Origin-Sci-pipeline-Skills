@@ -290,7 +290,10 @@ def _input_roots() -> List[Path]:
         saved_roots = saved.get("input_roots")
         parts = [str(p).strip() for p in saved_roots if str(p).strip()] if isinstance(saved_roots, list) else []
     if not parts:
-        raise McpToolError("ERR_MCP_NOT_CONFIGURED", "ORIGINSCI_MCP_INPUT_ROOT is not set")
+        raise McpToolError(
+            "ERR_MCP_NOT_CONFIGURED",
+            "ORIGINSCI_MCP_INPUT_ROOT is not set; run 'originsci-mcp init --input-root <data_dir> --workspace-root <ws_dir> --save-env' or set ORIGINSCI_MCP_INPUT_ROOT",
+        )
     roots: List[Path] = []
     for part in parts:
         raw_p = Path(os.path.expandvars(part))
@@ -311,7 +314,10 @@ def _workspace_root() -> Path:
         saved = _env_cfg.load_saved_env_config()
         raw = str(saved.get("workspace_root") or "").strip()
     if not raw:
-        raise McpToolError("ERR_MCP_NOT_CONFIGURED", "ORIGINSCI_MCP_WORKSPACE_ROOT is not set")
+        raise McpToolError(
+            "ERR_MCP_NOT_CONFIGURED",
+            "ORIGINSCI_MCP_WORKSPACE_ROOT is not set; run 'originsci-mcp init --input-root <data_dir> --workspace-root <ws_dir> --save-env' or set ORIGINSCI_MCP_WORKSPACE_ROOT",
+        )
     raw_p = Path(os.path.expandvars(raw))
     _assert_no_symlink_components(raw_p, "workspace root")
     root = raw_p.resolve()
@@ -435,7 +441,8 @@ def _assert_under_input_roots(raw_path: str) -> Path:
     )
 
 
-def _resolve_input_file(rel: str, *, allowed_exts: FrozenSet[str], label: str = "path") -> Path:
+def _normalize_safe_rel_segments(rel: str, *, label: str) -> Tuple[str, List[str]]:
+    """Normalize a caller-supplied relative path: strip benign leading './' while forbidding '..', empty segments, and absolute paths."""
     s = str(rel or "").strip()
     if not s:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be a non-empty relative path under an authorized input root")
@@ -444,9 +451,16 @@ def _resolve_input_file(rel: str, *, allowed_exts: FrozenSet[str], label: str = 
     if os.path.isabs(s) or Path(s).drive or s.startswith(("/", "\\")):
         raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "absolute paths are not accepted; pass a path relative to an authorized input root")
     norm = s.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     segs = norm.split("/")
-    if any(seg in ("", ".", "..") for seg in segs):
+    if not norm or any(seg in ("", ".", "..") for seg in segs):
         raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "path traversal segments are not allowed")
+    return norm, segs
+
+
+def _resolve_input_file(rel: str, *, allowed_exts: FrozenSet[str], label: str = "path") -> Path:
+    norm, segs = _normalize_safe_rel_segments(rel, label=label)
     if Path(norm).suffix.lower() not in allowed_exts:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"unsupported file extension for {label}: {Path(norm).suffix}")
     for root in _input_roots():
@@ -482,17 +496,7 @@ def _resolve_input_project(rel: str) -> Path:
 
 def _resolve_input_target(rel: str, *, allowed_file_exts: FrozenSet[str], label: str = "target_path") -> Path:
     """Resolve a relative file OR directory strictly under authorized input roots (no symlinks/junctions)."""
-    s = str(rel or "").strip()
-    if not s:
-        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be a non-empty relative path under an authorized input root")
-    if "\x00" in s:
-        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "null byte in path")
-    if os.path.isabs(s) or Path(s).drive or s.startswith(("/", "\\")):
-        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "absolute paths are not accepted; pass a path relative to an authorized input root")
-    norm = s.replace("\\", "/")
-    segs = norm.split("/")
-    if any(seg in ("", ".", "..") for seg in segs):
-        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "path traversal segments are not allowed")
+    norm, segs = _normalize_safe_rel_segments(rel, label=label)
     for root in _input_roots():
         cur = root
         symlink = False
@@ -525,6 +529,8 @@ def _resolve_input_target(rel: str, *, allowed_file_exts: FrozenSet[str], label:
 def _resolve_workspace_style_json(rel: str, *, label: str) -> Optional[Path]:
     """Allow referencing extracted style JSONs stored under `ws_root/_styles/<style_id>/<file>.json`."""
     norm = str(rel or "").strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     segs = norm.split("/")
     if len(segs) != 3 or segs[0] != "_styles":
         return None
@@ -1099,15 +1105,7 @@ def _is_builtin_preset_name(sv: str) -> bool:
 
 def _resolve_relative_to_base_inside_roots(raw: str, *, base_dir: Path, allowed_exts: FrozenSet[str], label: str) -> Path:
     """Resolve a path relative to `base_dir` (or input roots) strictly confined within `_input_roots()`."""
-    s = str(raw or "").strip()
-    if not s:
-        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be a non-empty relative path")
-    if "\x00" in s or os.path.isabs(s) or Path(s).drive or s.startswith(("/", "\\")):
-        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} must be a relative path under authorized input roots")
-    norm = s.replace("\\", "/")
-    segs = norm.split("/")
-    if any(seg in ("", ".", "..") for seg in segs):
-        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} path traversal segments are not allowed")
+    norm, segs = _normalize_safe_rel_segments(raw, label=label)
     if Path(norm).suffix.lower() not in allowed_exts:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"unsupported file extension for {label}: {Path(norm).suffix}")
     cand = base_dir / Path(*segs)
@@ -1119,7 +1117,7 @@ def _resolve_relative_to_base_inside_roots(raw: str, *, base_dir: Path, allowed_
                 return real
     except OSError:
         pass
-    return _resolve_input_file(s, allowed_exts=allowed_exts, label=label)
+    return _resolve_input_file(norm, allowed_exts=allowed_exts, label=label)
 
 
 def _sanitize_style_json_dict(
@@ -1749,11 +1747,14 @@ def propose_plot(
             cli_args.extend(["--style-preset", sp])
         payload = _run_cli(cli_args)
         rel_dp = dp.replace("\\", "/")
+        while rel_dp.startswith("./"):
+            rel_dp = rel_dp[2:]
         rec = payload.get("chart_recommendation") if isinstance(payload.get("chart_recommendation"), dict) else {}
         starter = rec.get("starter_config")
         if isinstance(starter, dict):
             starter.pop("output_dir", None)
             _rewrite_starter_data_paths(starter, rel_dp)
+            payload["starter_config"] = starter
         for alt in rec.get("alternatives") or []:
             if isinstance(alt, dict) and isinstance(alt.get("starter_config"), dict):
                 alt["starter_config"].pop("output_dir", None)
@@ -2620,9 +2621,14 @@ def inspect_project(
         "and attaches an MCP image block."
     ),
 )
-def preview_graph(workspace_id: str, revision: str, page_ref: str) -> CallToolResult:
+def preview_graph(workspace_id: str, revision: str, page_ref: str, include_preview: bool = True) -> CallToolResult:
     t0 = time.time()
-    params = {"workspace_id": workspace_id, "revision": revision, "page_ref": page_ref}
+    params = {
+        "workspace_id": workspace_id,
+        "revision": revision,
+        "page_ref": page_ref,
+        "include_preview": bool(include_preview),
+    }
     try:
         ws_root = _workspace_root()
         wid = _validate_id(workspace_id, "workspace_id")
@@ -2639,7 +2645,7 @@ def preview_graph(workspace_id: str, revision: str, page_ref: str) -> CallToolRe
         if payload.get("status") != "success":
             return _tool_result(payload, tool="preview_graph", params=params, t0=t0, relativize_roots=_safe_relativize_roots())
         prev_abs = payload.pop("preview_path", None)
-        img_ok = bool(prev_abs and Path(str(prev_abs)).is_file())
+        img_ok = bool(include_preview and prev_abs and Path(str(prev_abs)).is_file())
         payload["image_included"] = img_ok
         if not img_ok:
             payload["note"] = "image not attached; preview_rel is relative to the workspace root"

@@ -3250,14 +3250,66 @@ def export_opju_to_ppt_ole(
                 max_w = max(120.0, slide_w_pt - 2.0 * margin)
                 max_h = max(100.0, slide_h_pt - 2.0 * margin)
 
+                def _clipboard_seq_num() -> Optional[int]:
+                    try:
+                        import ctypes
+
+                        u32 = ctypes.WinDLL("user32", use_last_error=True)
+                        u32.GetClipboardSequenceNumber.argtypes = []
+                        u32.GetClipboardSequenceNumber.restype = ctypes.c_uint32
+                        return int(u32.GetClipboardSequenceNumber())
+                    except Exception:
+                        return None
+
                 for page_name in selected_pages:
-                    copied = bool(op.po.CopyPage(page_name, 4))
-                    if not copied:
-                        raise RuntimeError(f"ERR_ORIGIN_OLE_COPY_FAILED: CopyPage({page_name!r}, 4) returned False.")
+                    last_paste_err: Optional[Exception] = None
+                    shp = None
+                    slide = None
                     slide_idx = int(pres.Slides.Count) + 1
-                    slide = pres.Slides.Add(slide_idx, 12)  # ppLayoutBlank = 12
-                    shp_range = slide.Shapes.PasteSpecial(DataType=10)  # ppPasteOLEObject = 10
-                    shp = shp_range.Item(1)
+                    for _attempt in range(2):
+                        try:
+                            copied = bool(op.po.CopyPage(page_name, 4))
+                            if not copied:
+                                raise RuntimeError(
+                                    f"ERR_ORIGIN_OLE_COPY_FAILED: CopyPage({page_name!r}, 4) returned False."
+                                )
+                            seq_after_copy = _clipboard_seq_num()
+                            slide_idx = int(pres.Slides.Count) + 1
+                            slide = pres.Slides.Add(slide_idx, 12)  # ppLayoutBlank = 12
+                            shp_range = slide.Shapes.PasteSpecial(DataType=10)  # ppPasteOLEObject = 10
+                            seq_after_paste = _clipboard_seq_num()
+                            if (
+                                seq_after_copy is not None
+                                and seq_after_paste is not None
+                                and seq_after_paste != seq_after_copy
+                                and _attempt == 0
+                            ):
+                                # Clipboard changed concurrently during paste; discard and retry once cleanly.
+                                try:
+                                    slide.Delete()
+                                except Exception:
+                                    pass
+                                slide = None
+                                time.sleep(0.15)
+                                continue
+                            shp = shp_range.Item(1)
+                            break
+                        except Exception as exc_paste:
+                            last_paste_err = exc_paste
+                            if slide is not None:
+                                try:
+                                    slide.Delete()
+                                except Exception:
+                                    pass
+                                slide = None
+                            if _attempt == 0:
+                                time.sleep(0.15)
+                                continue
+                            raise
+                    if shp is None:
+                        raise RuntimeError(
+                            f"ERR_PPT_OLE_PASTE_FAILED: Failed to paste {page_name!r} after retries: {last_paste_err}"
+                        )
                     shp_type = int(shp.Type)
                     prog_id = str(shp.OLEFormat.ProgID or "")
                     if shp_type != 7 or not prog_id:

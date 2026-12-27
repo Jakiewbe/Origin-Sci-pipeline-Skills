@@ -4990,6 +4990,11 @@ def build_auto_heal_candidates(
 
     spatial = audit.get("spatial_metrics") if isinstance(audit.get("spatial_metrics"), Mapping) else {}
     empty_corners_raw = spatial.get("empty_corners") if isinstance(spatial.get("empty_corners"), list) else []
+    clean_empty_corners = [
+        str(c.get("corner"))
+        for c in empty_corners_raw
+        if isinstance(c, Mapping) and bool(c.get("clean")) and str(c.get("corner")) in _ALLOWED_LEGEND_STYLES
+    ]
     ranked_corners = [
         str(c.get("corner"))
         for c in empty_corners_raw
@@ -4998,6 +5003,15 @@ def build_auto_heal_candidates(
     for fallback_c in ("corner_upper_right", "corner_upper_left", "corner_lower_right", "corner_lower_left"):
         if fallback_c not in ranked_corners:
             ranked_corners.append(fallback_c)
+
+    legend_info = spatial.get("legend") if isinstance(spatial.get("legend"), Mapping) else {}
+    leg_bbox = legend_info.get("bbox") if isinstance(legend_info.get("bbox"), list) else []
+    already_at_interior_top = (
+        len(leg_bbox) == 4
+        and float(leg_bbox[0]) >= 22.0
+        and float(leg_bbox[2]) <= 82.0
+        and float(leg_bbox[1]) <= 22.0
+    )
 
     cur_leg = str(cfg.get("legend_style") or "").strip().lower()
     hints_by_code = {
@@ -5025,8 +5039,23 @@ def build_auto_heal_candidates(
         per_code_raw: List[Dict[str, Any]] = []
         # Always prioritize the explicit `aesthetics_hints` patch for this defect code first
         # (validated through `apply_extended_visual_patch` with `shrink_only=True`).
+        # Exception: when a colliding legend is ALREADY placed in the top-center interior band
+        # and a verified clean empty corner exists, prefer that clean corner first so a 2-round
+        # auto-heal budget does not waste Round 1 re-applying the already-colliding interior_top.
         h_entry = hints_by_code.get(code)
-        if h_entry and isinstance(h_entry.get("config_patch_hint"), dict) and h_entry["config_patch_hint"]:
+        skip_redundant_interior_top_hint = (
+            code == "ERR_VISUAL_LEGEND_COLLISION"
+            and already_at_interior_top
+            and bool(clean_empty_corners)
+            and isinstance(h_entry, Mapping)
+            and h_entry.get("config_patch_hint") == {"legend_style": "interior_top"}
+        )
+        if (
+            h_entry
+            and not skip_redundant_interior_top_hint
+            and isinstance(h_entry.get("config_patch_hint"), dict)
+            and h_entry["config_patch_hint"]
+        ):
             per_code_raw.append({
                 "code": code,
                 "strategy": f"hint_{code.lower()}",
@@ -5070,23 +5099,45 @@ def build_auto_heal_candidates(
                     "patch": {"style_overrides": {"typography": {"tick_label_pt": shrunk_tick}}},
                 })
         elif code == "ERR_VISUAL_LEGEND_COLLISION":
-            if cur_leg != "interior_top":
+            # Prefer the single cleanest empty corner first, then immediately offer frame-outside
+            # `shared_band` so wide multi-series legends on narrow single-column figures always get
+            # a guaranteed collision-free option within the default 2-round auto-heal budget.
+            top_clean = [c for c in clean_empty_corners if c != cur_leg]
+            if top_clean:
+                per_code_raw.append({
+                    "code": code, "strategy": f"legend_{top_clean[0]}",
+                    "action": f"Relocate colliding legend to verified empty corner {top_clean[0]}.",
+                    "patch": {"legend_style": top_clean[0]},
+                })
+            if cur_leg != "shared_band":
+                per_code_raw.append({
+                    "code": code, "strategy": "legend_shared_band",
+                    "action": "Move legend to a shared_band above the plot frame.",
+                    "patch": {"legend_style": "shared_band"},
+                })
+            if cur_leg != "interior_top" and not already_at_interior_top:
                 per_code_raw.append({
                     "code": code, "strategy": "legend_interior_top",
                     "action": "Move colliding legend to interior_top.",
                     "patch": {"legend_style": "interior_top"},
                 })
+            for corner in top_clean[1:]:
+                per_code_raw.append({
+                    "code": code, "strategy": f"legend_{corner}",
+                    "action": f"Relocate colliding legend to verified empty corner {corner}.",
+                    "patch": {"legend_style": corner},
+                })
             per_code_raw.append({
-                "code": code, "strategy": "legend_interior_top_headroom_20",
-                "action": "Move legend to interior_top and add +20% upper Y headroom.",
-                "patch": {"legend_style": "interior_top", "y_headroom_pct": 20.0},
+                "code": code, "strategy": "legend_interior_top_headroom_25",
+                "action": "Move legend to interior_top and add +25% upper Y headroom.",
+                "patch": {"legend_style": "interior_top", "y_headroom_pct": 25.0},
             })
             for corner in ranked_corners:
-                if corner == cur_leg:
+                if corner == cur_leg or corner in clean_empty_corners:
                     continue
                 per_code_raw.append({
                     "code": code, "strategy": f"legend_{corner}",
-                    "action": f"Relocate colliding legend to empty/alternate corner {corner}.",
+                    "action": f"Relocate colliding legend to alternate corner {corner}.",
                     "patch": {"legend_style": corner},
                 })
             per_code_raw.append({
@@ -5094,12 +5145,6 @@ def build_auto_heal_candidates(
                 "action": "Add +18% upper Y headroom so legend clears top curves.",
                 "patch": {"y_headroom_pct": 18.0},
             })
-            if cur_leg != "shared_band":
-                per_code_raw.append({
-                    "code": code, "strategy": "legend_shared_band",
-                    "action": "Move legend to a shared_band above the plot frame.",
-                    "patch": {"legend_style": "shared_band"},
-                })
         elif code == "ERR_VISUAL_TEXT_OVERFLOW":
             ov_p: Dict[str, Any] = {"legend_style": "interior_top"}
             if shrunk_legend is not None:

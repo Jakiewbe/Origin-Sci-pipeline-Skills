@@ -3949,6 +3949,7 @@ def _edit_build_inspect_payload(
                         "display_name": pl.get("y_long_name") or pl.get("dataset_name"),
                         "curve_kind": pl.get("kind"),
                         "line_color": pl.get("line_color"),
+                        "line_width_pt": cp.get("line_width_pt"),
                         "line_style": cp.get("line_style"),
                         "symbol_color": pl.get("symbol_color"),
                         "symbol_size_pt": pl.get("symbol_size_pt"),
@@ -4030,6 +4031,62 @@ def _edit_build_inspect_payload(
         }
         for rid, rec in (ws.get("revisions") or {}).items()
     }
+    editable_targets: List[Dict[str, Any]] = []
+    for obj in objects:
+        if not obj.get("editable"):
+            continue
+        props = list(obj.get("editable_properties") or [])
+        cur_map = {k: obj.get(k) for k in props if k in obj}
+        editable_targets.append(
+            {
+                "ref": obj.get("ref"),
+                "kind": "plot",
+                "curve_kind": obj.get("curve_kind"),
+                "display_name": obj.get("display_name"),
+                "page_short_name": obj.get("page_short_name"),
+                "layer_num": obj.get("layer_num"),
+                "editable_properties": props,
+                "current": cur_map,
+            }
+        )
+    for leg in legends_view:
+        if not leg.get("editable"):
+            continue
+        props = list(leg.get("editable_properties") or [])
+        cur_map = {k: leg.get(k) for k in props if k in leg}
+        editable_targets.append(
+            {
+                "ref": leg.get("ref"),
+                "kind": "legend",
+                "page_short_name": leg.get("page_short_name"),
+                "layer_num": leg.get("layer_num"),
+                "editable_properties": props,
+                "current": cur_map,
+            }
+        )
+    for ax in axes_view:
+        if not ax.get("editable"):
+            continue
+        props = list(ax.get("editable_properties") or [])
+        cur_map: Dict[str, Any] = {}
+        for k in props:
+            if k == "title_text":
+                cur_map[k] = ax.get("title_raw_text") if ax.get("title_raw_text") is not None else ax.get("title_plain_text")
+            elif k in ax:
+                cur_map[k] = ax.get(k)
+        editable_targets.append(
+            {
+                "ref": ax.get("ref"),
+                "kind": "axis",
+                "axis": ax.get("axis"),
+                "title_name": ax.get("title_name"),
+                "page_short_name": ax.get("page_short_name"),
+                "layer_num": ax.get("layer_num"),
+                "editable_properties": props,
+                "current": cur_map,
+            }
+        )
+
     return {
         "status": "success",
         "execution_mode": "origin_native",
@@ -4049,6 +4106,7 @@ def _edit_build_inspect_payload(
         "objects": objects,
         "legends": legends_view,
         "axes": axes_view,
+        "editable_targets": editable_targets,
         "workbooks": workbooks_view,
         "selection_policy": (
             "Display names and colors only help filtering. Object refs are revision-scoped; multiple objects may match "

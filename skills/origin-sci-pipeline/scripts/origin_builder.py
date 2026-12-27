@@ -286,11 +286,13 @@ def _interprocess_origin_lock(timeout_s: float = 120.0) -> Iterator[None]:
         fh.close()
 
 
-def _safe_origin_exit(op: Any) -> Optional[BaseException]:
+def _safe_origin_exit(op: Any, *, owned_pids: Optional[set[int]] = None, drain_timeout_sec: float = 3.0) -> Optional[BaseException]:
     """
     Safely tear down an active `originpro` COM session without spawning a new `Origin64.exe`
     when `op.po._app` is already None, and always clear `op.po._app = None` on exit error so
     retry attempts get a fresh COM handle and `atexit`'s `po.Detach()` never hits a dead pointer.
+    When `owned_pids` is provided, waits briefly (up to `drain_timeout_sec`) for owned headless
+    Origin64.exe process handles to finish exiting so callers never observe transient ghost PIDs.
     """
     po_obj = getattr(op, "po", None)
     if po_obj is not None and not bool(po_obj):
@@ -299,6 +301,12 @@ def _safe_origin_exit(op: Any) -> Optional[BaseException]:
     try:
         try:
             op.lt_exec("doc -s;")
+        except Exception:
+            pass
+        try:
+            import gc as _gc
+
+            _gc.collect()
         except Exception:
             pass
         op.exit()
@@ -310,6 +318,16 @@ def _safe_origin_exit(op: Any) -> Optional[BaseException]:
                 po_obj._app = None
             except Exception:
                 pass
+        if owned_pids and drain_timeout_sec > 0.0:
+            deadline = time.monotonic() + float(drain_timeout_sec)
+            while time.monotonic() < deadline:
+                try:
+                    live = set(oc.list_origin_process_pids())
+                except Exception:
+                    break
+                if not (live & set(owned_pids)):
+                    break
+                time.sleep(0.1)
     return exit_err
 
 
@@ -417,6 +435,8 @@ def _is_fatal_origin_com_error(exc: BaseException, op: Any) -> bool:
     if "com_error" in cls_name:
         return True
     msg = str(exc or "").lower()
+    if isinstance(exc, SystemError) and ("exception set" in msg or "originext" in msg):
+        return True
     return any(
         tok in msg
         for tok in (
@@ -427,6 +447,7 @@ def _is_fatal_origin_com_error(exc: BaseException, op: Any) -> bool:
             "coinitialize",
             "the object invoked has disconnected",
             "unknown interface",
+            "returned a result with an exception set",
             "接口未知",
             "远程过程调用失败",
         )
@@ -525,6 +546,7 @@ def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
         finally:
             cur_op = _SHARED_ORIGIN_STATE.get("op") or op
             cur_wd = _SHARED_ORIGIN_STATE.get("watchdog")
+            cur_owned = set(_SHARED_ORIGIN_STATE.get("owned_pids") or ())
             _SHARED_ORIGIN_STATE["active"] = False
             _SHARED_ORIGIN_STATE["op"] = None
             _SHARED_ORIGIN_STATE["strict_isolation"] = False
@@ -532,7 +554,7 @@ def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
             _SHARED_ORIGIN_STATE["watchdog"] = None
             _reset_session_overlay_state()
             try:
-                exc_exit = _safe_origin_exit(cur_op)
+                exc_exit = _safe_origin_exit(cur_op, owned_pids=cur_owned)
                 if exc_exit is not None:
                     oc.record_session_diagnostic(
                         oc.format_origin_failure_report(
@@ -632,7 +654,7 @@ def origin_session() -> Iterator[Any]:
         finally:
             _reset_session_overlay_state()
             try:
-                exc_exit = _safe_origin_exit(op)
+                exc_exit = _safe_origin_exit(op, owned_pids=owned_pids)
                 if exc_exit is not None:
                     oc.record_session_diagnostic(
                         oc.format_origin_failure_report(
@@ -2141,7 +2163,7 @@ def compute_axis_title_offset_in(
     # YR
     if is_slide_scale:
         return (0.86 if w_p < 42.0 else 1.30, 0.38)
-    return ((1.05 if w_p < 42.0 else 1.30) * s_font, 0.28 * s_font)
+    return ((1.15 if w_p < 42.0 else 1.58) * s_font, 0.20 * s_font)
 
 
 def resolve_yl_align_group_x_in(
@@ -4175,6 +4197,11 @@ def _shield_native_grobj_texts_for_com_export(
             except Exception as exc_l:
                 restore_errors.append(f"Failed to destroy temp shield layer on '{g_item.name}': {exc_l}")
             try:
+                if int(g_item.obj.Layers.Count) > orig_cnt:
+                    try:
+                        op.lt_exec(f'win -a "{g_item.name}"; layer -d {int(g_item.obj.Layers.Count)};')
+                    except Exception:
+                        pass
                 if int(g_item.obj.Layers.Count) != orig_cnt:
                     restore_errors.append(
                         f"Layer count mismatch after shield cleanup on '{g_item.name}': "
@@ -4280,6 +4307,7 @@ def export_origin_publication_figures(
     activate_cmd: Optional[str] = None,
     qa_jpeg_quality: int = 80,
     linked_graphs: Optional[Sequence[Tuple[str, str]]] = None,
+    skip_text_shield: bool = False,
 ) -> Dict[str, str]:
     """
     Canonical publication figure exporter across procedural domain builders, declarative `FigureSpec`
@@ -4351,7 +4379,7 @@ def export_origin_publication_figures(
             linked_graphs=linked_graphs,
             preserve_user_objects=(prep_mode == "preserve" and not linked_graphs),
         )
-        if _needs_com_text_shield(caps_cur)
+        if (not skip_text_shield and _needs_com_text_shield(caps_cur))
         else nullcontext()
     )
     with shield_cm:

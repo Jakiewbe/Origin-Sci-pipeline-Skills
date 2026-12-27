@@ -393,22 +393,39 @@ def _run_mcp_worker() -> None:
                     raw_args = req.get("args")
                     if not isinstance(raw_args, list) or not raw_args or not all(isinstance(x, str) for x in raw_args):
                         raise ValueError("ERR_WORKER_PROTOCOL")
-                    os.chdir(initial_cwd)
-                    origin_builder.set_active_style(None)
-                    capture = io.StringIO()
-                    exit_code = 0
-                    with contextlib.redirect_stdout(capture):
-                        if raw_args[0] in edit_cmds:
-                            import origin_edit_engine as _oee_worker
+                    def _exec_worker_once() -> Tuple[int, Dict[str, Any]]:
+                        os.chdir(initial_cwd)
+                        origin_builder.set_active_style(None)
+                        cap_buf = io.StringIO()
+                        ec_local = 0
+                        with contextlib.redirect_stdout(cap_buf):
+                            if raw_args[0] in edit_cmds:
+                                import origin_edit_engine as _oee_worker
 
-                            exit_code = int(_oee_worker.run_edit_cli(raw_args))
-                        else:
-                            sys.argv = [str(SCRIPT_DIR / "run_pipeline.py")] + list(raw_args)
-                            try:
-                                main()
-                            except SystemExit as se:
-                                exit_code = int(se.code) if isinstance(se.code, int) else (0 if se.code is None else 2)
-                    payload = _parse_captured_json_object(capture.getvalue())
+                                ec_local = int(_oee_worker.run_edit_cli(raw_args))
+                            else:
+                                sys.argv = [str(SCRIPT_DIR / "run_pipeline.py")] + list(raw_args)
+                                try:
+                                    main()
+                                except SystemExit as se:
+                                    ec_local = int(se.code) if isinstance(se.code, int) else (0 if se.code is None else 2)
+                        return ec_local, _parse_captured_json_object(cap_buf.getvalue())
+
+                    exit_code, payload = _exec_worker_once()
+                    _retryable_cmds = {"run", "inspect-project", "export-ppt", "extract-style", "audit-opju"}
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("status") == "error"
+                        and payload.get("error_code") != "ERR_ORIGIN_MODAL_BLOCKED"
+                        and raw_args[0] in _retryable_cmds
+                        and not origin_builder.get_shared_origin_session_stats().get("healthy", True)
+                    ):
+                        print(
+                            f"[mcp-worker] transient Origin COM fault on '{raw_args[0]}'; recovering session and retrying once",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        exit_code, payload = _exec_worker_once()
                     print(
                         json.dumps({"id": req_id, "cli_exit_code": exit_code, "result": payload}, ensure_ascii=False),
                         flush=True,
@@ -3438,12 +3455,17 @@ def _run_grammar_mode(cfg, out_dir, raw_out_dir, skip_origin, findings, *, origi
     draft_counter = {"n": 0}
 
     with session, critic_tmp_ctx as critic_dir:
+        inplace_cache: Dict[str, Any] = {"candidate": None, "render_res": None}
+        allow_inplace = bool(budget and not skip_origin and not critic_active and origin_extension is None)
+
         def draft(candidate):
             draft_counter["n"] += 1
             with tempfile.TemporaryDirectory(prefix="originsci_qa_") as tmp:
                 aud = _render_grammar_pass(
                     candidate, Path(tmp), raw_out_dir, skip_origin, [], draft=True,
                     loaded_tables=tables, summary_tables=summaries, audit_notes=[],
+                    inplace_out_dir=(out_dir if allow_inplace else None),
+                    inplace_cache=(inplace_cache if allow_inplace else None),
                 )
                 if critic_dir is not None and isinstance(aud, dict):
                     try:
@@ -3462,11 +3484,13 @@ def _run_grammar_mode(cfg, out_dir, raw_out_dir, skip_origin, findings, *, origi
                 repro, _ = _apply_visual_patch(repro, entry["patch"])
         critic_entries = [h for h in history if h.get("kind") == "visual_critic"]
         critic_receipt = critic_entries[-1].get("receipt") if critic_entries else None
+        pre_res = inplace_cache["render_res"] if (inplace_cache["render_res"] is not None and inplace_cache["candidate"] == best) else None
         result = _render_grammar_pass(
             best, out_dir, raw_out_dir, skip_origin, findings,
             loaded_tables=tables, summary_tables=summaries, audit_notes=notes,
             origin_extension=origin_extension, history=history, repro=repro,
             visual_critic_receipt=critic_receipt,
+            pre_rendered_res=pre_res,
         )
     if budget and not skip_origin:
         result["origin_session_stats"] = origin_builder.get_shared_origin_session_stats()
@@ -3488,6 +3512,9 @@ def _render_grammar_pass(
     history: Optional[List[Dict[str, Any]]] = None,
     repro: Optional[Dict[str, Any]] = None,
     visual_critic_receipt: Optional[Dict[str, Any]] = None,
+    inplace_out_dir: Optional[Path] = None,
+    inplace_cache: Optional[Dict[str, Any]] = None,
+    pre_rendered_res: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute declarative Chart Grammar modes end-to-end via OriginPro native rendering + Source Data export."""
     style_g, _, exp_spec, ps_norm = origin_theme.resolve_style_bundle(
@@ -3525,6 +3552,48 @@ def _render_grammar_pass(
     )
     if draft:
         draft_exp = origin_builder.draft_export_options(exp_spec)
+        if not skip_origin and inplace_out_dir is not None and inplace_cache is not None:
+            import inspect as _insp
+
+            render_fn = origin_renderer.render_figure_spec_origin
+            try:
+                supports_draft_gate = "draft_gate" in _insp.signature(render_fn).parameters
+            except (TypeError, ValueError):
+                supports_draft_gate = False
+            if supports_draft_gate:
+                stem_i = origin_renderer._sanitize_file_stem(fig_spec.title, default=f"SciOrigin_{fig_spec.mode}")
+                opju_target_i = Path(inplace_out_dir) / f"{stem_i}.opju"
+
+                def _audit_and_decide(draft_files: List[str], draft_snapshot: Dict[str, Any]):
+                    aud_d = validator.audit_rendered_deliverables(
+                        draft_files,
+                        fig_spec=fig_spec,
+                        export_spec=draft_exp,
+                        opju_snapshot=draft_snapshot,
+                        layout_plan=layout_plan_obj,
+                        offline_mode=False,
+                    )
+                    v_defects = validator.visual_defects(aud_d)
+                    is_clean = (len(v_defects) == 0 and not (aud_d.get("blocking_errors") or []))
+                    return aud_d, is_clean
+
+                gated_res = render_fn(
+                    fig_spec,
+                    out_dir=inplace_out_dir,
+                    out_opju=opju_target_i,
+                    export_images=True,
+                    draft_gate={
+                        "draft_dir": out_dir,
+                        "draft_export_spec": draft_exp,
+                        "audit_and_decide": _audit_and_decide,
+                    },
+                )
+                if isinstance(gated_res, dict) and gated_res.get("finalized_in_place"):
+                    inplace_cache["candidate"] = cfg
+                    inplace_cache["render_res"] = gated_res
+                if isinstance(gated_res, dict) and isinstance(gated_res.get("draft_audit"), dict):
+                    return gated_res["draft_audit"]
+
         fig_spec.build_opju = False
         fig_spec.meta.update(export_spec=draft_exp, export_pdf=False)
         snapshot = {}
@@ -3561,17 +3630,20 @@ def _render_grammar_pass(
     ext_receipt: Optional[Dict[str, Any]] = None
     if not skip_origin:
         opju_target = out_dir / f"{stem}.opju"
-        render_kw: Dict[str, Any] = {
-            "out_dir": out_dir,
-            "out_opju": opju_target,
-            "export_images": True,
-        }
-        if origin_extension is not None:
-            render_kw["origin_extension"] = origin_extension
-        render_res = origin_renderer.render_figure_spec_origin(
-            fig_spec,
-            **render_kw,
-        )
+        if pre_rendered_res is not None:
+            render_res = pre_rendered_res
+        else:
+            render_kw: Dict[str, Any] = {
+                "out_dir": out_dir,
+                "out_opju": opju_target,
+                "export_images": True,
+            }
+            if origin_extension is not None:
+                render_kw["origin_extension"] = origin_extension
+            render_res = origin_renderer.render_figure_spec_origin(
+                fig_spec,
+                **render_kw,
+            )
         opju_path = render_res["opju"]
         if opju_path:
             expected_files.append(opju_path)
