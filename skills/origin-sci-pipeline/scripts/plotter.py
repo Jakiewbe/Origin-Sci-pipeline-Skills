@@ -2852,10 +2852,8 @@ def render_figure_spec_offline_preview(
 
                     if panel.legend_style == "interior_top" and not panel.y1_axis.limits and ax.get_yscale() == "linear":
                         low, high = ax.get_ylim()
-                        if low <= high:
-                            ax.set_ylim(low, high + (high - low) * 0.25)
-                        else:
-                            ax.set_ylim(low - (low - high) * 0.25, high)
+                        # `high + (high - low) * 0.25` expands visual top for BOTH normal (`low < high`) and inverted (`low > high`) Y axes.
+                        ax.set_ylim(low, high + (high - low) * 0.25)
 
         if draft:
             preview_dpi = 120

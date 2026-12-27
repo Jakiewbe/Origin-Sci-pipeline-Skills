@@ -624,6 +624,33 @@ class TestV97OfflineUnit(unittest.TestCase):
             self.assertTrue(ax_y["invert"], f"{label}: Y axis double-inverted -> {ax_y}")
             self.assertGreater(ax_y["from"], ax_y["to"], f"{label}: Y axis not descending -> {ax_y}")
 
+        # 1b. Inverted Y without limits + `interior_top` legend + >=2 series must expand visual top (`to < min(y)`),
+        #     NEVER shrink `from` and clip data near max(y)!
+        cfg_itop_inv = {
+            "mode": "chart_grammar",
+            "title": "OfflineRev_InteriorTopHeadroom",
+            "legend_style": "interior_top",
+            "x_axis": {"label": "X"},
+            "y_axis": {"label": "Depth", "invert": True},
+            "layers": [
+                {
+                    "mark": "line_scatter",
+                    "series": [
+                        {"name": "S1", "x": [1.0, 2.0, 3.0], "y": [0.0, 5.0, 10.0]},
+                        {"name": "S2", "x": [1.0, 2.0, 3.0], "y": [1.0, 6.0, 9.0]},
+                    ],
+                }
+            ],
+        }
+        fig_itop = cg.compile_config_to_figure_spec(cfg_itop_inv)
+        snap_itop: dict = {}
+        with tempfile.TemporaryDirectory() as td:
+            plt_off.render_figure_spec_offline_preview(fig_itop, td, qa_snapshot=snap_itop, draft=True)
+        ax_y_it = snap_itop["graphs"][0]["layers"][0]["axes"]["y"]
+        self.assertTrue(ax_y_it["invert"], ax_y_it)
+        self.assertGreaterEqual(ax_y_it["from"], 10.0, f"Inverted interior_top clipped data at bottom: {ax_y_it}")
+        self.assertLess(ax_y_it["to"], 0.0, f"Inverted interior_top did not add visual top headroom: {ax_y_it}")
+
         # 2. White-background bit-exact preservation in `_composite_panel_patch_zorder(opaque=False)`:
         #    subtle pale tones (within 12 levels of white, e.g. colormap light end RGB=(249, 250, 252))
         #    pasted over pure white canvas must remain exact (249, 250, 252), never brightened!

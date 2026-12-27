@@ -2185,6 +2185,9 @@ def _export_compose_layout_emf_free(
     by exporting each linked `GraphPage` directly at full-page 300/600 dpi and compositing onto a
     high-resolution RGB canvas at exact `ComposeFig` logical-unit coordinates in explicit panel
     z-order, followed by physical-pt `(a)-(f)` tags and exact `page` or `tight_in_page` cropping.
+    Note: `reject_extra_annotations` defaults to `False` (symmetric with `reject_real_overlap`);
+    `layout_backend="auto"` callers MUST pass `reject_extra_annotations=True` so LayoutPages with
+    extra GUI-drawn annotations (arrows/lines/non-tag text) fall back cleanly to `native_expgraph`.
     """
     from PIL import Image as _PILImage, ImageChops as _PILChops, ImageDraw as _PILDraw
 
