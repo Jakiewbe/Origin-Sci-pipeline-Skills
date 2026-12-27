@@ -2142,7 +2142,11 @@ def _composite_panel_patch_zorder(
     base_arr = np.asarray(canvas.crop((dst_x0, dst_y0, dst_x1, dst_y1)), dtype=np.float32)
     sub_arr = np.asarray(sub_im, dtype=np.float32)
     dist_white = np.max(255.0 - sub_arr, axis=2)
-    alpha = np.clip((dist_white - 2.0) / 10.0, 0.0, 1.0)[:, :, None]
+    alpha = np.clip((dist_white - 2.0) / 10.0, 0.0, 1.0)
+    # Preserve bit-exact pale pixels (e.g. colormap light ends) wherever the canvas underneath is pure white;
+    # only apply the white-margin transparency ramp over already-painted non-white neighbor regions.
+    base_is_white = np.all(base_arr >= 254.5, axis=2)
+    alpha = np.where(base_is_white, 1.0, alpha)[:, :, None]
     blended = np.rint(base_arr * (1.0 - alpha) + sub_arr * alpha).clip(0.0, 255.0).astype(np.uint8)
     canvas.paste(_PILImZ.fromarray(blended, mode="RGB"), (dst_x0, dst_y0))
 
@@ -2169,7 +2173,7 @@ def _export_compose_layout_emf_free(
     tag_bold_default: bool = True,
     record_receipt: bool = True,
     reject_real_overlap: bool = False,
-    reject_extra_annotations: bool = True,
+    reject_extra_annotations: bool = False,
     allowed_margin_pairs: Optional[Sequence[Sequence[str]]] = None,
 ) -> Dict[str, Any]:
     """
@@ -4568,25 +4572,57 @@ def export_opju_to_ppt_ole(
                         if ef_l.get("supported") and ef_l.get("figures", {}).get("png"):
                             pre_exported_imgs[p_nm_img] = Path(ef_l["figures"]["png"])
                         else:
-                            # Fallback to native LayoutPage export when real overlaps / GUI annotations exist
+                            # Fallback to native LayoutPage export with tag shield & linked_graphs parity
+                            bfs_ppt = ob.list_project_pages_bfs(op, oc_dir_ppt)
+                            linked_ppt = [
+                                (str(r.get("pe_folder") or "/"), str(r["name"]))
+                                for r in bfs_ppt
+                                if int(r.get("oc_type") or 0) == 3
+                            ]
+                            op.lt_exec(f'pe_cd /; win -a "{p_nm_img}";')
                             lay_com_p = op.po.Pages(p_nm_img)
                             lay_ad_p = _ComposeLayoutPageAdapter(p_nm_img, lay_com_p)
-                            f_nat_l = ob.export_origin_publication_figures(
-                                op,
-                                lay_ad_p,
-                                img_stage,
-                                f"slide_{_sanitize_file_stem(p_nm_img, default='Layout')}",
-                                width_in=w_mm_l / 25.4,
-                                tif_dpi=300,
-                                margin_mode=3,
-                                trim_pad_px=24,
-                                export_tif=False,
-                                export_png=True,
-                                export_pdf=False,
-                                make_qa_preview=False,
-                                prepare_page="preserve",
-                                activate_cmd=f'pe_cd /; win -a "{p_nm_img}";',
-                            )
+                            ppt_tag_items: List[Dict[str, Any]] = []
+                            for tob_p in snap_l.get("objects") or []:
+                                if tob_p.get("kind") == "tag":
+                                    t_txt_p = str(tob_p.get("text") or "").strip()
+                                    rl_p = list(tob_p.get("rect_lu") or [0, 0, 120, 120])
+                                    t_pt_p = float(tob_p.get("size_pt") or 10.0)
+                                    svg_p, tw_p, th_p = _build_svg_tag_markup(
+                                        t_txt_p,
+                                        font=str(tob_p.get("font") or "Times New Roman"),
+                                        bold=(bool(tob_p.get("bold")) if tob_p.get("bold") is not None else True),
+                                        size_pt=t_pt_p,
+                                        color=str(tob_p.get("color") or "#000000"),
+                                    )
+                                    ppt_tag_items.append(
+                                        {
+                                            "tag_object_name": str(tob_p["name"]),
+                                            "svg_body": svg_p,
+                                            "meta_str": f"tag:{t_txt_p}",
+                                            "shield_rect_lu": [int(rl_p[0]), int(rl_p[1]), int(tw_p), int(th_p)],
+                                        }
+                                    )
+                            with _shield_layout_native_tags_for_com_export(
+                                op, p_nm_img, lay_com_p, ppt_tag_items, oc_dir_ppt / "tag_svgs", oc_dir_ppt
+                            ):
+                                f_nat_l = ob.export_origin_publication_figures(
+                                    op,
+                                    lay_ad_p,
+                                    img_stage,
+                                    f"slide_{_sanitize_file_stem(p_nm_img, default='Layout')}",
+                                    width_in=w_mm_l / 25.4,
+                                    tif_dpi=300,
+                                    margin_mode=3,
+                                    trim_pad_px=24,
+                                    export_tif=False,
+                                    export_png=True,
+                                    export_pdf=False,
+                                    make_qa_preview=False,
+                                    prepare_page="preserve",
+                                    activate_cmd=f'pe_cd /; win -a "{p_nm_img}";',
+                                    linked_graphs=linked_ppt,
+                                )
                             if f_nat_l.get("png"):
                                 pre_exported_imgs[p_nm_img] = Path(f_nat_l["png"])
                     if p_nm_img not in pre_exported_imgs:

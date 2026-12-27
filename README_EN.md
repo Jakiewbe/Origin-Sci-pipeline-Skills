@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — Headless OriginPro scientific plotting, template reuse, and cross-OPJU composition" width="100%" />
+  <img src="assets/hero_banner.jpg" alt="OriginSci v9.7 — Headless OriginPro scientific plotting, EMF-free cross-OPJU compose, and plot-frame alignment" width="100%" />
 </p>
 <p align="center">
   <img src="https://img.shields.io/badge/version-9.7.0-1D4ED8?style=flat-square" alt="Version 9.7.0" />
@@ -591,7 +591,7 @@ origin-sci-pipeline/
 ├── README_EN.md                                    # English documentation
 ├── integrations/originsci_mcp/                     # Optional MCP adapter (v0.3.0 · 15 tools · stdio & Streamable HTTP · default persistent worker)
 ├── assets/
-│   ├── hero_banner.jpg                             # Top hero banner (v9.4)
+│   ├── hero_banner.jpg                             # Top hero banner (v9.7 Swiss editorial monograph)
 │   ├── hero_banner.svg                             # Vector hero banner (v9.4)
 │   ├── logo.svg                                    # Vector logo
 │   ├── workflow_banner.svg                         # Three entry paths, staging sandbox, and visual QA flow

@@ -46,6 +46,7 @@ import origin_builder as ob
 import origin_native_ops as ono
 import origin_renderer as ordr
 import origin_theme as ot
+import plotter as plt_off
 import run_pipeline as rp
 import tabular_core as tc
 import validator as val
@@ -591,6 +592,46 @@ class TestV97OfflineUnit(unittest.TestCase):
             )
             self.assertEqual(aud_t["blocking_errors"], [], aud_t)
             self.assertTrue(aud_t["passed"], aud_t)
+
+    def test_09_plotter_reversed_limits_and_white_bg_exact_composite(self) -> None:
+        # 1. Reversed limits [292, 282] with invert=False, invert=True, or ascending [282, 292] + invert=True
+        #    MUST all yield descending X axis (`from > to`, `invert == True`) in offline preview (never double-inverted!).
+        for label, x_cfg, y_cfg in (
+            ("rev_limits_only", {"limits": [292.0, 282.0]}, {"limits": [10.0, 0.0]}),
+            ("rev_limits_plus_invert", {"limits": [292.0, 282.0], "invert": True}, {"limits": [10.0, 0.0], "invert": True}),
+            ("asc_limits_plus_invert", {"limits": [282.0, 292.0], "invert": True}, {"limits": [0.0, 10.0], "invert": True}),
+        ):
+            cfg = {
+                "mode": "chart_grammar",
+                "title": f"OfflineRev_{label}",
+                "x_axis": {"label": "Binding Energy", "unit": "eV", **x_cfg},
+                "y_axis": {"label": "Depth", "unit": "nm", **y_cfg},
+                "layers": [
+                    {
+                        "mark": "line_scatter",
+                        "series": [{"name": "XPS", "x": [290.0, 286.0, 284.0], "y": [2.0, 7.0, 3.0]}],
+                    }
+                ],
+            }
+            fig = cg.compile_config_to_figure_spec(cfg)
+            snap: dict = {}
+            with tempfile.TemporaryDirectory() as td:
+                plt_off.render_figure_spec_offline_preview(fig, td, qa_snapshot=snap, draft=True)
+            ax_x = snap["graphs"][0]["layers"][0]["axes"]["x"]
+            ax_y = snap["graphs"][0]["layers"][0]["axes"]["y"]
+            self.assertTrue(ax_x["invert"], f"{label}: X axis double-inverted -> {ax_x}")
+            self.assertGreater(ax_x["from"], ax_x["to"], f"{label}: X axis not descending -> {ax_x}")
+            self.assertTrue(ax_y["invert"], f"{label}: Y axis double-inverted -> {ax_y}")
+            self.assertGreater(ax_y["from"], ax_y["to"], f"{label}: Y axis not descending -> {ax_y}")
+
+        # 2. White-background bit-exact preservation in `_composite_panel_patch_zorder(opaque=False)`:
+        #    subtle pale tones (within 12 levels of white, e.g. colormap light end RGB=(249, 250, 252))
+        #    pasted over pure white canvas must remain exact (249, 250, 252), never brightened!
+        base_w = Image.new("RGB", (20, 20), (255, 255, 255))
+        pale_im = Image.new("RGB", (20, 20), (255, 255, 255))
+        ImageDraw.Draw(pale_im).rectangle([4, 4, 15, 15], fill=(249, 250, 252))
+        ono._composite_panel_patch_zorder(base_w, pale_im, 0, 0, opaque=False)
+        self.assertEqual(base_w.getpixel((10, 10)), (249, 250, 252))
 
 
 @unittest.skipUnless(_HAS_ORIGINPRO, "Live OriginPro COM environment required")

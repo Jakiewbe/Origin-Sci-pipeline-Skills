@@ -2509,29 +2509,61 @@ def render_figure_spec_offline_preview(
                     if y1_spec is not None:
                         ax.set_ylabel(_fmt_axis_label(y1_spec, use_shared_unit_composer=is_general_cart))
                     continue
+                def _apply_mpl_axis_limits_and_invert(
+                    axis_obj: Any,
+                    which_dim: str,
+                    limits: Optional[Sequence[float]],
+                    invert: bool,
+                    *,
+                    min_upper: Optional[float] = None,
+                ) -> None:
+                    if limits is not None:
+                        lo_v = min(float(limits[0]), float(limits[1]))
+                        hi_v = max(float(limits[0]), float(limits[1]))
+                        if min_upper is not None and min_upper > hi_v:
+                            hi_v = float(min_upper)
+                        a_eff, b_eff = (hi_v, lo_v) if invert else (lo_v, hi_v)
+                        if which_dim == "x":
+                            axis_obj.set_xlim(a_eff, b_eff)
+                        else:
+                            axis_obj.set_ylim(a_eff, b_eff)
+                    else:
+                        c0, c1 = axis_obj.get_xlim() if which_dim == "x" else axis_obj.get_ylim()
+                        lo_v, hi_v = min(float(c0), float(c1)), max(float(c0), float(c1))
+                        orig_hi = hi_v
+                        if min_upper is not None and min_upper > hi_v:
+                            hi_v = float(min_upper)
+                        if invert or hi_v > orig_hi:
+                            a_eff, b_eff = (hi_v, lo_v) if invert else (lo_v, hi_v)
+                            if which_dim == "x":
+                                axis_obj.set_xlim(a_eff, b_eff)
+                            else:
+                                axis_obj.set_ylim(a_eff, b_eff)
+
                 if x_spec is not None:
                     ax.set_xlabel(_fmt_axis_label(x_spec, use_shared_unit_composer=is_general_cart))
                     if str(getattr(x_spec, "scale", "linear")).startswith("log"):
                         ax.set_xscale("log")
-                    if getattr(x_spec, "limits", None) is not None and brk_axis not in ("x", "xy"):
-                        ax.set_xlim(float(x_spec.limits[0]), float(x_spec.limits[1]))
-                    if x_inv and brk_axis not in ("x", "xy"):
-                        ax.invert_xaxis()
+                    if brk_axis not in ("x", "xy"):
+                        _apply_mpl_axis_limits_and_invert(
+                            ax, "x", getattr(x_spec, "limits", None), bool(x_inv)
+                        )
                 if y1_spec is not None:
                     ax.set_ylabel(_fmt_axis_label(y1_spec, use_shared_unit_composer=is_general_cart))
                     if str(getattr(y1_spec, "scale", "linear")).startswith("log"):
                         ax.set_yscale("log")
-                    if getattr(y1_spec, "limits", None) is not None and brk_axis not in ("y", "xy"):
-                        ylo, yhi = float(y1_spec.limits[0]), float(y1_spec.limits[1])
-                        if sig_max_y is not None and sig_max_y > yhi:
-                            yhi = sig_max_y
-                        ax.set_ylim(ylo, yhi)
+                    if brk_axis not in ("y", "xy"):
+                        _apply_mpl_axis_limits_and_invert(
+                            ax,
+                            "y",
+                            getattr(y1_spec, "limits", None),
+                            bool(y_inv),
+                            min_upper=sig_max_y,
+                        )
                     elif sig_max_y is not None:
                         ylo, yhi = ax.get_ylim()
                         if sig_max_y > yhi:
                             ax.set_ylim(ylo, sig_max_y)
-                    if y_inv and brk_axis not in ("y", "xy"):
-                        ax.invert_yaxis()
                 elif sig_max_y is not None:
                     ylo, yhi = ax.get_ylim()
                     if sig_max_y > yhi:
@@ -2541,10 +2573,9 @@ def render_figure_spec_offline_preview(
                     ax2.tick_params(axis="y", colors=getattr(y2_spec, "color", "#111111"), direction=prev_tdir, length=prev_maj)
                     if str(getattr(y2_spec, "scale", "linear")).startswith("log"):
                         ax2.set_yscale("log")
-                    if getattr(y2_spec, "limits", None) is not None:
-                        ax2.set_ylim(float(y2_spec.limits[0]), float(y2_spec.limits[1]))
-                    if bool(getattr(y2_spec, "invert", False)):
-                        ax2.invert_yaxis()
+                    _apply_mpl_axis_limits_and_invert(
+                        ax2, "y", getattr(y2_spec, "limits", None), bool(getattr(y2_spec, "invert", False))
+                    )
 
                 # Broken-axis split rendering (`x`, `y`, or simultaneous `xy` with diagonal '//' break slash marks)
                 if ax_brk is not None and brk_spec is not None:
@@ -2737,15 +2768,17 @@ def render_figure_spec_offline_preview(
                                 ax_ins.set_xlabel(_fmt_axis_label(ix_sp), fontsize=7.5 * font_scale)
                             if str(getattr(ix_sp, "scale", "linear")).startswith("log"):
                                 ax_ins.set_xscale("log")
-                            if getattr(ix_sp, "limits", None) is not None:
-                                ax_ins.set_xlim(float(ix_sp.limits[0]), float(ix_sp.limits[1]))
+                            _apply_mpl_axis_limits_and_invert(
+                                ax_ins, "x", getattr(ix_sp, "limits", None), bool(getattr(ix_sp, "invert", False))
+                            )
                         if iy_sp is not None:
                             if getattr(iy_sp, "label", ""):
                                 ax_ins.set_ylabel(_fmt_axis_label(iy_sp), fontsize=7.5 * font_scale)
                             if str(getattr(iy_sp, "scale", "linear")).startswith("log"):
                                 ax_ins.set_yscale("log")
-                            if getattr(iy_sp, "limits", None) is not None:
-                                ax_ins.set_ylim(float(iy_sp.limits[0]), float(iy_sp.limits[1]))
+                            _apply_mpl_axis_limits_and_invert(
+                                ax_ins, "y", getattr(iy_sp, "limits", None), bool(getattr(iy_sp, "invert", False))
+                            )
                     else:
                         parent_y1 = [ly for ly in (getattr(panel, "layers", []) or []) if str(getattr(ly, "y_axis", "y1")).lower() != "y2"]
                         _draw_simple_layers_for_subax(ax_ins, parent_y1, palette)
@@ -2819,7 +2852,10 @@ def render_figure_spec_offline_preview(
 
                     if panel.legend_style == "interior_top" and not panel.y1_axis.limits and ax.get_yscale() == "linear":
                         low, high = ax.get_ylim()
-                        ax.set_ylim(low, high + (high-low) * .25)
+                        if low <= high:
+                            ax.set_ylim(low, high + (high - low) * 0.25)
+                        else:
+                            ax.set_ylim(low - (low - high) * 0.25, high)
 
         if draft:
             preview_dpi = 120

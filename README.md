@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
+  <img src="assets/hero_banner.jpg" alt="OriginSci v9.7 — OriginPro 原生科研绘图、无 EMF 跨 OPJU 组图与画框对齐引擎" width="100%" />
 </p>
 <p align="center">
   <img src="https://img.shields.io/badge/version-9.7.0-1D4ED8?style=flat-square" alt="Version 9.7.0" />
@@ -591,7 +591,7 @@ origin-sci-pipeline/
 ├── README_EN.md                                    # English documentation
 ├── integrations/originsci_mcp/                     # 可选 MCP 适配器（v0.3.0 · 15 工具 · stdio & Streamable HTTP · 默认常驻 Worker）
 ├── assets/
-│   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.4 实体光影版）
+│   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.7 瑞士学术期刊极简实体风）
 │   ├── hero_banner.svg                             # 顶部门头图纯矢量版本（v9.4）
 │   ├── logo.svg                                    # 套件矢量徽标
 │   ├── workflow_banner.svg                         # 三种画图入口、临时沙箱与自动审图流程图
