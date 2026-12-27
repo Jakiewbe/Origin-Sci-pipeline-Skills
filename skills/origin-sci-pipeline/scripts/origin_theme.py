@@ -817,6 +817,11 @@ UNIFIED_SPEC: Dict[str, Any] = {
     "ink_color": "#111111",
     "legend_box": False,
     "legend_layout": "auto",
+    "fixed_layer_scale": False,
+    "lock_legend_pt": False,
+    "legend_ncols": None,
+    "legend_grid_align": True,
+    "legend_linespace": None,
     "series_palette": None,
 }
 
@@ -842,6 +847,16 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
         for k in ("axis_title_pt", "tick_label_pt", "legend_pt", "callout_pt", "inset_tick_pt", "inset_title_pt"):
             if typo.get(k) is not None:
                 flat[k] = float(typo[k])
+        if typo.get("lock_legend_pt") is not None:
+            flat["lock_legend_pt"] = bool(typo["lock_legend_pt"])
+        if typo.get("fixed_layer_scale") is not None:
+            flat["fixed_layer_scale"] = bool(typo["fixed_layer_scale"])
+        if typo.get("scale_elements") is not None:
+            se_tok = str(typo["scale_elements"]).strip().lower()
+            if se_tok in ("fixed", "fixed_factor_1", "fixed_1", "1"):
+                flat["fixed_layer_scale"] = True
+            elif se_tok in ("auto", "default", "layer_scale"):
+                flat["fixed_layer_scale"] = False
 
     axes_ov = style_overrides.get("axes")
     if isinstance(axes_ov, dict):
@@ -874,6 +889,69 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
             flat["legend_box"] = bool(leg_ov["framed"])
         if leg_ov.get("layout") is not None and str(leg_ov["layout"]).strip():
             flat["legend_layout"] = str(leg_ov["layout"]).strip().lower()
+        if leg_ov.get("lock_pt") is not None:
+            flat["lock_legend_pt"] = bool(leg_ov["lock_pt"])
+        elif leg_ov.get("lock_legend_pt") is not None:
+            flat["lock_legend_pt"] = bool(leg_ov["lock_legend_pt"])
+        if leg_ov.get("ncols") is not None:
+            flat["legend_ncols"] = int(leg_ov["ncols"])
+        elif leg_ov.get("legend_ncols") is not None:
+            flat["legend_ncols"] = int(leg_ov["legend_ncols"])
+        if leg_ov.get("grid_align") is not None:
+            flat["legend_grid_align"] = bool(leg_ov["grid_align"])
+        elif leg_ov.get("legend_grid_align") is not None:
+            flat["legend_grid_align"] = bool(leg_ov["legend_grid_align"])
+        if leg_ov.get("linespace") is not None:
+            flat["legend_linespace"] = int(round(float(leg_ov["linespace"])))
+        elif leg_ov.get("legend_linespace") is not None:
+            flat["legend_linespace"] = int(round(float(leg_ov["legend_linespace"])))
+
+    def _apply_canvas_box_pairs(src_map: Dict[str, Any]) -> None:
+        raw_cin = src_map.get("canvas_in")
+        if isinstance(raw_cin, (list, tuple)) and len(raw_cin) == 2:
+            cw_i, ch_i = float(raw_cin[0]), float(raw_cin[1])
+            flat["page_rect_w_in"] = cw_i
+            flat["page_rect_h_in"] = ch_i
+            flat["page_sq_w_in"] = cw_i
+            flat["page_sq_h_in"] = ch_i
+        raw_bin = src_map.get("plot_box_in")
+        if isinstance(raw_bin, (list, tuple)) and len(raw_bin) == 4:
+            bl_i, bt_i, bw_i, bh_i = [float(v) for v in raw_bin]
+            flat["box_rect_left_in"] = bl_i
+            flat["box_rect_top_in"] = bt_i
+            flat["box_rect_w_in"] = bw_i
+            flat["box_rect_h_in"] = bh_i
+            sq_side = min(bw_i, bh_i)
+            flat["box_sq_top_in"] = bt_i
+            flat["box_sq_side_in"] = sq_side
+            flat["box_sq_left_in"] = round(bl_i + 0.5 * max(0.0, bw_i - sq_side), 4)
+        for ck in (
+            "page_rect_w_in",
+            "page_rect_h_in",
+            "box_rect_left_in",
+            "box_rect_top_in",
+            "box_rect_w_in",
+            "box_rect_h_in",
+            "page_sq_w_in",
+            "page_sq_h_in",
+            "box_sq_left_in",
+            "box_sq_top_in",
+            "box_sq_side_in",
+        ):
+            if src_map.get(ck) is not None:
+                flat[ck] = float(src_map[ck])
+
+    canvas_ov = style_overrides.get("canvas")
+    if isinstance(canvas_ov, dict):
+        _apply_canvas_box_pairs(canvas_ov)
+        if canvas_ov.get("fixed_layer_scale") is not None:
+            flat["fixed_layer_scale"] = bool(canvas_ov["fixed_layer_scale"])
+        if canvas_ov.get("scale_elements") is not None:
+            se_c = str(canvas_ov["scale_elements"]).strip().lower()
+            if se_c in ("fixed", "fixed_factor_1", "fixed_1", "1"):
+                flat["fixed_layer_scale"] = True
+            elif se_c in ("auto", "default", "layer_scale"):
+                flat["fixed_layer_scale"] = False
 
     colors_ov = style_overrides.get("colors")
     if isinstance(colors_ov, dict):
@@ -935,6 +1013,23 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
         flat["legend_box"] = bool(style_overrides["legend_box"])
     if style_overrides.get("legend_layout") is not None and str(style_overrides["legend_layout"]).strip():
         flat["legend_layout"] = str(style_overrides["legend_layout"]).strip().lower()
+    if style_overrides.get("fixed_layer_scale") is not None:
+        flat["fixed_layer_scale"] = bool(style_overrides["fixed_layer_scale"])
+    if style_overrides.get("scale_elements") is not None:
+        se_flat = str(style_overrides["scale_elements"]).strip().lower()
+        if se_flat in ("fixed", "fixed_factor_1", "fixed_1", "1"):
+            flat["fixed_layer_scale"] = True
+        elif se_flat in ("auto", "default", "layer_scale"):
+            flat["fixed_layer_scale"] = False
+    if style_overrides.get("lock_legend_pt") is not None:
+        flat["lock_legend_pt"] = bool(style_overrides["lock_legend_pt"])
+    if style_overrides.get("legend_ncols") is not None:
+        flat["legend_ncols"] = int(style_overrides["legend_ncols"])
+    if style_overrides.get("legend_grid_align") is not None:
+        flat["legend_grid_align"] = bool(style_overrides["legend_grid_align"])
+    if style_overrides.get("legend_linespace") is not None:
+        flat["legend_linespace"] = int(round(float(style_overrides["legend_linespace"])))
+    _apply_canvas_box_pairs(style_overrides)
     if style_overrides.get("ink_color"):
         flat["ink_color"] = str(style_overrides["ink_color"]).strip()
     if isinstance(style_overrides.get("custom_palette"), (list, tuple)) and style_overrides["custom_palette"]:
@@ -1018,9 +1113,37 @@ def _apply_flat_overrides_to_theme_inplace(
         out["_color_scheme_override"] = flat["color_scheme"]
     if "ink_color" in flat:
         out["ink_color"] = normalize_hex(flat["ink_color"])
-    for ax_k in ("axis_frame", "tick_direction", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "legend_box", "legend_layout"):
+    for ax_k in (
+        "axis_frame",
+        "tick_direction",
+        "mirror_ticks",
+        "minor_ticks_linear",
+        "minor_ticks_log",
+        "legend_box",
+        "legend_layout",
+        "fixed_layer_scale",
+        "lock_legend_pt",
+        "legend_ncols",
+        "legend_grid_align",
+        "legend_linespace",
+    ):
         if ax_k in flat:
             out[ax_k] = flat[ax_k]
+    for geom_k in (
+        "page_rect_w_in",
+        "page_rect_h_in",
+        "box_rect_left_in",
+        "box_rect_top_in",
+        "box_rect_w_in",
+        "box_rect_h_in",
+        "page_sq_w_in",
+        "page_sq_h_in",
+        "box_sq_left_in",
+        "box_sq_top_in",
+        "box_sq_side_in",
+    ):
+        if geom_k in flat:
+            on[geom_k] = float(flat[geom_k])
     if "mirror_ticks" in flat:
         out["tick_top"] = bool(flat["mirror_ticks"])
         out["tick_right"] = bool(flat["mirror_ticks"])
@@ -1246,9 +1369,9 @@ def load_paper_style(
         js_tok = str(raw_js).strip()
         journal_spec = _JOURNAL_SPEC_ALIASES.get(js_tok.lower(), js_tok)
 
-    # Merge optional top-level structured blocks (`typography`, `axes`, `colors`, `plots`, `legend`) with `style_overrides`
+    # Merge optional top-level structured blocks (`typography`, `axes`, `colors`, `plots`, `legend`, `canvas`) with `style_overrides`
     merged_so: Dict[str, Any] = {}
-    for sec_k in ("typography", "axes", "colors", "plots", "legend"):
+    for sec_k in ("typography", "axes", "colors", "plots", "legend", "canvas"):
         if isinstance(raw.get(sec_k), dict):
             merged_so[sec_k] = copy.deepcopy(raw[sec_k])
     raw_so = raw.get("style_overrides")
@@ -1783,7 +1906,21 @@ def resolve_runtime_spec(
     ):
         if on_k in on:
             prov[sp_k] = preset_tag
-    for ax_k in ("axis_frame", "tick_direction", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color", "legend_box", "legend_layout"):
+    for ax_k in (
+        "axis_frame",
+        "tick_direction",
+        "mirror_ticks",
+        "minor_ticks_linear",
+        "minor_ticks_log",
+        "ink_color",
+        "legend_box",
+        "legend_layout",
+        "fixed_layer_scale",
+        "lock_legend_pt",
+        "legend_ncols",
+        "legend_grid_align",
+        "legend_linespace",
+    ):
         if ax_k in th:
             prov[ax_k] = preset_tag
     if isinstance(th.get("series_palette"), list):
@@ -1902,6 +2039,13 @@ def resolve_runtime_spec(
             "ink_color": str(th.get("ink_color") or spec["ink_color"]),
             "legend_box": bool(th.get("legend_box", spec["legend_box"])),
             "legend_layout": str(th.get("legend_layout") or spec["legend_layout"]).strip().lower(),
+            "fixed_layer_scale": bool(th.get("fixed_layer_scale", spec["fixed_layer_scale"])),
+            "lock_legend_pt": bool(th.get("lock_legend_pt", spec["lock_legend_pt"])),
+            "legend_ncols": (int(th["legend_ncols"]) if th.get("legend_ncols") is not None else spec["legend_ncols"]),
+            "legend_grid_align": bool(th.get("legend_grid_align", spec["legend_grid_align"])),
+            "legend_linespace": (
+                int(th["legend_linespace"]) if th.get("legend_linespace") is not None else spec["legend_linespace"]
+            ),
             "series_palette": list(th["series_palette"]) if isinstance(th.get("series_palette"), list) else None,
         }
     )
@@ -1929,6 +2073,12 @@ def resolve_runtime_spec(
         elif ok == "sub_lw_pt":
             spec["sub_w_units"] = int(round(float(ov) * 500.0))
             prov["sub_w_units"] = "override"
+
+    if any(k in merged_ov_flat for k in ("page_rect_h_in", "box_rect_top_in", "box_rect_h_in")):
+        sy_ov = float(spec["page_rect_h_in"]) / 7.80
+        spec["bode_top_in"] = float(spec["box_rect_top_in"])
+        spec["bode_gap_in"] = round(0.36 * sy_ov, 4)
+        spec["bode_sub_h_in"] = round(0.5 * max(0.4, float(spec["box_rect_h_in"]) - 0.36 * sy_ov), 4)
 
     spec["_provenance"] = prov
     return spec
@@ -3244,7 +3394,7 @@ def _validate_style_overrides_dict(style_overrides: Any) -> None:
         )
     if not style_overrides:
         return
-    for sub_k in ("typography", "axes", "colors", "plots", "legend"):
+    for sub_k in ("typography", "axes", "colors", "plots", "legend", "canvas"):
         if sub_k in style_overrides and style_overrides[sub_k] is not None and not isinstance(style_overrides[sub_k], dict):
             raise ValueError(
                 f"ERR_CONFIG_VALIDATION: 'style_overrides.{sub_k}' must be a dict, got {type(style_overrides[sub_k]).__name__}."
@@ -3268,6 +3418,19 @@ def _validate_style_overrides_dict(style_overrides: Any) -> None:
                 raise ValueError(
                     f"ERR_CONFIG_VALIDATION: Unsupported legend_layout {raw_ll!r}; expected one of {VALID_LEGEND_LAYOUTS}."
                 )
+    # Validate `canvas_in` / `plot_box_in` shape explicitly before flat extraction
+    for _c_src in (style_overrides, style_overrides.get("canvas") if isinstance(style_overrides.get("canvas"), dict) else {}):
+        if not isinstance(_c_src, dict):
+            continue
+        if "canvas_in" in _c_src and _c_src["canvas_in"] is not None:
+            _ci = _c_src["canvas_in"]
+            if not isinstance(_ci, (list, tuple)) or len(_ci) != 2:
+                raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.canvas_in must be a 2-element [w, h] list, got {_ci!r}.")
+        if "plot_box_in" in _c_src and _c_src["plot_box_in"] is not None:
+            _pb = _c_src["plot_box_in"]
+            if not isinstance(_pb, (list, tuple)) or len(_pb) != 4:
+                raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.plot_box_in must be a 4-element [l, t, w, h] list, got {_pb!r}.")
+
     flat = _extract_flat_style_overrides(style_overrides)
     if "color_scheme" in flat and flat["color_scheme"] not in VALID_COLOR_SCHEMES:
         raise ValueError(
@@ -3292,11 +3455,31 @@ def _validate_style_overrides_dict(style_overrides: Any) -> None:
         "sub_lw_pt",
         "marker_size_pt",
         "inset_marker_size_pt",
+        "page_rect_w_in",
+        "page_rect_h_in",
+        "box_rect_w_in",
+        "box_rect_h_in",
+        "page_sq_w_in",
+        "page_sq_h_in",
+        "box_sq_side_in",
     ):
         if num_k in flat:
             val = float(flat[num_k])
             if not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.{num_k} must be finite and > 0, got {val!r}.")
+    for nonneg_k in ("box_rect_left_in", "box_rect_top_in", "box_sq_left_in", "box_sq_top_in"):
+        if nonneg_k in flat:
+            val = float(flat[nonneg_k])
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.{nonneg_k} must be finite and >= 0, got {val!r}.")
+    if "legend_ncols" in flat and flat["legend_ncols"] is not None:
+        nc_v = int(flat["legend_ncols"])
+        if nc_v < 1 or nc_v > 12:
+            raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.legend_ncols must be in [1, 12], got {nc_v}.")
+    if "legend_linespace" in flat and flat["legend_linespace"] is not None:
+        ls_v = int(flat["legend_linespace"])
+        if ls_v < 80 or ls_v > 300:
+            raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.legend_linespace must be in [80, 300], got {ls_v}.")
 
 
 def resolve_style_bundle(
@@ -3459,6 +3642,14 @@ def resolve_export_spec(
     build_opju = True if raw_build is None else bool(raw_build)
     raw_qa = nested.get("make_qa_preview", c.get("make_qa_preview", True))
     make_qa_preview = True if raw_qa is None else bool(raw_qa)
+    raw_lb = nested.get("layout_backend", c.get("layout_backend", "auto"))
+    layout_backend = str(raw_lb or "auto").strip().lower()
+    if layout_backend not in ("auto", "emf_free_direct", "native_expgraph"):
+        raise ValueError(
+            f"Unsupported export.layout_backend {raw_lb!r}; expected 'auto', 'emf_free_direct', or 'native_expgraph'."
+        )
+    raw_cd = nested.get("clean_delivery", c.get("clean_delivery", False))
+    clean_delivery = bool(raw_cd) if raw_cd is not None else False
 
     raw_trim_pad = nested.get("trim_pad_px", c.get("trim_pad_px"))
     trim_pad_px: Optional[int] = None
@@ -3593,6 +3784,8 @@ def resolve_export_spec(
         "export_pdf": export_pdf,
         "target_width_mm": target_width_mm,
         "target_width_in": target_width_in,
+        "layout_backend": layout_backend,
+        "clean_delivery": clean_delivery,
         "advisories": advisories,
     }
 

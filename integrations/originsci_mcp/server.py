@@ -2320,6 +2320,8 @@ def export_ppt(
     slide_size: str = "16:9",
     template_path: str = "",
     export_id: str = "",
+    prefer_layout: bool = False,
+    ppt_mode: str = "origin_ole",
 ) -> CallToolResult:
     t0 = time.time()
     pp = str(project_path or "").strip()
@@ -2329,6 +2331,8 @@ def export_ppt(
     tpl_in = str(template_path or "").strip()
     eid_in = str(export_id or "").strip()
     ssz = str(slide_size or "16:9").strip()
+    pref_lay = bool(prefer_layout)
+    pmode = str(ppt_mode or "origin_ole").strip().lower()
     req_pages = [str(p).strip() for p in pages if str(p).strip()] if isinstance(pages, list) else []
     params = {
         "project_path": pp,
@@ -2339,6 +2343,8 @@ def export_ppt(
         "slide_size": ssz,
         "template_path": tpl_in,
         "export_id": eid_in,
+        "prefer_layout": pref_lay,
+        "ppt_mode": pmode,
     }
     try:
         ws_root = _workspace_root()
@@ -2352,6 +2358,8 @@ def export_ppt(
             )
         if ssz not in ("16:9", "4:3"):
             raise McpToolError("ERR_INVALID_ARGUMENT", "slide_size must be '16:9' or '4:3'")
+        if pmode not in ("origin_ole", "image_300dpi"):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "ppt_mode must be 'origin_ole' or 'image_300dpi'")
         if len(req_pages) > 64 or any(len(p) > 128 or "," in p or "\x00" in p for p in req_pages):
             raise McpToolError("ERR_INVALID_ARGUMENT", "pages must contain bounded Origin page names without commas")
 
@@ -2410,7 +2418,9 @@ def export_ppt(
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:48] or "origin_figures"
         out_pptx = out_dir / f"{safe_stem}.pptx"
 
-        cli_args = ["export-ppt", str(src), "-o", str(out_pptx), "--slide-size", ssz]
+        cli_args = ["export-ppt", str(src), "-o", str(out_pptx), "--slide-size", ssz, "--ppt-mode", pmode]
+        if pref_lay:
+            cli_args.append("--prefer-layout")
         if req_pages:
             cli_args.extend(["--pages", ",".join(req_pages)])
         if tpl_resolved is not None:

@@ -412,7 +412,15 @@ def _run_mcp_worker() -> None:
                         return ec_local, _parse_captured_json_object(cap_buf.getvalue())
 
                     exit_code, payload = _exec_worker_once()
-                    _retryable_cmds = {"run", "inspect-project", "export-ppt", "extract-style", "audit-opju"}
+                    _retryable_cmds = {
+                        "run",
+                        "inspect-project",
+                        "export-ppt",
+                        "export-compose",
+                        "sync-layout",
+                        "extract-style",
+                        "audit-opju",
+                    }
                     if (
                         isinstance(payload, dict)
                         and payload.get("status") == "error"
@@ -4112,6 +4120,32 @@ def _resolve_batch_configs(configs: Optional[List[str]], manifest: Optional[str 
     return paths, manifest_path
 
 
+def _cleanup_delivery_process_artifacts(target_out_dir: Path) -> List[str]:
+    """Remove transient QA/audit process files from a clean delivery directory without touching final figures or backups."""
+    removed: List[str] = []
+    qa_dir = target_out_dir / "_qa_previews"
+    if qa_dir.is_dir() and not qa_dir.is_symlink():
+        shutil.rmtree(qa_dir, ignore_errors=True)
+        if not qa_dir.exists():
+            removed.append(str(qa_dir))
+    for fn in ("quality_audit.json", ".sciorigin_delivery.lock"):
+        fp = target_out_dir / fn
+        if fp.is_file() and not fp.is_symlink():
+            try:
+                fp.unlink()
+                removed.append(str(fp))
+            except OSError:
+                pass
+    for fp in sorted(target_out_dir.glob("*_repro_config.json")):
+        if fp.is_file() and not fp.is_symlink():
+            try:
+                fp.unlink()
+                removed.append(str(fp))
+            except OSError:
+                pass
+    return removed
+
+
 def cmd_run_batch(
     configs: Optional[List[str]] = None,
     *,
@@ -4124,6 +4158,7 @@ def cmd_run_batch(
     stage: bool = False,
     batch_id: Optional[str] = None,
     continue_on_error: bool = False,
+    clean_delivery: bool = False,
 ) -> Dict[str, Any]:
     paths, manifest_path = _resolve_batch_configs(configs, manifest)
     started = time.perf_counter()
@@ -4144,6 +4179,7 @@ def cmd_run_batch(
                     visual_critic=visual_critic,
                     stage=stage,
                     batch_id=batch_id,
+                    clean_delivery=clean_delivery,
                 )
                 if not isinstance(result, dict):
                     result = {"status": "error", "error_code": "ERR_BATCH_BAD_RESULT"}
@@ -4196,6 +4232,7 @@ def cmd_run_config(
     stage: bool = False,
     overwrite: bool = False,
     batch_id: Optional[str] = None,
+    clean_delivery: bool = False,
 ) -> Dict[str, Any]:
     if auto_heal is not None:
         _heal_budget(auto_heal)
@@ -4439,6 +4476,14 @@ def cmd_run_config(
                             return run_res
                         if eff_overwrite and isinstance(prom_res.get("overwrite_receipt"), dict):
                             run_res["overwrite_backup"] = prom_res["overwrite_receipt"]
+                        cfg_clean_deliv = bool(
+                            clean_delivery
+                            or (isinstance(cfg.get("export"), dict) and cfg["export"].get("clean_delivery"))
+                            or (isinstance(cfg.get("export_spec"), dict) and cfg["export_spec"].get("clean_delivery"))
+                            or cfg.get("clean_delivery")
+                        )
+                        if cfg_clean_deliv:
+                            run_res["cleaned_process_artifacts"] = _cleanup_delivery_process_artifacts(target_out_dir)
                     else:
                         origin_project_io.sync_non_success_sandbox_audit_to_target(
                             sandbox_dir=sandbox_dir,
@@ -5074,14 +5119,49 @@ def main() -> None:
 
     p_ppt = sub.add_parser(
         "export-ppt",
-        help="Copy-first export OriginPro graph/layout pages from a .opju/.opj into a PowerPoint .pptx as editable OLE objects",
+        help="Copy-first export OriginPro graph/layout pages from a .opju/.opj into a PowerPoint .pptx as editable OLE objects or 300 dpi images",
     )
     p_ppt.add_argument("target", help="Path to source .opju or .opj project file (read-only)")
     p_ppt.add_argument("-o", "--output", dest="output", required=True, help="Output .pptx file path")
-    p_ppt.add_argument("--pages", dest="pages", default=None, help="Optional comma-separated graph/layout page names (default: all GraphPages)")
-    p_ppt.add_argument("--slide-size", dest="slide_size", choices=["16:9", "4:3"], default="16:9", help="Slide aspect ratio when not using --template-pptx (default: 16:9)")
+    p_ppt.add_argument("--pages", dest="pages", default=None, help="Optional comma-separated graph/layout page names (default: all GraphPages, or LayoutPages with --prefer-layout)")
+    p_ppt.add_argument("--prefer-layout", dest="prefer_layout", action="store_true", default=False, help="Prefer exporting LayoutPages (e.g. ComposeFig) when --pages is omitted")
+    p_ppt.add_argument("--slide-size", dest="slide_size", choices=["16:9", "4:3"], default="16:9", help="Slide aspect ratio when not using --template-pptx/--insert-into (default: 16:9)")
     p_ppt.add_argument("--template-pptx", dest="template_pptx", default=None, help="Optional existing .pptx/.potx template to append slides onto (copy-first)")
-    p_ppt.add_argument("--overwrite", dest="overwrite", action="store_true", default=False, help="Allow overwriting an existing output .pptx")
+    p_ppt.add_argument("--insert-into", dest="insert_into", default=None, help="Optional existing framework .pptx to update in-place/copy-first (use with --slide)")
+    p_ppt.add_argument("--slide", dest="slide_index", type=int, default=None, help="1-based slide index inside --insert-into/--template-pptx to replace figure while preserving title & captions")
+    p_ppt.add_argument("--ppt-mode", dest="ppt_mode", choices=["origin_ole", "image_300dpi"], default="origin_ole", help="Embedding mode: editable Origin OLE (default) or lossless EMF-free 300 dpi image")
+    p_ppt.add_argument("--overwrite", dest="overwrite", action="store_true", default=False, help="Allow overwriting an existing output .pptx (backs up into _backups/)")
+
+    p_expc = sub.add_parser(
+        "export-compose",
+        help="Read-only EMF-free WYSIWYG re-exporter for a live-linked OriginPro compose_figure .opju (preserves user GUI edits)",
+    )
+    p_expc.add_argument("target", help="Path to composed .opju/.opj project containing a LayoutPage (read-only)")
+    p_expc.add_argument("-o", "--output", dest="output", required=True, help="Output .tif or .png path")
+    p_expc.add_argument("--layout-name", dest="layout_name", default=None, help="Target LayoutPage name (default: primary/first LayoutPage)")
+    p_expc.add_argument("--dpi", dest="dpi", type=int, default=300, help="Output DPI (default: 300)")
+    p_expc.add_argument("--crop", dest="crop", choices=["tight_in_page", "page", "tight"], default="tight_in_page", help="Outer margin crop mode (default: tight_in_page)")
+    p_expc.add_argument("--trim-pad-px", dest="trim_pad_px", type=int, default=24, help="White padding in px for tight crops (default: 24)")
+    p_expc.add_argument("--width-mm", dest="width_mm", type=float, default=None, help="Target physical width in mm (default: LayoutPage width)")
+    p_expc.add_argument("--tag-size-pt", dest="tag_size_pt", type=float, default=None, help="Optional physical font size override (pt) for (a)-(f) panel tags")
+    p_expc.add_argument("--layout-backend", dest="layout_backend", choices=["auto", "emf_free_direct", "native_expgraph"], default="auto", help="Export backend (default: auto -> EMF-free direct GraphPage compositor)")
+    p_expc.add_argument("--qa-preview", dest="qa_preview", action="store_true", default=False, help="Also save a <=960 px JPEG preview under _qa_previews/")
+    p_expc.add_argument("--overwrite", dest="overwrite", action="store_true", default=False, help="Allow overwriting existing output image")
+
+    p_sync = sub.add_parser(
+        "sync-layout",
+        help="Copy-first 1:1 LayoutPage geometry & tag synchronizer from a hand-tuned reference compose .opju to a target compose .opju",
+    )
+    p_sync.add_argument("--from", dest="reference_opju", required=True, help="Reference hand-tuned compose .opju (strictly read-only)")
+    p_sync.add_argument("--to", dest="target_opju", required=True, help="Target compose .opju with matching panel count")
+    p_sync.add_argument("-o", "--output", dest="output", default=None, help="Optional output .opju path (default: update --to when --overwrite is set)")
+    p_sync.add_argument("--layout-name", dest="layout_name", default=None, help="Optional LayoutPage name (default: primary LayoutPage)")
+    p_sync.add_argument("--no-sync-tags", dest="sync_tags", action="store_false", default=True, help="Sync only Panel_* rects without updating Tag_* positions/sizes")
+    p_sync.add_argument("--tag-size-pt", dest="tag_size_pt", type=float, default=None, help="Optional uniform tag font size (pt) applied to synced tags")
+    p_sync.add_argument("--export-tif", dest="export_tif", default=None, help="Optional output .tif path (or 'auto' for <output>.tif) to re-export via EMF-free compositor")
+    p_sync.add_argument("--dpi", dest="dpi", type=int, default=300, help="Export DPI when --export-tif is set (default: 300)")
+    p_sync.add_argument("--crop", dest="crop", choices=["tight_in_page", "page", "tight"], default="tight_in_page", help="Crop mode when --export-tif is set")
+    p_sync.add_argument("--overwrite", dest="overwrite", action="store_true", default=False, help="Allow overwriting target .opju / export .tif (backs up into _backups/)")
 
     sub.add_parser("list-modes", help="List all supported pipeline & declarative chart grammar modes")
     sub.add_parser("list-packs", help="List pluggable cross-science domain packs and supported extensions")
@@ -5213,6 +5293,13 @@ def main() -> None:
         default=None,
         help="Explicit batch identifier for --stage or --overwrite ledgers",
     )
+    p_run.add_argument(
+        "--clean-delivery",
+        dest="clean_delivery",
+        action="store_true",
+        default=False,
+        help="Remove transient QA/audit process files (_qa_previews, quality_audit.json, lock) after successful delivery",
+    )
 
     p_batch = sub.add_parser("run-batch", help="Execute multiple JSON task configs in one shared Origin session")
     p_batch.add_argument("configs", nargs="*", help="Config paths")
@@ -5225,6 +5312,7 @@ def main() -> None:
     p_batch.add_argument("--stage", dest="stage", action="store_true", default=False)
     p_batch.add_argument("--batch-id", dest="batch_id", default=None)
     p_batch.add_argument("--continue-on-error", dest="continue_on_error", action="store_true", default=False)
+    p_batch.add_argument("--clean-delivery", dest="clean_delivery", action="store_true", default=False)
 
     p_dep = sub.add_parser("deploy", help="Atomically promote a verified staged batch (_staging/<batch_id>) into target output_dir with pre-deploy backup")
     p_dep.add_argument("target", help="Target output_dir (or _staging/<batch_id> directory)")
@@ -5269,6 +5357,37 @@ def main() -> None:
                 pages=pages_list,
                 slide_size=str(getattr(args, "slide_size", "16:9") or "16:9"),
                 template_pptx=getattr(args, "template_pptx", None),
+                overwrite=bool(getattr(args, "overwrite", False)),
+                prefer_layout=bool(getattr(args, "prefer_layout", False)),
+                insert_into_pptx=getattr(args, "insert_into", None),
+                slide_index=getattr(args, "slide_index", None),
+                ppt_mode=str(getattr(args, "ppt_mode", "origin_ole") or "origin_ole"),
+            )
+        elif args.cmd == "export-compose":
+            out = origin_renderer.export_compose_opju(
+                args.target,
+                args.output,
+                layout_name=getattr(args, "layout_name", None),
+                dpi=int(getattr(args, "dpi", 300) or 300),
+                crop=str(getattr(args, "crop", "tight_in_page") or "tight_in_page"),
+                trim_pad_px=getattr(args, "trim_pad_px", 24),
+                target_width_mm=getattr(args, "width_mm", None),
+                tag_size_pt=getattr(args, "tag_size_pt", None),
+                layout_backend=str(getattr(args, "layout_backend", "auto") or "auto"),
+                make_qa_preview=bool(getattr(args, "qa_preview", False)),
+                overwrite=bool(getattr(args, "overwrite", False)),
+            )
+        elif args.cmd == "sync-layout":
+            out = origin_renderer.sync_compose_layout(
+                args.reference_opju,
+                args.target_opju,
+                output_opju=getattr(args, "output", None),
+                layout_name=getattr(args, "layout_name", None),
+                sync_tags=bool(getattr(args, "sync_tags", True)),
+                tag_size_pt=getattr(args, "tag_size_pt", None),
+                export_output=getattr(args, "export_tif", None),
+                dpi=int(getattr(args, "dpi", 300) or 300),
+                crop=str(getattr(args, "crop", "tight_in_page") or "tight_in_page"),
                 overwrite=bool(getattr(args, "overwrite", False)),
             )
         elif args.cmd == "deploy":
@@ -5421,6 +5540,7 @@ def main() -> None:
                 stage=bool(args.stage),
                 batch_id=args.batch_id,
                 continue_on_error=bool(args.continue_on_error),
+                clean_delivery=bool(getattr(args, "clean_delivery", False)),
             )
         else:
             out = cmd_run_config(
@@ -5434,6 +5554,7 @@ def main() -> None:
                 overwrite=bool(args.overwrite),
                 batch_id=args.batch_id,
                 visual_critic=getattr(args, "visual_critic", None),
+                clean_delivery=bool(getattr(args, "clean_delivery", False)),
             )
     except Exception as exc:
         if args.debug_traceback:
@@ -5448,7 +5569,7 @@ def main() -> None:
         sys.exit(2)
     if args.cmd == "propose" and isinstance(out, dict) and out.get("status") == "error":
         sys.exit(2)
-    if args.cmd in ("run", "run-batch", "deploy", "rollback", "audit-opju", "audit-paper", "export-ppt") and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
+    if args.cmd in ("run", "run-batch", "deploy", "rollback", "audit-opju", "audit-paper", "export-ppt", "export-compose", "sync-layout") and isinstance(out, dict) and out.get("status") not in ("success", "preflight_only"):
         sys.exit(2)
     if args.cmd in ("inspect-project", "preview-graph", "plan-edit", "apply-edit", "undo-edit") and isinstance(out, dict) and out.get("status") != "success":
         sys.exit(2)

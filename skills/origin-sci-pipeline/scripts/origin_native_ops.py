@@ -1934,6 +1934,513 @@ def _resolve_graph_selector(
 _format_graph_snap_for_compose = pio.format_graph_snap_for_compose
 
 
+def detect_image_plot_frame_and_ink_frac(img_path: str | Path) -> Optional[Dict[str, List[float]]]:
+    """Detect outer ink bbox and primary black plot-frame rectangle in normalized `[0..1]` fractions.
+
+    Handles both rectangular Cartesian panels and square heatmaps with a right-side colorbar by
+    clustering vertical border runs; falls back cleanly to the ink bbox when no crisp dark plot
+    frame exists (e.g., SEM/TEM micrographs or borderless schematics).
+    """
+    from PIL import Image as _PILImage
+
+    p = Path(img_path)
+    if not p.is_file() or p.suffix.lower() == ".svg":
+        return None
+    try:
+        with _PILImage.open(p) as im:
+            arr = np.asarray(im.convert("RGB"))
+    except Exception:
+        return None
+    if arr.ndim != 3 or arr.shape[0] < 16 or arr.shape[1] < 16:
+        return None
+
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    nonwhite = np.any(arr < 248, axis=2)
+    ys_ink, xs_ink = np.where(nonwhite)
+    if len(xs_ink) == 0 or len(ys_ink) == 0:
+        return {
+            "ink_rect_frac": [0.0, 0.0, 1.0, 1.0],
+            "frame_rect_frac": [0.0, 0.0, 1.0, 1.0],
+        }
+    ix0, iy0 = int(xs_ink.min()), int(ys_ink.min())
+    ix1, iy1 = int(xs_ink.max()) + 1, int(ys_ink.max()) + 1
+    ink_frac = [ix0 / float(w), iy0 / float(h), max(1, ix1 - ix0) / float(w), max(1, iy1 - iy0) / float(h)]
+
+    dark = (arr[:, :, 0] < 65) & (arr[:, :, 1] < 65) & (arr[:, :, 2] < 65)
+    row_cov = dark.sum(axis=1)
+    h_rows = np.where(row_cov >= max(12, int(0.32 * (ix1 - ix0))))[0]
+    if len(h_rows) >= 2:
+        # Cluster contiguous dark horizontal rows and keep thin spine bands (ignoring thick text/tick blocks)
+        h_bands: List[Tuple[int, int]] = []
+        b0 = int(h_rows[0])
+        bp = b0
+        for r_val in h_rows[1:]:
+            ri = int(r_val)
+            if ri > bp + 2:
+                h_bands.append((b0, bp))
+                b0 = ri
+            bp = ri
+        h_bands.append((b0, bp))
+        max_spine_thick = max(12, int(0.03 * h))
+        thin_h_bands = [b for b in h_bands if (b[1] - b[0] + 1) <= max_spine_thick]
+        cand_h_bands = thin_h_bands if len(thin_h_bands) >= 2 else h_bands
+        fy0, fy1 = int(cand_h_bands[0][0]), int(cand_h_bands[-1][1])
+        if (fy1 - fy0) >= max(12, int(0.25 * h)):
+            sub = dark[fy0 : fy1 + 1, :]
+            col_cov = sub.sum(axis=0)
+            v_cols = np.where(col_cov >= max(10, int(0.68 * (fy1 - fy0 + 1))))[0]
+            if len(v_cols) >= 2:
+                clusters: List[Tuple[int, int]] = []
+                c_start = int(v_cols[0])
+                c_prev = c_start
+                for c_val in v_cols[1:]:
+                    ci = int(c_val)
+                    if ci > c_prev + max(8, int(0.01 * w)):
+                        clusters.append((c_start, c_prev))
+                        c_start = ci
+                    c_prev = ci
+                clusters.append((c_start, c_prev))
+                if len(clusters) >= 2:
+                    fx0 = clusters[0][0]
+                    # Pick the first right border forming a frame width >= 25% of image width
+                    fx1 = clusters[-1][1]
+                    for cl_l, cl_r in clusters[1:]:
+                        if (cl_r - fx0) >= max(16, int(0.25 * w)):
+                            fx1 = cl_r
+                            break
+                    if (fx1 - fx0) >= max(16, int(0.25 * w)):
+                        frame_frac = [
+                            fx0 / float(w),
+                            fy0 / float(h),
+                            max(1, fx1 - fx0 + 1) / float(w),
+                            max(1, fy1 - fy0 + 1) / float(h),
+                        ]
+                        return {"ink_rect_frac": ink_frac, "frame_rect_frac": frame_frac}
+
+    return {"ink_rect_frac": ink_frac, "frame_rect_frac": list(ink_frac)}
+
+
+def _measure_live_graph_content_metrics(
+    op: Any,
+    gp: Any,
+    pe_folder: str,
+) -> Optional[Dict[str, List[float]]]:
+    """Measure primary Layer-1 plot-frame and outer ink fractions `[0..1]` on a live Origin GraphPage."""
+    if op is None or gp is None:
+        return None
+    try:
+        oc.set_lt_str_safe(op, "__so_cm_cd$", str(pe_folder or "/"))
+        op.lt_exec('pe_cd "%(__so_cm_cd$)";')
+        lp, tp, wp, hp, _uc, _ysl = ob._query_layer_rect_page_pct(op, gp, 1, {})
+        if wp <= 1.0 or hp <= 1.0:
+            return None
+        fx0 = max(0.0, min(0.95, lp / 100.0))
+        fy0 = max(0.0, min(0.95, tp / 100.0))
+        fw = max(0.05, min(1.0 - fx0, wp / 100.0))
+        fh = max(0.05, min(1.0 - fy0, hp / 100.0))
+
+        ix0, iy0 = fx0, fy0
+        ix1, iy1 = fx0 + fw, fy0 + fh
+
+        ob.activate_layer(op, gp, 1)
+        y_show_lbl = int(round(oc.lt_float_safe(op, "layer.y.showLabels") or 0))
+        x_show_lbl = int(round(oc.lt_float_safe(op, "layer.x.showLabels") or 0))
+        if y_show_lbl != 0:
+            ix0 = min(ix0, max(0.0, fx0 - 0.065))
+        if x_show_lbl != 0:
+            iy1 = max(iy1, min(1.0, fy0 + fh + 0.075))
+
+        for gobj_nm in ("XB", "YL", "YR", "XT", "SPECTRUM1", "COLORSCALE"):
+            bb = ob._query_grobj_lt_bbox_page_pct(op, gp, 1, gobj_nm, refresh=False)
+            if bb is None:
+                continue
+            bl, bt, bw, bh = bb
+            if bw <= 0.0 or bh <= 0.0:
+                continue
+            if -5.0 <= bl <= 105.0 and -5.0 <= bt <= 105.0:
+                ix0 = min(ix0, max(0.0, bl / 100.0))
+                iy0 = min(iy0, max(0.0, bt / 100.0))
+                ix1 = max(ix1, min(1.0, (bl + bw) / 100.0))
+                iy1 = max(iy1, min(1.0, (bt + bh) / 100.0))
+
+        # Ensure minimal symmetric padding around frame when axis titles are present
+        ix0 = max(0.0, ix0 - 0.008)
+        iy0 = max(0.0, iy0 - 0.008)
+        ix1 = min(1.0, ix1 + 0.008)
+        iy1 = min(1.0, iy1 + 0.008)
+        return {
+            "frame_rect_frac": [round(fx0, 6), round(fy0, 6), round(fw, 6), round(fh, 6)],
+            "ink_rect_frac": [round(ix0, 6), round(iy0, 6), round(max(0.05, ix1 - ix0), 6), round(max(0.05, iy1 - iy0), 6)],
+        }
+    except Exception:
+        return None
+    finally:
+        try:
+            op.lt_exec("del -vs __so_cm_cd$;")
+        except Exception:
+            pass
+
+
+def _load_pil_font_for_compose_tag(font_name: str, bold: bool, size_px: int) -> Any:
+    """Resolve a crisp TrueType font for EMF-free compose panel tags (`Times New Roman` / `Arial` + fallbacks)."""
+    from PIL import ImageFont as _PILFont
+
+    px = max(8, int(round(size_px)))
+    fl = str(font_name or "Times New Roman").strip().lower()
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    is_serif = any(tok in fl for tok in ("times", "serif", "georgia", "cambria", "garamond"))
+    if is_serif:
+        cands = (
+            ["timesbd.ttf", "Times New Roman Bold.ttf", "times.ttf", "georgiab.ttf", "DejaVuSerif-Bold.ttf"]
+            if bold
+            else ["times.ttf", "Times New Roman.ttf", "georgia.ttf", "DejaVuSerif.ttf"]
+        )
+    else:
+        cands = (
+            ["arialbd.ttf", "Arial Bold.ttf", "arial.ttf", "calibrib.ttf", "DejaVuSans-Bold.ttf"]
+            if bold
+            else ["arial.ttf", "Arial.ttf", "calibri.ttf", "DejaVuSans.ttf"]
+        )
+    for fn in cands:
+        fp = win_fonts / fn
+        if fp.is_file():
+            try:
+                return _PILFont.truetype(str(fp), size=px)
+            except Exception:
+                continue
+        try:
+            return _PILFont.truetype(fn, size=px)
+        except Exception:
+            continue
+    return _PILFont.load_default()
+
+
+def _export_compose_layout_emf_free(
+    op: Any,
+    layout_name: str,
+    out_dir: Path,
+    file_stem: str,
+    oc_dir: Path,
+    *,
+    target_w_mm: float,
+    tif_dpi: int = 300,
+    margin_mode: int = 2,
+    trim_pad_px: Optional[int] = None,
+    export_tif: bool = True,
+    tif_compression: str = "lzw",
+    export_png: bool = False,
+    make_qa_preview: bool = True,
+    qa_jpeg_quality: int = 82,
+    image_panel_paths: Optional[Dict[str, Path]] = None,
+    tag_size_pt_override: Optional[float] = None,
+    tag_font_default: str = "Times New Roman",
+    tag_bold_default: bool = True,
+    record_receipt: bool = True,
+) -> Dict[str, Any]:
+    """
+    EMF-free 1:1 WYSIWYG rasterizer for Origin `LayoutPage` compositions containing live-linked
+    `opju_graph` panels (optionally mixed with raster `image` panels).
+
+    Bypasses Origin 2024 headless COM `LayoutPage` `expGraph` Windows EMF metafile replay
+    (which causes hatched area fills, legend drift, horizontal text clipping, and vertical XB shifts)
+    by exporting each linked `GraphPage` directly at full-page 300/600 dpi and compositing onto a
+    high-resolution RGB canvas at exact `ComposeFig` logical-unit coordinates (`ImageChops.darker`),
+    followed by physical-pt `(a)-(f)` tags and exact `page` or `tight_in_page` cropping.
+    """
+    from PIL import Image as _PILImage, ImageChops as _PILChops, ImageDraw as _PILDraw
+
+    snap = ob.dump_layout_page_state(op, layout_name, oc_dir)
+    page_w_lu = int(snap.get("width_lu") or 0)
+    page_h_lu = int(snap.get("height_lu") or 0)
+    if page_w_lu <= 0 or page_h_lu <= 0:
+        raise RuntimeError(f"ERR_COMPOSE_EXPORT: LayoutPage '{layout_name}' has invalid dimensions ({page_w_lu}x{page_h_lu}).")
+
+    bfs = ob.list_project_pages_bfs(op, oc_dir)
+    folder_by_graph = {
+        str(r["name"]).lower(): str(r.get("pe_folder") or "/")
+        for r in bfs
+        if int(r.get("oc_type") or 0) == 3
+    }
+
+    objs = list(snap.get("objects") or [])
+    panels_all = [o for o in objs if o.get("kind") in ("graph", "image")]
+    tags_all = [o for o in objs if o.get("kind") == "tag"]
+    if not panels_all:
+        raise RuntimeError(f"ERR_COMPOSE_EXPORT: LayoutPage '{layout_name}' contains no panel objects to export.")
+
+    img_map_ci = {str(k).lower(): Path(v) for k, v in (image_panel_paths or {}).items()}
+    # Validate all image objects can be resolved (if any embedded image lacks a raster path, signal caller to fallback)
+    for po_chk in panels_all:
+        if po_chk.get("kind") == "image":
+            p_nm_ci = str(po_chk.get("name") or "").lower()
+            src_img = img_map_ci.get(p_nm_ci)
+            if src_img is None or not src_img.is_file() or src_img.suffix.lower() == ".svg":
+                return {"supported": False, "reason": f"embedded_or_svg_image:{po_chk.get('name')}"}
+
+    panel_dir = oc_dir / f"emf_free_panels_{uuid.uuid4().hex[:6]}"
+    panel_dir.mkdir(parents=True, exist_ok=True)
+    panel_rasters: Dict[str, Path] = {}
+    exported_graphs_cache: Dict[str, Path] = {}
+
+    # Preserve prior session export receipts so temporary per-panel exports inside `panel_dir`
+    # (which is deleted with `oc_dir`) never pollute `opju_snapshot['exports']` during audit.
+    prev_export_receipts = oc.get_session_export_receipts()
+    try:
+        for p_obj in panels_all:
+            obj_nm = str(p_obj.get("name") or "")
+            if p_obj.get("kind") == "image":
+                panel_rasters[obj_nm] = img_map_ci[obj_nm.lower()]
+                continue
+            gnm = str(p_obj.get("linked_graph") or "").strip()
+            if not gnm:
+                raise RuntimeError(f"ERR_COMPOSE_EXPORT: Graph panel '{obj_nm}' has empty linked_graph.")
+            g_key = gnm.lower()
+            if g_key in exported_graphs_cache:
+                panel_rasters[obj_nm] = exported_graphs_cache[g_key]
+                continue
+            fld = folder_by_graph.get(g_key, "/")
+            oc.set_lt_str_safe(op, "__so_ef_cd$", fld)
+            op.lt_exec('pe_cd "%(__so_ef_cd$)";')
+            gp = op.find_graph(gnm)
+            if gp is None:
+                raise RuntimeError(f"ERR_COMPOSE_EXPORT: Linked GraphPage '{gnm}' not found in folder '{fld}'.")
+
+            # Normalize GUI-saved `\l(1.1)\b( Text)` spacing transiently on the working session copy
+            try:
+                lg_i = gp[0].label("Legend")
+                if lg_i is not None:
+                    t_raw = str(getattr(lg_i, "text", "") or "")
+                    t_fix = ob._normalize_legend_swatch_spacing(t_raw)
+                    if t_fix != t_raw:
+                        lg_i.text = t_fix
+            except Exception:
+                pass
+
+            # Read real page width in inches so direct GraphPage export preserves exact physical typography!
+            pw_g_in = float(getattr(getattr(gp, "obj", None), "Width", 0.0) or 0.0)
+            if pw_g_in <= 0.5 or pw_g_in > 40.0:
+                pw_lt = oc.lt_float_safe(op, "page.width")
+                if pw_lt and math.isfinite(float(pw_lt)) and float(pw_lt) > 100.0:
+                    pw_g_in = float(pw_lt) / 1000.0
+                else:
+                    pw_g_in = 10.4
+            # Export direct panel at high enough resolution for crisp downsampling (min 300 dpi, or target dpi)
+            panel_dpi = max(300, int(tif_dpi))
+            figs_p = ob.export_origin_publication_figures(
+                op,
+                gp,
+                panel_dir,
+                f"ef_{_sanitize_file_stem(gnm, default='Graph')}",
+                width_in=pw_g_in,
+                tif_dpi=panel_dpi,
+                margin_mode=2,  # Exact full GraphPage bounds -> 1:1 match with LayoutPage rect_lu!
+                export_tif=True,
+                tif_compression="lzw",
+                export_png=False,
+                export_pdf=False,
+                make_qa_preview=False,
+                export_spec={
+                    "formats": ["tif"],
+                    "dpi": panel_dpi,
+                    "compression": "lzw",
+                    "crop": "page",
+                    "target_width_mm": pw_g_in * 25.4,
+                    "build_opju": False,
+                    "make_qa_preview": False,
+                },
+                prepare_page="preserve",
+                activate_cmd=f'pe_cd "{fld}"; win -a "{gnm}";',
+                linked_graphs=None,  # CRITICAL: Direct standalone GraphPage export (ZERO LayoutPage EMF!)
+            )
+            p_tif = Path(str(figs_p.get("tif") or ""))
+            if not p_tif.is_file():
+                raise RuntimeError(f"ERR_COMPOSE_EXPORT: Direct GraphPage export produced no TIFF for '{gnm}'.")
+            exported_graphs_cache[g_key] = p_tif
+            panel_rasters[obj_nm] = p_tif
+    finally:
+        oc.clear_session_export_receipts()
+        for _rec_prev in prev_export_receipts:
+            oc.record_export_receipt(_rec_prev)
+        try:
+            op.lt_exec("del -vs __so_ef_cd$;")
+        except Exception:
+            pass
+
+    # Supersampled internal raster canvas mapped 1:1 from LayoutPage LU (`1/1000 inch`).
+    dpi_eff = max(72, int(tif_dpi))
+    target_w_px = max(64, int(round((float(target_w_mm) / 25.4) * float(dpi_eff))))
+    # Compute internal scale (~2x final target resolution, capped cleanly for memory safety)
+    lu_to_px = max(0.30, min(0.75, (target_w_px * 1.8) / max(1.0, float(page_w_lu))))
+
+    is_page_crop = int(margin_mode) == 2
+    if is_page_crop:
+        min_x_lu, min_y_lu = 0, 0
+        max_x_lu, max_y_lu = page_w_lu, page_h_lu
+    else:
+        all_rects = [list(o["rect_lu"]) for o in panels_all + tags_all if o.get("rect_lu")]
+        min_x_lu = min(0, min(int(r[0]) for r in all_rects) - 80)
+        min_y_lu = min(0, min(int(r[1]) for r in all_rects) - 80)
+        max_x_lu = max(page_w_lu, max(int(r[0]) + int(r[2]) for r in all_rects) + 80)
+        max_y_lu = max(page_h_lu, max(int(r[1]) + int(r[3]) for r in all_rects) + 80)
+
+    cw = max(16, int(round((max_x_lu - min_x_lu) * lu_to_px)))
+    ch = max(16, int(round((max_y_lu - min_y_lu) * lu_to_px)))
+    canvas = _PILImage.new("RGB", (cw, ch), (255, 255, 255))
+
+    # Composite in explicit panel z-order using `ImageChops.darker` so overlapping transparent white
+    # margins around adjacent GraphPages NEVER erase neighbor axis labels or borders.
+    for p_obj in panels_all:
+        obj_nm = str(p_obj.get("name") or "")
+        rx, ry, rw, rh = [int(v) for v in p_obj["rect_lu"]]
+        if rw <= 0 or rh <= 0:
+            continue
+        px = int(round((rx - min_x_lu) * lu_to_px))
+        py = int(round((ry - min_y_lu) * lu_to_px))
+        pw = max(1, int(round(rw * lu_to_px)))
+        ph = max(1, int(round(rh * lu_to_px)))
+        with _PILImage.open(panel_rasters[obj_nm]) as im_p:
+            if im_p.mode in ("RGBA", "LA") or (im_p.mode == "P" and "transparency" in im_p.info):
+                im_rgba = im_p.convert("RGBA")
+                bg_w = _PILImage.new("RGBA", im_rgba.size, (255, 255, 255, 255))
+                im_rgb = _PILImage.alpha_composite(bg_w, im_rgba).convert("RGB")
+            else:
+                im_rgb = im_p.convert("RGB")
+            im_rgb = im_rgb.resize((pw, ph), _PILImage.Resampling.LANCZOS)
+        # Clip patch safely if panel extends slightly past canvas edge
+        dst_x0 = max(0, px)
+        dst_y0 = max(0, py)
+        dst_x1 = min(cw, px + pw)
+        dst_y1 = min(ch, py + ph)
+        if dst_x1 <= dst_x0 or dst_y1 <= dst_y0:
+            continue
+        sub_im = im_rgb.crop((dst_x0 - px, dst_y0 - py, dst_x1 - px, dst_y1 - py))
+        base_crop = canvas.crop((dst_x0, dst_y0, dst_x1, dst_y1))
+        canvas.paste(_PILChops.darker(base_crop, sub_im), (dst_x0, dst_y0))
+
+    # Determine final scaling ratio from internal pixels -> final 300/600 dpi pixels so tag point sizes are exact!
+    pad_eff = 0 if is_page_crop else (24 if trim_pad_px is None else max(0, int(trim_pad_px)))
+    if is_page_crop:
+        ref_content_w = float(cw)
+        inner_target_w = float(target_w_px)
+    else:
+        inv0 = _PILChops.invert(canvas)
+        bb0 = inv0.getbbox()
+        ref_content_w = float((bb0[2] - bb0[0]) if bb0 else cw)
+        inner_target_w = max(16.0, float(target_w_px - 2 * pad_eff))
+
+    scale_hi_to_final = inner_target_w / max(1.0, ref_content_w)
+
+    # Render crisp native-equivalent `(a)-(f)` tags at exact physical point size!
+    draw = _PILDraw.Draw(canvas)
+    for t_obj in tags_all:
+        txt = str(t_obj.get("text") or "").strip()
+        if not txt:
+            continue
+        rx, ry, _rw, _rh = [int(v) for v in t_obj["rect_lu"]]
+        tx = int(round((rx - min_x_lu) * lu_to_px))
+        ty = int(round((ry - min_y_lu) * lu_to_px))
+        t_pt = float(tag_size_pt_override) if tag_size_pt_override is not None else float(t_obj.get("size_pt") or 10.0)
+        t_font_nm = str(t_obj.get("font") or tag_font_default or "Times New Roman").strip()
+        t_bold = bool(t_obj.get("bold")) if t_obj.get("bold") is not None else bool(tag_bold_default)
+        t_col_hex = str(t_obj.get("color") or "#000000").strip()
+        try:
+            t_rgb = ot.parse_hex_rgb(t_col_hex)
+        except Exception:
+            t_rgb = (0, 0, 0)
+        tag_px_final = max(6.0, t_pt * (float(dpi_eff) / 72.0))
+        tag_px_hi = max(10, int(round(tag_px_final / max(1e-6, scale_hi_to_final))))
+        pil_fnt = _load_pil_font_for_compose_tag(t_font_nm, t_bold, tag_px_hi)
+        draw.text((max(0, tx), max(0, ty)), txt, fill=t_rgb, font=pil_fnt)
+
+    if is_page_crop:
+        final_w_px = target_w_px
+        final_h_px = max(16, int(round(ch * (final_w_px / float(cw)))))
+        final_im = canvas.resize((final_w_px, final_h_px), _PILImage.Resampling.LANCZOS)
+    else:
+        inv2 = _PILChops.invert(canvas)
+        bb2 = inv2.getbbox()
+        cropped = canvas.crop(bb2) if bb2 else canvas
+        inner_w = max(16, target_w_px - 2 * pad_eff)
+        inner_h = max(16, int(round(cropped.height * (inner_w / float(cropped.width)))))
+        resized = cropped.resize((inner_w, inner_h), _PILImage.Resampling.LANCZOS)
+        final_im = _PILImage.new("RGB", (target_w_px, inner_h + 2 * pad_eff), (255, 255, 255))
+        final_im.paste(resized, (pad_eff, pad_eff))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    res_figs: Dict[str, str] = {}
+    req_w_in = round(float(target_w_mm) / 25.4, 6)
+    trim_meta = (
+        {"trimmed_margin": True, "post_trim_size_px": [int(final_im.width), int(final_im.height)]}
+        if not is_page_crop
+        else {}
+    )
+    if export_tif:
+        tif_path = (out_dir / f"{file_stem}.tif").resolve()
+        comp_arg = "tiff_lzw" if str(tif_compression or "lzw").strip().lower() == "lzw" else None
+        save_kw: Dict[str, Any] = {"format": "TIFF", "dpi": (dpi_eff, dpi_eff)}
+        if comp_arg:
+            save_kw["compression"] = comp_arg
+        final_im.save(tif_path, **save_kw)
+        res_figs["tif"] = str(tif_path)
+        if record_receipt:
+            oc.record_export_receipt(
+                {
+                    "graph_name": layout_name,
+                    "format": "tif",
+                    "path": str(tif_path),
+                    "requested": True,
+                    "backend": "emf_free_direct",
+                    "requested_margin": int(margin_mode),
+                    "effective_margin": 2 if is_page_crop else None,
+                    "requested_width_in": req_w_in,
+                    "requested_dpi": dpi_eff,
+                    "image_size_px": [int(final_im.width), int(final_im.height)],
+                    **trim_meta,
+                }
+            )
+    if export_png:
+        png_path = (out_dir / f"{file_stem}.png").resolve()
+        final_im.save(png_path, format="PNG", dpi=(dpi_eff, dpi_eff))
+        res_figs["png"] = str(png_path)
+        if record_receipt:
+            oc.record_export_receipt(
+                {
+                    "graph_name": layout_name,
+                    "format": "png",
+                    "path": str(png_path),
+                    "requested": True,
+                    "backend": "emf_free_direct",
+                    "requested_margin": int(margin_mode),
+                    "effective_margin": 2 if is_page_crop else None,
+                    "requested_width_in": req_w_in,
+                    "requested_dpi": dpi_eff,
+                    "image_size_px": [int(final_im.width), int(final_im.height)],
+                    **trim_meta,
+                }
+            )
+    if make_qa_preview:
+        qa_src = res_figs.get("png") or res_figs.get("tif")
+        if qa_src:
+            res_figs["qa_preview_jpg"] = ob._save_qa_preview_jpeg_locksafe(
+                Path(qa_src),
+                out_dir,
+                file_stem,
+                graph_name=layout_name,
+                margin_mode=margin_mode,
+                quality=qa_jpeg_quality,
+            )
+
+    return {
+        "supported": True,
+        "backend": "emf_free_direct",
+        "figures": res_figs,
+        "size_px": [int(final_im.width), int(final_im.height)],
+        "dpi": dpi_eff,
+        "panels_exported": len(panels_all),
+        "tags_drawn": len(tags_all),
+    }
+
+
 def _build_svg_tag_markup(
     tag_text: str,
     *,
@@ -2145,6 +2652,10 @@ def compose_figure_origin(
     build_opju_flag = bool(exp_spec.get("build_opju", True))
     crop_mode = str(exp_spec.get("crop") or "page").strip().lower()
     margin_mode = 2 if crop_mode == "page" else int(exp_spec.get("margin_mode", 2))
+    layout_backend_req = str(exp_spec.get("layout_backend") or "auto").strip().lower()
+    if layout_backend_req not in ("auto", "emf_free_direct", "native_expgraph"):
+        layout_backend_req = "auto"
+    align_mode_req = str(layout_cfg.get("align_mode") or "slot_outer").strip().lower()
 
     # Determine output `.opju` path
     if out_opju is not None:
@@ -2235,6 +2746,7 @@ def compose_figure_origin(
 
         # Validate & read image intrinsic dimensions + pre-session SHA-256 up front (F1)
         intrinsic_sizes: Dict[str, Tuple[float, float]] = {}
+        panel_content_metrics: Dict[str, Dict[str, Any]] = {}
         svg_needs_post_insert_size: set[str] = set()
         all_source_images: List[str] = []
         image_source_records: List[Dict[str, Any]] = []
@@ -2267,6 +2779,13 @@ def compose_figure_origin(
                     )
                 if wh is not None:
                     intrinsic_sizes[pid] = wh
+                    if align_mode_req == "plot_frame" or str(panel_tags_cfg.get("anchor") or "").lower() in (
+                        "frame_top_left",
+                        "column_left_above_frame",
+                    ):
+                        im_cm = detect_image_plot_frame_and_ink_frac(img_p)
+                        if im_cm is not None:
+                            panel_content_metrics[pid] = im_cm
                 else:
                     svg_needs_post_insert_size.add(pid)
 
@@ -2464,6 +2983,26 @@ def compose_figure_origin(
                         ph_g = float(sel_g.get("page_height") or 0.0)
                         if pw_g > 0.0 and ph_g > 0.0:
                             intrinsic_sizes[pid] = (pw_g, ph_g)
+                        if align_mode_req == "plot_frame" or str(panel_tags_cfg.get("anchor") or "").lower() in (
+                            "frame_top_left",
+                            "column_left_above_frame",
+                        ):
+                            g_fld_pre = str(sel_g.get("pe_folder") or "/")
+                            g_nm_pre = str(sel_g.get("name") or "")
+                            try:
+                                oc.set_lt_str_safe(op, "__so_pre_cd$", g_fld_pre)
+                                op.lt_exec('pe_cd "%(__so_pre_cd$)";')
+                                gp_pre = op.find_graph(g_nm_pre)
+                                g_cm = _measure_live_graph_content_metrics(op, gp_pre, g_fld_pre)
+                                if g_cm is not None:
+                                    panel_content_metrics[pid] = g_cm
+                            except Exception:
+                                pass
+                            finally:
+                                try:
+                                    op.lt_exec("del -vs __so_pre_cd$;")
+                                except Exception:
+                                    pass
 
                 # 3b. Create clean master composite project and import each unique source into `/Panels/<sid>_<stem>`
                 op.new()
@@ -2585,13 +3124,14 @@ def compose_figure_origin(
                     intrinsic_sizes[pid] = (float(nat_w), float(nat_h))
                     pre_inserted_image_objs[pid] = imgo
 
-                # 3e. Pass 2 Layout Geometry Solve with COMPLETE live intrinsic_sizes
+                # 3e. Pass 2 Layout Geometry Solve with COMPLETE live intrinsic_sizes & plot-frame metrics
                 final_plan = cg.solve_compose_layout_mm(
                     canvas_cfg,
                     layout_cfg,
                     panels_cfg,
                     panel_tags=panel_tags_cfg,
                     intrinsic_sizes=intrinsic_sizes,
+                    panel_content_metrics=(panel_content_metrics or None),
                 )
                 for adv in (final_plan.get("advisories") or ()):
                     w_item = {"level": "warning", "code": "WARN_COMPOSE_ADVISORY", "detail": str(adv)}
@@ -2856,40 +3396,95 @@ def compose_figure_origin(
                     p_rec["tag_backend"] = "svg_vector" if svg_inserted else "grobj_text"
                     p_rec["tag_metadata"] = meta_str
 
-                # 3g. Export Publication Figures from LayoutPage (`ob.export_origin_publication_figures` + 24-bit RGB LZW TIFF guard!)
+                # 3g. Export Publication Figures from LayoutPage.
+                # On Windows COM with live-linked `opju_graph` panels, default `layout_backend='auto'`
+                # uses EMF-Free Direct GraphPage Compositing for raster TIFF/PNG (1:1 WYSIWYG, zero
+                # LayoutPage EMF swatch-hatching / XB-shift / legend-drift) while preserving the 100%
+                # native live-linked `ComposeFig` `.opju` and native vector PDF export when requested.
                 lay_adapter = _ComposeLayoutPageAdapter(actual_layout_name, lay_com)
                 target_w_mm = float(exp_spec.get("target_width_mm") or final_plan["canvas_mm"]["width_mm"])
                 target_w_in = target_w_mm / 25.4
-                with _shield_layout_native_tags_for_com_export(
-                    op,
-                    actual_layout_name,
-                    lay_com,
-                    native_tag_shield_items,
-                    tag_svg_dir,
-                    oc_dir,
-                ):
-                    exp_figs = ob.export_origin_publication_figures(
+                image_panel_paths_by_obj: Dict[str, Path] = {}
+                for pr_i in panel_receipts:
+                    if pr_i.get("kind") == "image":
+                        p_src_cfg = panel_by_id.get(str(pr_i.get("panel_id") or ""))
+                        if p_src_cfg and p_src_cfg.get("source_image"):
+                            image_panel_paths_by_obj[str(pr_i["object_name"])] = Path(str(p_src_cfg["source_image"])).resolve()
+
+                want_emf_free_raster = (
+                    (export_tif or export_png)
+                    and bool(imported_graph_records)
+                    and (
+                        layout_backend_req == "emf_free_direct"
+                        or (layout_backend_req == "auto" and ob._needs_com_text_shield())
+                    )
+                )
+                layout_backend_used = "native_expgraph"
+                exp_figs: Dict[str, str] = {}
+                need_native_raster = bool(export_tif or export_png)
+                if want_emf_free_raster:
+                    ef_res = _export_compose_layout_emf_free(
                         op,
-                        lay_adapter,
+                        actual_layout_name,
                         out_p,
                         file_stem,
-                        width_in=target_w_in,
-                        make_qa_preview=make_qa_preview,
-                        export_pdf=export_pdf,
+                        oc_dir,
+                        target_w_mm=target_w_mm,
                         tif_dpi=tif_dpi,
                         margin_mode=margin_mode,
                         trim_pad_px=exp_spec.get("trim_pad_px"),
                         export_tif=export_tif,
                         tif_compression=tif_compression,
                         export_png=export_png,
-                        prepare_page="preserve",
-                        activate_cmd=f'pe_cd /; win -a "{actual_layout_name}";',
+                        make_qa_preview=make_qa_preview,
                         qa_jpeg_quality=82,
-                        linked_graphs=[
-                            (str(r.get("pe_folder") or "/"), str(r["graph_name"]))
-                            for r in imported_graph_records
-                        ],
+                        image_panel_paths=image_panel_paths_by_obj,
+                        tag_font_default=tag_font,
+                        tag_bold_default=tag_bold,
                     )
+                    if ef_res.get("supported"):
+                        exp_figs.update(ef_res.get("figures") or {})
+                        layout_backend_used = "emf_free_direct"
+                        need_native_raster = False
+                    elif layout_backend_req == "emf_free_direct":
+                        raise RuntimeError(
+                            f"ERR_COMPOSE_EXPORT: layout_backend='emf_free_direct' unavailable ({ef_res.get('reason')})."
+                        )
+
+                if need_native_raster or export_pdf:
+                    with _shield_layout_native_tags_for_com_export(
+                        op,
+                        actual_layout_name,
+                        lay_com,
+                        native_tag_shield_items,
+                        tag_svg_dir,
+                        oc_dir,
+                    ):
+                        nat_figs = ob.export_origin_publication_figures(
+                            op,
+                            lay_adapter,
+                            out_p,
+                            file_stem,
+                            width_in=target_w_in,
+                            make_qa_preview=(make_qa_preview and "qa_preview_jpg" not in exp_figs),
+                            export_pdf=export_pdf,
+                            tif_dpi=tif_dpi,
+                            margin_mode=margin_mode,
+                            trim_pad_px=exp_spec.get("trim_pad_px"),
+                            export_tif=(export_tif and need_native_raster),
+                            tif_compression=tif_compression,
+                            export_png=(export_png and need_native_raster),
+                            prepare_page="preserve",
+                            activate_cmd=f'pe_cd /; win -a "{actual_layout_name}";',
+                            qa_jpeg_quality=82,
+                            linked_graphs=[
+                                (str(r.get("pe_folder") or "/"), str(r["graph_name"]))
+                                for r in imported_graph_records
+                            ],
+                        )
+                    exp_figs.update(nat_figs)
+                    if layout_backend_used == "emf_free_direct" and export_pdf:
+                        layout_backend_used = "emf_free_direct+native_pdf"
                 figures_out.update(exp_figs)
                 for fk in ("tif", "png", "pdf"):
                     if exp_figs.get(fk):
@@ -3018,10 +3613,13 @@ def compose_figure_origin(
         compose_receipt = {
             "schema_version": 1,
             "layout_name": prim_layout_entry["name"],
+            "align_mode": str(final_plan.get("align_mode") or "slot_outer"),
+            "layout_backend_used": layout_backend_used,
             "canvas_mm": dict(final_plan["canvas_mm"]),
             "canvas_lu": dict(final_plan["canvas_lu"]),
             "journal_spec": cfg.get("journal_spec"),
             "overlap_pairs": list(final_plan.get("overlap_pairs") or []),
+            "margin_overlap_pairs": list(final_plan.get("margin_overlap_pairs") or []),
             "sources": source_receipts,
             "panels": panel_receipts,
             "reopen_verified": bool(reopen_verified),
@@ -3075,6 +3673,513 @@ def compose_figure_origin(
         }
 
 
+def export_compose_opju(
+    source_opju: str | Path,
+    output_path: str | Path,
+    *,
+    layout_name: Optional[str] = None,
+    dpi: int = 300,
+    crop: str = "tight_in_page",
+    trim_pad_px: Optional[int] = 24,
+    target_width_mm: Optional[float] = None,
+    tag_size_pt: Optional[float] = None,
+    layout_backend: str = "auto",
+    make_qa_preview: bool = False,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    Strictly read-only copy-first re-exporter for a live-linked OriginPro `compose_figure` `.opju`
+    (e.g., after the user hand-tunes panel positions, legends, or annotations in Origin GUI).
+
+    Never modifies `source_opju`; exports 24-bit RGB LZW `.tif` or `.png` using the EMF-free direct
+    GraphPage compositor by default so hand-tuned layouts render 1:1 WYSIWYG.
+    """
+    src_p = Path(source_opju).resolve()
+    if not src_p.is_file() or src_p.suffix.lower() not in (".opju", ".opj"):
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_SOURCE_NOT_FOUND",
+            "detail": f"Source Origin project not found or unsupported extension: {src_p}",
+        }
+    out_p = Path(output_path).resolve()
+    ext_l = out_p.suffix.lower()
+    if ext_l not in (".tif", ".tiff", ".png"):
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_INVALID_ARGUMENT",
+            "detail": f"Output path must end with .tif/.tiff or .png: {out_p}",
+        }
+    if out_p.exists() and not overwrite:
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+            "detail": f"Target output already exists ({out_p.name}); pass --overwrite or choose a fresh path.",
+        }
+    lb_norm = str(layout_backend or "auto").strip().lower()
+    if lb_norm not in ("auto", "emf_free_direct", "native_expgraph"):
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_INVALID_ARGUMENT",
+            "detail": f"Unsupported layout_backend {layout_backend!r}; expected 'auto'|'emf_free_direct'|'native_expgraph'.",
+        }
+    crop_norm = str(crop or "tight_in_page").strip().lower().replace("-", "_")
+    margin_mode = 2 if crop_norm == "page" else (1 if crop_norm == "tight" else 3)
+    dpi_eff = max(72, int(dpi or 300))
+    src_sha_before = tc.sha256_file(src_p)
+    s_state: Dict[str, bool] = {"entered": False}
+    tmp_dir = Path(tempfile.mkdtemp(prefix="sciorigin_exp_compose_"))
+    try:
+        work_opju = tmp_dir / f"ro_{src_p.name}"
+        shutil.copy2(src_p, work_opju)
+        oc_dir = tmp_dir / "oc"
+        oc_dir.mkdir(parents=True, exist_ok=True)
+        out_stage = tmp_dir / "out"
+        out_stage.mkdir(parents=True, exist_ok=True)
+        is_tif = ext_l in (".tif", ".tiff")
+        stem = out_p.stem
+
+        with _tracked_origin_session(s_state) as op:
+            ob.open_working_project(op, work_opju, readonly=True)
+            oc.ensure_compose_oc_loaded(op, oc_dir)
+            avail_layouts = ob.list_layout_pages_in_project(op, oc_dir)
+            if not avail_layouts:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_LAYOUT_NOT_FOUND",
+                    "detail": f"No LayoutPage found in {src_p.name}.",
+                }
+            if layout_name and str(layout_name).strip():
+                req_ln = str(layout_name).strip()
+                hit_ln = next((n for n in avail_layouts if n.casefold() == req_ln.casefold()), None)
+                if hit_ln is None:
+                    return {
+                        "status": "error",
+                        "execution_mode": "origin_native",
+                        "error_code": "ERR_LAYOUT_NOT_FOUND",
+                        "detail": f"LayoutPage {req_ln!r} not found in {src_p.name}; available: {avail_layouts}",
+                    }
+                lay_nm = hit_ln
+            else:
+                lay_nm = avail_layouts[0]
+
+            snap = ob.dump_layout_page_state(op, lay_nm, oc_dir)
+            eff_w_mm = float(target_width_mm) if (target_width_mm and float(target_width_mm) > 0.0) else (
+                float(snap.get("width_lu") or 7205) / 1000.0 * 25.4
+            )
+            backend_used = "native_expgraph"
+            figs_out: Dict[str, str] = {}
+            size_px: Optional[List[int]] = None
+
+            if lb_norm in ("auto", "emf_free_direct"):
+                ef = _export_compose_layout_emf_free(
+                    op,
+                    lay_nm,
+                    out_stage,
+                    stem,
+                    oc_dir,
+                    target_w_mm=eff_w_mm,
+                    tif_dpi=dpi_eff,
+                    margin_mode=margin_mode,
+                    trim_pad_px=(None if margin_mode == 2 else trim_pad_px),
+                    export_tif=is_tif,
+                    tif_compression="lzw",
+                    export_png=(not is_tif),
+                    make_qa_preview=bool(make_qa_preview),
+                    tag_size_pt_override=tag_size_pt,
+                    record_receipt=False,
+                )
+                if ef.get("supported"):
+                    figs_out = dict(ef.get("figures") or {})
+                    backend_used = "emf_free_direct"
+                    size_px = ef.get("size_px")
+                elif lb_norm == "emf_free_direct":
+                    return {
+                        "status": "error",
+                        "execution_mode": "origin_native",
+                        "error_code": "ERR_COMPOSE_EXPORT",
+                        "detail": f"EMF-free export unsupported for {src_p.name}: {ef.get('reason')}",
+                    }
+
+            if not figs_out:
+                bfs = ob.list_project_pages_bfs(op, oc_dir)
+                linked = [
+                    (str(r.get("pe_folder") or "/"), str(r["name"]))
+                    for r in bfs
+                    if int(r.get("oc_type") or 0) == 3
+                ]
+                op.lt_exec(f'pe_cd /; win -a "{lay_nm}";')
+                lay_com = op.po.Pages(lay_nm)
+                lay_adapter = _ComposeLayoutPageAdapter(lay_nm, lay_com)
+                tag_items: List[Dict[str, Any]] = []
+                for tob in snap.get("objects") or []:
+                    if tob.get("kind") == "tag":
+                        t_txt = str(tob.get("text") or "").strip()
+                        rl = list(tob.get("rect_lu") or [0, 0, 120, 120])
+                        t_pt = float(tag_size_pt) if tag_size_pt is not None else float(tob.get("size_pt") or 10.0)
+                        svg_b, tw, th = _build_svg_tag_markup(
+                            t_txt,
+                            font=str(tob.get("font") or "Times New Roman"),
+                            bold=(bool(tob.get("bold")) if tob.get("bold") is not None else True),
+                            size_pt=t_pt,
+                            color=str(tob.get("color") or "#000000"),
+                        )
+                        tag_items.append(
+                            {
+                                "tag_object_name": str(tob["name"]),
+                                "svg_body": svg_b,
+                                "meta_str": f"tag:{t_txt}",
+                                "shield_rect_lu": [int(rl[0]), int(rl[1]), int(tw), int(th)],
+                            }
+                        )
+                with _shield_layout_native_tags_for_com_export(
+                    op, lay_nm, lay_com, tag_items, oc_dir / "tag_svgs", oc_dir
+                ):
+                    figs_out = ob.export_origin_publication_figures(
+                        op,
+                        lay_adapter,
+                        out_stage,
+                        stem,
+                        width_in=eff_w_mm / 25.4,
+                        tif_dpi=dpi_eff,
+                        margin_mode=margin_mode,
+                        trim_pad_px=(None if margin_mode == 2 else trim_pad_px),
+                        export_tif=is_tif,
+                        tif_compression="lzw",
+                        export_png=(not is_tif),
+                        export_pdf=False,
+                        make_qa_preview=bool(make_qa_preview),
+                        prepare_page="preserve",
+                        activate_cmd=f'pe_cd /; win -a "{lay_nm}";',
+                        linked_graphs=linked,
+                    )
+                backend_used = "native_expgraph"
+
+        produced = Path(str(figs_out.get("tif" if is_tif else "png") or ""))
+        if not produced.is_file():
+            return {
+                "status": "error",
+                "execution_mode": "origin_native",
+                "error_code": "ERR_COMPOSE_EXPORT",
+                "detail": f"Export did not produce expected image file from {src_p.name}.",
+            }
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        staged_dst = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{out_p.suffix}")
+        shutil.copy2(produced, staged_dst)
+        os.replace(staged_dst, out_p)
+
+        qa_dst: Optional[str] = None
+        if make_qa_preview and figs_out.get("qa_preview_jpg"):
+            qa_src_p = Path(figs_out["qa_preview_jpg"])
+            if qa_src_p.is_file():
+                qa_dir = out_p.parent / "_qa_previews"
+                qa_dir.mkdir(parents=True, exist_ok=True)
+                qa_target = qa_dir / f"{out_p.stem}_preview.jpg"
+                shutil.copy2(qa_src_p, qa_target)
+                qa_dst = str(qa_target)
+
+        if size_px is None:
+            try:
+                from PIL import Image as _PILImCheck
+
+                with _PILImCheck.open(out_p) as im_c:
+                    size_px = [int(im_c.width), int(im_c.height)]
+            except Exception:
+                size_px = None
+
+        src_sha_after = tc.sha256_file(src_p)
+        return {
+            "status": "success",
+            "execution_mode": "origin_native",
+            "layout_name": lay_nm,
+            "layout_backend_used": backend_used,
+            "source_opju": str(src_p),
+            "source_unchanged": bool(src_sha_after == src_sha_before),
+            "output": str(out_p),
+            "output_sha256": tc.sha256_file(out_p),
+            "dpi": dpi_eff,
+            "crop": crop_norm,
+            "size_px": size_px,
+            "qa_preview_jpg": qa_dst,
+            "session_entered": bool(s_state["entered"]),
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "execution_mode": "origin_native" if s_state["entered"] else "error",
+            "error_code": _extract_error_code(exc, "ERR_COMPOSE_EXPORT"),
+            "detail": str(exc),
+            "session_entered": bool(s_state["entered"]),
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def sync_compose_layout(
+    reference_opju: str | Path,
+    target_opju: str | Path,
+    *,
+    output_opju: Optional[str | Path] = None,
+    layout_name: Optional[str] = None,
+    sync_tags: bool = True,
+    tag_size_pt: Optional[float] = None,
+    export_output: Optional[str | Path] = None,
+    dpi: int = 300,
+    crop: str = "tight_in_page",
+    trim_pad_px: Optional[int] = 24,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """
+    1:1 copy-first layout synchronizer between two live-linked OriginPro `compose_figure` `.opju`s.
+
+    Extracts exact canvas dimensions, `Panel_*` rects, and `Tag_*` rects/font sizes from a user's
+    hand-tuned reference `.opju` and applies them cleanly to a matching-topology target `.opju`
+    (never modifying `reference_opju`; refusing in-place overwrite of `target_opju` unless
+    `overwrite=True`, with automatic pre-overwrite backup under `_backups/`).
+    """
+    ref_p = Path(reference_opju).resolve()
+    tgt_p = Path(target_opju).resolve()
+    if not ref_p.is_file() or ref_p.suffix.lower() not in (".opju", ".opj"):
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_SOURCE_NOT_FOUND",
+            "detail": f"Reference Origin project not found: {ref_p}",
+        }
+    if not tgt_p.is_file() or tgt_p.suffix.lower() not in (".opju", ".opj"):
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_SOURCE_NOT_FOUND",
+            "detail": f"Target Origin project not found: {tgt_p}",
+        }
+    out_p = Path(output_opju).resolve() if (output_opju and str(output_opju).strip()) else tgt_p
+    in_place = os.path.normcase(str(out_p)) == os.path.normcase(str(tgt_p))
+    if out_p.exists() and not overwrite:
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+            "detail": (
+                f"Output .opju already exists ({out_p.name}); pass --overwrite (auto-backs up to _backups/) "
+                "or specify a fresh -o <output.opju>."
+            ),
+        }
+    if os.path.normcase(str(out_p)) == os.path.normcase(str(ref_p)):
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_COMPOSE_SOURCE_ALIAS",
+            "detail": "Output .opju cannot overwrite reference_opju.",
+        }
+
+    ref_sha_before = tc.sha256_file(ref_p)
+    s_state: Dict[str, bool] = {"entered": False}
+    tmp_dir = Path(tempfile.mkdtemp(prefix="sciorigin_sync_layout_"))
+    try:
+        work_ref = tmp_dir / f"ref_{ref_p.name}"
+        work_tgt = tmp_dir / f"tgt_{tgt_p.name}"
+        shutil.copy2(ref_p, work_ref)
+        shutil.copy2(tgt_p, work_tgt)
+        oc_dir = tmp_dir / "oc"
+        oc_dir.mkdir(parents=True, exist_ok=True)
+
+        applied_panels: List[Dict[str, Any]] = []
+        applied_tags: List[Dict[str, Any]] = []
+        ref_lay_nm = ""
+        tgt_lay_nm = ""
+
+        with _tracked_origin_session(s_state) as op:
+            # 1. Inspect reference LayoutPage read-only
+            ob.open_working_project(op, work_ref, readonly=True)
+            oc.ensure_compose_oc_loaded(op, oc_dir)
+            ref_layouts = ob.list_layout_pages_in_project(op, oc_dir)
+            if not ref_layouts:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_LAYOUT_NOT_FOUND",
+                    "detail": f"No LayoutPage found in reference project {ref_p.name}.",
+                }
+            ref_lay_nm = (
+                next((n for n in ref_layouts if n.casefold() == str(layout_name).strip().casefold()), None)
+                if (layout_name and str(layout_name).strip())
+                else ref_layouts[0]
+            ) or ""
+            if not ref_lay_nm:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_LAYOUT_NOT_FOUND",
+                    "detail": f"LayoutPage {layout_name!r} not found in reference {ref_p.name}; available: {ref_layouts}",
+                }
+            ref_snap = ob.dump_layout_page_state(op, ref_lay_nm, oc_dir)
+            ref_w_lu = int(ref_snap.get("width_lu") or 0)
+            ref_h_lu = int(ref_snap.get("height_lu") or 0)
+            ref_objs = list(ref_snap.get("objects") or [])
+            ref_panels = sorted(
+                [o for o in ref_objs if o.get("kind") in ("graph", "image")],
+                key=lambda o: str(o.get("name") or "").casefold(),
+            )
+            ref_tags = sorted(
+                [o for o in ref_objs if o.get("kind") == "tag"],
+                key=lambda o: str(o.get("name") or "").casefold(),
+            )
+            op.new()
+
+            # 2. Open target working copy, verify topology parity, apply exact rects & tag sizes
+            ob.open_working_project(op, work_tgt, readonly=False)
+            oc.ensure_compose_oc_loaded(op, oc_dir)
+            tgt_layouts = ob.list_layout_pages_in_project(op, oc_dir)
+            if not tgt_layouts:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_LAYOUT_NOT_FOUND",
+                    "detail": f"No LayoutPage found in target project {tgt_p.name}.",
+                }
+            tgt_lay_nm = (
+                next((n for n in tgt_layouts if n.casefold() == str(layout_name).strip().casefold()), None)
+                if (layout_name and str(layout_name).strip())
+                else tgt_layouts[0]
+            ) or ""
+            if not tgt_lay_nm:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_LAYOUT_NOT_FOUND",
+                    "detail": f"LayoutPage {layout_name!r} not found in target {tgt_p.name}; available: {tgt_layouts}",
+                }
+            tgt_snap = ob.dump_layout_page_state(op, tgt_lay_nm, oc_dir)
+            tgt_objs = list(tgt_snap.get("objects") or [])
+            tgt_panels = sorted(
+                [o for o in tgt_objs if o.get("kind") in ("graph", "image")],
+                key=lambda o: str(o.get("name") or "").casefold(),
+            )
+            tgt_tags = sorted(
+                [o for o in tgt_objs if o.get("kind") == "tag"],
+                key=lambda o: str(o.get("name") or "").casefold(),
+            )
+            if len(ref_panels) != len(tgt_panels):
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_SYNC_LAYOUT_MISMATCH",
+                    "detail": (
+                        f"Panel count mismatch between reference '{ref_p.name}' ({len(ref_panels)} panels) "
+                        f"and target '{tgt_p.name}' ({len(tgt_panels)} panels)."
+                    ),
+                }
+
+            op.lt_exec(
+                f'pe_cd /; win -a "{tgt_lay_nm}"; '
+                f"page.unit = 1; page.width = {ref_w_lu}; page.height = {ref_h_lu};"
+            )
+            ref_panel_by_ci = {str(o["name"]).casefold(): o for o in ref_panels}
+            for idx_p, tp_obj in enumerate(tgt_panels):
+                t_nm = str(tp_obj["name"])
+                rp_obj = ref_panel_by_ci.get(t_nm.casefold(), ref_panels[idx_p])
+                rect_lu = [int(v) for v in rp_obj["rect_lu"]]
+                oc.compose_layout_set_obj_rect(op, tgt_lay_nm, t_nm, rect_lu, oc_dir)
+                applied_panels.append({"target": t_nm, "from": str(rp_obj["name"]), "rect_lu": rect_lu})
+
+            if sync_tags and ref_tags and tgt_tags:
+                ref_tag_by_ci = {str(o["name"]).casefold(): o for o in ref_tags}
+                for idx_t, tt_obj in enumerate(tgt_tags):
+                    if idx_t >= len(ref_tags) and str(tt_obj["name"]).casefold() not in ref_tag_by_ci:
+                        continue
+                    t_nm = str(tt_obj["name"])
+                    rt_obj = ref_tag_by_ci.get(t_nm.casefold(), ref_tags[idx_t])
+                    rect_lu = [int(v) for v in rt_obj["rect_lu"]]
+                    eff_pt = (
+                        float(tag_size_pt)
+                        if tag_size_pt is not None
+                        else (float(rt_obj["size_pt"]) if rt_obj.get("size_pt") else None)
+                    )
+                    if eff_pt is not None and eff_pt > 0.0 and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t_nm):
+                        try:
+                            op.lt_exec(f'win -a "{tgt_lay_nm}"; {t_nm}.fsize = {eff_pt:.3f};')
+                        except Exception:
+                            pass
+                    oc.compose_layout_set_obj_rect(op, tgt_lay_nm, t_nm, rect_lu, oc_dir)
+                    applied_tags.append(
+                        {"target": t_nm, "from": str(rt_obj["name"]), "rect_lu": rect_lu, "size_pt": eff_pt}
+                    )
+
+            saved_tmp = tmp_dir / f"synced_{out_p.name}"
+            ob.save_working_project(op, saved_tmp, forbidden_paths=[str(ref_p)])
+
+        # Backup existing target if overwriting in-place
+        backup_path: Optional[str] = None
+        if out_p.exists() and overwrite:
+            b_dir = out_p.parent / "_backups" / f"sync_{time.strftime('%Y%m%d_%H%M%S')}"
+            b_dir.mkdir(parents=True, exist_ok=True)
+            b_dst = b_dir / out_p.name
+            shutil.copy2(out_p, b_dst)
+            backup_path = str(b_dst)
+
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        staged_opju = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{out_p.suffix}")
+        shutil.copy2(saved_tmp, staged_opju)
+        os.replace(staged_opju, out_p)
+
+        export_res: Optional[Dict[str, Any]] = None
+        if export_output is not None and str(export_output).strip():
+            exp_tok = str(export_output).strip()
+            exp_dst = out_p.with_suffix(".tif") if exp_tok.lower() == "auto" else Path(exp_tok).resolve()
+            export_res = export_compose_opju(
+                out_p,
+                exp_dst,
+                layout_name=tgt_lay_nm,
+                dpi=dpi,
+                crop=crop,
+                trim_pad_px=trim_pad_px,
+                tag_size_pt=tag_size_pt,
+                layout_backend="auto",
+                overwrite=overwrite,
+            )
+            if export_res.get("status") != "success":
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": str(export_res.get("error_code") or "ERR_COMPOSE_EXPORT"),
+                    "detail": f"Layout synced to {out_p.name}, but export failed: {export_res.get('detail')}",
+                    "output_opju": str(out_p),
+                    "backup_opju": backup_path,
+                }
+
+        return {
+            "status": "success",
+            "execution_mode": "origin_native",
+            "reference_opju": str(ref_p),
+            "reference_unchanged": bool(tc.sha256_file(ref_p) == ref_sha_before),
+            "target_opju": str(tgt_p),
+            "output_opju": str(out_p),
+            "in_place": in_place,
+            "backup_opju": backup_path,
+            "layout_name": tgt_lay_nm,
+            "canvas_lu": [ref_w_lu, ref_h_lu],
+            "panels_synced": len(applied_panels),
+            "tags_synced": len(applied_tags),
+            "export": export_res,
+            "session_entered": bool(s_state["entered"]),
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "execution_mode": "origin_native" if s_state["entered"] else "error",
+            "error_code": _extract_error_code(exc, "ERR_SYNC_LAYOUT"),
+            "detail": str(exc),
+            "session_entered": bool(s_state["entered"]),
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def export_opju_to_ppt_ole(
     source_opju: str | Path,
     output_pptx: str | Path,
@@ -3084,6 +4189,10 @@ def export_opju_to_ppt_ole(
     template_pptx: Optional[str | Path] = None,
     overwrite: bool = False,
     margin_pt: float = 48.0,
+    prefer_layout: bool = False,
+    insert_into_pptx: Optional[str | Path] = None,
+    slide_index: Optional[int] = None,
+    ppt_mode: str = "origin_ole",
 ) -> Dict[str, Any]:
     """
     Copy-first export of OriginPro graph/layout pages into a Microsoft PowerPoint `.pptx`
@@ -3123,15 +4232,39 @@ def export_opju_to_ppt_ole(
         }
 
     tpl_p: Optional[Path] = None
-    if template_pptx is not None and str(template_pptx).strip():
-        tpl_p = Path(template_pptx).resolve()
+    eff_tpl_raw = insert_into_pptx if (insert_into_pptx is not None and str(insert_into_pptx).strip()) else template_pptx
+    if eff_tpl_raw is not None and str(eff_tpl_raw).strip():
+        tpl_p = Path(eff_tpl_raw).resolve()
         if not tpl_p.is_file() or tpl_p.suffix.lower() not in (".pptx", ".potx"):
             return {
                 "status": "error",
                 "execution_mode": "error",
                 "error_code": "ERR_SOURCE_NOT_FOUND",
-                "detail": f"Template PPTX not found: {tpl_p}",
+                "detail": f"Template/target PPTX not found: {tpl_p}",
             }
+    if slide_index is not None:
+        if tpl_p is None:
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": "ERR_INVALID_ARGUMENT",
+                "detail": "--slide requires --insert-into <existing.pptx> or --template-pptx <existing.pptx>.",
+            }
+        if isinstance(slide_index, bool) or int(slide_index) < 1:
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": "ERR_INVALID_ARGUMENT",
+                "detail": f"slide_index must be a 1-based positive integer, got {slide_index!r}.",
+            }
+    eff_ppt_mode = str(ppt_mode or "origin_ole").strip().lower()
+    if eff_ppt_mode not in ("origin_ole", "image_300dpi"):
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_INVALID_ARGUMENT",
+            "detail": f"Unsupported ppt_mode {ppt_mode!r}; expected 'origin_ole' or 'image_300dpi'.",
+        }
 
     norm_size = str(slide_size or "16:9").strip()
     if norm_size == "16:9":
@@ -3151,26 +4284,43 @@ def export_opju_to_ppt_ole(
             "status": "error",
             "execution_mode": "error",
             "error_code": "ERR_POWERPOINT_UNSUPPORTED_OS",
-            "detail": "Native PowerPoint OLE export requires Windows with OriginPro and Microsoft PowerPoint.",
-        }
-    if not oc.is_powerpoint_com_available():
-        return {
-            "status": "error",
-            "execution_mode": "error",
-            "error_code": "ERR_POWERPOINT_NOT_INSTALLED",
-            "detail": "Microsoft PowerPoint COM (PowerPoint.Application) is not registered on this host.",
+            "detail": "OriginPro PowerPoint export requires Windows with OriginPro.",
         }
 
-    try:
-        import pythoncom
-        import win32com.client
-    except Exception as exc:
-        return {
-            "status": "error",
-            "execution_mode": "error",
-            "error_code": "ERR_PYWIN32_MISSING",
-            "detail": f"pywin32 is required for PowerPoint OLE automation: {exc}",
-        }
+    use_python_pptx_img = False
+    if eff_ppt_mode == "image_300dpi":
+        try:
+            import pptx as _pptx_lib  # type: ignore
+            from pptx.util import Pt as _PptxPt  # type: ignore
+
+            use_python_pptx_img = True
+        except Exception:
+            _pptx_lib = None
+            _PptxPt = None
+
+    pythoncom = None
+    win32com = None
+    if not use_python_pptx_img:
+        if not oc.is_powerpoint_com_available():
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": "ERR_POWERPOINT_NOT_INSTALLED",
+                "detail": "Microsoft PowerPoint COM (PowerPoint.Application) is not registered on this host.",
+            }
+        try:
+            import pythoncom as _pythoncom
+            import win32com.client as _win32com_client
+
+            pythoncom = _pythoncom
+            win32com = _win32com_client
+        except Exception as exc:
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": "ERR_PYWIN32_MISSING",
+                "detail": f"pywin32 is required for PowerPoint OLE automation: {exc}",
+            }
 
     requested_pages = [str(p).strip() for p in (pages or ()) if str(p).strip()]
     margin = max(12.0, min(120.0, float(margin_pt)))
@@ -3193,11 +4343,14 @@ def export_opju_to_ppt_ole(
         with _tracked_origin_session(s_state) as op:
             session_entered = bool(s_state.get("entered"))
             ob.open_working_project(op, work_opju)
+            oc_dir_ppt = tmp_dir / "oc_ppt"
+            oc_dir_ppt.mkdir(parents=True, exist_ok=True)
             graph_pages = [str(getattr(p, "name", "") or "").strip() for p in op.pages("g")]
-            layout_pages = [str(getattr(p, "name", "") or "").strip() for p in op.pages("l")]
+            layout_pages = ob.list_layout_pages_in_project(op, oc_dir_ppt)
             graph_pages = [n for n in graph_pages if n]
             layout_pages = [n for n in layout_pages if n]
-            all_available = graph_pages + layout_pages
+            all_available = graph_pages + [n for n in layout_pages if n.casefold() not in {g.casefold() for g in graph_pages}]
+            layout_ci_set = {n.casefold() for n in layout_pages}
 
             if requested_pages:
                 avail_ci = {n.casefold(): n for n in all_available}
@@ -3217,6 +4370,8 @@ def export_opju_to_ppt_ole(
                         "error_code": "ERR_PAGE_NOT_FOUND",
                         "detail": f"Requested page(s) not found in {src_p.name}: {missing_pages}; available: {all_available}",
                     }
+            elif prefer_layout and layout_pages:
+                selected_pages = list(layout_pages)
             else:
                 selected_pages = graph_pages if graph_pages else layout_pages
 
@@ -3228,153 +4383,379 @@ def export_opju_to_ppt_ole(
                     "detail": f"No GraphPage or LayoutPage found in {src_p.name}.",
                 }
 
-            try:
-                # Reuse the active Origin STA COM apartment (never call CoUninitialize inside origin_session).
-                try:
-                    ppt = win32com.client.DispatchEx("PowerPoint.Application")
-                except Exception as exc_disp:
-                    if "-2147221008" in str(exc_disp):
-                        pythoncom.CoInitialize()
-                        ppt = win32com.client.DispatchEx("PowerPoint.Application")
-                    else:
-                        raise
+            # Pre-export 300 dpi EMF-free images when `ppt_mode == "image_300dpi"`
+            pre_exported_imgs: Dict[str, Path] = {}
+            if eff_ppt_mode == "image_300dpi":
+                img_stage = tmp_dir / "ppt_imgs"
+                img_stage.mkdir(parents=True, exist_ok=True)
+                oc.ensure_compose_oc_loaded(op, oc_dir_ppt)
+                for p_nm_img in selected_pages:
+                    if p_nm_img.casefold() in layout_ci_set:
+                        snap_l = ob.dump_layout_page_state(op, p_nm_img, oc_dir_ppt)
+                        w_mm_l = float(snap_l.get("width_lu") or 7205) / 1000.0 * 25.4
+                        ef_l = _export_compose_layout_emf_free(
+                            op,
+                            p_nm_img,
+                            img_stage,
+                            f"slide_{_sanitize_file_stem(p_nm_img, default='Layout')}",
+                            oc_dir_ppt,
+                            target_w_mm=w_mm_l,
+                            tif_dpi=300,
+                            margin_mode=3,
+                            trim_pad_px=24,
+                            export_tif=False,
+                            export_png=True,
+                            make_qa_preview=False,
+                            record_receipt=False,
+                        )
+                        if ef_l.get("supported") and ef_l.get("figures", {}).get("png"):
+                            pre_exported_imgs[p_nm_img] = Path(ef_l["figures"]["png"])
+                    if p_nm_img not in pre_exported_imgs:
+                        gp_i = op.find_graph(p_nm_img)
+                        if gp_i is not None:
+                            f_i = ob.export_origin_publication_figures(
+                                op,
+                                gp_i,
+                                img_stage,
+                                f"slide_{_sanitize_file_stem(p_nm_img, default='Graph')}",
+                                tif_dpi=300,
+                                margin_mode=3,
+                                trim_pad_px=24,
+                                export_tif=False,
+                                export_png=True,
+                                export_pdf=False,
+                                make_qa_preview=False,
+                                prepare_page="preserve",
+                            )
+                            if f_i.get("png"):
+                                pre_exported_imgs[p_nm_img] = Path(f_i["png"])
+
+            if use_python_pptx_img and _pptx_lib is not None and _PptxPt is not None:
+                from PIL import Image as _PILImagePpt
+
+                prs_py = _pptx_lib.Presentation(str(work_tpl)) if work_tpl is not None else _pptx_lib.Presentation()
                 if work_tpl is not None:
-                    pres = ppt.Presentations.Open(str(work_tpl), ReadOnly=0, Untitled=-1, WithWindow=0)
-                    slide_w_pt = float(pres.PageSetup.SlideWidth)
-                    slide_h_pt = float(pres.PageSetup.SlideHeight)
+                    slide_w_pt = float(prs_py.slide_width) / 12700.0
+                    slide_h_pt = float(prs_py.slide_height) / 12700.0
                 else:
-                    pres = ppt.Presentations.Add(WithWindow=0)
-                    pres.PageSetup.SlideWidth = slide_w_pt
-                    pres.PageSetup.SlideHeight = slide_h_pt
+                    prs_py.slide_width = _PptxPt(slide_w_pt)
+                    prs_py.slide_height = _PptxPt(slide_h_pt)
+
+                if slide_index is not None and int(slide_index) > len(prs_py.slides):
+                    return {
+                        "status": "error",
+                        "execution_mode": "origin_native",
+                        "error_code": "ERR_SLIDE_OUT_OF_RANGE",
+                        "detail": f"Requested --slide {slide_index} exceeds deck slide count ({len(prs_py.slides)}).",
+                    }
 
                 max_w = max(120.0, slide_w_pt - 2.0 * margin)
                 max_h = max(100.0, slide_h_pt - 2.0 * margin)
+                blank_layout = (
+                    prs_py.slide_layouts[6]
+                    if len(prs_py.slide_layouts) > 6
+                    else prs_py.slide_layouts[-1]
+                )
 
-                def _clipboard_seq_num() -> Optional[int]:
-                    try:
-                        import ctypes
-
-                        u32 = ctypes.WinDLL("user32", use_last_error=True)
-                        u32.GetClipboardSequenceNumber.argtypes = []
-                        u32.GetClipboardSequenceNumber.restype = ctypes.c_uint32
-                        return int(u32.GetClipboardSequenceNumber())
-                    except Exception:
-                        return None
-
-                for page_name in selected_pages:
-                    last_paste_err: Optional[Exception] = None
-                    shp = None
-                    slide = None
-                    slide_idx = int(pres.Slides.Count) + 1
-                    for _attempt in range(2):
-                        try:
-                            copied = bool(op.po.CopyPage(page_name, 4))
-                            if not copied:
-                                raise RuntimeError(
-                                    f"ERR_ORIGIN_OLE_COPY_FAILED: CopyPage({page_name!r}, 4) returned False."
-                                )
-                            seq_after_copy = _clipboard_seq_num()
-                            slide_idx = int(pres.Slides.Count) + 1
-                            slide = pres.Slides.Add(slide_idx, 12)  # ppLayoutBlank = 12
-                            shp_range = slide.Shapes.PasteSpecial(DataType=10)  # ppPasteOLEObject = 10
-                            seq_after_paste = _clipboard_seq_num()
-                            if (
-                                seq_after_copy is not None
-                                and seq_after_paste is not None
-                                and seq_after_paste != seq_after_copy
-                                and _attempt == 0
-                            ):
-                                # Clipboard changed concurrently during paste; discard and retry once cleanly.
+                for pg_i, page_name in enumerate(selected_pages):
+                    img_p_s = pre_exported_imgs.get(page_name)
+                    if img_p_s is None or not img_p_s.is_file():
+                        raise RuntimeError(
+                            f"ERR_PPT_IMAGE_EXPORT_FAILED: 300 dpi raster export failed for {page_name!r}."
+                        )
+                    upd_existing = bool(slide_index is not None and (int(slide_index) + pg_i) <= len(prs_py.slides))
+                    box_l, box_t, box_w, box_h = margin, margin, max_w, max_h
+                    if upd_existing:
+                        s_idx_1b = int(slide_index) + pg_i
+                        sl_py = prs_py.slides[s_idx_1b - 1]
+                        old_pics = [
+                            sh
+                            for sh in list(sl_py.shapes)
+                            if int(getattr(sh, "shape_type", 0) or 0) in (7, 13)
+                        ]
+                        if old_pics:
+                            prim_old = max(old_pics, key=lambda sh: float(sh.width) * float(sh.height))
+                            box_l = float(prim_old.left) / 12700.0
+                            box_t = float(prim_old.top) / 12700.0
+                            box_w = max(120.0, float(prim_old.width) / 12700.0)
+                            box_h = max(100.0, float(prim_old.height) / 12700.0)
+                            for sh_rm in old_pics:
                                 try:
-                                    slide.Delete()
+                                    sp_el = sh_rm._element
+                                    sp_el.getparent().remove(sp_el)
                                 except Exception:
                                     pass
-                                slide = None
-                                time.sleep(0.15)
-                                continue
-                            shp = shp_range.Item(1)
-                            break
-                        except Exception as exc_paste:
-                            last_paste_err = exc_paste
-                            if slide is not None:
-                                try:
-                                    slide.Delete()
-                                except Exception:
-                                    pass
-                                slide = None
-                            if _attempt == 0:
-                                time.sleep(0.15)
-                                continue
-                            raise
-                    if shp is None:
-                        raise RuntimeError(
-                            f"ERR_PPT_OLE_PASTE_FAILED: Failed to paste {page_name!r} after retries: {last_paste_err}"
-                        )
-                    shp_type = int(shp.Type)
-                    prog_id = str(shp.OLEFormat.ProgID or "")
-                    if shp_type != 7 or not prog_id:
-                        raise RuntimeError(
-                            f"ERR_PPT_OLE_VERIFY_FAILED: Inserted shape for {page_name!r} is not an embedded OLE object "
-                            f"(Type={shp_type}, ProgID={prog_id!r})."
-                        )
-                    shp.LockAspectRatio = -1
-                    cur_w = max(1.0, float(shp.Width))
-                    cur_h = max(1.0, float(shp.Height))
-                    scale = min(max_w / cur_w, max_h / cur_h)
-                    new_w = cur_w * scale
-                    new_h = cur_h * scale
-                    shp.Width = new_w
-                    shp.Left = (slide_w_pt - new_w) / 2.0
-                    shp.Top = (slide_h_pt - new_h) / 2.0
+                        elif any(getattr(sh, "has_text_frame", False) for sh in sl_py.shapes):
+                            box_t = max(margin, slide_h_pt * 0.14)
+                            box_h = max(100.0, slide_h_pt * 0.74)
+                    else:
+                        sl_py = prs_py.slides.add_slide(blank_layout)
+                        s_idx_1b = len(prs_py.slides)
+
+                    with _PILImagePpt.open(img_p_s) as im_sz:
+                        iw_px, ih_px = max(1, im_sz.width), max(1, im_sz.height)
+                    scale_f = min(box_w / float(iw_px), box_h / float(ih_px))
+                    pic_w = float(iw_px) * scale_f
+                    pic_h = float(ih_px) * scale_f
+                    pic_l = box_l + 0.5 * (box_w - pic_w)
+                    pic_t = box_t + 0.5 * (box_h - pic_h)
+
+                    sl_py.shapes.add_picture(
+                        str(img_p_s),
+                        _PptxPt(pic_l),
+                        _PptxPt(pic_t),
+                        width=_PptxPt(pic_w),
+                        height=_PptxPt(pic_h),
+                    )
                     slides_receipt.append(
                         {
-                            "slide_index": slide_idx,
+                            "slide_index": s_idx_1b,
                             "page_name": page_name,
-                            "shape_type": shp_type,
-                            "ole_progid": prog_id,
-                            "width_pt": round(new_w, 2),
-                            "height_pt": round(new_h, 2),
+                            "shape_type": 13,
+                            "ole_progid": None,
+                            "width_pt": round(pic_w, 2),
+                            "height_pt": round(pic_h, 2),
+                            "updated_existing_slide": upd_existing,
                         }
                     )
-
-                pres.SaveAs(str(tmp_pptx))
-            finally:
-                if pres is not None:
-                    try:
-                        pres.Close()
-                    except Exception:
-                        pass
-                    pres = None
-                if ppt is not None:
-                    try:
-                        ppt.Quit()
-                    except Exception:
-                        pass
-                    ppt = None
-                # Clear clipboard OLE DataObject so Origin64.exe holds zero external COM references on op.exit().
+                prs_py.save(str(tmp_pptx))
+            else:
                 try:
-                    import win32clipboard
-
-                    win32clipboard.OpenClipboard()
+                    # Reuse the active Origin STA COM apartment (never call CoUninitialize inside origin_session).
                     try:
-                        win32clipboard.EmptyClipboard()
-                    finally:
-                        win32clipboard.CloseClipboard()
-                except Exception:
-                    pass
+                        ppt = win32com.DispatchEx("PowerPoint.Application")
+                    except Exception as exc_disp:
+                        if "-2147221008" in str(exc_disp):
+                            pythoncom.CoInitialize()
+                            ppt = win32com.DispatchEx("PowerPoint.Application")
+                        else:
+                            raise
+                    if work_tpl is not None:
+                        pres = ppt.Presentations.Open(str(work_tpl), ReadOnly=0, Untitled=-1, WithWindow=0)
+                        slide_w_pt = float(pres.PageSetup.SlideWidth)
+                        slide_h_pt = float(pres.PageSetup.SlideHeight)
+                    else:
+                        pres = ppt.Presentations.Add(WithWindow=0)
+                        pres.PageSetup.SlideWidth = slide_w_pt
+                        pres.PageSetup.SlideHeight = slide_h_pt
 
-        # Independent zip-level verification that real OLE objects were embedded inside the saved .pptx
+                    if slide_index is not None:
+                        n_existing = int(pres.Slides.Count)
+                        if int(slide_index) > n_existing:
+                            return {
+                                "status": "error",
+                                "execution_mode": "origin_native",
+                                "error_code": "ERR_SLIDE_OUT_OF_RANGE",
+                                "detail": f"Requested --slide {slide_index} exceeds deck slide count ({n_existing}).",
+                            }
+
+                    max_w = max(120.0, slide_w_pt - 2.0 * margin)
+                    max_h = max(100.0, slide_h_pt - 2.0 * margin)
+
+                    def _clipboard_seq_num() -> Optional[int]:
+                        try:
+                            import ctypes
+
+                            u32 = ctypes.WinDLL("user32", use_last_error=True)
+                            u32.GetClipboardSequenceNumber.argtypes = []
+                            u32.GetClipboardSequenceNumber.restype = ctypes.c_uint32
+                            return int(u32.GetClipboardSequenceNumber())
+                        except Exception:
+                            return None
+
+                    def _fit_shape_into_box(shp_obj: Any, bx_l: float, bx_t: float, bx_w: float, bx_h: float) -> Tuple[float, float]:
+                        shp_obj.LockAspectRatio = -1
+                        cur_w = max(1.0, float(shp_obj.Width))
+                        cur_h = max(1.0, float(shp_obj.Height))
+                        sc = min(bx_w / cur_w, bx_h / cur_h)
+                        nw = cur_w * sc
+                        nh = cur_h * sc
+                        shp_obj.Width = nw
+                        shp_obj.Left = bx_l + (bx_w - nw) / 2.0
+                        shp_obj.Top = bx_t + (bx_h - nh) / 2.0
+                        return nw, nh
+
+                    for p_offset, page_name in enumerate(selected_pages):
+                        target_existing_slide = (
+                            int(slide_index) + p_offset
+                            if (slide_index is not None and (int(slide_index) + p_offset) <= int(pres.Slides.Count))
+                            else None
+                        )
+                        box_l, box_t, box_w, box_h = margin, margin, max_w, max_h
+                        slide = None
+                        if target_existing_slide is not None:
+                            slide = pres.Slides(target_existing_slide)
+                            slide_idx = target_existing_slide
+                            # Locate existing figure shape (Picture=13 or EmbeddedOLE=7) to replace cleanly while preserving titles/captions
+                            old_media = [
+                                sh
+                                for sh in list(slide.Shapes)
+                                if int(getattr(sh, "Type", 0) or 0) in (7, 13)
+                            ]
+                            if old_media:
+                                primary_old = max(old_media, key=lambda sh: float(sh.Width) * float(sh.Height))
+                                box_l = float(primary_old.Left)
+                                box_t = float(primary_old.Top)
+                                box_w = max(120.0, float(primary_old.Width))
+                                box_h = max(100.0, float(primary_old.Height))
+                                for sh_rm in old_media:
+                                    try:
+                                        sh_rm.Delete()
+                                    except Exception:
+                                        pass
+                            else:
+                                # Keep clear of top title band (~14%) and bottom caption band (~12%)
+                                box_t = max(margin, slide_h_pt * 0.14)
+                                box_h = max(100.0, slide_h_pt * 0.74)
+
+                        if eff_ppt_mode == "image_300dpi" and page_name in pre_exported_imgs:
+                            if slide is None:
+                                slide_idx = int(pres.Slides.Count) + 1
+                                slide = pres.Slides.Add(slide_idx, 12)
+                            shp = slide.Shapes.AddPicture(
+                                str(pre_exported_imgs[page_name]),
+                                LinkToFile=0,
+                                SaveWithDocument=-1,
+                                Left=box_l,
+                                Top=box_t,
+                            )
+                            new_w, new_h = _fit_shape_into_box(shp, box_l, box_t, box_w, box_h)
+                            slides_receipt.append(
+                                {
+                                    "slide_index": slide_idx,
+                                    "page_name": page_name,
+                                    "shape_type": int(shp.Type),
+                                    "ole_progid": None,
+                                    "width_pt": round(new_w, 2),
+                                    "height_pt": round(new_h, 2),
+                                    "updated_existing_slide": target_existing_slide is not None,
+                                }
+                            )
+                            continue
+
+                        last_paste_err: Optional[Exception] = None
+                        shp = None
+                        created_slide_this_iter = False
+                        for _attempt in range(2):
+                            try:
+                                copied = bool(op.po.CopyPage(page_name, 4))
+                                if not copied:
+                                    raise RuntimeError(
+                                        f"ERR_ORIGIN_OLE_COPY_FAILED: CopyPage({page_name!r}, 4) returned False."
+                                    )
+                                seq_after_copy = _clipboard_seq_num()
+                                if slide is None:
+                                    slide_idx = int(pres.Slides.Count) + 1
+                                    slide = pres.Slides.Add(slide_idx, 12)  # ppLayoutBlank = 12
+                                    created_slide_this_iter = True
+                                shp_range = slide.Shapes.PasteSpecial(DataType=10)  # ppPasteOLEObject = 10
+                                seq_after_paste = _clipboard_seq_num()
+                                if (
+                                    seq_after_copy is not None
+                                    and seq_after_paste is not None
+                                    and seq_after_paste != seq_after_copy
+                                    and _attempt == 0
+                                ):
+                                    if created_slide_this_iter and slide is not None:
+                                        try:
+                                            slide.Delete()
+                                        except Exception:
+                                            pass
+                                        slide = None
+                                    else:
+                                        try:
+                                            shp_range.Item(1).Delete()
+                                        except Exception:
+                                            pass
+                                    time.sleep(0.15)
+                                    continue
+                                shp = shp_range.Item(1)
+                                break
+                            except Exception as exc_paste:
+                                last_paste_err = exc_paste
+                                if created_slide_this_iter and slide is not None:
+                                    try:
+                                        slide.Delete()
+                                    except Exception:
+                                        pass
+                                    slide = None
+                                if _attempt == 0:
+                                    time.sleep(0.15)
+                                    continue
+                                raise
+                        if shp is None:
+                            raise RuntimeError(
+                                f"ERR_PPT_OLE_PASTE_FAILED: Failed to paste {page_name!r} after retries: {last_paste_err}"
+                            )
+                        shp_type = int(shp.Type)
+                        prog_id = str(shp.OLEFormat.ProgID or "")
+                        if shp_type != 7 or not prog_id:
+                            raise RuntimeError(
+                                f"ERR_PPT_OLE_VERIFY_FAILED: Inserted shape for {page_name!r} is not an embedded OLE object "
+                                f"(Type={shp_type}, ProgID={prog_id!r})."
+                            )
+                        new_w, new_h = _fit_shape_into_box(shp, box_l, box_t, box_w, box_h)
+                        slides_receipt.append(
+                            {
+                                "slide_index": slide_idx,
+                                "page_name": page_name,
+                                "shape_type": shp_type,
+                                "ole_progid": prog_id,
+                                "width_pt": round(new_w, 2),
+                                "height_pt": round(new_h, 2),
+                                "updated_existing_slide": target_existing_slide is not None,
+                            }
+                        )
+
+                    pres.SaveAs(str(tmp_pptx))
+                finally:
+                    if pres is not None:
+                        try:
+                            pres.Close()
+                        except Exception:
+                            pass
+                        pres = None
+                    if ppt is not None:
+                        try:
+                            ppt.Quit()
+                        except Exception:
+                            pass
+                        ppt = None
+                    # Clear clipboard OLE DataObject so Origin64.exe holds zero external COM references on op.exit().
+                    try:
+                        import win32clipboard
+
+                        win32clipboard.OpenClipboard()
+                        try:
+                            win32clipboard.EmptyClipboard()
+                        finally:
+                            win32clipboard.CloseClipboard()
+                    except Exception:
+                        pass
+
+        # Independent zip-level verification when exporting native OLE objects
+        ole_bins: List[str] = []
         with zipfile.ZipFile(tmp_pptx, "r") as zf:
             ole_bins = sorted(n for n in zf.namelist() if n.startswith("ppt/embeddings/") and n.endswith(".bin"))
-        if len(ole_bins) < len(slides_receipt):
-            return {
-                "status": "error",
-                "execution_mode": "origin_native",
-                "error_code": "ERR_PPT_OLE_VERIFY_FAILED",
-                "detail": (
-                    f"Expected at least {len(slides_receipt)} embedded OLE binaries in PPTX, found {len(ole_bins)}: {ole_bins}"
-                ),
-            }
+        if eff_ppt_mode == "origin_ole":
+            expected_ole = sum(1 for s in slides_receipt if s.get("shape_type") == 7)
+            if len(ole_bins) < expected_ole:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_PPT_OLE_VERIFY_FAILED",
+                    "detail": (
+                        f"Expected at least {expected_ole} embedded OLE binaries in PPTX, found {len(ole_bins)}: {ole_bins}"
+                    ),
+                }
+
+        backup_pptx: Optional[str] = None
+        if out_p.exists() and overwrite:
+            b_dir_p = out_p.parent / "_backups" / f"ppt_{time.strftime('%Y%m%d_%H%M%S')}"
+            b_dir_p.mkdir(parents=True, exist_ok=True)
+            b_dst_p = b_dir_p / out_p.name
+            shutil.copy2(out_p, b_dst_p)
+            backup_pptx = str(b_dst_p)
 
         out_p.parent.mkdir(parents=True, exist_ok=True)
         staged_final = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.pptx")
@@ -3384,12 +4765,14 @@ def export_opju_to_ppt_ole(
         return {
             "status": "success",
             "execution_mode": "origin_native",
-            "ppt_mode": "origin_ole",
+            "ppt_mode": eff_ppt_mode,
             "pptx": str(out_p),
             "pptx_size_bytes": int(out_p.stat().st_size),
             "pptx_sha256": tc.sha256_file(out_p),
+            "backup_pptx": backup_pptx,
             "slide_size": norm_size if tpl_p is None else f"{round(slide_w_pt)}x{round(slide_h_pt)}pt",
-            "slides_added": len(slides_receipt),
+            "slides_added": sum(1 for s in slides_receipt if not s.get("updated_existing_slide")),
+            "slides_updated": sum(1 for s in slides_receipt if s.get("updated_existing_slide")),
             "embedded_ole_count": len(ole_bins),
             "slides": slides_receipt,
             "session_entered": session_entered,

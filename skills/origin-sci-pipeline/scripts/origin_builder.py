@@ -2544,20 +2544,31 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             and (pmode != "page_upper_right")
             and (not bool(lg.get("use_explicit_rect")))
         )
+        lock_leg_pt = bool(active_spec.get("lock_legend_pt", False))
+        leg_ncols_spec = active_spec.get("legend_ncols")
+        eff_leg_ncols: Optional[int] = int(leg_ncols_spec) if leg_ncols_spec is not None and int(leg_ncols_spec) >= 1 else None
+        raw_leg_ls = active_spec.get("legend_linespace")
+        eff_leg_linespace: Optional[int] = int(raw_leg_ls) if raw_leg_ls is not None else None
+
         min_leg_fs = (
-            (11.5 if w_p >= 40.0 else 9.5)
-            if is_slide_scale
-            else max(5.0, min(13.5, (0.62 if w_p >= 40.0 else 0.52) * active_leg_pt))
+            fs
+            if lock_leg_pt
+            else (
+                (11.5 if w_p >= 40.0 else 9.5)
+                if is_slide_scale
+                else max(5.0, min(13.5, (0.62 if w_p >= 40.0 else 0.52) * active_leg_pt))
+            )
         )
         max_interior_w_pct = max(6.0, w_p - 3.2)
 
         if horiz:
-            if not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 6 and fs > 19.0:
-                fs = 19.0
-                row_step = max(3.9, fs * step_mult * cap_to_pct_h)
-            elif not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 4 and fs > 20.0:
-                fs = 20.0
-                row_step = max(4.1, fs * step_mult * cap_to_pct_h)
+            if not lock_leg_pt:
+                if not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 6 and fs > 19.0:
+                    fs = 19.0
+                    row_step = max(3.9, fs * step_mult * cap_to_pct_h)
+                elif not is_grid_hdr and not is_shared_band and w_p >= 40.0 and n_e >= 4 and fs > 20.0:
+                    fs = 20.0
+                    row_step = max(4.1, fs * step_mult * cap_to_pct_h)
 
             inter_gap = 3.0 if is_grid_hdr else (2.2 if is_shared_band else (1.6 if w_p < 40.0 else (1.9 if n_e >= 5 else 2.7)))
             txt_w_floor = 3.0 if is_slide_scale else 2.0
@@ -2590,6 +2601,8 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                     max_row_span_pct=max_row_span,
                     unit_to_pct_w=unit_to_pct_w,
                     txt_w_floor_pct=txt_w_floor,
+                    ncols=eff_leg_ncols,
+                    balanced=True,
                 )
 
             packed_lines: List[str] = []
@@ -2937,6 +2950,13 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                         _refresh_graph_for_measure(op, gp)
             else:
                 oc.set_grobj_page_pct(op, gp.name, ln - 1, "Legend", x_leg_pct, y_top_leg, left_pct=left_leg_pct)
+            ls_to_set = eff_leg_linespace if eff_leg_linespace is not None else (145 if (has_box_sw and len(leg_text.splitlines()) >= 2) else None)
+            if ls_to_set is not None:
+                try:
+                    activate_layer(op, gp, ln)
+                    gl_leg.lt_exec(f"Legend.linespace={int(ls_to_set)};")
+                except Exception:
+                    pass
         layers_with_legend.add(ln)
 
     # Remove default `Legend` ONLY from layers that do NOT own a configured native Legend
@@ -3396,6 +3416,66 @@ def _resolve_placeholder_axis_text(op: Any, gp: Any, lay_num: int, gnm: str, raw
     return ""
 
 
+def _normalize_legend_swatch_spacing(txt: str) -> str:
+    """Normalize Origin GUI-saved `\\l(1.1)\\b( Text)` or `\\l(1.1)Text` so swatch splitting always matches cleanly."""
+    s = re.sub(r"(\\l\(\d+(?:\.\d+)?\))\\b\(\s+", r"\1 \\b(", str(txt or ""))
+    s = re.sub(r"(\\l\(\d+(?:\.\d+)?\))(?=\S)", r"\1 ", s)
+    return s
+
+
+def list_layout_pages_in_project(
+    op: Any,
+    oc_dir: Optional[str | Path] = None,
+) -> List[str]:
+    """Enumerate all Origin LayoutPage short names (`GetType() == 11`) across the active project.
+
+    `originpro.pages('l')` is unsupported in originpro (its internal `_PO_PAGE_TYPES` only maps
+    `'w'`, `'m'`, `'g'`, `'i'` and silently drops `LayoutPage` type 11 via `KeyError`).
+    """
+    names: List[str] = []
+    seen_ci: set[str] = set()
+
+    def _add(nm: Any) -> None:
+        s = str(nm or "").strip()
+        if s and s.casefold() not in seen_ci:
+            seen_ci.add(s.casefold())
+            names.append(s)
+
+    try:
+        po = getattr(op, "po", None)
+        get_pages = getattr(po, "GetPages", None)
+        if callable(get_pages):
+            for pg in get_pages():
+                try:
+                    if int(pg.GetType()) == 11:
+                        pg_nm = getattr(pg, "Name", None)
+                        if not pg_nm and callable(getattr(pg, "GetName", None)):
+                            pg_nm = pg.GetName()
+                        _add(pg_nm)
+                except Exception:
+                    continue
+    except Exception:
+        pass
+
+    if not names and oc_dir is not None:
+        try:
+            bfs = list_project_pages_bfs(op, oc_dir)
+            for row in bfs:
+                if int(row.get("oc_type") or 0) == 11:
+                    _add(row.get("name"))
+        except Exception:
+            pass
+
+    if not names:
+        try:
+            for p_l in op.pages("l"):
+                _add(getattr(p_l, "name", ""))
+        except Exception:
+            pass
+
+    return names
+
+
 @contextmanager
 def _shield_native_grobj_texts_for_com_export(
     op: Any,
@@ -3582,6 +3662,8 @@ def _shield_native_grobj_texts_for_com_export(
 
                     # Upgrade bare `\l(k)` swatch refs to `\l(lay_num.k)` so `tr.Label` on `gl_tmp` binds the exact plot!
                     txt_upgraded = re.sub(r"\\l\((\d+)\)", rf"\\l({lay_num}.\1)", raw_txt_clean)
+                    if is_leg_obj:
+                        txt_upgraded = _normalize_legend_swatch_spacing(txt_upgraded)
 
                     att_lt = oc.lt_float_safe(op, f"{gnm}.attach")
                     orig_att = int(round(float(att_lt))) if _is_fin(att_lt) else 0
@@ -3875,6 +3957,7 @@ def _shield_native_grobj_texts_for_com_export(
                                     col_i,
                                 )
                             )
+                        use_leg_grid_align = bool(is_leg_obj and active_spec.get("legend_grid_align", True))
                         row_split_cache = [
                             ls.split_horizontal_legend_swatch_segments(
                                 ln_s,
@@ -3885,11 +3968,22 @@ def _shield_native_grobj_texts_for_com_export(
                             )
                             for ln_s in lines_split
                         ]
+                        grid_aligned_rows = (
+                            ls.align_horizontal_legend_grid(row_split_cache, inter_gap_pct=2.7)
+                            if use_leg_grid_align
+                            else row_split_cache
+                        )
+                        is_grid_aligned_multi = (
+                            use_leg_grid_align
+                            and sum(1 for sw_p, _sws, _trw in grid_aligned_rows if len(sw_p) >= 2) >= 2
+                        )
+                        row_split_cache = grid_aligned_rows
                         max_est_multi_w = max(
                             (tot_rw for sw_p, _seg_ws, tot_rw in row_split_cache if len(sw_p) >= 2),
                             default=0.0,
                         )
                         multi_w_scale = (rw_p / max_est_multi_w) if (max_est_multi_w > 1e-6) else 1.0
+                        grid_scaled_tot = max_est_multi_w * multi_w_scale
                         for idx_ln, (ln_str, (sw_parts, seg_widths, tot_row_w)) in enumerate(
                             zip(lines_split, row_split_cache)
                         ):
@@ -3914,7 +4008,7 @@ def _shield_native_grobj_texts_for_com_export(
                             yb_ln = 100.0 - y_ln_top
                             if len(sw_parts) >= 2:
                                 scaled_segs = [sw_w_i * multi_w_scale for sw_w_i in seg_widths]
-                                scaled_tot = sum(scaled_segs)
+                                scaled_tot = grid_scaled_tot if is_grid_aligned_multi else sum(scaled_segs)
                                 if h_al == 1:
                                     cur_xp = rl_p + 0.5 * (rw_p - scaled_tot)
                                 elif h_al == 2:

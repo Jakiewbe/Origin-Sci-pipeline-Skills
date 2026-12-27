@@ -1513,15 +1513,15 @@ def validate_compose_figure_config(
     if not _HEX_COLOR_RE.match(pt_color):
         raise ValueError(f"ERR_COMPOSE_CONFIG: panel_tags.color must be #RRGGBB hex, got {pt_color!r}.")
     pt_anchor = str(raw_pt.get("anchor", "slot_top_left") or "slot_top_left").strip().lower()
-    if pt_anchor not in ("slot_top_left", "object_top_left"):
+    if pt_anchor not in ("slot_top_left", "object_top_left", "frame_top_left", "column_left_above_frame"):
         raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported panel_tags.anchor {pt_anchor!r}.")
     pt_off = raw_pt.get("offset_mm", [0.8, 0.4])
     if not isinstance(pt_off, (list, tuple)) or len(pt_off) != 2:
         raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.offset_mm must be [dx, dy].")
     dx_v = chart_grammar._check_finite_number(pt_off[0], "panel_tags.offset_mm[0]", err_code="ERR_COMPOSE_CONFIG")
     dy_v = chart_grammar._check_finite_number(pt_off[1], "panel_tags.offset_mm[1]", err_code="ERR_COMPOSE_CONFIG")
-    if dx_v < 0.0 or dy_v < 0.0:
-        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.offset_mm entries must be >= 0.")
+    if dx_v < -20.0 or dx_v > 20.0 or dy_v < -20.0 or dy_v > 20.0:
+        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.offset_mm entries must be within [-20.0, 20.0] mm.")
 
     norm["panel_tags"] = {
         "enabled": pt_enabled,
@@ -1763,7 +1763,7 @@ def validate_compose_figure_config(
     if exp_block is None:
         exp_block = {}
         exp_cfg["export"] = exp_block
-    for eb_bk in ("build_opju", "make_qa_preview", "preview_png", "export_pdf", "export_png"):
+    for eb_bk in ("build_opju", "make_qa_preview", "preview_png", "export_pdf", "export_png", "clean_delivery"):
         if eb_bk in exp_block and exp_block[eb_bk] is not None:
             tc.require_strict_bool(exp_block, eb_bk, default=False, label=f"ERR_COMPOSE_CONFIG: export.{eb_bk}")
     if exp_block.get("crop") is None and exp_block.get("margin_mode") is None and exp_cfg.get("margin_mode") is None:

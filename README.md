@@ -2,7 +2,7 @@
   <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — OriginPro 原生科研绘图、模板复用与跨 OPJU 组图引擎" width="100%" />
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.6.1-1D4ED8?style=flat-square" alt="Version 9.6.1" />
+  <img src="https://img.shields.io/badge/version-9.7.0-1D4ED8?style=flat-square" alt="Version 9.7.0" />
   <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
   <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
@@ -89,7 +89,7 @@
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode`（或 `-Scope Global`，装至 `.claude/skills/`） | 同上，先 `validate` 再 `run` |
 | **WorkBuddy / CodeBuddy（腾讯）** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy`（或 `-Target CodeBuddy`），或在桌面端直接上传 `.zip` | 支持 `${CODEBUDDY_SKILL_DIR}` 自动定位脚本目录 |
 | **Trae（字节）** | `.\install_skill.ps1 -Scope Workspace -Target Trae`（装至 `.trae/skills/`；全部工作区目录一次装齐可传 `-Target AllWorkspace`） | Windows 本地 Origin 直出 |
-| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成 `dist/origin-sci-pipeline-v9.6.1-skill.zip` 并拖拽上传 | 云端 Linux 加 `--skip-origin` 出离线预览和 `*_repro_config.json`，带回 Windows 生成 `.opju` |
+| **豆包 Agent / Coze（云端/桌面）** | 运行 `python .\package_skill_zip.py` 生成 `dist/origin-sci-pipeline-v9.7.0-skill.zip` 并拖拽上传 | 云端 Linux 加 `--skip-origin` 出离线预览和 `*_repro_config.json`，带回 Windows 生成 `.opju` |
 
 ### 常用命令
 
@@ -125,6 +125,11 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 run .\batch_task.json --stage --batch-id r1
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 deploy .\out_batch --batch-id r1
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 rollback .\out_batch --batch-id r1
+
+# 8. 组图手调后的无损再导出、跨工程 1:1 布局同步与 LayoutPage PPT 导出（v9.7.0）
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 export-compose .\Figure1_Composite.opju -o .\Figure1_Composite.tif --dpi 300
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 sync-layout --from .\FigA_Tuned.opju --to .\FigB_Composite.opju --export-tif .\FigB_Composite.tif
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 export-ppt .\Figure1_Composite.opju -o .\Talk.pptx --prefer-layout --insert-into .\Deck.pptx --slide 3 --ppt-mode image_300dpi
 ```
 
 ### 最小配置示例
@@ -183,7 +188,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## 核心能力（v9.6.1）
+## 核心能力（v9.7.0）
 
 <p align="center">
   <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 五层样式覆盖顺序与跨 OPJU 原生拼图流程" width="100%" />
@@ -193,7 +198,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 - **新数据从零画**：直接读 `CSV / XLSX`，普通表格不加载 6 个学科包。课题组有现成风格时，先跑 `extract-style` 导出 JSON。它会把旧模板的 `plot_area_ratio`、`margins_pct` 和 `stroke_ratios` 一并抄过来。
 - **旧工程先查再改**：先跑 `audit-opju` 扫描目录里的 `.opju`。脚本会按状态分成 `native_clean`、`manual_preserve`、`surgical_update`、`safe_redraw` 和 `open_error` 五类。确认可更新后，再用 `update_existing` 在副本里换数据，自动避开带公式和带锁的列。
-- **套模板与跨工程拼图**：`render_template` 复用 `.otpu` / `.oth`。`compose_figure` 会先把源 `.opju` 复制到临时目录，再用 `doc -a` 拼进原生 `LayoutPage`。源工程全程不改一个字节，合成后的子图依然是实时链接（`oc_type_id == 18`）。
+- **套模板与跨工程拼图**：`render_template` 复用 `.otpu` / `.oth`。`compose_figure` 会先把源 `.opju` 复制到临时目录，再用 `doc -a` 拼进原生 `LayoutPage`。源工程全程不改一个字节，合成后的子图依然是实时链接（`oc_type_id == 18`）。v9.7.0 起，实机 COM 导出默认启用 **EMF-Free 直出光栅合图**（`export.layout_backend: "auto"`，避开 Origin 2024 `LayoutPage` EMF 回放造成的斜线纹填充、图例漂移与 X 轴下移），并新增 **画框等高与列对齐求解**（`layout.align_mode: "plot_frame"`，自动对齐异构子图坐标轴框高与列左框）、`fixed_layer_scale` / `lock_legend_pt` / `legend_grid_align` / `baseline_ref` 多基线分峰、`--clean-delivery` 纯净交付，以及手调 `.opju` 后的 **`export-compose` 只读 1:1 再导出**与 **`sync-layout` 跨工程布局同步**。
 - **防覆盖与批量抽查**：[`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py) 用文件 `SHA-256` 和系统文件锁管交付目录。新目录或未被人工改过的目录直接输出；一旦检测到文件被手改过，立刻报 `ERR_TARGET_EXISTS_PROTECTED` 拦停。批量出图建议先用 `run --stage --batch-id` 抽跑 3 张样图。核对 `_diff_1to1.jpg` 没问题再 `deploy` 替换，不满意可用 `rollback` 从 `_backups` 还原。
 
 ### 2. 样式优先级、自动排版与整篇论文一致性审计
@@ -580,7 +585,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # 插件清单 (v9.6.1)
+├── plugin.json                                     # 插件清单 (v9.7.0)
 ├── pyproject.toml                                  # 可选 MCP CLI 打包清单（uvx originsci-mcp serve|init|doctor）
 ├── README.md                                       # 中文文档（默认首页）
 ├── README_EN.md                                    # English documentation

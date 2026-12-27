@@ -48,6 +48,8 @@ apply_origin_extension_plan = _onops.apply_origin_extension_plan
 render_template_origin = _onops.render_template_origin
 update_existing_origin = _onops.update_existing_origin
 compose_figure_origin = _onops.compose_figure_origin
+export_compose_opju = _onops.export_compose_opju
+sync_compose_layout = _onops.sync_compose_layout
 export_opju_to_ppt_ole = _onops.export_opju_to_ppt_ole
 
 
@@ -3131,18 +3133,30 @@ def _plot_layer_into_glayer(
 
     err_ink = ot.hex_to_origin_rgb_int("#111111")
     baseline_col_xy: Optional[Tuple[int, int]] = None
+    baseline_by_name: Dict[str, Tuple[int, int]] = {}
+    baseline_by_group: Dict[str, Tuple[int, int]] = {}
     has_any_baseline_fill = any(bool(getattr(sr, "fill_to_baseline", False)) for sr in layer.series)
     for sr_b, cm_b in zip(layer.series, series_col_map):
         if str(sr_b.role or "").strip().lower() == "baseline":
-            baseline_col_xy = (int(cm_b["x"]), int(cm_b["y"]))  # type: ignore[arg-type]
-            break
+            b_xy = (int(cm_b["x"]), int(cm_b["y"]))  # type: ignore[arg-type]
+            if baseline_col_xy is None:
+                baseline_col_xy = b_xy
+            b_nm = str(sr_b.name or "").strip().casefold()
+            if b_nm:
+                baseline_by_name[b_nm] = b_xy
+            b_grp = str(getattr(sr_b, "stack_group", None) or "").strip().casefold()
+            if b_grp:
+                baseline_by_group[b_grp] = b_xy
 
+    active_baseline_xy: Optional[Tuple[int, int]] = baseline_col_xy
     for s, c_map in zip(layer.series, series_col_map):
         c_hex = ot.normalize_hex(s.color or "#3E86DE")
         c_color = ob._hex_to_origin_color(op, c_hex)
         col_x = int(c_map["x"])  # type: ignore[arg-type]
         col_y = int(c_map["y"])  # type: ignore[arg-type]
         is_baseline_role = str(s.role or "").strip().lower() == "baseline"
+        if is_baseline_role:
+            active_baseline_xy = (col_x, col_y)
 
         line_conn = str(s.meta.get("line_connect") or s.meta.get("connect") or "").strip().lower()
         is_step_mark = layer.mark == "step_line" or line_conn in ("step", "step_horz")
@@ -3211,8 +3225,17 @@ def _plot_layer_into_glayer(
         if c_map["up"] is None and want_fill_base:
             eff_alpha_b = float(s.fill_alpha if s.fill_alpha is not None else 0.28)
             trans_b = int(round((1.0 - max(0.02, min(0.95, eff_alpha_b))) * 100.0))
-            if baseline_col_xy is not None:
-                p_bg_anch = gl.add_plot(wks, coly=baseline_col_xy[1], colx=baseline_col_xy[0], type="l")
+            eff_b_xy: Optional[Tuple[int, int]] = None
+            b_ref_tok = str(getattr(s, "baseline_ref", None) or "").strip().casefold()
+            s_grp_tok = str(getattr(s, "stack_group", None) or "").strip().casefold()
+            if b_ref_tok and b_ref_tok in baseline_by_name:
+                eff_b_xy = baseline_by_name[b_ref_tok]
+            elif s_grp_tok and s_grp_tok in baseline_by_group:
+                eff_b_xy = baseline_by_group[s_grp_tok]
+            else:
+                eff_b_xy = active_baseline_xy
+            if eff_b_xy is not None:
+                p_bg_anch = gl.add_plot(wks, coly=eff_b_xy[1], colx=eff_b_xy[0], type="l")
                 bg_anch_idx = len(gl.plot_list())
                 p_bg_anch.color = c_color
                 p_bg_anch.transparency = 100
@@ -4530,6 +4553,7 @@ def _apply_single_axis_layer_style(
     used_sheets: Optional[set[str]] = None,
 ) -> Tuple[Tuple[float, float], Tuple[float, float]]:
     spec = ob.get_active_spec()
+    use_fixed_layer_scale = bool(use_fixed_layer_scale or spec.get("fixed_layer_scale", False))
     ob.activate_layer(op, gp, layer_num_1based)
 
     tgt_wh = ob._PAGE_TARGET_INCHES.get(gp.name, (float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])))
@@ -4604,7 +4628,7 @@ def _apply_single_axis_layer_style(
     eff_x_mask = tk_log_mask if x_is_log else (tk_maj_only if has_2d_mat else tk_lin_mask)
     eff_y_mask = tk_log_mask if y_is_log else (tk_maj_only if (has_2d_mat or any(ly.mark == "bar_stacked_100pct" for ly in panel.layers if ly.y_axis == "y1")) else tk_lin_mask)
 
-    if x_mode == "hide":
+    if x_mode == "hide" or getattr(x_ax, "show_ticks", None) is False:
         x_ticks = 0
         x_labels = 0
     elif x_mode == "ticks_only":
@@ -4614,7 +4638,7 @@ def _apply_single_axis_layer_style(
         x_ticks = 0 if is_cat_x else eff_x_mask
         x_labels = 1
 
-    if y_ax.axis_kind == "intensity_arbitrary" or hide_y_override or is_cat_y or y_mode == "hide":
+    if y_ax.axis_kind == "intensity_arbitrary" or hide_y_override or is_cat_y or y_mode == "hide" or getattr(y_ax, "show_ticks", None) is False:
         y_ticks = 0
         y_labels = 0
     elif y_mode == "ticks_only":
@@ -4698,39 +4722,17 @@ def _apply_single_axis_layer_style(
         if x_plan_limits is not None:
             x0, x1 = float(min(x_plan_limits)), float(max(x_plan_limits))
             x_bounds = (x0, x1)
-            x_from, x_to = (x1, x0) if x_invert else (x0, x1)
-            gl.set_xlim(x_from, x_to)
-            if is_cat_x and cats:
-                gl.lt_exec("layer.x.inc=1;")
-            else:
-                gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to};")
         elif x_ax.limits is not None:
             x0, x1 = float(x_ax.limits[0]), float(x_ax.limits[1])
-            if x_invert and x0 < x1:
-                gl.set_xlim(x1, x0)
-            else:
-                gl.set_xlim(x0, x1)
             x_bounds = (min(x0, x1), max(x0, x1))
-            if is_cat_x and cats:
-                gl.lt_exec("layer.x.inc=1;")
         elif is_cat_x and cats:
             rc_x = ot.compute_nice_axis_range(1.0, float(len(cats)), axis_kind="categorical", n_categories=len(cats))
             x_bounds = (float(rc_x["from"]), float(rc_x["to"]))
-            gl.set_xlim(x_bounds[0], x_bounds[1])
-            gl.lt_exec("layer.x.inc=1;")
-        elif x_invert:
-            gl.set_xlim(x_bounds[1], x_bounds[0])
-        else:
-            gl.set_xlim(x_bounds[0], x_bounds[1])
 
         if y_plan_limits is not None:
             y_bounds = (float(min(y_plan_limits)), float(max(y_plan_limits)))
         elif y_ax.limits is not None:
             y_bounds = (float(min(y_ax.limits)), float(max(y_ax.limits)))
-        y_from, y_to = (y_bounds[1], y_bounds[0]) if y_invert else (y_bounds[0], y_bounds[1])
-        gl.set_ylim(y_from, y_to)
-        if not is_cat_y:
-            gl.lt_exec(f"layer.y.from={y_from}; layer.y.to={y_to};")
 
         max_auto_tks = (
             4
@@ -4747,9 +4749,6 @@ def _apply_single_axis_layer_style(
             auto_xs = ob.compute_nice_linear_step(x_bounds[0], x_bounds[1], max_ticks=eff_x_tks)
             if auto_xs:
                 step_x_val = abs(float(auto_xs))
-        if step_x_val is not None and step_x_val > 0:
-            eff_x_inc = -step_x_val if x_invert else step_x_val
-            gl.lt_exec(f"layer.x.inc={eff_x_inc};")
 
         step_y_val: Optional[float] = None
         if y_plan_step is not None and abs(float(y_plan_step)) > 0 and not y_is_log:
@@ -4760,9 +4759,40 @@ def _apply_single_axis_layer_style(
             auto_ys = ob.compute_nice_linear_step(y_bounds[0], y_bounds[1], max_ticks=max_auto_tks)
             if auto_ys:
                 step_y_val = abs(float(auto_ys))
-        if step_y_val is not None and step_y_val > 0:
-            eff_y_inc = -step_y_val if y_invert else step_y_val
-            gl.lt_exec(f"layer.y.inc={eff_y_inc};")
+
+        # Apply inverted axes atomically (`from`, `to`, and signed `inc` in one LabTalk statement)
+        # so OriginPro COM never enters an intermediate reversed-bounds + positive-step hang state!
+        x_from, x_to = (x_bounds[1], x_bounds[0]) if x_invert else (x_bounds[0], x_bounds[1])
+        if is_cat_x and cats:
+            gl.set_xlim(x_bounds[0], x_bounds[1])
+            gl.lt_exec("layer.x.inc=1;")
+        elif x_invert:
+            inc_x_clause = f" layer.x.inc={-step_x_val};" if (step_x_val is not None and step_x_val > 0) else ""
+            gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to};{inc_x_clause}")
+            gl.set_xlim(x_from, x_to)
+            if inc_x_clause:
+                gl.lt_exec(inc_x_clause.strip())
+        else:
+            gl.set_xlim(x_from, x_to)
+            if x_plan_limits is not None:
+                gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to};")
+            if step_x_val is not None and step_x_val > 0:
+                gl.lt_exec(f"layer.x.inc={step_x_val};")
+
+        y_from, y_to = (y_bounds[1], y_bounds[0]) if y_invert else (y_bounds[0], y_bounds[1])
+        if is_cat_y:
+            gl.set_ylim(y_from, y_to)
+        elif y_invert:
+            inc_y_clause = f" layer.y.inc={-step_y_val};" if (step_y_val is not None and step_y_val > 0) else ""
+            gl.lt_exec(f"layer.y.from={y_from}; layer.y.to={y_to};{inc_y_clause}")
+            gl.set_ylim(y_from, y_to)
+            if inc_y_clause:
+                gl.lt_exec(inc_y_clause.strip())
+        else:
+            gl.set_ylim(y_from, y_to)
+            gl.lt_exec(f"layer.y.from={y_from}; layer.y.to={y_to};")
+            if step_y_val is not None and step_y_val > 0:
+                gl.lt_exec(f"layer.y.inc={step_y_val};")
 
     _apply_axis_breaks_if_any(gl, panel, x_bounds, y_bounds)
 
@@ -8543,7 +8573,7 @@ def _render_multi_panel_composite_page(
             show_x_title=(not bool(shared_x_title)),
             show_y_title=(not bool(shared_y_title)),
             yl_align_group=(pl.yl_align_group if pl is not None else None),
-            use_fixed_layer_scale=(layout_plan is not None),
+            use_fixed_layer_scale=bool((layout_plan is not None) or spec.get("fixed_layer_scale", False)),
             compose_unit_in_title=(
                 panel.y2_axis is None
                 and panel.x_axis.linked_top is None

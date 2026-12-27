@@ -440,6 +440,8 @@ class SeriesSpec:
     marker_every: Optional[int] = None
     fill_alpha: Optional[float] = None
     fill_to_baseline: bool = False
+    baseline_ref: Optional[str] = None
+    stack_group: Optional[str] = None
     show_value_labels: bool = False
     value_format: str = "{:.2f}"
     label_placement: Optional[str] = None
@@ -624,6 +626,7 @@ class AxisSpec:
     breaks: List[Dict[str, Any]] = field(default_factory=list)
     linked_top: Optional[Dict[str, Any]] = None
     y_headroom_pct: Optional[float] = None
+    show_ticks: Optional[bool] = None
 
     def __post_init__(self) -> None:
         w = str(self.which).strip().lower()
@@ -2015,6 +2018,12 @@ def _compile_line_scatter_layer(
                 marker_every=s_marker_every,
                 fill_alpha=eff_fill_alpha,
                 fill_to_baseline=fill_base_flag,
+                baseline_ref=(str(s_item["baseline_ref"]).strip() if s_item.get("baseline_ref") is not None else None),
+                stack_group=(
+                    str(s_item.get("stack_group", block.get("stack_group"))).strip()
+                    if s_item.get("stack_group", block.get("stack_group")) is not None
+                    else None
+                ),
                 show_value_labels=eff_ls_show,
                 value_format=eff_ls_vfmt,
                 label_placement=s_lbl_kw["label_placement"],
@@ -3665,12 +3674,29 @@ def _compile_universal_chart_grammar(
                 p_layers.append(LayerSpec.from_dict(eff_l_base))
 
         has_y2 = any(ly.y_axis == "y2" for ly in p_layers)
-        x_cfg = p_cfg.get("x_axis", {})
-        y1_cfg = p_cfg.get("y1_axis", {})
+        x_cfg = p_cfg.get("x_axis") if isinstance(p_cfg.get("x_axis"), dict) else (cfg.get("x_axis") if isinstance(cfg.get("x_axis"), dict) else {})
+        y1_cfg = (
+            p_cfg.get("y1_axis")
+            if isinstance(p_cfg.get("y1_axis"), dict)
+            else (
+                p_cfg.get("y_axis")
+                if isinstance(p_cfg.get("y_axis"), dict)
+                else (
+                    cfg.get("y1_axis")
+                    if isinstance(cfg.get("y1_axis"), dict)
+                    else (cfg.get("y_axis") if isinstance(cfg.get("y_axis"), dict) else {})
+                )
+            )
+        )
 
         x_tp_cfg: Dict[str, Any] = dict(x_cfg.get("tick_policy") or {}) if isinstance(x_cfg.get("tick_policy"), dict) else {}
         if x_cfg.get("rotation") is not None and "rotation" not in x_tp_cfg:
             x_tp_cfg["rotation"] = float(x_cfg["rotation"])
+        x_show_ticks: Optional[bool] = None
+        if "show_ticks" in x_cfg and x_cfg["show_ticks"] is not None:
+            x_show_ticks = bool(x_cfg["show_ticks"])
+        elif x_cfg.get("hide_ticks") is True:
+            x_show_ticks = False
         x_ax = AxisSpec(
             which="x",
             label=x_cfg.get("label", p_cfg.get("x_label", "")),
@@ -3684,6 +3710,7 @@ def _compile_universal_chart_grammar(
             tick_policy=x_tp_cfg,
             breaks=x_cfg.get("breaks", p_cfg.get("x_breaks", [])),
             linked_top=x_cfg.get("linked_top", p_cfg.get("linked_top_x")),
+            show_ticks=x_show_ticks,
         )
         y2_first_col = next(
             (ly.series[0].color for ly in p_layers if ly.y_axis == "y2" and ly.series and ly.series[0].color),
@@ -3704,6 +3731,11 @@ def _compile_universal_chart_grammar(
             y1_inv_val = bool(has_hm_y1)
         y1_tp_cfg: Dict[str, Any] = dict(y1_cfg.get("tick_policy") or {}) if isinstance(y1_cfg.get("tick_policy"), dict) else {}
         y1_headroom = y1_cfg.get("y_headroom_pct", p_cfg.get("y_headroom_pct", cfg.get("y_headroom_pct")))
+        y1_show_ticks: Optional[bool] = None
+        if "show_ticks" in y1_cfg and y1_cfg["show_ticks"] is not None:
+            y1_show_ticks = bool(y1_cfg["show_ticks"])
+        elif y1_cfg.get("hide_ticks") is True or p_cfg.get("hide_y_ticks") is True:
+            y1_show_ticks = False
         y1_ax = AxisSpec(
             which="y1",
             label=y1_cfg.get("label", p_cfg.get("y_label", "Y")),
@@ -3721,6 +3753,7 @@ def _compile_universal_chart_grammar(
             tick_policy=y1_tp_cfg,
             breaks=y1_cfg.get("breaks", p_cfg.get("y_breaks", [])),
             y_headroom_pct=y1_headroom,
+            show_ticks=y1_show_ticks,
         )
         z_cfg = p_cfg.get("z_axis")
         if isinstance(z_cfg, dict):

@@ -2,7 +2,7 @@
   <img src="assets/hero_banner.jpg" alt="OriginSci v9.4 — Headless OriginPro scientific plotting, template reuse, and cross-OPJU composition" width="100%" />
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.6.1-1D4ED8?style=flat-square" alt="Version 9.6.1" />
+  <img src="https://img.shields.io/badge/version-9.7.0-1D4ED8?style=flat-square" alt="Version 9.7.0" />
   <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
   <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
@@ -89,7 +89,7 @@ After cloning, use `install_skill.ps1` (stages into a temp directory and verifie
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode` (or `-Scope Global` into `.claude/skills/`) | Same as above; run `validate` before `run` |
 | **WorkBuddy / CodeBuddy (Tencent)** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy` (or `-Target CodeBuddy`), or upload the generated `.zip` | Resolves script directory automatically via `${CODEBUDDY_SKILL_DIR}` |
 | **Trae (ByteDance)** | `.\install_skill.ps1 -Scope Workspace -Target Trae` (installs to `.trae/skills/`; use `-Target AllWorkspace` for all targets) | Native Origin output on Windows |
-| **Doubao Agent / Coze (Cloud / Desktop)** | Run `python .\package_skill_zip.py` to build `dist/origin-sci-pipeline-v9.6.1-skill.zip` and upload | Pass `--skip-origin` in Linux sandboxes, then rebuild `.opju` on Windows from `*_repro_config.json` |
+| **Doubao Agent / Coze (Cloud / Desktop)** | Run `python .\package_skill_zip.py` to build `dist/origin-sci-pipeline-v9.7.0-skill.zip` and upload | Pass `--skip-origin` in Linux sandboxes, then rebuild `.opju` on Windows from `*_repro_config.json` |
 
 ### Common Commands
 
@@ -125,6 +125,11 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 run .\batch_task.json --stage --batch-id r1
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 deploy .\out_batch --batch-id r1
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 rollback .\out_batch --batch-id r1
+
+# 8. Post-GUI hand-edit round-trip re-export, 1:1 layout sync & LayoutPage PPT export (v9.7.0)
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 export-compose .\Figure1_Composite.opju -o .\Figure1_Composite.tif --dpi 300
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 sync-layout --from .\FigA_Tuned.opju --to .\FigB_Composite.opju --export-tif .\FigB_Composite.tif
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 export-ppt .\Figure1_Composite.opju -o .\Talk.pptx --prefer-layout --insert-into .\Deck.pptx --slide 3 --ppt-mode image_300dpi
 ```
 
 ### Minimal Configuration Examples
@@ -183,7 +188,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 <a id="capabilities"></a>
 
-## Capabilities (v9.6.1)
+## Capabilities (v9.7.0)
 
 <p align="center">
   <img src="assets/compose_and_style.svg" alt="OriginSci v9.4 five-layer style precedence and cross-OPJU LayoutPage composition flow" width="100%" />
@@ -193,7 +198,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 - **New figures from raw tables**: Reads `CSV / XLSX` without loading any of the 6 discipline packs. When matching a lab template, `extract-style` copies `plot_area_ratio`, `margins_pct`, and `stroke_ratios` into a portable JSON profile.
 - **Updating existing `.opju` files**: `audit-opju` classifies projects into `native_clean`, `manual_preserve`, `surgical_update`, `safe_redraw`, or `open_error`. `update_existing` replaces data inside a copy while protecting formula columns and locked operations.
-- **Template reuse & cross-OPJU composition**: `render_template` applies `.otpu` / `.oth` templates. `compose_figure` copies source `.opju` files into an isolated temp folder and appends them with `doc -a` onto a native `LayoutPage`. Source files remain untouched, and composed panels stay live-linked (`oc_type_id == 18`).
+- **Template reuse & cross-OPJU composition**: `render_template` applies `.otpu` / `.oth` templates. `compose_figure` copies source `.opju` files into an isolated temp folder and appends them with `doc -a` onto a native `LayoutPage`. Source files remain untouched, and composed panels stay live-linked (`oc_type_id == 18`). Starting in v9.7.0, headless COM raster export defaults to **EMF-free direct panel compositing** (`export.layout_backend: "auto"`, eliminating Origin 2024 `LayoutPage` EMF replay hatching, legend drift, and XB downward shifts) while keeping `.opju` live-linked; adds **plot-frame alignment** (`layout.align_mode: "plot_frame"` for equal plot-frame heights & column left-frame alignment across heterogeneous panels), `fixed_layer_scale`, `lock_legend_pt`, `legend_grid_align`, multi-baseline deconvolution (`baseline_ref`), `--clean-delivery`, plus post-GUI hand-edit round-trip CLI **`export-compose`** and **`sync-layout`**.
 - **Safe delivery & batch staging**: [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py) guards target directories with `SHA-256` hashes and OS file locks. Fresh or unmodified output folders write directly; hand-edited targets stop with `ERR_TARGET_EXISTS_PROTECTED`. For batch jobs, stage 3 sample figures via `run --stage --batch-id`, review `_diff_1to1.jpg`, promote with `deploy`, or restore via `rollback` from `_backups`.
 
 ### 2. Style Precedence, Layout Solving & Paper-Wide Audit
@@ -580,7 +585,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # Plugin manifest (v9.6.1)
+├── plugin.json                                     # Plugin manifest (v9.7.0)
 ├── pyproject.toml                                  # Optional MCP CLI package (uvx originsci-mcp serve|init|doctor)
 ├── README.md                                       # Chinese documentation (default landing page)
 ├── README_EN.md                                    # English documentation

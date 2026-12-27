@@ -1389,11 +1389,14 @@ def solve_compose_layout_mm(
     *,
     panel_tags: Optional[Dict[str, Any]] = None,
     intrinsic_sizes: Optional[Dict[str, Tuple[float, float]]] = None,
+    panel_content_metrics: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Pure-Python deterministic LayoutPage geometry solver for `mode == 'compose_figure'`.
     Supports `grid`, structured `rows`, and `freeform` (with explicit `overlap_pairs`),
-    quantizing all four slot edges via shared-edge `Q(mm) = ROUND_HALF_UP(mm * 1000 / 25.4)`.
+    plus `align_mode='plot_frame'` for locked equal-scale plot frames and transparent-margin
+    overlap packing, quantizing all four slot edges via shared-edge
+    `Q(mm) = ROUND_HALF_UP(mm * 1000 / 25.4)`.
     """
     if not isinstance(canvas, dict):
         raise ValueError("ERR_COMPOSE_CONFIG: canvas must be a dict.")
@@ -1535,9 +1538,22 @@ def solve_compose_layout_mm(
     allowed_overlap_set: set[Tuple[str, str]] = set()
     overlap_pairs_norm: List[List[str]] = []
     panel_slots: List[Tuple[Optional[int], Optional[int], int, int, List[float], List[int]]] = []
+    align_mode = str(layout.get("align_mode", "slot_outer") or "slot_outer").strip().lower()
+    if align_mode not in ("slot_outer", "plot_frame"):
+        raise ValueError(
+            f"ERR_COMPOSE_CONFIG: Unsupported layout.align_mode {align_mode!r}; expected 'slot_outer' or 'plot_frame'."
+        )
+    raw_amo = layout.get("allow_margin_overlap")
+    if raw_amo is not None and not isinstance(raw_amo, bool):
+        raise ValueError("ERR_COMPOSE_CONFIG: layout.allow_margin_overlap must be bool.")
+    allow_margin_overlap = bool(raw_amo) if raw_amo is not None else (align_mode == "plot_frame")
 
     if l_type == "grid":
-        bad_lk = sorted(k for k in layout.keys() if k not in ("type", "rows", "cols", "row_ratios", "col_ratios"))
+        bad_lk = sorted(
+            k
+            for k in layout.keys()
+            if k not in ("type", "rows", "cols", "row_ratios", "col_ratios", "align_mode", "allow_margin_overlap", "uniform_cols")
+        )
         if bad_lk:
             raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in grid layout: {bad_lk}.")
         n_rows = _check_strict_int(layout.get("rows"), "layout.rows", min_val=1)
@@ -1599,7 +1615,11 @@ def solve_compose_layout_mm(
             panel_slots.append((r0, c0, rs, cs, slot_mm, slot_lu))
 
     elif l_type == "rows":
-        bad_lk = sorted(k for k in layout.keys() if k not in ("type", "rows", "row_ratios"))
+        bad_lk = sorted(
+            k
+            for k in layout.keys()
+            if k not in ("type", "rows", "row_ratios", "align_mode", "allow_margin_overlap")
+        )
         if bad_lk:
             raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in rows layout: {bad_lk}.")
         raw_rows = layout.get("rows")
@@ -1733,21 +1753,255 @@ def solve_compose_layout_mm(
         raise ValueError(f"ERR_COMPOSE_CONFIG: panel_tags.size_pt must be in [4.0, 48.0], got {tag_size_pt}.")
     tag_color = str(pt_cfg.get("color", "#000000") or "#000000").strip().upper()
     tag_anchor_mode = str(pt_cfg.get("anchor", "slot_top_left")).strip().lower()
-    if tag_anchor_mode not in ("slot_top_left", "object_top_left"):
+    if tag_anchor_mode not in ("slot_top_left", "object_top_left", "frame_top_left", "column_left_above_frame"):
         raise ValueError(f"ERR_COMPOSE_CONFIG: Unsupported panel_tags.anchor {tag_anchor_mode!r}.")
     raw_off = pt_cfg.get("offset_mm", [0.8, 0.4])
     if not isinstance(raw_off, (list, tuple)) or len(raw_off) != 2:
         raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.offset_mm must be [dx, dy].")
     off_dx = _check_finite_number(raw_off[0], "panel_tags.offset_mm[0]", err_code="ERR_COMPOSE_CONFIG")
     off_dy = _check_finite_number(raw_off[1], "panel_tags.offset_mm[1]", err_code="ERR_COMPOSE_CONFIG")
-    if off_dx < 0.0 or off_dy < 0.0:
-        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.offset_mm values must be >= 0.")
+    if off_dx < -20.0 or off_dx > 20.0 or off_dy < -20.0 or off_dy > 20.0:
+        raise ValueError("ERR_COMPOSE_CONFIG: panel_tags.offset_mm values must be within [-20.0, 20.0] mm.")
 
     intr_map = dict(intrinsic_sizes or {})
+    cm_map = dict(panel_content_metrics or {})
     placements: List[Dict[str, Any]] = []
     placements_by_id: Dict[str, Dict[str, Any]] = {}
     advisories: List[str] = []
     seen_display_tags: set[str] = set()
+
+    # Optional v9.7 plot-frame-locked & margin-aware placement for structured `grid` / `rows`
+    # when live or pixel-detected content metrics (`frame_rect_frac`, `ink_rect_frac`) are provided.
+    frame_aligned_rects: Dict[str, Dict[str, Any]] = {}
+    margin_overlap_pairs: List[List[str]] = []
+    if (
+        align_mode == "plot_frame"
+        and l_type in ("grid", "rows")
+        and cm_map
+        and all(
+            str(p["panel_id"]).strip() in cm_map
+            and str(p["panel_id"]).strip() in intr_map
+            and (rs == 1 and cs == 1 and r0 is not None and c0 is not None)
+            for p, (r0, c0, rs, cs, _, _) in zip(panels, panel_slots)
+        )
+    ):
+        # Compute normalized frame/ink extensions in units of each panel's own plot-frame height (`fh_phys = 1.0`).
+        per_p_m: Dict[str, Dict[str, float]] = {}
+        rows_used: Dict[int, List[Tuple[int, str]]] = {}
+        for p, (r0, c0, _rs, _cs, _, _) in zip(panels, panel_slots):
+            pid_m = str(p["panel_id"]).strip()
+            iw_n, ih_n = float(intr_map[pid_m][0]), float(intr_map[pid_m][1])
+            cm_i = cm_map[pid_m]
+            fx0, fy0, fw_f, fh_f = [float(v) for v in cm_i["frame_rect_frac"]]
+            ink_f = cm_i.get("ink_rect_frac") or [fx0, fy0, fw_f, fh_f]
+            ix0, iy0, iwf, ihf = [float(v) for v in ink_f]
+            fh_phys = max(1e-6, fh_f * ih_n)
+            per_p_m[pid_m] = {
+                "fx0": fx0,
+                "fy0": fy0,
+                "fw": fw_f,
+                "fh": fh_f,
+                "ix0": ix0,
+                "iy0": iy0,
+                "iw": iwf,
+                "ih": ihf,
+                "frame_ar": (fw_f * iw_n) / fh_phys,
+                "page_w_per_fh": iw_n / fh_phys,
+                "page_h_per_fh": ih_n / fh_phys,
+                "left_ext": max(0.0, (fx0 - ix0) * iw_n / fh_phys),
+                "right_ext": max(0.0, ((ix0 + iwf) - (fx0 + fw_f)) * iw_n / fh_phys),
+                "top_ext": max(0.0, (fy0 - iy0) * ih_n / fh_phys),
+                "bot_ext": max(0.0, ((iy0 + ihf) - (fy0 + fh_f)) * ih_n / fh_phys),
+                "page_left_ext": (fx0 * iw_n) / fh_phys,
+                "page_right_ext": ((1.0 - (fx0 + fw_f)) * iw_n) / fh_phys,
+                "page_top_ext": (fy0 * ih_n) / fh_phys,
+                "page_bot_ext": ((1.0 - (fy0 + fh_f)) * ih_n) / fh_phys,
+            }
+            assert r0 is not None and c0 is not None
+            rows_used.setdefault(r0, []).append((c0, pid_m))
+
+        sorted_r_keys = sorted(rows_used.keys())
+        n_r_used = len(sorted_r_keys)
+        # Share column alignment across rows that have identical column counts (e.g. 2x2, 2x3).
+        col_counts = {len(rows_used[rk]) for rk in sorted_r_keys}
+        uniform_cols = len(col_counts) == 1
+        row_top_ext: Dict[int, float] = {}
+        row_bot_ext: Dict[int, float] = {}
+        col_left_ext_global: Dict[int, float] = {}
+        col_frame_ar_global: Dict[int, float] = {}
+        col_right_ext_global: Dict[int, float] = {}
+        # Reserve modest clean top clearance above top plot frame when tags anchor above frames.
+        tag_head_mm = (tag_size_pt * 25.4 / 72.0 * 1.15) if (
+            tags_enabled and tag_anchor_mode in ("frame_top_left", "column_left_above_frame")
+        ) else 0.0
+
+        for rk in sorted_r_keys:
+            r_items = sorted(rows_used[rk], key=lambda t: t[0])
+            row_top_ext[rk] = max(per_p_m[pm]["top_ext"] for _, pm in r_items)
+            row_bot_ext[rk] = max(per_p_m[pm]["bot_ext"] for _, pm in r_items)
+            for ck, pm in r_items:
+                if uniform_cols:
+                    col_left_ext_global[ck] = max(col_left_ext_global.get(ck, 0.0), per_p_m[pm]["left_ext"])
+                    col_frame_ar_global[ck] = max(col_frame_ar_global.get(ck, 0.0), per_p_m[pm]["frame_ar"])
+                    col_right_ext_global[ck] = max(col_right_ext_global.get(ck, 0.0), per_p_m[pm]["right_ext"])
+
+        # Determine unified physical frame height `fh_mm` fitting both width & height
+        # AND keeping all full outer object boxes strictly inside [0, W] x [0, H].
+        fh_candidates: List[float] = []
+        tot_h_units = sum(row_top_ext[rk] + 1.0 + row_bot_ext[rk] for rk in sorted_r_keys)
+        avail_h_content = inner_h - max(0, n_r_used - 1) * gy - n_r_used * tag_head_mm
+        if avail_h_content > 1.0 and tot_h_units > 1e-6:
+            fh_candidates.append(avail_h_content / tot_h_units)
+
+        # Also check outer page top/bottom protrusion on first & last rows
+        first_rk, last_rk = sorted_r_keys[0], sorted_r_keys[-1]
+        first_page_top = max(per_p_m[pm]["page_top_ext"] for _, pm in rows_used[first_rk])
+        last_page_bot = max(per_p_m[pm]["page_bot_ext"] for _, pm in rows_used[last_rk])
+        tot_h_outer_units = (
+            max(first_page_top, row_top_ext[first_rk])
+            + 1.0
+            + (sum(row_bot_ext[sorted_r_keys[i]] + row_top_ext[sorted_r_keys[i + 1]] + 1.0 for i in range(n_r_used - 1)))
+            + max(last_page_bot, row_bot_ext[last_rk])
+        )
+        avail_h_outer = H - max(0, n_r_used - 1) * gy - n_r_used * tag_head_mm
+        if avail_h_outer > 1.0 and tot_h_outer_units > 1e-6:
+            fh_candidates.append(avail_h_outer / tot_h_outer_units)
+
+        first_col_global = min(col_left_ext_global.keys()) if col_left_ext_global else 0
+        last_col_global = max(col_right_ext_global.keys()) if col_right_ext_global else 0
+        first_c_l_global = max(
+            (per_p_m[pm]["page_left_ext"] for rk2 in sorted_r_keys for ck2, pm in rows_used[rk2] if ck2 == first_col_global),
+            default=0.0,
+        )
+        last_c_r_global = max(
+            (per_p_m[pm]["page_right_ext"] for rk2 in sorted_r_keys for ck2, pm in rows_used[rk2] if ck2 == last_col_global),
+            default=0.0,
+        )
+
+        for rk in sorted_r_keys:
+            r_items = sorted(rows_used[rk], key=lambda t: t[0])
+            nc_r = len(r_items)
+            if uniform_cols:
+                w_units_content = sum(
+                    col_left_ext_global[ck] + col_frame_ar_global[ck] + col_right_ext_global[ck]
+                    for ck, _ in r_items
+                )
+                first_c_l = first_c_l_global if r_items[0][0] == first_col_global else max(
+                    per_p_m[pm]["page_left_ext"] for rk2 in sorted_r_keys for ck2, pm in rows_used[rk2] if ck2 == r_items[0][0]
+                )
+                last_c_r = last_c_r_global if r_items[-1][0] == last_col_global else max(
+                    per_p_m[pm]["page_right_ext"] for rk2 in sorted_r_keys for ck2, pm in rows_used[rk2] if ck2 == r_items[-1][0]
+                )
+                w_units_outer = (
+                    w_units_content
+                    - col_left_ext_global[r_items[0][0]]
+                    + max(col_left_ext_global[r_items[0][0]], first_c_l)
+                    - col_right_ext_global[r_items[-1][0]]
+                    + max(col_right_ext_global[r_items[-1][0]], last_c_r)
+                )
+            else:
+                w_units_content = sum(
+                    per_p_m[pm]["left_ext"] + per_p_m[pm]["frame_ar"] + per_p_m[pm]["right_ext"]
+                    for _, pm in r_items
+                )
+                w_units_outer = (
+                    w_units_content
+                    - per_p_m[r_items[0][1]]["left_ext"]
+                    + max(per_p_m[r_items[0][1]]["left_ext"], per_p_m[r_items[0][1]]["page_left_ext"])
+                    - per_p_m[r_items[-1][1]]["right_ext"]
+                    + max(per_p_m[r_items[-1][1]]["right_ext"], per_p_m[r_items[-1][1]]["page_right_ext"])
+                )
+            avail_w_content = inner_w - max(0, nc_r - 1) * gx
+            avail_w_outer = W - max(0, nc_r - 1) * gx
+            if avail_w_content > 1.0 and w_units_content > 1e-6:
+                fh_candidates.append(avail_w_content / w_units_content)
+            if avail_w_outer > 1.0 and w_units_outer > 1e-6:
+                fh_candidates.append(avail_w_outer / w_units_outer)
+
+        if fh_candidates and min(fh_candidates) > 2.0:
+            fh_mm = min(fh_candidates) * 0.996  # tiny 0.4% quantization margin to avoid rounding clipping
+            # Center the locked grid inside the page vertically and horizontally
+            actual_h_mm = (
+                sum((row_top_ext[rk] + 1.0 + row_bot_ext[rk]) * fh_mm + tag_head_mm for rk in sorted_r_keys)
+                + max(0, n_r_used - 1) * gy
+            )
+            min_y_start = max(mt, first_page_top * fh_mm - row_top_ext[first_rk] * fh_mm - tag_head_mm)
+            cur_y = max(min_y_start, 0.5 * (H - actual_h_mm))
+            row_frame_y: Dict[int, float] = {}
+            for rk in sorted_r_keys:
+                row_frame_y[rk] = cur_y + tag_head_mm + row_top_ext[rk] * fh_mm
+                cur_y = row_frame_y[rk] + (1.0 + row_bot_ext[rk]) * fh_mm + gy
+
+            # When uniform_cols is enabled, compute a single global horizontal origin for the column
+            # grid so every row shares identical column left-frame X coordinates even when rows have
+            # different outer whitespace (`page_left_ext`).
+            cur_x_uniform_global: Optional[float] = None
+            if uniform_cols:
+                sorted_cols_all = sorted(col_frame_ar_global.keys())
+                full_row_w_mm = (
+                    sum(
+                        (col_left_ext_global[ck] + col_frame_ar_global[ck] + col_right_ext_global[ck]) * fh_mm
+                        for ck in sorted_cols_all
+                    )
+                    + max(0, len(sorted_cols_all) - 1) * gx
+                )
+                min_x_u = max(ml, (first_c_l_global - col_left_ext_global[first_col_global]) * fh_mm)
+                max_x_u = W - full_row_w_mm - max(0.0, (last_c_r_global - col_right_ext_global[last_col_global]) * fh_mm)
+                centered_u = 0.5 * (W - full_row_w_mm)
+                cur_x_uniform_global = max(min_x_u, min(max_x_u, centered_u)) if max_x_u >= min_x_u else min_x_u
+
+            for rk in sorted_r_keys:
+                r_items = sorted(rows_used[rk], key=lambda t: t[0])
+                nc_r = len(r_items)
+                if uniform_cols and cur_x_uniform_global is not None:
+                    cur_x = cur_x_uniform_global
+                else:
+                    row_w_mm = (
+                        sum(
+                            (per_p_m[pm]["left_ext"] + per_p_m[pm]["frame_ar"] + per_p_m[pm]["right_ext"]) * fh_mm
+                            for _, pm in r_items
+                        )
+                        + max(0, nc_r - 1) * gx
+                    )
+                    min_x_start = max(
+                        ml,
+                        (per_p_m[r_items[0][1]]["page_left_ext"] - per_p_m[r_items[0][1]]["left_ext"]) * fh_mm,
+                    )
+                    cur_x = max(min_x_start, 0.5 * (W - row_w_mm))
+                for ck, pm in r_items:
+                    m_p = per_p_m[pm]
+                    col_l_ext = col_left_ext_global[ck] if uniform_cols else m_p["left_ext"]
+                    col_f_ar = col_frame_ar_global[ck] if uniform_cols else m_p["frame_ar"]
+                    col_r_ext = col_right_ext_global[ck] if uniform_cols else m_p["right_ext"]
+
+                    fx_mm = cur_x + col_l_ext * fh_mm
+                    fy_mm = row_frame_y[rk]
+                    fw_mm = m_p["frame_ar"] * fh_mm
+
+                    obj_w_mm = m_p["page_w_per_fh"] * fh_mm
+                    obj_h_mm = m_p["page_h_per_fh"] * fh_mm
+                    obj_l_mm = fx_mm - m_p["fx0"] * obj_w_mm
+                    obj_t_mm = fy_mm - m_p["fy0"] * obj_h_mm
+                    # Strictly clamp within [0, W] x [0, H] if floating-point rounding nudged < 0.1 mm
+                    obj_l_mm = max(0.0, min(max(0.0, W - obj_w_mm), obj_l_mm))
+                    obj_t_mm = max(0.0, min(max(0.0, H - obj_h_mm), obj_t_mm))
+
+                    obj_lu_m = _quantize_rect_mm_to_lu((obj_l_mm, obj_t_mm, obj_w_mm, obj_h_mm))
+                    # Clamp integer LU inside [0, page_w_lu] x [0, page_h_lu]
+                    obj_lu_m[0] = max(0, min(page_w_lu - max(1, obj_lu_m[2]), obj_lu_m[0]))
+                    obj_lu_m[1] = max(0, min(page_h_lu - max(1, obj_lu_m[3]), obj_lu_m[1]))
+
+                    frame_mm_p = [round(fx_mm, 6), round(fy_mm, 6), round(fw_mm, 6), round(fh_mm, 6)]
+                    col_ink_l_mm = round(cur_x, 6)
+                    frame_aligned_rects[pm] = {
+                        "object_mm": [round(obj_l_mm, 6), round(obj_t_mm, 6), round(obj_w_mm, 6), round(obj_h_mm, 6)],
+                        "object_lu": obj_lu_m,
+                        "frame_mm": frame_mm_p,
+                        "frame_lu": _quantize_rect_mm_to_lu(tuple(frame_mm_p)),
+                        "col_ink_left_mm": col_ink_l_mm,
+                        "row_top_clear_mm": round(fy_mm - row_top_ext[rk] * fh_mm - tag_head_mm, 6),
+                    }
+                    cur_x += (col_l_ext + col_f_ar + col_r_ext) * fh_mm + gx
 
     for idx, (p, (r0, c0, rs, cs, slot_mm, slot_lu)) in enumerate(zip(panels, panel_slots)):
         pid = str(p["panel_id"]).strip()
@@ -1760,14 +2014,24 @@ def solve_compose_layout_mm(
         fm = str(p.get("fit_mode", "contain")).strip().lower()
         al = str(p.get("align", "center")).strip().lower()
         intr = intr_map.get(pid) or p.get("_intrinsic_size")
-        if intr is not None:
+        fa_rec = frame_aligned_rects.get(pid)
+        if fa_rec is not None:
+            obj_mm = list(fa_rec["object_mm"])
+            obj_lu = list(fa_rec["object_lu"])
+            slot_mm = list(obj_mm)
+            slot_lu = list(obj_lu)
+            dist_ratio = 1.0
+            intr_list: Optional[List[float]] = (
+                [round(float(intr[0]), 6), round(float(intr[1]), 6)] if intr is not None else None
+            )
+        elif intr is not None:
             fitted = fit_object_in_slot_mm(
                 slot_mm, (float(intr[0]), float(intr[1])), fit_mode=fm, align=al, slot_lu_override=slot_lu
             )
             obj_mm = fitted["object_mm"]
             obj_lu = fitted["object_lu"]
             dist_ratio = float(fitted["distortion_ratio"])
-            intr_list: Optional[List[float]] = [round(float(intr[0]), 6), round(float(intr[1]), 6)]
+            intr_list = [round(float(intr[0]), 6), round(float(intr[1]), 6)]
             if fm == "fill" and dist_ratio > 1.05:
                 advisories.append(
                     f"Panel '{pid}' fit_mode='fill' introduces {(dist_ratio - 1.0) * 100.0:.1f}% aspect-ratio distortion (ratio={dist_ratio:.3f})."
@@ -1799,9 +2063,27 @@ def solve_compose_layout_mm(
             if tag_txt in seen_display_tags:
                 raise ValueError(f"ERR_COMPOSE_CONFIG: Duplicate display panel tag {tag_txt!r} on panel '{pid}'.")
             seen_display_tags.add(tag_txt)
-            base_rect = obj_mm if tag_anchor_mode == "object_top_left" else slot_mm
-            tx_mm = round(float(base_rect[0]) + off_dx, 6)
-            ty_mm = round(float(base_rect[1]) + off_dy, 6)
+            if fa_rec is not None and tag_anchor_mode == "column_left_above_frame":
+                tx_mm = round(float(fa_rec["col_ink_left_mm"]) + off_dx, 6)
+                ty_mm = round(float(fa_rec["row_top_clear_mm"]) + off_dy, 6)
+            elif fa_rec is not None and tag_anchor_mode == "frame_top_left":
+                tx_mm = round(float(fa_rec["frame_mm"][0]) + off_dx, 6)
+                ty_mm = round(float(fa_rec["row_top_clear_mm"]) + off_dy, 6)
+            elif pid in cm_map and tag_anchor_mode in ("frame_top_left", "column_left_above_frame"):
+                fx0_t, fy0_t, _fw_t, _fh_t = [float(v) for v in cm_map[pid]["frame_rect_frac"]]
+                ink_t = cm_map[pid].get("ink_rect_frac") or [fx0_t, fy0_t, _fw_t, _fh_t]
+                base_x_t = (
+                    float(obj_mm[0]) + float(ink_t[0]) * float(obj_mm[2])
+                    if tag_anchor_mode == "column_left_above_frame"
+                    else float(obj_mm[0]) + fx0_t * float(obj_mm[2])
+                )
+                base_y_t = float(obj_mm[1]) + min(fy0_t, float(ink_t[1])) * float(obj_mm[3]) - (tag_size_pt * 25.4 / 72.0 * 1.05)
+                tx_mm = round(base_x_t + off_dx, 6)
+                ty_mm = round(base_y_t + off_dy, 6)
+            else:
+                base_rect = obj_mm if tag_anchor_mode == "object_top_left" else slot_mm
+                tx_mm = round(float(base_rect[0]) + off_dx, 6)
+                ty_mm = round(float(base_rect[1]) + off_dy, 6)
             tx_lu = max(0, min(page_w_lu - 1, quantize_mm_to_lu(tx_mm)))
             ty_lu = max(0, min(page_h_lu - 1, quantize_mm_to_lu(ty_mm)))
             tag_anchor_mm: Optional[List[float]] = [tx_mm, ty_mm]
@@ -1821,6 +2103,8 @@ def solve_compose_layout_mm(
             "slot_lu": slot_lu,
             "object_mm": obj_mm,
             "object_lu": obj_lu,
+            "frame_mm": list(fa_rec["frame_mm"]) if fa_rec is not None else None,
+            "frame_lu": list(fa_rec["frame_lu"]) if fa_rec is not None else None,
             "intrinsic_size": intr_list,
             "fit_mode": fm,
             "align": al,
@@ -1836,7 +2120,10 @@ def solve_compose_layout_mm(
         placements.append(entry)
         placements_by_id[pid] = entry
 
-    # Post-quantization pairwise overlap guard in integer LU space (touching edges allowed!)
+    # Post-quantization pairwise overlap guard in integer LU space (touching edges allowed!).
+    # When `align_mode == 'plot_frame'` (and `allow_margin_overlap` is True), adjacent outer GraphPage
+    # paper margins are allowed to overlap while plot frames remain strictly non-overlapping; record
+    # those pairs explicitly into `overlap_pairs_norm` so downstream LayoutPage audits recognize them.
     for i in range(len(placements)):
         pi = placements[i]
         l1, t1, w1, h1 = pi["slot_lu"]
@@ -1847,6 +2134,16 @@ def solve_compose_layout_mm(
                 continue
             l2, t2, w2, h2 = pj["slot_lu"]
             if l1 < (l2 + w2) and l2 < (l1 + w1) and t1 < (t2 + h2) and t2 < (t1 + h1):
+                if allow_margin_overlap and pi.get("frame_lu") and pj.get("frame_lu"):
+                    fl1, ft1, fw1, fh1 = pi["frame_lu"]
+                    fl2, ft2, fw2, fh2 = pj["frame_lu"]
+                    frames_overlap = fl1 < (fl2 + fw2) and fl2 < (fl1 + fw1) and ft1 < (ft2 + fh2) and ft2 < (ft1 + fh1)
+                    if not frames_overlap:
+                        allowed_overlap_set.add(pair_key)
+                        pair_disp = [pi["panel_id"], pj["panel_id"]]
+                        overlap_pairs_norm.append(pair_disp)
+                        margin_overlap_pairs.append(pair_disp)
+                        continue
                 raise ValueError(
                     f"ERR_COMPOSE_LAYOUT: Panels '{pi['panel_id']}' ({pi['slot_lu']}) and "
                     f"'{pj['panel_id']}' ({pj['slot_lu']}) overlap in quantized layout space."
@@ -1855,6 +2152,8 @@ def solve_compose_layout_mm(
     return {
         "schema_version": 1,
         "layout_type": l_type,
+        "align_mode": align_mode,
+        "allow_margin_overlap": allow_margin_overlap,
         "canvas_mm": {
             "width_mm": round(W, 6),
             "height_mm": round(H, 6),
@@ -1874,6 +2173,7 @@ def solve_compose_layout_mm(
             "offset_mm": [off_dx, off_dy],
         },
         "overlap_pairs": overlap_pairs_norm,
+        "margin_overlap_pairs": margin_overlap_pairs,
         "advisories": advisories,
         "placements": placements,
         "placements_by_id": placements_by_id,
@@ -2028,23 +2328,51 @@ def pack_horizontal_legend_rows(
     max_row_span_pct: float,
     unit_to_pct_w: float,
     txt_w_floor_pct: float = 2.0,
+    ncols: Optional[int] = None,
+    balanced: bool = True,
 ) -> Tuple[List[str], float]:
     """
     Pack `(plot_token, formatted_rich_label)` entries into horizontal `\\l(tok) label` rows
-    bounded by `max_row_span_pct`. Returns `(packed_row_strings, max_packed_row_width_pct)`.
+    bounded by `max_row_span_pct`. Supports explicit `ncols` and automatic balanced multi-row
+    splitting (e.g., 4 entries -> 2x2 instead of 3+1 orphan row when multi-row is required).
+    Returns `(packed_row_strings, max_packed_row_width_pct)`.
     """
+    entries_list = list(rich_entries)
+    if not entries_list:
+        return [], 0.0
+
+    item_widths: List[float] = []
+    item_tokens: List[str] = []
+    for p_tok, rl in entries_list:
+        em_sum = estimate_origin_rich_text_em(rl)
+        iw = sw_w_pct + txt_gap_pct + max(txt_w_floor_pct, (em_sum + 0.15) * fs_pt * unit_to_pct_w) + inter_gap_pct
+        item_widths.append(iw)
+        item_tokens.append(f"\\l({p_tok}) {rl}")
+
+    def _chunk_by_ncols(k: int) -> Tuple[List[str], float]:
+        r_strs: List[str] = []
+        r_max_w = 0.0
+        for i0 in range(0, len(item_tokens), k):
+            sl_tok = item_tokens[i0 : i0 + k]
+            sl_w = sum(item_widths[i0 : i0 + k]) - inter_gap_pct
+            r_strs.append("     ".join(sl_tok))
+            r_max_w = max(r_max_w, max(0.0, sl_w))
+        return r_strs, r_max_w
+
+    if ncols is not None and int(ncols) >= 1:
+        return _chunk_by_ncols(int(ncols))
+
     rows_str: List[str] = []
+    row_counts: List[int] = []
     cur_tokens: List[str] = []
     cur_w_acc = 0.0
     max_row_w = 0.0
-    for p_tok, rl in rich_entries:
-        em_sum = estimate_origin_rich_text_em(rl)
-        iw = sw_w_pct + txt_gap_pct + max(txt_w_floor_pct, (em_sum + 0.15) * fs_pt * unit_to_pct_w) + inter_gap_pct
+    for tok_s, iw in zip(item_tokens, item_widths):
         eff_w = iw - inter_gap_pct
-        tok_s = f"\\l({p_tok}) {rl}"
         if cur_tokens and (cur_w_acc + eff_w > max_row_span_pct):
             max_row_w = max(max_row_w, max(0.0, cur_w_acc - inter_gap_pct))
             rows_str.append("     ".join(cur_tokens))
+            row_counts.append(len(cur_tokens))
             cur_tokens = [tok_s]
             cur_w_acc = iw
         else:
@@ -2053,6 +2381,17 @@ def pack_horizontal_legend_rows(
     if cur_tokens:
         max_row_w = max(max_row_w, max(0.0, cur_w_acc - inter_gap_pct))
         rows_str.append("     ".join(cur_tokens))
+        row_counts.append(len(cur_tokens))
+
+    # Re-balance multi-row layouts that leave an orphan trailing row (e.g. 3+1 -> 2+2, 4+1 -> 3+2)
+    if balanced and len(row_counts) >= 2 and (max(row_counts) - min(row_counts)) >= 2:
+        n_rows_cur = len(row_counts)
+        bal_cols = int(math.ceil(len(item_tokens) / float(n_rows_cur)))
+        if 1 <= bal_cols < max(row_counts):
+            bal_rows, bal_max_w = _chunk_by_ncols(bal_cols)
+            if len(bal_rows) == n_rows_cur and bal_max_w <= max_row_span_pct * 1.02:
+                return bal_rows, bal_max_w
+
     return rows_str, max_row_w
 
 
@@ -2063,6 +2402,7 @@ def split_horizontal_legend_swatch_segments(
     w_pct: float,
     unit_to_pct_w: float,
     inter_gap_pct: float = 2.7,
+    has_box_swatch: bool = False,
 ) -> Tuple[List[str], List[float], float]:
     """
     Split a multi-swatch horizontal legend row (`\\l(1.1) A   \\l(1.2) B`) into individual swatch
@@ -2071,13 +2411,44 @@ def split_horizontal_legend_swatch_segments(
     sw_parts = [sp.strip() for sp in re.split(r"(?=\\l\(\d+(?:\.\d+)?\))", str(line_str or "")) if sp.strip()]
     if len(sw_parts) < 2:
         return sw_parts, [], 0.0
-    sw_sym_w = max(6.2 if w_pct >= 40.0 else 3.8, 2.55 * phys_fs_pt * unit_to_pct_w)
+    gap_eff = max(float(inter_gap_pct), 3.2) if has_box_swatch else float(inter_gap_pct)
+    sw_sym_w = max(6.2 if w_pct >= 40.0 else 3.8, (3.10 if has_box_swatch else 2.55) * phys_fs_pt * unit_to_pct_w)
     seg_widths: List[float] = []
     for sp_s in sw_parts:
         em_s = estimate_origin_rich_text_em(sp_s)
-        seg_widths.append(sw_sym_w + 0.65 + max(2.0, (em_s + 0.15) * phys_fs_pt * unit_to_pct_w) + inter_gap_pct)
-    tot_row_w = sum(seg_widths) - inter_gap_pct
+        seg_widths.append(sw_sym_w + 0.65 + max(2.0, (em_s + 0.15) * phys_fs_pt * unit_to_pct_w) + gap_eff)
+    tot_row_w = sum(seg_widths) - gap_eff
     return sw_parts, seg_widths, tot_row_w
+
+
+def align_horizontal_legend_grid(
+    row_splits: Sequence[Tuple[List[str], List[float], float]],
+    *,
+    inter_gap_pct: float = 2.7,
+) -> List[Tuple[List[str], List[float], float]]:
+    """
+    Align multi-row horizontal legend swatch segments onto a strict vertical column grid
+    by taking the maximum advance width per column across all multi-item rows.
+    """
+    multi_rows = [r for r in row_splits if len(r[0]) >= 2]
+    if len(multi_rows) < 2:
+        return list(row_splits)
+    max_cols = max(len(r[0]) for r in multi_rows)
+    if max_cols < 2:
+        return list(row_splits)
+    col_ws = [0.0] * max_cols
+    for _parts, seg_ws, _tot in multi_rows:
+        for ci, cw in enumerate(seg_ws):
+            if cw > col_ws[ci]:
+                col_ws[ci] = cw
+    grid_tot_w = max(0.0, sum(col_ws) - float(inter_gap_pct))
+    out: List[Tuple[List[str], List[float], float]] = []
+    for parts, seg_ws, tot in row_splits:
+        if len(parts) >= 2:
+            out.append((parts, [col_ws[ci] for ci in range(len(parts))], grid_tot_w))
+        else:
+            out.append((parts, seg_ws, tot))
+    return out
 
 
 def estimate_legend_block_pct(
