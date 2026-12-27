@@ -2759,6 +2759,17 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
             rect_cache=rect_cache,
         )
         if op is not None:
+            ls_pre_set = (
+                eff_leg_linespace
+                if eff_leg_linespace is not None
+                else (145 if (has_box_sw and len(leg_text.splitlines()) >= 2 and (lock_leg_pt or eff_leg_ncols is not None)) else None)
+            )
+            if ls_pre_set is not None:
+                try:
+                    activate_layer(op, gp, ln)
+                    gl_leg.lt_exec(f"Legend.linespace={int(ls_pre_set)};")
+                except Exception:
+                    pass
             # Pin initial `attach=1` LU coordinates BEFORE measuring so Origin flushes `Legend`'s true
             # post-attach/post-fsize bounding box instead of returning a stale pre-layout box.
             _set_grobj_lt_left_top_page_pct(op, gp, gl_leg, ln, "Legend", left_leg_pct, y_top_leg)
@@ -2789,7 +2800,7 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                 total_leg_ents = n_e + sum(len(g) for g in extra_row_groups)
                 min_leg_fs_fit = (
                     min_leg_fs
-                    if is_slide_scale
+                    if (is_slide_scale or lock_leg_pt)
                     else max(4.0, min(min_leg_fs, 0.50 * active_leg_pt))
                 )
                 for _ref_it in range(7):
@@ -2840,6 +2851,8 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                             max_row_span_pct=tighter_span,
                             unit_to_pct_w=unit_to_pct_w,
                             txt_w_floor_pct=txt_w_floor,
+                            ncols=eff_leg_ncols,
+                            balanced=True,
                         )
                         for ex_grp in extra_row_groups:
                             rich_ex_ref = [
@@ -2855,6 +2868,8 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                                 max_row_span_pct=tighter_span,
                                 unit_to_pct_w=unit_to_pct_w,
                                 txt_w_floor_pct=txt_w_floor,
+                                ncols=eff_leg_ncols,
+                                balanced=True,
                             )
                             cand_lines.extend(ex_lns_ref)
                         cand_text = "\r\n".join(cand_lines)
@@ -2950,13 +2965,17 @@ def flush_page_overlays(op: Any, gp: Any) -> None:
                         _refresh_graph_for_measure(op, gp)
             else:
                 oc.set_grobj_page_pct(op, gp.name, ln - 1, "Legend", x_leg_pct, y_top_leg, left_pct=left_leg_pct)
-            ls_to_set = eff_leg_linespace if eff_leg_linespace is not None else (145 if (has_box_sw and len(leg_text.splitlines()) >= 2) else None)
-            if ls_to_set is not None:
-                try:
-                    activate_layer(op, gp, ln)
-                    gl_leg.lt_exec(f"Legend.linespace={int(ls_to_set)};")
-                except Exception:
-                    pass
+                ls_off_set = (
+                    eff_leg_linespace
+                    if eff_leg_linespace is not None
+                    else (145 if (has_box_sw and len(leg_text.splitlines()) >= 2 and (lock_leg_pt or eff_leg_ncols is not None)) else None)
+                )
+                if ls_off_set is not None:
+                    try:
+                        activate_layer(op, gp, ln)
+                        gl_leg.lt_exec(f"Legend.linespace={int(ls_off_set)};")
+                    except Exception:
+                        pass
         layers_with_legend.add(ln)
 
     # Remove default `Legend` ONLY from layers that do NOT own a configured native Legend

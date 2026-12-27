@@ -641,7 +641,10 @@ class AxisSpec:
         if self.limits is not None:
             if len(self.limits) != 2:
                 raise ValueError(f"AxisSpec.limits must have 2 elements, got {self.limits!r}")
-            self.limits = (float(self.limits[0]), float(self.limits[1]))
+            lim0, lim1 = float(self.limits[0]), float(self.limits[1])
+            if lim0 > lim1:
+                self.invert = True
+            self.limits = (lim0, lim1)
         if self.categories is not None:
             self.categories = [str(c) for c in self.categories]
         if self.major_step is not None:

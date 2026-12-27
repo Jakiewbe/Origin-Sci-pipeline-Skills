@@ -2115,6 +2115,38 @@ def _load_pil_font_for_compose_tag(font_name: str, bold: bool, size_px: int) -> 
     return _PILFont.load_default()
 
 
+def _composite_panel_patch_zorder(
+    canvas: Any,
+    sub_im: Any,
+    dst_x0: int,
+    dst_y0: int,
+    *,
+    opaque: bool = False,
+) -> None:
+    """Composite a single RGB panel patch onto `canvas` in deterministic top-over-bottom z-order.
+
+    - `opaque=True`: full opaque paste (for true overlapping insets/images so white background
+      covers underlying curves cleanly, matching Origin LayoutPage z-order).
+    - `opaque=False`: transparent pure-white outer margin (`dist <= 2 -> alpha=0`, smooth ramp
+      `dist >= 12 -> alpha=1`) so adjacent panels' white margins never clip neighbor axis labels
+      while overlapping ink/fills still honor explicit panel z-order without darker-channel mixing.
+    """
+    if opaque:
+        canvas.paste(sub_im, (dst_x0, dst_y0))
+        return
+    import numpy as np
+    from PIL import Image as _PILImZ
+
+    dst_x1 = dst_x0 + sub_im.width
+    dst_y1 = dst_y0 + sub_im.height
+    base_arr = np.asarray(canvas.crop((dst_x0, dst_y0, dst_x1, dst_y1)), dtype=np.float32)
+    sub_arr = np.asarray(sub_im, dtype=np.float32)
+    dist_white = np.max(255.0 - sub_arr, axis=2)
+    alpha = np.clip((dist_white - 2.0) / 10.0, 0.0, 1.0)[:, :, None]
+    blended = np.rint(base_arr * (1.0 - alpha) + sub_arr * alpha).clip(0.0, 255.0).astype(np.uint8)
+    canvas.paste(_PILImZ.fromarray(blended, mode="RGB"), (dst_x0, dst_y0))
+
+
 def _export_compose_layout_emf_free(
     op: Any,
     layout_name: str,
@@ -2136,6 +2168,9 @@ def _export_compose_layout_emf_free(
     tag_font_default: str = "Times New Roman",
     tag_bold_default: bool = True,
     record_receipt: bool = True,
+    reject_real_overlap: bool = False,
+    reject_extra_annotations: bool = True,
+    allowed_margin_pairs: Optional[Sequence[Sequence[str]]] = None,
 ) -> Dict[str, Any]:
     """
     EMF-free 1:1 WYSIWYG rasterizer for Origin `LayoutPage` compositions containing live-linked
@@ -2144,8 +2179,8 @@ def _export_compose_layout_emf_free(
     Bypasses Origin 2024 headless COM `LayoutPage` `expGraph` Windows EMF metafile replay
     (which causes hatched area fills, legend drift, horizontal text clipping, and vertical XB shifts)
     by exporting each linked `GraphPage` directly at full-page 300/600 dpi and compositing onto a
-    high-resolution RGB canvas at exact `ComposeFig` logical-unit coordinates (`ImageChops.darker`),
-    followed by physical-pt `(a)-(f)` tags and exact `page` or `tight_in_page` cropping.
+    high-resolution RGB canvas at exact `ComposeFig` logical-unit coordinates in explicit panel
+    z-order, followed by physical-pt `(a)-(f)` tags and exact `page` or `tight_in_page` cropping.
     """
     from PIL import Image as _PILImage, ImageChops as _PILChops, ImageDraw as _PILDraw
 
@@ -2165,6 +2200,9 @@ def _export_compose_layout_emf_free(
     objs = list(snap.get("objects") or [])
     panels_all = [o for o in objs if o.get("kind") in ("graph", "image")]
     tags_all = [o for o in objs if o.get("kind") == "tag"]
+    extra_objs = [o for o in objs if o.get("kind") not in ("graph", "image", "tag")]
+    if extra_objs and reject_extra_annotations:
+        return {"supported": False, "reason": f"extra_layout_annotations:{len(extra_objs)}"}
     if not panels_all:
         raise RuntimeError(f"ERR_COMPOSE_EXPORT: LayoutPage '{layout_name}' contains no panel objects to export.")
 
@@ -2205,7 +2243,8 @@ def _export_compose_layout_emf_free(
             if gp is None:
                 raise RuntimeError(f"ERR_COMPOSE_EXPORT: Linked GraphPage '{gnm}' not found in folder '{fld}'.")
 
-            # Normalize GUI-saved `\l(1.1)\b( Text)` spacing transiently on the working session copy
+            # Normalize GUI-saved `\l(1.1)\b( Text)` spacing strictly transiently (restored after export!)
+            lg_restore_pair: Optional[Tuple[Any, str]] = None
             try:
                 lg_i = gp[0].label("Legend")
                 if lg_i is not None:
@@ -2213,6 +2252,7 @@ def _export_compose_layout_emf_free(
                     t_fix = ob._normalize_legend_swatch_spacing(t_raw)
                     if t_fix != t_raw:
                         lg_i.text = t_fix
+                        lg_restore_pair = (lg_i, t_raw)
             except Exception:
                 pass
 
@@ -2226,32 +2266,39 @@ def _export_compose_layout_emf_free(
                     pw_g_in = 10.4
             # Export direct panel at high enough resolution for crisp downsampling (min 300 dpi, or target dpi)
             panel_dpi = max(300, int(tif_dpi))
-            figs_p = ob.export_origin_publication_figures(
-                op,
-                gp,
-                panel_dir,
-                f"ef_{_sanitize_file_stem(gnm, default='Graph')}",
-                width_in=pw_g_in,
-                tif_dpi=panel_dpi,
-                margin_mode=2,  # Exact full GraphPage bounds -> 1:1 match with LayoutPage rect_lu!
-                export_tif=True,
-                tif_compression="lzw",
-                export_png=False,
-                export_pdf=False,
-                make_qa_preview=False,
-                export_spec={
-                    "formats": ["tif"],
-                    "dpi": panel_dpi,
-                    "compression": "lzw",
-                    "crop": "page",
-                    "target_width_mm": pw_g_in * 25.4,
-                    "build_opju": False,
-                    "make_qa_preview": False,
-                },
-                prepare_page="preserve",
-                activate_cmd=f'pe_cd "{fld}"; win -a "{gnm}";',
-                linked_graphs=None,  # CRITICAL: Direct standalone GraphPage export (ZERO LayoutPage EMF!)
-            )
+            try:
+                figs_p = ob.export_origin_publication_figures(
+                    op,
+                    gp,
+                    panel_dir,
+                    f"ef_{_sanitize_file_stem(gnm, default='Graph')}",
+                    width_in=pw_g_in,
+                    tif_dpi=panel_dpi,
+                    margin_mode=2,  # Exact full GraphPage bounds -> 1:1 match with LayoutPage rect_lu!
+                    export_tif=True,
+                    tif_compression="lzw",
+                    export_png=False,
+                    export_pdf=False,
+                    make_qa_preview=False,
+                    export_spec={
+                        "formats": ["tif"],
+                        "dpi": panel_dpi,
+                        "compression": "lzw",
+                        "crop": "page",
+                        "target_width_mm": pw_g_in * 25.4,
+                        "build_opju": False,
+                        "make_qa_preview": False,
+                    },
+                    prepare_page="preserve",
+                    activate_cmd=f'pe_cd "{fld}"; win -a "{gnm}";',
+                    linked_graphs=None,  # CRITICAL: Direct standalone GraphPage export (ZERO LayoutPage EMF!)
+                )
+            finally:
+                if lg_restore_pair is not None:
+                    try:
+                        lg_restore_pair[0].text = lg_restore_pair[1]
+                    except Exception:
+                        pass
             p_tif = Path(str(figs_p.get("tif") or ""))
             if not p_tif.is_file():
                 raise RuntimeError(f"ERR_COMPOSE_EXPORT: Direct GraphPage export produced no TIFF for '{gnm}'.")
@@ -2265,6 +2312,55 @@ def _export_compose_layout_emf_free(
             op.lt_exec("del -vs __so_ef_cd$;")
         except Exception:
             pass
+
+    # Detect real (non-margin) panel overlaps so `auto` can fall back cleanly to `native_expgraph`
+    # for opaque insets/dragged overlaps, and explicit `emf_free_direct` uses opaque paste on overlapping top panels.
+    allowed_margin_set: set[Tuple[str, str]] = set()
+    for pair in (allowed_margin_pairs or ()):
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            a_k = str(pair[0] or "").strip().casefold()
+            b_k = str(pair[1] or "").strip().casefold()
+            if a_k and b_k:
+                allowed_margin_set.add((min(a_k, b_k), max(a_k, b_k)))
+
+    panel_ink_lu: Dict[str, Tuple[float, float, float, float]] = {}
+    for p_obj in panels_all:
+        obj_nm = str(p_obj.get("name") or "")
+        rx, ry, rw, rh = [float(v) for v in p_obj["rect_lu"]]
+        if p_obj.get("kind") == "image":
+            panel_ink_lu[obj_nm] = (rx, ry, rx + rw, ry + rh)
+        else:
+            m_ef = detect_image_plot_frame_and_ink_frac(panel_rasters[obj_nm])
+            if m_ef and m_ef.get("ink_rect_frac"):
+                ix, iy, iw, ih = [float(v) for v in m_ef["ink_rect_frac"]]
+                panel_ink_lu[obj_nm] = (rx + ix * rw, ry + iy * rh, rx + (ix + iw) * rw, ry + (iy + ih) * rh)
+            else:
+                panel_ink_lu[obj_nm] = (rx, ry, rx + rw, ry + rh)
+
+    opaque_panel_names: set[str] = set()
+    for i_p in range(len(panels_all)):
+        pi_o = panels_all[i_p]
+        nm_i = str(pi_o.get("name") or "")
+        ri_x, ri_y, ri_w, ri_h = [float(v) for v in pi_o["rect_lu"]]
+        bi = panel_ink_lu[nm_i]
+        for j_p in range(i_p + 1, len(panels_all)):
+            pj_o = panels_all[j_p]
+            nm_j = str(pj_o.get("name") or "")
+            rj_x, rj_y, rj_w, rj_h = [float(v) for v in pj_o["rect_lu"]]
+            rect_ov = ri_x < (rj_x + rj_w) and rj_x < (ri_x + ri_w) and ri_y < (rj_y + rj_h) and rj_y < (ri_y + ri_h)
+            if not rect_ov:
+                continue
+            pk_ci = (min(nm_i.casefold(), nm_j.casefold()), max(nm_i.casefold(), nm_j.casefold()))
+            if pk_ci in allowed_margin_set:
+                continue
+            bj = panel_ink_lu[nm_j]
+            ink_ov = (
+                bi[0] < bj[2] and bj[0] < bi[2] and bi[1] < bj[3] and bj[1] < bi[3]
+            ) or (pi_o.get("kind") == "image" or pj_o.get("kind") == "image")
+            if ink_ov:
+                if reject_real_overlap:
+                    return {"supported": False, "reason": f"real_panel_overlap:{nm_i},{nm_j}"}
+                opaque_panel_names.add(nm_j)
 
     # Supersampled internal raster canvas mapped 1:1 from LayoutPage LU (`1/1000 inch`).
     dpi_eff = max(72, int(tif_dpi))
@@ -2287,8 +2383,8 @@ def _export_compose_layout_emf_free(
     ch = max(16, int(round((max_y_lu - min_y_lu) * lu_to_px)))
     canvas = _PILImage.new("RGB", (cw, ch), (255, 255, 255))
 
-    # Composite in explicit panel z-order using `ImageChops.darker` so overlapping transparent white
-    # margins around adjacent GraphPages NEVER erase neighbor axis labels or borders.
+    # Composite in explicit panel z-order: opaque paste for true overlapping insets/images,
+    # smooth white-margin-transparent z-order alpha blend for adjacent/margin-only overlaps.
     for p_obj in panels_all:
         obj_nm = str(p_obj.get("name") or "")
         rx, ry, rw, rh = [int(v) for v in p_obj["rect_lu"]]
@@ -2314,10 +2410,16 @@ def _export_compose_layout_emf_free(
         if dst_x1 <= dst_x0 or dst_y1 <= dst_y0:
             continue
         sub_im = im_rgb.crop((dst_x0 - px, dst_y0 - py, dst_x1 - px, dst_y1 - py))
-        base_crop = canvas.crop((dst_x0, dst_y0, dst_x1, dst_y1))
-        canvas.paste(_PILChops.darker(base_crop, sub_im), (dst_x0, dst_y0))
+        _composite_panel_patch_zorder(
+            canvas,
+            sub_im,
+            dst_x0,
+            dst_y0,
+            opaque=(obj_nm in opaque_panel_names),
+        )
 
-    # Determine final scaling ratio from internal pixels -> final 300/600 dpi pixels so tag point sizes are exact!
+    # Determine final scaling ratio from internal pixels -> final 300/600 dpi pixels,
+    # unioning horizontal tag bounds so tags sitting outside panel ink do not shrink requested pt.
     pad_eff = 0 if is_page_crop else (24 if trim_pad_px is None else max(0, int(trim_pad_px)))
     if is_page_crop:
         ref_content_w = float(cw)
@@ -2325,7 +2427,17 @@ def _export_compose_layout_emf_free(
     else:
         inv0 = _PILChops.invert(canvas)
         bb0 = inv0.getbbox()
-        ref_content_w = float((bb0[2] - bb0[0]) if bb0 else cw)
+        x_lo_est = float(bb0[0]) if bb0 else 0.0
+        x_hi_est = float(bb0[2]) if bb0 else float(cw)
+        for t_est in tags_all:
+            if not str(t_est.get("text") or "").strip():
+                continue
+            rl_e = list(t_est.get("rect_lu") or [0, 0, 0, 0])
+            tx_e = max(0.0, (float(rl_e[0]) - min_x_lu) * lu_to_px)
+            tw_e = max(0.0, float(rl_e[2]) * lu_to_px)
+            x_lo_est = min(x_lo_est, tx_e)
+            x_hi_est = max(x_hi_est, min(float(cw), tx_e + tw_e))
+        ref_content_w = max(1.0, x_hi_est - x_lo_est)
         inner_target_w = max(16.0, float(target_w_px - 2 * pad_eff))
 
     scale_hi_to_final = inner_target_w / max(1.0, ref_content_w)
@@ -3411,12 +3523,41 @@ def compose_figure_origin(
                         if p_src_cfg and p_src_cfg.get("source_image"):
                             image_panel_paths_by_obj[str(pr_i["object_name"])] = Path(str(p_src_cfg["source_image"])).resolve()
 
+                obj_by_pid_ci = {
+                    str(pr_m.get("panel_id") or "").strip().casefold(): str(pr_m.get("object_name") or "")
+                    for pr_m in panel_receipts
+                }
+                margin_pairs_raw = list(final_plan.get("margin_overlap_pairs") or [])
+                all_pairs_raw = list(final_plan.get("overlap_pairs") or [])
+                margin_pair_keys = {
+                    (min(str(p[0]).casefold(), str(p[1]).casefold()), max(str(p[0]).casefold(), str(p[1]).casefold()))
+                    for p in margin_pairs_raw
+                    if isinstance(p, (list, tuple)) and len(p) == 2
+                }
+                real_overlap_pairs = [
+                    p
+                    for p in all_pairs_raw
+                    if isinstance(p, (list, tuple))
+                    and len(p) == 2
+                    and (min(str(p[0]).casefold(), str(p[1]).casefold()), max(str(p[0]).casefold(), str(p[1]).casefold()))
+                    not in margin_pair_keys
+                ]
+                allowed_margin_obj_pairs = [
+                    [obj_by_pid_ci.get(str(p[0]).casefold(), str(p[0])), obj_by_pid_ci.get(str(p[1]).casefold(), str(p[1]))]
+                    for p in margin_pairs_raw
+                    if isinstance(p, (list, tuple)) and len(p) == 2
+                ]
+
                 want_emf_free_raster = (
                     (export_tif or export_png)
                     and bool(imported_graph_records)
                     and (
                         layout_backend_req == "emf_free_direct"
-                        or (layout_backend_req == "auto" and ob._needs_com_text_shield())
+                        or (
+                            layout_backend_req == "auto"
+                            and ob._needs_com_text_shield()
+                            and (not real_overlap_pairs)
+                        )
                     )
                 )
                 layout_backend_used = "native_expgraph"
@@ -3441,6 +3582,9 @@ def compose_figure_origin(
                         image_panel_paths=image_panel_paths_by_obj,
                         tag_font_default=tag_font,
                         tag_bold_default=tag_bold,
+                        reject_real_overlap=(layout_backend_req == "auto"),
+                        reject_extra_annotations=(layout_backend_req == "auto"),
+                        allowed_margin_pairs=allowed_margin_obj_pairs,
                     )
                     if ef_res.get("supported"):
                         exp_figs.update(ef_res.get("figures") or {})
@@ -3792,6 +3936,8 @@ def export_compose_opju(
                     make_qa_preview=bool(make_qa_preview),
                     tag_size_pt_override=tag_size_pt,
                     record_receipt=False,
+                    reject_real_overlap=(lb_norm == "auto"),
+                    reject_extra_annotations=(lb_norm == "auto"),
                 )
                 if ef.get("supported"):
                     figs_out = dict(ef.get("figures") or {})
@@ -3867,6 +4013,13 @@ def export_compose_opju(
                 "error_code": "ERR_COMPOSE_EXPORT",
                 "detail": f"Export did not produce expected image file from {src_p.name}.",
             }
+        backup_img: Optional[str] = None
+        if out_p.exists() and overwrite:
+            b_dir_i = out_p.parent / "_backups" / f"export_{time.strftime('%Y%m%d_%H%M%S')}"
+            b_dir_i.mkdir(parents=True, exist_ok=True)
+            b_dst_i = b_dir_i / out_p.name
+            shutil.copy2(out_p, b_dst_i)
+            backup_img = str(b_dst_i)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         staged_dst = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{out_p.suffix}")
         shutil.copy2(produced, staged_dst)
@@ -3901,6 +4054,7 @@ def export_compose_opju(
             "source_unchanged": bool(src_sha_after == src_sha_before),
             "output": str(out_p),
             "output_sha256": tc.sha256_file(out_p),
+            "backup_output": backup_img,
             "dpi": dpi_eff,
             "crop": crop_norm,
             "size_px": size_px,
@@ -4288,7 +4442,7 @@ def export_opju_to_ppt_ole(
         }
 
     use_python_pptx_img = False
-    if eff_ppt_mode == "image_300dpi":
+    if eff_ppt_mode == "image_300dpi" and not (tpl_p is not None and tpl_p.suffix.lower() == ".potx"):
         try:
             import pptx as _pptx_lib  # type: ignore
             from pptx.util import Pt as _PptxPt  # type: ignore
@@ -4345,6 +4499,7 @@ def export_opju_to_ppt_ole(
             ob.open_working_project(op, work_opju)
             oc_dir_ppt = tmp_dir / "oc_ppt"
             oc_dir_ppt.mkdir(parents=True, exist_ok=True)
+            oc.ensure_compose_oc_loaded(op, oc_dir_ppt)
             graph_pages = [str(getattr(p, "name", "") or "").strip() for p in op.pages("g")]
             layout_pages = ob.list_layout_pages_in_project(op, oc_dir_ppt)
             graph_pages = [n for n in graph_pages if n]
@@ -4407,9 +4562,33 @@ def export_opju_to_ppt_ole(
                             export_png=True,
                             make_qa_preview=False,
                             record_receipt=False,
+                            reject_real_overlap=True,
+                            reject_extra_annotations=True,
                         )
                         if ef_l.get("supported") and ef_l.get("figures", {}).get("png"):
                             pre_exported_imgs[p_nm_img] = Path(ef_l["figures"]["png"])
+                        else:
+                            # Fallback to native LayoutPage export when real overlaps / GUI annotations exist
+                            lay_com_p = op.po.Pages(p_nm_img)
+                            lay_ad_p = _ComposeLayoutPageAdapter(p_nm_img, lay_com_p)
+                            f_nat_l = ob.export_origin_publication_figures(
+                                op,
+                                lay_ad_p,
+                                img_stage,
+                                f"slide_{_sanitize_file_stem(p_nm_img, default='Layout')}",
+                                width_in=w_mm_l / 25.4,
+                                tif_dpi=300,
+                                margin_mode=3,
+                                trim_pad_px=24,
+                                export_tif=False,
+                                export_png=True,
+                                export_pdf=False,
+                                make_qa_preview=False,
+                                prepare_page="preserve",
+                                activate_cmd=f'pe_cd /; win -a "{p_nm_img}";',
+                            )
+                            if f_nat_l.get("png"):
+                                pre_exported_imgs[p_nm_img] = Path(f_nat_l["png"])
                     if p_nm_img not in pre_exported_imgs:
                         gp_i = op.find_graph(p_nm_img)
                         if gp_i is not None:

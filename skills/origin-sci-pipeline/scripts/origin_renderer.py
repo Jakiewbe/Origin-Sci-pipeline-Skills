@@ -4724,6 +4724,8 @@ def _apply_single_axis_layer_style(
             x_bounds = (x0, x1)
         elif x_ax.limits is not None:
             x0, x1 = float(x_ax.limits[0]), float(x_ax.limits[1])
+            if x0 > x1:
+                x_invert = True
             x_bounds = (min(x0, x1), max(x0, x1))
         elif is_cat_x and cats:
             rc_x = ot.compute_nice_axis_range(1.0, float(len(cats)), axis_kind="categorical", n_categories=len(cats))
@@ -4732,7 +4734,10 @@ def _apply_single_axis_layer_style(
         if y_plan_limits is not None:
             y_bounds = (float(min(y_plan_limits)), float(max(y_plan_limits)))
         elif y_ax.limits is not None:
-            y_bounds = (float(min(y_ax.limits)), float(max(y_ax.limits)))
+            y0, y1 = float(y_ax.limits[0]), float(y_ax.limits[1])
+            if y0 > y1:
+                y_invert = True
+            y_bounds = (min(y0, y1), max(y0, y1))
 
         max_auto_tks = (
             4
@@ -4764,8 +4769,11 @@ def _apply_single_axis_layer_style(
         # so OriginPro COM never enters an intermediate reversed-bounds + positive-step hang state!
         x_from, x_to = (x_bounds[1], x_bounds[0]) if x_invert else (x_bounds[0], x_bounds[1])
         if is_cat_x and cats:
-            gl.set_xlim(x_bounds[0], x_bounds[1])
-            gl.lt_exec("layer.x.inc=1;")
+            cat_x_inc = -1 if x_invert else 1
+            if x_invert:
+                gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to}; layer.x.inc={cat_x_inc};")
+            gl.set_xlim(x_from, x_to)
+            gl.lt_exec(f"layer.x.inc={cat_x_inc};")
         elif x_invert:
             inc_x_clause = f" layer.x.inc={-step_x_val};" if (step_x_val is not None and step_x_val > 0) else ""
             gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to};{inc_x_clause}")

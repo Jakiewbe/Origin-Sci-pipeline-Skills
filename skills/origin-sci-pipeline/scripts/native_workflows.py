@@ -1425,7 +1425,7 @@ def validate_compose_figure_config(
         raw_canvas = {}
     if not isinstance(raw_canvas, dict):
         raise ValueError(f"ERR_COMPOSE_CONFIG: canvas must be a dict, got {type(raw_canvas).__name__}.")
-    bad_ck = sorted(k for k in raw_canvas.keys() if k not in ("width_mm", "height_mm", "margin_mm", "gap_mm"))
+    bad_ck = sorted(k for k in raw_canvas.keys() if k not in ("width_mm", "height_mm", "margin_mm", "gap_mm", "gap_x_mm", "gap_y_mm"))
     if bad_ck:
         raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in canvas: {bad_ck}.")
 
@@ -1447,6 +1447,10 @@ def validate_compose_figure_config(
         canvas_norm["margin_mm"] = raw_canvas["margin_mm"]
     if "gap_mm" in raw_canvas and raw_canvas["gap_mm"] is not None:
         canvas_norm["gap_mm"] = raw_canvas["gap_mm"]
+    if "gap_x_mm" in raw_canvas and raw_canvas["gap_x_mm"] is not None:
+        canvas_norm["gap_x_mm"] = raw_canvas["gap_x_mm"]
+    if "gap_y_mm" in raw_canvas and raw_canvas["gap_y_mm"] is not None:
+        canvas_norm["gap_y_mm"] = raw_canvas["gap_y_mm"]
     norm["canvas"] = canvas_norm
 
     raw_layout = norm.get("layout")
@@ -1461,7 +1465,7 @@ def validate_compose_figure_config(
         raw_pt = {}
     if not isinstance(raw_pt, dict):
         raise ValueError(f"ERR_COMPOSE_CONFIG: panel_tags must be a dict, got {type(raw_pt).__name__}.")
-    allowed_pt_keys = frozenset({"enabled", "auto", "style", "font", "bold", "size_pt", "color", "anchor", "offset_mm"})
+    allowed_pt_keys = frozenset({"enabled", "auto", "style", "font", "bold", "size_pt", "color", "anchor", "offset_mm", "backend"})
     bad_ptk = sorted(k for k in raw_pt.keys() if k not in allowed_pt_keys)
     if bad_ptk:
         raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in panel_tags: {bad_ptk}.")

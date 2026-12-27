@@ -41,6 +41,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import chart_grammar as cg
 import layout_solver as ls
+import native_workflows as nw
 import origin_builder as ob
 import origin_native_ops as ono
 import origin_renderer as ordr
@@ -448,6 +449,149 @@ class TestV97OfflineUnit(unittest.TestCase):
             self.assertLess(ix, fx)
             self.assertGreater(iy + ih, fy + fh)
 
+    def test_08_zorder_overlap_compositor_and_uniform_cols_and_validate_compose(self) -> None:
+        # 1. Verify z-order compositor NEVER mixes colors like ImageChops.darker and respects z-order!
+        base = Image.new("RGB", (40, 40), (255, 255, 255))
+        blue_panel = Image.new("RGB", (40, 40), (255, 255, 255))
+        ImageDraw.Draw(blue_panel).rectangle([5, 5, 35, 35], fill=(43, 108, 176))
+        red_panel = Image.new("RGB", (40, 40), (255, 255, 255))
+        ImageDraw.Draw(red_panel).rectangle([12, 12, 28, 28], fill=(216, 75, 92))
+
+        # Blue below, red on top (margin-transparent mode): red stays crisp red, white margin keeps blue!
+        c1 = base.copy()
+        ono._composite_panel_patch_zorder(c1, blue_panel, 0, 0, opaque=False)
+        ono._composite_panel_patch_zorder(c1, red_panel, 0, 0, opaque=False)
+        self.assertEqual(c1.getpixel((20, 20)), (216, 75, 92))
+        self.assertEqual(c1.getpixel((8, 8)), (43, 108, 176))
+
+        # Reverse order (red below, blue on top): blue wins cleanly (proving true non-commutative z-order!)
+        c2 = base.copy()
+        ono._composite_panel_patch_zorder(c2, red_panel, 0, 0, opaque=False)
+        ono._composite_panel_patch_zorder(c2, blue_panel, 0, 0, opaque=False)
+        self.assertEqual(c2.getpixel((20, 20)), (43, 108, 176))
+
+        # Opaque inset paste: top panel white margin covers underlying blue cleanly!
+        c3 = base.copy()
+        ono._composite_panel_patch_zorder(c3, blue_panel, 0, 0, opaque=False)
+        ono._composite_panel_patch_zorder(c3, red_panel, 0, 0, opaque=True)
+        self.assertEqual(c3.getpixel((8, 8)), (255, 255, 255))
+        self.assertEqual(c3.getpixel((20, 20)), (216, 75, 92))
+
+        # 2. Verify `layout.uniform_cols=False` genuinely relaxes cross-row column locking
+        panels = [
+            {"panel_id": "a", "row": 0, "col": 0},
+            {"panel_id": "b", "row": 0, "col": 1},
+            {"panel_id": "c", "row": 1, "col": 0},
+            {"panel_id": "d", "row": 1, "col": 1},
+        ]
+        intr = {"a": (10.4, 8.0), "b": (10.4, 8.0), "c": (10.4, 8.0), "d": (8.5, 8.0)}
+        metrics = {
+            "a": {"frame_rect_frac": [0.16, 0.14, 0.72, 0.64], "ink_rect_frac": [0.10, 0.10, 0.80, 0.78]},
+            "b": {"frame_rect_frac": [0.16, 0.14, 0.72, 0.64], "ink_rect_frac": [0.10, 0.10, 0.80, 0.78]},
+            "c": {"frame_rect_frac": [0.30, 0.14, 0.56, 0.64], "ink_rect_frac": [0.12, 0.10, 0.76, 0.80]},
+            "d": {"frame_rect_frac": [0.18, 0.14, 0.60, 0.64], "ink_rect_frac": [0.10, 0.10, 0.80, 0.80]},
+        }
+        plan_u = ls.solve_compose_layout_mm(
+            canvas={"width_mm": 183.0, "height_mm": 120.0, "margin_mm": 2.0, "gap_x_mm": 3.0, "gap_y_mm": 3.0},
+            layout={"type": "grid", "rows": 2, "cols": 2, "align_mode": "plot_frame", "uniform_cols": True},
+            panels=panels,
+            intrinsic_sizes=intr,
+            panel_content_metrics=metrics,
+        )
+        plan_free = ls.solve_compose_layout_mm(
+            canvas={"width_mm": 183.0, "height_mm": 120.0, "margin_mm": 2.0, "gap_x_mm": 3.0, "gap_y_mm": 3.0},
+            layout={"type": "grid", "rows": 2, "cols": 2, "align_mode": "plot_frame", "uniform_cols": False},
+            panels=panels,
+            intrinsic_sizes=intr,
+            panel_content_metrics=metrics,
+        )
+        # uniform_cols=True locks b & d left frames; uniform_cols=False allows row 1 to pack independently!
+        self.assertAlmostEqual(
+            plan_u["placements_by_id"]["b"]["frame_mm"][0],
+            plan_u["placements_by_id"]["d"]["frame_mm"][0],
+            delta=0.05,
+        )
+        self.assertGreater(
+            abs(plan_free["placements_by_id"]["b"]["frame_mm"][0] - plan_free["placements_by_id"]["d"]["frame_mm"][0]),
+            1.0,
+        )
+
+        # 3. Verify `validate_compose_figure_config` accepts gap_x_mm, gap_y_mm, align_mode, uniform_cols, backend, clean_delivery
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            img1 = td_p / "p1.png"
+            img2 = td_p / "p2.png"
+            blue_panel.save(img1)
+            red_panel.save(img2)
+            cfg_v = {
+                "mode": "compose_figure",
+                "title": "ValTest",
+                "output_dir": str(td_p / "out"),
+                "canvas": {"width_mm": 183.0, "height_mm": 80.0, "margin_mm": 2.0, "gap_x_mm": 3.0, "gap_y_mm": 2.5},
+                "layout": {
+                    "type": "grid",
+                    "rows": 1,
+                    "cols": 2,
+                    "align_mode": "plot_frame",
+                    "allow_margin_overlap": True,
+                    "uniform_cols": True,
+                },
+                "panel_tags": {
+                    "enabled": True,
+                    "anchor": "column_left_above_frame",
+                    "offset_mm": [-1.5, -1.0],
+                    "backend": "grobj_text",
+                },
+                "panels": [
+                    {"panel_id": "a", "kind": "image", "source_image": str(img1), "row": 0, "col": 0},
+                    {"panel_id": "b", "kind": "image", "source_image": str(img2), "row": 0, "col": 1},
+                ],
+                "export": {
+                    "formats": ["tif"],
+                    "dpi": 300,
+                    "crop": "tight_in_page",
+                    "layout_backend": "auto",
+                    "clean_delivery": True,
+                },
+            }
+            norm_cfg, _pre_plan, _inl, _meta = nw.validate_compose_figure_config(cfg_v, base_dir=td_p)
+            self.assertEqual(norm_cfg["canvas"]["gap_mm"], {"x": 3.0, "y": 2.5})
+
+            # 4. Verify tight-crop EMF-free ExportReceipt passes audit_rendered_deliverables cleanly
+            tight_tif = td_p / "tight_out.tif"
+            im_t = Image.new("RGB", (2161, 900), (255, 255, 255))
+            ImageDraw.Draw(im_t).rectangle([80, 60, 2080, 840], outline=(0, 0, 0), width=4)
+            ImageDraw.Draw(im_t).rectangle([200, 140, 1800, 720], fill=(43, 108, 176))
+            im_t.save(tight_tif, format="TIFF", dpi=(300, 300), compression="tiff_lzw")
+            exp_tight = ot.resolve_export_spec(
+                {"formats": ["tif"], "dpi": 300, "compression": "lzw", "crop": "tight_in_page", "layout_backend": "auto"},
+                journal_spec="nature_double_183mm",
+            )
+            aud_t = val.audit_rendered_deliverables(
+                [tight_tif],
+                export_spec=exp_tight,
+                opju_snapshot={
+                    "exports": [
+                        {
+                            "graph_name": "ComposeFig",
+                            "format": "tif",
+                            "path": str(tight_tif),
+                            "requested": True,
+                            "backend": "emf_free_direct",
+                            "requested_margin": 3,
+                            "effective_margin": None,
+                            "requested_width_in": round(183.0 / 25.4, 6),
+                            "requested_dpi": 300,
+                            "image_size_px": [2161, 900],
+                            "trimmed_margin": True,
+                            "post_trim_size_px": [2161, 900],
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(aud_t["blocking_errors"], [], aud_t)
+            self.assertTrue(aud_t["passed"], aud_t)
+
 
 @unittest.skipUnless(_HAS_ORIGINPRO, "Live OriginPro COM environment required")
 class TestV97LiveOriginComposeAndRoundTrip(unittest.TestCase):
@@ -487,7 +631,8 @@ class TestV97LiveOriginComposeAndRoundTrip(unittest.TestCase):
                 "canvas_in": [10.4, 8.0],
                 "plot_box_in": [1.8, 0.9, 6.8, 5.4],
             },
-            "x_axis": {"label": "Binding Energy", "unit": "eV", "invert": True, "limits": [292.0, 282.0], "major_step": 2.0},
+            # Reversed limits [292, 282] WITHOUT explicit `invert: True` must still produce reversed X axis!
+            "x_axis": {"label": "Binding Energy", "unit": "eV", "limits": [292.0, 282.0], "major_step": 2.0},
             "y_axis": {"label": "Intensity", "unit": "a.u.", "show_ticks": False, "limits": [-0.08, 2.55]},
             "legend_style": "interior_top",
             "layers": [
@@ -512,6 +657,11 @@ class TestV97LiveOriginComposeAndRoundTrip(unittest.TestCase):
         res_a = ordr.render_figure_spec_origin(fig_a, out_a, out_opju=out_a / "panel_a.opju")
         opju_a = Path(res_a["opju"])
         self.assertTrue(opju_a.is_file())
+        # Verify reversed [292, 282] limits without explicit invert=True still inverted X axis in Origin!
+        snap_a_layers = ((res_a.get("opju_snapshot") or {}).get("graphs") or [{}])[0].get("layers") or [{}]
+        xlim_a = snap_a_layers[0].get("xlim") or []
+        self.assertEqual(len(xlim_a), 2, snap_a_layers[0])
+        self.assertGreater(float(xlim_a[0]), float(xlim_a[1]), f"Expected inverted X axis for [292, 282], got {xlim_a}")
 
         # Panel B: Grouped bar chart with quantitative Y-ticks
         cfg_b = {
@@ -631,13 +781,25 @@ class TestV97LiveOriginComposeAndRoundTrip(unittest.TestCase):
                 "make_qa_preview": True,
             },
         }
-        comp_res = ono.compose_figure_origin(comp_cfg, comp_dir)
+        # Validate via the exact CLI preflight validator (`validate_compose_figure_config`) too!
+        norm_comp_cfg, _pre_plan, _inl_specs, _pre_meta = nw.validate_compose_figure_config(
+            comp_cfg, base_dir=comp_dir
+        )
+        comp_res = ono.compose_figure_origin(norm_comp_cfg, comp_dir)
         self.assertEqual(comp_res["status"], "ok", comp_res)
         self.assertTrue(comp_res["reopen_verified"])
         rec = comp_res["compose_receipt"]
         self.assertEqual(rec["align_mode"], "plot_frame")
         self.assertEqual(rec["layout_backend_used"], "emf_free_direct")
         self.assertTrue(rec["source_hashes_unchanged"])
+
+        # Verify plot_frame alignment actually measured live frames and locked equal frame heights (not slot fallback!)
+        lay_snap_chk = (comp_res["opju_snapshot"].get("layouts") or [{}])[0]
+        g_objs_chk = [o for o in (lay_snap_chk.get("objects") or []) if o.get("kind") == "graph"]
+        # Heterogeneous Panel A/B (10.4x8.0) vs Panel C heatmap (square) must NOT get identical page box heights!
+        obj_heights_lu = [int(o["rect_lu"][3]) for o in g_objs_chk]
+        self.assertEqual(len(obj_heights_lu), 3)
+        self.assertGreater(max(obj_heights_lu) - min(obj_heights_lu), 50, f"Expected heterogeneous object heights in plot_frame mode, got {obj_heights_lu}")
 
         comp_opju = Path(comp_res["opju"])
         comp_tif = Path(comp_res["figures"]["tif"])
@@ -738,6 +900,50 @@ class TestV97LiveOriginComposeAndRoundTrip(unittest.TestCase):
             self.assertEqual(ppt_res["slides_updated"], 1)
             self.assertEqual(ppt_res["slides"][0]["slide_index"], 1)
             self.assertEqual(tc.sha256_file(comp_opju), sha_comp_before)
+
+        # --- 6. Freeform real-overlap inset with `layout_backend: "auto"` MUST fall back to `native_expgraph` ---
+        # Preserves opaque Origin top-over-bottom z-order instead of blending overlapping panels!
+        ff_dir = self.tmp_dir / "compose_freeform_overlap"
+        ff_cfg = {
+            "mode": "compose_figure",
+            "title": "V97_Freeform_Inset",
+            "output_dir": str(ff_dir),
+            "journal_spec": "nature_single_89mm",
+            "canvas": {"width_mm": 89.0, "height_mm": 68.0, "margin_mm": 2.0},
+            "layout": {
+                "type": "freeform",
+                "overlap_pairs": [["main", "inset"]],
+            },
+            "panel_tags": {"enabled": False},
+            "panels": [
+                {
+                    "panel_id": "main",
+                    "kind": "opju_graph",
+                    "source_opju": str(opju_a),
+                    "graph_index": 0,
+                    "rect_mm": [2.0, 2.0, 85.0, 64.0],
+                },
+                {
+                    "panel_id": "inset",
+                    "kind": "opju_graph",
+                    "source_opju": str(opju_b),
+                    "graph_index": 0,
+                    "rect_mm": [46.0, 6.0, 38.0, 29.0],
+                },
+            ],
+            "export": {
+                "formats": ["png"],
+                "dpi": 150,
+                "crop": "page",
+                "layout_backend": "auto",
+                "build_opju": True,
+                "make_qa_preview": False,
+            },
+        }
+        ff_res = ono.compose_figure_origin(ff_cfg, ff_dir)
+        self.assertEqual(ff_res["status"], "ok", ff_res)
+        self.assertEqual(ff_res["compose_receipt"]["layout_backend_used"], "native_expgraph")
+        self.assertTrue(Path(ff_res["figures"]["png"]).is_file())
 
 
 if __name__ == "__main__":

@@ -1437,9 +1437,11 @@ def solve_compose_layout_mm(
         raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.margin_mm must be float or {{left,right,top,bottom}}, got {type(raw_m).__name__}.")
 
     raw_g = canvas.get("gap_mm")
+    raw_gx = canvas.get("gap_x_mm")
+    raw_gy = canvas.get("gap_y_mm")
     if l_type == "freeform":
-        if raw_g is not None:
-            raise ValueError("ERR_COMPOSE_CONFIG: canvas.gap_mm is not allowed when layout.type == 'freeform'.")
+        if raw_g is not None or raw_gx is not None or raw_gy is not None:
+            raise ValueError("ERR_COMPOSE_CONFIG: canvas.gap_mm/gap_x_mm/gap_y_mm is not allowed when layout.type == 'freeform'.")
         gx = gy = 0.0
     else:
         if raw_g is None:
@@ -1458,6 +1460,14 @@ def solve_compose_layout_mm(
                 raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.gap_mm values must be >= 0, got ({gx}, {gy}).")
         else:
             raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.gap_mm must be float or {{x,y}}, got {type(raw_g).__name__}.")
+        if raw_gx is not None:
+            gx = _check_finite_number(raw_gx, "canvas.gap_x_mm", err_code="ERR_COMPOSE_CONFIG")
+            if gx < 0.0:
+                raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.gap_x_mm must be >= 0, got {gx}.")
+        if raw_gy is not None:
+            gy = _check_finite_number(raw_gy, "canvas.gap_y_mm", err_code="ERR_COMPOSE_CONFIG")
+            if gy < 0.0:
+                raise ValueError(f"ERR_COMPOSE_CONFIG: canvas.gap_y_mm must be >= 0, got {gy}.")
 
     inner_w = W - ml - mr
     inner_h = H - mt - mb
@@ -1618,7 +1628,7 @@ def solve_compose_layout_mm(
         bad_lk = sorted(
             k
             for k in layout.keys()
-            if k not in ("type", "rows", "row_ratios", "align_mode", "allow_margin_overlap")
+            if k not in ("type", "rows", "row_ratios", "align_mode", "allow_margin_overlap", "uniform_cols")
         )
         if bad_lk:
             raise ValueError(f"ERR_COMPOSE_CONFIG: Unknown key(s) in rows layout: {bad_lk}.")
@@ -1824,7 +1834,10 @@ def solve_compose_layout_mm(
         n_r_used = len(sorted_r_keys)
         # Share column alignment across rows that have identical column counts (e.g. 2x2, 2x3).
         col_counts = {len(rows_used[rk]) for rk in sorted_r_keys}
-        uniform_cols = len(col_counts) == 1
+        raw_uc_opt = layout.get("uniform_cols")
+        if raw_uc_opt is not None and not isinstance(raw_uc_opt, bool):
+            raise ValueError("ERR_COMPOSE_CONFIG: layout.uniform_cols must be bool.")
+        uniform_cols = bool(raw_uc_opt) if raw_uc_opt is not None else (len(col_counts) == 1)
         row_top_ext: Dict[int, float] = {}
         row_bot_ext: Dict[int, float] = {}
         col_left_ext_global: Dict[int, float] = {}

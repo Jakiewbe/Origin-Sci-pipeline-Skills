@@ -4128,7 +4128,7 @@ def _cleanup_delivery_process_artifacts(target_out_dir: Path) -> List[str]:
         shutil.rmtree(qa_dir, ignore_errors=True)
         if not qa_dir.exists():
             removed.append(str(qa_dir))
-    for fn in ("quality_audit.json", ".sciorigin_delivery.lock"):
+    for fn in ("quality_audit.json",):
         fp = target_out_dir / fn
         if fp.is_file() and not fp.is_symlink():
             try:
@@ -5298,7 +5298,7 @@ def main() -> None:
         dest="clean_delivery",
         action="store_true",
         default=False,
-        help="Remove transient QA/audit process files (_qa_previews, quality_audit.json, lock) after successful delivery",
+        help="Remove transient QA/audit process files (_qa_previews, quality_audit.json, *_repro_config.json) after successful delivery; note: removing quality_audit.json activates ERR_TARGET_EXISTS_PROTECTED on future runs into the same directory unless --overwrite is used",
     )
 
     p_batch = sub.add_parser("run-batch", help="Execute multiple JSON task configs in one shared Origin session")
