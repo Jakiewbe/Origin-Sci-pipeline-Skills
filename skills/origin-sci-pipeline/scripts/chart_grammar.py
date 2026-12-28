@@ -42,6 +42,7 @@ from layout_solver import (
     _normalize_share_axis_mode,
     align_dual_y_zero_bounds,
     align_shared_y1_with_y2_zero_bounds,
+    axis_limits_match,
     expand_visual_top_headroom_bounds,
     _quantize_rect_mm_to_lu,
     _to_jsonable,
@@ -9737,15 +9738,9 @@ def compile_config_to_figure_spec(
             y1_resolved_lims = [p_g.y1_axis.limits for p_g in grp_pnls if p_g.y1_axis.limits is not None]
             if not y1_resolved_lims:
                 continue
-            # Ensure existing explicit y1 limits in a shared-Y group are scale-aware compatible before unifying
+            # Ensure existing explicit y1 limits in a shared-Y group are span-aware compatible before unifying
             y1_asc_set = [(min(float(l[0]), float(l[1])), max(float(l[0]), float(l[1]))) for l in y1_resolved_lims]
-            if any(
-                not (
-                    math.isclose(a[0], y1_asc_set[0][0], rel_tol=1e-6, abs_tol=1e-12)
-                    and math.isclose(a[1], y1_asc_set[0][1], rel_tol=1e-6, abs_tol=1e-12)
-                )
-                for a in y1_asc_set[1:]
-            ):
+            if any(not axis_limits_match(a, y1_asc_set[0]) for a in y1_asc_set[1:]):
                 continue
             y2_targets_g: List[Tuple[int, Tuple[float, float], bool]] = []
             for p_g_idx, p_g in enumerate(grp_pnls):

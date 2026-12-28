@@ -2534,7 +2534,7 @@ def audit_figure_layout(
             if len(explicit_lims) >= 2:
                 b_lo, b_hi = explicit_lims[0][1]
                 for p_id, (lo, hi) in explicit_lims[1:]:
-                    if abs(lo - b_lo) > 1e-6 or abs(hi - b_hi) > 1e-6:
+                    if not ls.axis_limits_match((lo, hi), (b_lo, b_hi)):
                         _add(
                             "ERROR_LAYOUT_SHARED_AXIS_CONFLICT",
                             grp_reg,

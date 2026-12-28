@@ -1007,10 +1007,7 @@ def solve_figure_layout_inches(
         if len(explicit_lims) >= 2:
             ref_lo, ref_hi = explicit_lims[0]
             for lo_e, hi_e in explicit_lims[1:]:
-                if not (
-                    math.isclose(lo_e, ref_lo, rel_tol=1e-6, abs_tol=1e-12)
-                    and math.isclose(hi_e, ref_hi, rel_tol=1e-6, abs_tol=1e-12)
-                ):
+                if not axis_limits_match((lo_e, hi_e), (ref_lo, ref_hi)):
                     raise ValueError(
                         f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has conflicting explicit limits {explicit_lims}."
                     )
@@ -1085,17 +1082,15 @@ def solve_figure_layout_inches(
                     else:
                         _, (y2_dlo, y2_dhi) = compute_panel_data_bounds(pm, "y2")
                         if math.isfinite(y2_dlo) and math.isfinite(y2_dhi):
-                            if y2_dhi <= y2_dlo:
-                                y2_dhi = y2_dlo + 1.0
-                            ry2_m = ot.compute_nice_axis_range(
+                            y2_nice_m = compute_quantitative_y_nice_bounds(
+                                pm,
+                                "y2",
                                 y2_dlo,
                                 y2_dhi,
-                                axis_kind="quantitative",
-                                zero_anchor=True,
-                                zero_breath_frac=0.0,
-                                top_legend_headroom=False,
+                                invert=bool(pm.y2_axis.invert),
+                                reserve_top_legend_space=False,
                             )
-                            y2_align_targets.append((float(ry2_m["from"]), float(ry2_m["to"])))
+                            y2_align_targets.append(y2_nice_m)
             if y2_align_targets:
                 y1_aligned_g, _ = align_shared_y1_with_y2_zero_bounds(y_lims_g, y2_align_targets)
                 if y1_aligned_g != y_lims_g:
@@ -2775,6 +2770,110 @@ def align_dual_y_zero_bounds(
             lo1 = -hi1
 
     return (float(lo1), float(hi1)), (float(lo2), float(hi2))
+
+
+def axis_limits_match(lim_a: Tuple[float, float], lim_b: Tuple[float, float]) -> bool:
+    """
+    Span-aware equality for shared-axis explicit limits.
+    Handles both sub-micro scales (`1e-7`) and large-offset narrow spans (`[1e6, 1e6 + 0.2]`).
+    """
+    lo_a, hi_a = min(float(lim_a[0]), float(lim_a[1])), max(float(lim_a[0]), float(lim_a[1]))
+    lo_b, hi_b = min(float(lim_b[0]), float(lim_b[1])), max(float(lim_b[0]), float(lim_b[1]))
+    span = max(hi_a - lo_a, hi_b - lo_b)
+    tol = max(1e-6 * span, 1e-12 * max(abs(lo_a), abs(hi_a), abs(lo_b), abs(hi_b), 1.0))
+    return abs(lo_a - lo_b) <= tol and abs(hi_a - hi_b) <= tol
+
+
+def compute_quantitative_y_nice_bounds(
+    panel: Any,
+    y_axis_filter: str,
+    y_lo: float,
+    y_hi: float,
+    *,
+    invert: bool = False,
+    reserve_top_legend_space: bool = False,
+) -> Tuple[float, float]:
+    """
+    Single-source quantitative Y-axis nice bounds shared by `solve_figure_layout_inches` and
+    `origin_renderer._infer_panel_xy_bounds` so below-labels, negative bars, error bars, and
+    above-labels produce identical limits in LayoutPlan and native rendering.
+    """
+    ax_layers = [ly for ly in (getattr(panel, "layers", None) or []) if ly.y_axis == y_axis_filter]
+    if any(ly.mark == "bar_stacked_100pct" for ly in ax_layers):
+        ry_100 = ot.compute_nice_axis_range(
+            0.0,
+            100.0,
+            is_100pct_stacked=True,
+            top_legend_headroom=bool(reserve_top_legend_space and not invert),
+        )
+        return float(ry_100["from"]), float(ry_100["to"])
+
+    lo_v, hi_v = float(y_lo), float(y_hi)
+    if hi_v <= lo_v:
+        hi_v = lo_v + 1.0
+    span = hi_v - lo_v
+
+    has_bar_mark = any("bar" in ly.mark for ly in ax_layers)
+    has_yerr_nonbar = (not has_bar_mark) and any(
+        any(s.y_err is not None and any(abs(float(e)) > 0.0 for e in s.y_err) for s in ly.series)
+        for ly in ax_layers
+    )
+    has_lbl = any(
+        (
+            ly.show_value_labels
+            or ly.label_placement is not None
+            or any(s.show_value_labels or s.label_placement is not None for s in ly.series)
+        )
+        for ly in ax_layers
+    )
+    has_below_lbl = any(
+        (
+            (s.show_value_labels or ly.show_value_labels or s.label_placement is not None or ly.label_placement is not None)
+            and str(s.label_placement or ly.label_placement or "").strip().lower() == "below"
+        )
+        for ly in ax_layers
+        for s in ly.series
+    )
+    has_above_lbl = any(
+        (
+            (s.show_value_labels or ly.show_value_labels or s.label_placement is not None or ly.label_placement is not None)
+            and str(s.label_placement or ly.label_placement or "above").strip().lower() in ("above", "outside_top", "auto")
+        )
+        for ly in ax_layers
+        for s in ly.series
+    )
+    align_zero_p = bool(getattr(panel, "align_zero", False))
+    zero_anchor_y = bool(align_zero_p or ((lo_v >= 0.0 or hi_v <= 0.0) and has_bar_mark))
+    touches_zero = (not has_bar_mark) and (not align_zero_p) and (lo_v >= 0.0) and (lo_v <= 0.05 * span)
+    y_lo_eff = lo_v
+    y_hi_eff = hi_v
+    zero_anchor_below = False
+    if has_bar_mark and lo_v < 0.0:
+        bar_full_sp = max(max(0.0, hi_v) - lo_v, 1e-6)
+        y_lo_eff = lo_v - (0.24 if has_lbl else 0.10) * bar_full_sp
+        y_hi_eff = max(0.0, hi_v)
+    elif has_below_lbl and not has_bar_mark:
+        y_lo_pad_b = lo_v - 0.12 * span
+        if lo_v >= 0.08 * span:
+            y_lo_eff = max(0.0, y_lo_pad_b)
+            zero_anchor_below = (y_lo_eff == 0.0)
+        else:
+            y_lo_eff = y_lo_pad_b
+        touches_zero = False
+    elif has_yerr_nonbar and not zero_anchor_y and not touches_zero:
+        y_lo_pad = lo_v - 0.06 * span
+        y_lo_eff = max(0.0, y_lo_pad) if lo_v > 0.0 else y_lo_pad
+    if has_above_lbl and not has_bar_mark and not reserve_top_legend_space:
+        y_hi_eff = max(y_hi_eff, hi_v + 0.075 * span)
+    ry = ot.compute_nice_axis_range(
+        y_lo_eff,
+        y_hi_eff,
+        axis_kind="quantitative",
+        zero_anchor=bool(((zero_anchor_y or touches_zero) and not has_below_lbl) or zero_anchor_below),
+        zero_breath_frac=(0.05 if touches_zero else 0.0),
+        top_legend_headroom=bool((not invert) and (reserve_top_legend_space or (has_bar_mark and has_lbl and hi_v > 0.0))),
+    )
+    return float(ry["from"]), float(ry["to"])
 
 
 def align_shared_y1_with_y2_zero_bounds(

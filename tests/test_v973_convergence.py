@@ -1848,6 +1848,136 @@ class TestV973ConvergenceUnit(unittest.TestCase):
         axis_errs = [e for e in (aud_comp.get("blocking_errors") or []) if e.get("code") == "ERR_RENDER_AXIS_LIMITS"]
         self.assertEqual(axis_errs, [], f"Composite dual-Y alignment triggered audit error: {axis_errs}")
 
+        # Round-8 Blocker #2: Verify LayoutPlan limits & major_step match rendered composite bounds BIT-FOR-BIT!
+        self.assertEqual(plan_ca.placements[0].y1_plan.limits, mock_gp_c.layers[0].ylim)
+        self.assertEqual(plan_ca.placements[1].y1_plan.limits, mock_gp_c.layers[2].ylim)
+
+        # Round-8 Blocker #3 + Suggestion #1 (Negative control): Tampering auto y2 readback MUST trigger ERR_RENDER_AXIS_LIMITS!
+        tampered_snap = json.loads(json.dumps(synth_snap))
+        tampered_snap["graphs"][0]["layers"][1]["axes"]["y"] = {"from": -10.0, "to": 60.0, "scale": "linear"}
+        aud_tampered = val_mod.audit_rendered_deliverables(
+            [], fig_spec=fig_ca, opju_snapshot=tampered_snap, layout_plan=plan_ca, offline_mode=True
+        )
+        tampered_errs = [
+            e for e in (aud_tampered.get("blocking_errors") or [])
+            if e.get("code") == "ERR_RENDER_AXIS_LIMITS" and e.get("layer_num") == 2
+        ]
+        self.assertTrue(tampered_errs, f"Tampered auto y2 readback bypassed audit! {aud_tampered}")
+
+        # Round-8 Blocker #1: Large-offset narrow span [1e6, 1e6+0.2] vs [1e6, 1e6+0.4] MUST conflict in layout_solver, chart_grammar, AND validator!
+        cfg_offset_conflict = {
+            "mode": "chart_grammar",
+            "title": "LargeOffsetConflict",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {"panel_id": "A", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "limits": [1000000.0, 1000000.2]}, "layers": [{"mark": "line", "series": [{"name": "S1", "x": [1, 2], "y": [1000000.05, 1000000.15]}]}]},
+                {"panel_id": "B", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "limits": [1000000.0, 1000000.4]}, "layers": [{"mark": "line", "series": [{"name": "S2", "x": [1, 2], "y": [1000000.05, 1000000.39]}]}]},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "ERR_SHARED_AXIS_CONFLICT"):
+            cg.compile_config_to_figure_spec(cfg_offset_conflict)
+        val_off_finds = val_mod.audit_figure_layout(cfg_offset_conflict)
+        self.assertTrue(
+            any(f.get("level") == "ERROR_LAYOUT_SHARED_AXIS_CONFLICT" for f in val_off_finds),
+            f"validator.audit_figure_layout missed large-offset shared-Y conflict: {val_off_finds}",
+        )
+
+        # Round-8 Blocker #2 + Suggestion #1: Shared major_step=10 on Panel 1 MUST be preserved in real LabTalk on BOTH Panel 1 & Panel 2!
+        cfg_step_shared = {
+            "mode": "chart_grammar",
+            "title": "SharedStep10",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {
+                    "panel_id": "P1",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0], "major_step": 10.0},
+                    "y2_axis": {"label": "R1", "limits": [0.0, 50.0]},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L1", "x": [1, 2], "y": [10, 90]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "R1", "x": [1, 2], "y": [5, 45]}]},
+                    ],
+                },
+                {
+                    "panel_id": "P2",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "R2", "limits": [0.0, 80.0]},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L2", "x": [1, 2], "y": [20, 80]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "R2", "x": [1, 2], "y": [10, 70]}]},
+                    ],
+                },
+            ],
+        }
+        fig_st = cg.compile_config_to_figure_spec(cfg_step_shared)
+        plan_st = ls.solve_figure_layout_inches(fig_st, ob.get_active_spec())
+        lt_cmds_by_layer: dict[int, list[str]] = {}
+
+        class _MockGLStep:
+            def __init__(self, idx):
+                self.idx = idx
+                self.xlim = (0.0, 1.0)
+                self.ylim = (0.0, 1.0)
+
+            def set_xlim(self, a, b):
+                self.xlim = (float(a), float(b))
+
+            def set_ylim(self, a, b):
+                self.ylim = (float(a), float(b))
+
+            def lt_exec(self, cmd):
+                lt_cmds_by_layer.setdefault(self.idx, []).append(str(cmd))
+
+            def rescale(self):
+                pass
+
+        class _MockGPStep:
+            name = "GSharedStep"
+
+            def __init__(self):
+                self.layers = [_MockGLStep(1)]
+
+            def __getitem__(self, i):
+                return self.layers[i]
+
+            def add_layer(self, *_a, **_k):
+                g = _MockGLStep(len(self.layers) + 1)
+                self.layers.append(g)
+                return g
+
+        mock_gp_st = _MockGPStep()
+
+        class _MockOpStep:
+            def new_graph(self, **_k):
+                return mock_gp_st
+
+            def new_book(self, *_a, **_k):
+                return mock.MagicMock()
+
+            def lt_exec(self, _cmd):
+                pass
+
+        with (
+            mock.patch.object(ornd.ob, "set_graph_page_inches", return_value=None),
+            mock.patch.object(ornd.ob, "activate_layer", return_value=None),
+            mock.patch.object(ornd.ob, "get_font_id", return_value=0),
+            mock.patch.object(ornd.ob, "style_origin_native_axis_title", return_value=None),
+            mock.patch.object(ornd.ob, "sanitize_layer_frames_and_grids", return_value=None),
+            mock.patch.object(ornd.ob, "configure_custom_legend", return_value=None),
+            mock.patch.object(ornd.ob, "add_page_text_label", return_value=None),
+            mock.patch.object(ornd, "_plot_layer_into_glayer", return_value=[]),
+            mock.patch.object(ornd, "_record_graph_render_meta", return_value=None),
+        ):
+            ornd._render_multi_panel_composite_page(
+                _MockOpStep(), fig_st, "GSharedStep", Path(tempfile.gettempdir()), layout_plan=plan_st
+            )
+        # Real _apply_single_axis_layer_style ran on BOTH Panel 1 (L1) and Panel 2 (L3) -> BOTH MUST emit layer.y.inc=10.0!
+        self.assertTrue(any("layer.y.inc=10.0;" in c for c in lt_cmds_by_layer.get(1, [])), lt_cmds_by_layer.get(1))
+        self.assertTrue(any("layer.y.inc=10.0;" in c for c in lt_cmds_by_layer.get(3, [])), lt_cmds_by_layer.get(3))
+
 
 class TestV973LiveOriginConvergence(unittest.TestCase):
     """Host live OriginPro 2024 gate validating inverted-Y headroom, sync-layout --panel-map, and UFF telemetry."""

@@ -694,11 +694,6 @@ def _infer_panel_xy_bounds(
                     y_bounds = (min(float(ry_st_inv["from"]), lo_st), y_bounds[1])
         else:
             has_bar_mark = any("bar" in ly.mark for ly in panel.layers if ly.y_axis == y_axis_filter)
-            has_yerr_nonbar = (not has_bar_mark) and any(
-                any(s.y_err is not None and any(abs(float(e)) > 0.0 for e in s.y_err) for s in ly.series)
-                for ly in panel.layers
-                if ly.y_axis == y_axis_filter
-            )
             has_lbl = any(
                 (
                     ly.show_value_labels
@@ -707,15 +702,6 @@ def _infer_panel_xy_bounds(
                 )
                 for ly in panel.layers
                 if ly.y_axis == y_axis_filter
-            )
-            has_below_lbl = any(
-                (
-                    (s.show_value_labels or ly.show_value_labels or s.label_placement is not None or ly.label_placement is not None)
-                    and str(s.label_placement or ly.label_placement or "").strip().lower() == "below"
-                )
-                for ly in panel.layers
-                if ly.y_axis == y_axis_filter
-                for s in ly.series
             )
             has_above_lbl = any(
                 (
@@ -726,37 +712,14 @@ def _infer_panel_xy_bounds(
                 if ly.y_axis == y_axis_filter
                 for s in ly.series
             )
-            zero_anchor_y = bool(panel.align_zero or ((y_lo >= 0.0 or y_hi <= 0.0) and has_bar_mark))
-            touches_zero = (not has_bar_mark) and (not panel.align_zero) and (y_lo >= 0.0) and (y_lo <= 0.05 * span)
-            y_lo_eff = y_lo
-            y_hi_eff = y_hi
-            zero_anchor_below = False
-            if has_bar_mark and y_lo < 0.0:
-                bar_full_sp = max(max(0.0, y_hi) - y_lo, 1e-6)
-                y_lo_eff = y_lo - (0.24 if has_lbl else 0.10) * bar_full_sp
-                y_hi_eff = max(0.0, y_hi)
-            elif has_below_lbl and not has_bar_mark:
-                y_lo_pad_b = y_lo - 0.12 * span
-                if y_lo >= 0.08 * span:
-                    y_lo_eff = max(0.0, y_lo_pad_b)
-                    zero_anchor_below = (y_lo_eff == 0.0)
-                else:
-                    y_lo_eff = y_lo_pad_b
-                touches_zero = False
-            elif has_yerr_nonbar and not zero_anchor_y and not touches_zero:
-                y_lo_pad = y_lo - 0.06 * span
-                y_lo_eff = max(0.0, y_lo_pad) if y_lo > 0.0 else y_lo_pad
-            if has_above_lbl and not has_bar_mark and not reserve_top_legend_space:
-                y_hi_eff = max(y_hi_eff, y_hi + 0.075 * span)
-            ry = ot.compute_nice_axis_range(
-                y_lo_eff,
-                y_hi_eff,
-                axis_kind="quantitative",
-                zero_anchor=bool(((zero_anchor_y or touches_zero) and not has_below_lbl) or zero_anchor_below),
-                zero_breath_frac=(0.05 if touches_zero else 0.0),
-                top_legend_headroom=bool((not target_ax.invert) and (reserve_top_legend_space or (has_bar_mark and has_lbl and y_hi > 0.0))),
+            y_bounds = ls.compute_quantitative_y_nice_bounds(
+                panel,
+                y_axis_filter,
+                y_lo,
+                y_hi,
+                invert=bool(target_ax.invert),
+                reserve_top_legend_space=bool(reserve_top_legend_space),
             )
-            y_bounds = (float(ry["from"]), float(ry["to"]))
             if reserve_top_legend_space and (y_axis_filter == "y1" or target_ax.invert) and target_ax.limits is None and target_ax.scale != "log10":
                 est_top_blk = _estimate_panel_legend_block(
                     panel,
@@ -5825,8 +5788,11 @@ def _render_dual_y_panel_page(
         and panel.y2_axis.scale != "log10"
         and bool(panel.y1_axis.invert) == bool(panel.y2_axis.invert)
     )
-    _dy_y1_meta_lim = y1_bounds if (_dy_align_active and panel.y1_axis.limits is not None) else panel.y1_axis.limits
-    _dy_y2_meta_lim = y2_bounds if (_dy_align_active and panel.y2_axis.limits is not None) else panel.y2_axis.limits
+    # When align_zero solved exact rendered bounds (for either explicit or auto axes, even with legends),
+    # record those exact rendered bounds with auto_padded=False so audit_rendered_deliverables verifies them!
+    _dy_y1_meta_lim = y1_bounds if _dy_align_active else panel.y1_axis.limits
+    _dy_y2_meta_lim = y2_bounds if _dy_align_active else panel.y2_axis.limits
+    _dy_auto_pad = False if _dy_align_active else bool(has_leg_any)
     _dy_targets: List[Dict[str, Any]] = [
         _norm_axis_target(
             y1_lay_meta,
@@ -5841,7 +5807,7 @@ def _render_dual_y_panel_page(
             invert=bool(panel.y1_axis.invert),
             scale=("log10" if panel.y1_axis.scale == "log10" else "linear"),
             limits=_dy_y1_meta_lim,
-            auto_padded=bool(has_leg_any),
+            auto_padded=_dy_auto_pad,
         ),
         _norm_axis_target(
             y2_lay_meta,
@@ -5849,7 +5815,7 @@ def _render_dual_y_panel_page(
             invert=bool(panel.y2_axis.invert),
             scale=("log10" if panel.y2_axis.scale == "log10" else "linear"),
             limits=_dy_y2_meta_lim,
-            auto_padded=bool(has_leg_any),
+            auto_padded=_dy_auto_pad,
         ),
     ]
     _record_graph_render_meta(
@@ -8568,6 +8534,7 @@ def _render_multi_panel_composite_page(
     # (so below-labels, negative bars, error bars, and shared-Y groups stay 100% consistent with zero divergence!).
     pre_aligned_y1: Dict[int, Tuple[float, float]] = {}
     pre_aligned_y2: Dict[int, Tuple[float, float]] = {}
+    pre_aligned_y1_step: Dict[int, Optional[float]] = {}
     _mp_y_groups: Dict[str, List[int]] = {}
     for _pi, _pobj in enumerate(fig_spec.panels):
         _pl_i = layout_plan.placement_by_id(_pobj.panel_id) if layout_plan is not None else None
@@ -8616,8 +8583,19 @@ def _render_multi_panel_composite_page(
         _y1_fin_r, _y2_fins_r = ls.align_shared_y1_with_y2_zero_bounds(
             _y1_start_r, [b for _, b in _y2_pairs_r]
         )
+        _grp_explicit_step = next(
+            (float(_pg.y1_axis.major_step) for _pg in _grp_panels_r if _pg.y1_axis.major_step is not None),
+            None,
+        )
+        if _grp_explicit_step is not None:
+            _y1_step_fin = _grp_explicit_step
+        elif _pl0 is not None and _pl0.y1_plan.limits is not None and ls.axis_limits_match(_pl0.y1_plan.limits, _y1_fin_r):
+            _y1_step_fin = _pl0.y1_plan.major_step
+        else:
+            _y1_step_fin = abs(float(ot.compute_nice_axis_range(_y1_fin_r[0], _y1_fin_r[1], axis_kind="quantitative")["inc"]))
         for _pi in _grp_pis:
             pre_aligned_y1[_pi] = _y1_fin_r
+            pre_aligned_y1_step[_pi] = _y1_step_fin
         for (_pi, _), _y2_fi in zip(_y2_pairs_r, _y2_fins_r):
             pre_aligned_y2[_pi] = _y2_fi
 
@@ -8740,17 +8718,16 @@ def _render_multi_panel_composite_page(
         y2_aligned_pre: Optional[Tuple[float, float]] = pre_aligned_y2.get(p_idx)
         if p_idx in pre_aligned_y1:
             _y1_pa = pre_aligned_y1[p_idx]
+            _y1_step_pa = pre_aligned_y1_step.get(p_idx)
             if y1_plan_eff is not None:
                 if auto_itop_mp and y1_plan_eff.share_group is None and y1_plan_eff.limits is not None and y2_aligned_pre is not None:
                     _y1_pa, y2_aligned_pre = ls.align_dual_y_zero_bounds(y1_plan_eff.limits, y2_aligned_pre)
+                    if panel.y1_axis.major_step is None:
+                        _y1_step_pa = abs(float(ot.compute_nice_axis_range(_y1_pa[0], _y1_pa[1], axis_kind="quantitative")["inc"]))
                 y1_plan_eff = ls.AxisPlan(
                     share_group=y1_plan_eff.share_group,
                     limits=_y1_pa,
-                    major_step=(
-                        float(panel.y1_axis.major_step)
-                        if panel.y1_axis.major_step is not None
-                        else ob.compute_nice_linear_step(_y1_pa[0], _y1_pa[1], max_ticks=5)
-                    ),
+                    major_step=_y1_step_pa if _y1_step_pa is not None else y1_plan_eff.major_step,
                     invert=y1_plan_eff.invert,
                     scale=y1_plan_eff.scale,
                     label_mode=y1_plan_eff.label_mode,
@@ -8760,11 +8737,7 @@ def _render_multi_panel_composite_page(
                 y1_plan_eff = ls.AxisPlan(
                     share_group=None,
                     limits=_y1_pa,
-                    major_step=(
-                        float(panel.y1_axis.major_step)
-                        if panel.y1_axis.major_step is not None
-                        else ob.compute_nice_linear_step(_y1_pa[0], _y1_pa[1], max_ticks=5)
-                    ),
+                    major_step=_y1_step_pa,
                     invert=bool(panel.y1_axis.invert),
                     scale=str(panel.y1_axis.scale or "linear"),
                     label_mode="show",
@@ -9060,7 +9033,6 @@ def _render_multi_panel_composite_page(
                 if (
                     y2_b_rendered is not None
                     and panel.align_zero
-                    and panel.y2_axis.limits is not None
                     and panel.y2_axis.scale != "log10"
                     and panel.y1_axis.scale != "log10"
                     and bool(panel.y1_axis.invert) == bool(panel.y2_axis.invert)
