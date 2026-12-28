@@ -233,6 +233,9 @@ class TestV971UffHygiene(unittest.TestCase):
         for bad_exp in (
             'expGraph type:=pdf filename:="a" path:="C:\\Users\\demo\\out" -sw;',
             'expGraph type:=tif filename:="a" path:="__EXPR__" overwrite:=replace -sw;',
+            "expGraph type:=png filename:='a' path:='C:\\Users\\demo\\out' -sw;",
+            'expGraph type:=tif filename:="a" path:= "C:\\Users\\demo\\out" -sw;',
+            'expGraph type:=tif filename:="a" path:=C:\\Users\\demo\\out -sw;',
         ):
             self.assertIsNotNone(rules["COM-16"].search(bad_exp), f"COM-16 must reject: {bad_exp}")
 
@@ -544,11 +547,11 @@ class TestV971UffHygiene(unittest.TestCase):
             finally:
                 wd.stop()
 
-        # 2. Watchdog forwards owned_creation_times to _terminate_owned_origin_pid on confirmed modal block
-        term_calls: list[tuple[int, int | None]] = []
+        # 2. Watchdog forwards owned_creation_times + require_creation_time=True to _terminate_owned_origin_pid on confirmed modal block
+        term_calls: list[tuple[int, int | None, bool]] = []
 
-        def _spy_term(pid: int, *, expected_creation_time: int | None = None) -> bool:
-            term_calls.append((pid, expected_creation_time))
+        def _spy_term(pid: int, *, expected_creation_time: int | None = None, require_creation_time: bool = False) -> bool:
+            term_calls.append((pid, expected_creation_time, bool(require_creation_time)))
             return True
 
         with mock.patch.object(oc, "_terminate_owned_origin_pid", side_effect=_spy_term):
@@ -571,7 +574,7 @@ class TestV971UffHygiene(unittest.TestCase):
                     time.sleep(0.01)
             finally:
                 wd2.stop()
-        self.assertEqual(term_calls, [(200, 123456789)])
+        self.assertEqual(term_calls, [(200, 123456789, True)])
 
         # 3. _open_fresh_origin_handle during shared recovery marks foreign_origin_seen if pre-existing PID appears
         with tempfile.TemporaryDirectory(prefix="uff_hyg_rec_") as td:
@@ -621,6 +624,7 @@ class TestV971UffHygiene(unittest.TestCase):
                     {
                         "schema_version": 1,
                         "backup_id": "bad_backup",
+                        "uff_dir": str(uff),
                         "files": [
                             {
                                 "label": "user_templates.xml",
@@ -683,6 +687,266 @@ class TestV971UffHygiene(unittest.TestCase):
                         inventory_fn=empty_inv,
                     )
             self.assertIn("<!-- concurrent edit -->", fx["xml_path"].read_text(encoding="utf-8"))
+
+    def test_15_round2_blockers_unknown_xml_codec_mixed_eol_posix_anonymize_and_target_escape(self):
+        # 1. Blocker #1 + #6: Unknown XML encoding (LookupError) never crashes doctor/audit, AND anonymized report strips paths
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r2_") as td:
+            base = Path(td)
+            uff = base / "OriginUFF"
+            uff.mkdir()
+            vault = base / "Vault"
+            (uff / "user_templates.xml").write_bytes(
+                b'<?xml version="1.0" encoding="NOT-A-CODEC"?><OriginStorage><Graph/></OriginStorage>'
+            )
+            with self.assertRaisesRegex(ValueError, "ERR_UFF_XML_ENCODING_UNSUPPORTED"):
+                oc.clean_origin_uff(uff_dir=uff, vault_dir=vault, apply=False, clean_registry=False)
+            aud_full = oc.audit_origin_uff_hygiene(uff_dir=uff, include_details=True)
+            self.assertEqual(aud_full["status"], "partial_unreadable")
+            self.assertEqual(aud_full["templates"]["status"], "unreadable")
+
+            # DOCTYPE XML error message contains absolute path in detail mode, MUST be redacted in anonymized report!
+            (uff / "user_templates.xml").write_text(
+                '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY x "1">]><OriginStorage><Graph/></OriginStorage>',
+                encoding="utf-8",
+            )
+            aud_anon_direct = oc.audit_origin_uff_hygiene(uff_dir=uff, include_details=False)
+            self.assertNotIn(str(uff), json.dumps(aud_anon_direct, ensure_ascii=False))
+            aud_det = oc.audit_origin_uff_hygiene(uff_dir=uff, include_details=True)
+            aud_anon_from_det = oc.anonymize_uff_audit_report(aud_det)
+            self.assertNotIn(str(uff), json.dumps(aud_anon_from_det, ensure_ascii=False))
+
+            # 2. Blocker #5: Mixed CRLF + LF must NOT merge/delete valid history or MRU lines
+            user_opju = base / "RealWork.opju"
+            user_opju.write_bytes(b"CPYUA_REAL")
+            user_opju2 = base / "RealWork2.opju"
+            user_opju2.write_bytes(b"CPYUA_REAL2")
+            mixed_hist = (
+                f"2026-12-26 {user_opju}\r\n"
+                f"2026-12-27 {user_opju2}\n"
+                "2026-12-28 C:\\Users\\demo\\AppData\\Local\\Temp\\sciorigin_mix\\tmp.opju\r\n"
+            )
+            (uff / "OriginProjHistory.txt").write_bytes(b"\xef\xbb\xbf" + mixed_hist.encode("utf-8"))
+            hp = oc._analyze_and_patch_proj_history(uff / "OriginProjHistory.txt", include_external_roots=[])
+            self.assertEqual(hp["total_lines"], 3)
+            self.assertEqual(hp["polluted_count"], 1)
+            patched_hist = hp["patched_bytes"][3:].decode("utf-8")
+            self.assertIn(f"2026-12-26 {user_opju}\r\n", patched_hist)
+            self.assertIn(f"2026-12-27 {user_opju2}\n", patched_hist)
+            self.assertNotIn("sciorigin_mix", patched_hist)
+
+            mixed_mr = (
+                "[Recent File List]\r\n"
+                f"File1={user_opju}\n"
+                "File2=C:\\Users\\demo\\AppData\\Local\\Temp\\sciorigin_mix\\tmp.opju\r\n"
+                f"File3={user_opju2}\n"
+            )
+            (uff / "MRFiles.ini").write_bytes(b"\xff\xfe" + mixed_mr.encode("utf-16-le"))
+            mp = oc._analyze_and_patch_mrfiles_ini(
+                uff / "MRFiles.ini", uff_root=uff, include_external_roots=[], remove_all_external=False
+            )
+            self.assertEqual(mp["total_entries"], 3)
+            self.assertEqual(mp["polluted_count"], 1)
+            patched_mr = mp["patched_bytes"][2:].decode("utf-16-le")
+            self.assertIn(f"File1={user_opju}\n", patched_mr)
+            self.assertIn(f"File2={user_opju2}\n", patched_mr)
+
+            # 3. Blocker #3: Rollback manifest write-target escape (files, quarantine, registry) MUST be rejected
+            evil_dir = vault / "evil_targets"
+            (evil_dir / "before").mkdir(parents=True)
+            (evil_dir / "quarantine").mkdir(parents=True)
+            b_data = b"SAFE_BLOB"
+            (evil_dir / "before" / "0001.blob").write_bytes(b_data)
+            (evil_dir / "quarantine" / "0001.blob").write_bytes(b_data)
+            b_sha = hashlib.sha256(b_data).hexdigest()
+
+            # 3a. target_path outside UFF
+            outside_target = base / "outside_target.xml"
+            (evil_dir / "manifest.json").write_text(
+                json.dumps({
+                    "schema_version": 1, "backup_id": "evil_targets", "uff_dir": str(uff),
+                    "files": [{"label": "user_templates.xml", "target_path": str(outside_target), "backup_blob": "before/0001.blob", "before_sha256": b_sha, "after_sha256": b_sha}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
+                oc.rollback_origin_uff(backup_id="evil_targets", vault_dir=vault, apply=False)
+
+            # 3b. quarantined original_path outside UFF
+            outside_quar = base / "CUsersdemoDesktopevil.pdf"
+            (evil_dir / "manifest.json").write_text(
+                json.dumps({
+                    "schema_version": 1, "backup_id": "evil_targets", "uff_dir": str(uff),
+                    "quarantined_files": [{"name": outside_quar.name, "original_path": str(outside_quar), "quarantine_blob": "quarantine/0001.blob", "before_sha256": b_sha}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
+                oc.rollback_origin_uff(backup_id="evil_targets", vault_dir=vault, apply=False)
+
+            # 3c. disallowed registry subkey
+            (evil_dir / "manifest.json").write_text(
+                json.dumps({
+                    "schema_version": 1, "backup_id": "evil_targets", "uff_dir": str(uff),
+                    "registry_values": [{"subkey": r"Software\Microsoft\Windows\CurrentVersion\Run", "value_name": "Evil", "reg_type": 1, "before_value": "a", "after_value": "b"}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
+                oc.rollback_origin_uff(backup_id="evil_targets", vault_dir=vault, apply=False)
+
+        # 4. Blocker #7: Cross-platform POSIX _path_under_root containment
+        self.assertTrue(oc._path_under_root("/vault/backup_1", "/vault", _is_windows=False))
+        self.assertTrue(oc._path_under_root("/vault/backup_1/before/0001.blob", "/vault/backup_1", _is_windows=False))
+        self.assertFalse(oc._path_under_root("/vault2/backup_1", "/vault", _is_windows=False))
+        self.assertTrue(oc._path_under_root("C:\\Vault\\id", "C:\\Vault", _is_windows=True))
+        self.assertFalse(oc._path_under_root("C:\\Vault2\\id", "C:\\Vault", _is_windows=True))
+
+    def test_16_round2_blockers_pid_unknown_no_claim_no_unverified_term_and_partial_rollback_conflict(self):
+        # 1. Blocker #2a: Unknown inv_before MUST yield empty owned_pids (never claim pre-existing GUI!)
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r2b_") as td:
+            uff = Path(td) / "UFF"
+            uff.mkdir()
+            unk_inv = oc.OriginProcessInventory(status="unknown", processes=(), errors=("enum fail",))
+            guard = oc.OriginUffHygieneGuard(uff_dir=uff, enabled=True, guard_registry=False, inventory_fn=lambda: unk_inv)
+
+            class _MiniOp:
+                def set_show(self, _v: bool) -> None:
+                    pass
+
+                def new(self) -> None:
+                    pass
+
+            with (
+                mock.patch.object(oc, "inspect_origin_process_inventory", return_value=unk_inv),
+                mock.patch.object(oc, "detect_live_session_capabilities", return_value=None),
+            ):
+                claimed = ob._open_fresh_origin_handle(_MiniOp(), operation="origin_session", uff_guard=guard)
+            self.assertEqual(claimed, set())
+            self.assertTrue(guard._foreign_seen)
+
+            # 1b. Multiple PIDs appearing in launch window -> ambiguous ownership -> empty owned_pids
+            empty_inv = oc.OriginProcessInventory(status="complete", processes=(), errors=())
+            two_inv = oc.OriginProcessInventory(
+                status="complete",
+                processes=(oc.OriginProcessInfo(pid=101), oc.OriginProcessInfo(pid=202)),
+                errors=(),
+            )
+            inv_seq = iter([empty_inv, two_inv])
+            guard2 = oc.OriginUffHygieneGuard(uff_dir=uff, enabled=True, guard_registry=False, inventory_fn=lambda: empty_inv)
+            with (
+                mock.patch.object(oc, "inspect_origin_process_inventory", side_effect=lambda: next(inv_seq)),
+                mock.patch.object(oc, "detect_live_session_capabilities", return_value=None),
+            ):
+                claimed2 = ob._open_fresh_origin_handle(_MiniOp(), operation="origin_session", uff_guard=guard2)
+            self.assertEqual(claimed2, set())
+            self.assertTrue(guard2._foreign_seen)
+
+        # 2. Blocker #2b: Watchdog with real terminator MUST NOT terminate when owned_creation_times is missing
+        term_called = []
+        with mock.patch.object(oc, "_terminate_owned_origin_pid", side_effect=lambda *a, **kw: term_called.append((a, kw)) or True):
+            wd = oc.OriginModalWatchdog(
+                [200],
+                poll_interval_s=0.01,
+                confirm_s=0.0,
+                enabled=True,
+                dialog_finder=lambda _pids: [{"pid": 200, "title": "Pop", "body_text": "Wait"}],
+                terminator=oc._terminate_owned_origin_pid,
+                owned_creation_times={},
+                track_foreign_pids=False,
+            )
+            wd.start()
+            try:
+                import time
+
+                deadline = time.monotonic() + 1.0
+                while wd.blocked_error is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                wd.stop()
+        self.assertIsNotNone(wd.blocked_error)
+        self.assertEqual(term_called, [])
+
+        # 3. Blocker #2c: origin_session reads foreign_origin_seen AFTER wd.stop() completes
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_stoporder_") as td:
+            uff = Path(td) / "UFF"
+            uff.mkdir()
+            (uff / "OIMG.INI").write_text("[TIF]\r\nDotsPerInch=600\r\n", encoding="utf-8")
+            empty_inv = oc.OriginProcessInventory(status="complete", processes=(), errors=())
+            one_inv = oc.OriginProcessInventory(status="complete", processes=(oc.OriginProcessInfo(pid=555),), errors=())
+            inv_calls = [empty_inv, one_inv, empty_inv]
+
+            class _LateForeignWd:
+                def __init__(self, _pids, **_kw):
+                    self.blocked_error = None
+                    self.foreign_origin_seen = False
+
+                def start(self):
+                    return self
+
+                def stop(self):
+                    # Simulate final poll tick observing foreign GUI right as stop() joins!
+                    self.foreign_origin_seen = True
+
+            import importlib.machinery
+
+            class _FakeOpExit:
+                __spec__ = importlib.machinery.ModuleSpec("originpro", None)
+
+                def set_show(self, _v: bool) -> None:
+                    pass
+
+                def new(self) -> None:
+                    pass
+
+                def lt_exec(self, _cmd: str) -> None:
+                    pass
+
+                def exit(self) -> None:
+                    (uff / "OIMG.INI").write_text("[TIF]\r\nDotsPerInch=300\r\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(oc, "discover_origin_user_files_dirs", return_value=([uff], [])),
+                mock.patch.object(oc, "inspect_origin_process_inventory", side_effect=lambda: inv_calls.pop(0) if inv_calls else empty_inv),
+                mock.patch.object(oc, "list_origin_process_pids", return_value=set()),
+                mock.patch.object(oc, "OriginModalWatchdog", _LateForeignWd),
+                mock.patch.object(oc, "detect_live_session_capabilities", return_value=None),
+                mock.patch.dict(sys.modules, {"originpro": _FakeOpExit()}),
+            ):
+                with ob.origin_session():
+                    pass
+            # Because stop() ran BEFORE reading foreign_origin_seen, OIMG.INI edit (DPI=300) MUST NOT be overwritten!
+            self.assertIn("DotsPerInch=300", (uff / "OIMG.INI").read_text(encoding="utf-8"))
+            self.assertEqual(oc.get_last_uff_guard_report()["status"], "skipped_concurrent_gui")
+
+        # 4. Blocker #4: Partial commit failure inverse rollback MUST NOT overwrite concurrent edit on File 1
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_invrb_") as td:
+            base = Path(td)
+            fx = _make_sample_uff(base)
+            uff = fx["uff"]
+            vault = base / "Vault"
+            empty_inv = lambda: oc.OriginProcessInventory(status="complete", processes=(), errors=())
+            orig_write = oc._atomic_write_bytes
+            state = {"xml_written": False}
+
+            def _tamper_after_first_file(target: Path, data: bytes, **kw) -> None:
+                orig_write(target, data, **kw)
+                if target.name == "user_templates.xml" and not state["xml_written"]:
+                    state["xml_written"] = True
+                    # Simulate user concurrently editing File 1 AND File 2 changing (triggering TOCTOU on File 2)
+                    fx["xml_path"].write_bytes(fx["xml_path"].read_bytes() + b"<!-- user concurrent edit -->")
+                    fx["mr_path"].write_bytes(fx["mr_path"].read_bytes() + b"\r\x00\n\x00")
+
+            with mock.patch.object(oc, "_atomic_write_bytes", side_effect=_tamper_after_first_file):
+                with self.assertRaisesRegex(RuntimeError, "file_conflict:user_templates.xml"):
+                    oc.clean_origin_uff(
+                        uff_dir=uff,
+                        vault_dir=vault,
+                        apply=True,
+                        include_external_roots=[fx["ext_batch"]],
+                        clean_registry=False,
+                        inventory_fn=empty_inv,
+                    )
+            self.assertIn("<!-- user concurrent edit -->", fx["xml_path"].read_text(encoding="utf-8"))
 
     def test_10_cli_fast_path_uff_commands_zero_numpy(self):
         with tempfile.TemporaryDirectory(prefix="uff_hyg_cli_") as td:

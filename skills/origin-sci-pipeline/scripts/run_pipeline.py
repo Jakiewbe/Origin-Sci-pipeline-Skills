@@ -79,7 +79,8 @@ def _run_doctor_command(
             if report:
                 rep_p = Path(report).resolve()
                 rep_p.parent.mkdir(parents=True, exist_ok=True)
-                anon_uff = dict(audit_fn(uff_dir=uff_root, include_details=False))
+                anon_fn = getattr(oc_mod, "anonymize_uff_audit_report", None)
+                anon_uff = anon_fn(out_uff) if callable(anon_fn) else dict(audit_fn(uff_dir=uff_root, include_details=False))
                 rep_p.write_text(json.dumps(anon_uff, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 out_uff["report_file"] = str(rep_p)
             return out_uff

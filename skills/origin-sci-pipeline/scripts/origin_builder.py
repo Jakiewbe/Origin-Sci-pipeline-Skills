@@ -475,7 +475,26 @@ def _open_fresh_origin_handle(
         try:
             op.set_show(False)
             op.new()
-            owned_pids = oc.list_origin_process_pids() - pids_before
+            if inv_before.status != "complete":
+                # Initial inventory unverified: never claim pre-existing GUI PIDs via set difference!
+                if uff_guard is not None:
+                    uff_guard.mark_foreign_origin_seen()
+                owned_pids = set()
+            else:
+                inv_after = oc.inspect_origin_process_inventory()
+                if inv_after.status != "complete":
+                    if uff_guard is not None:
+                        uff_guard.mark_foreign_origin_seen()
+                    owned_pids = set()
+                else:
+                    cand_pids = inv_after.pids - pids_before
+                    if len(cand_pids) > 1:
+                        # Multiple Origin PIDs appeared in the launch window -> ambiguous ownership!
+                        if uff_guard is not None:
+                            uff_guard.mark_foreign_origin_seen()
+                        owned_pids = set()
+                    else:
+                        owned_pids = cand_pids
             break
         except Exception as exc:
             last_err = exc
@@ -582,9 +601,7 @@ def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
             cur_op = _SHARED_ORIGIN_STATE.get("op") or op
             cur_wd = _SHARED_ORIGIN_STATE.get("watchdog")
             cur_owned = set(_SHARED_ORIGIN_STATE.get("owned_pids") or ())
-            foreign_seen = bool(_SHARED_ORIGIN_STATE.get("foreign_origin_seen")) or bool(
-                getattr(cur_wd, "foreign_origin_seen", False)
-            )
+            prev_foreign = bool(_SHARED_ORIGIN_STATE.get("foreign_origin_seen"))
             _SHARED_ORIGIN_STATE["active"] = False
             _SHARED_ORIGIN_STATE["op"] = None
             _SHARED_ORIGIN_STATE["strict_isolation"] = False
@@ -603,6 +620,7 @@ def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
                     )
             finally:
                 _stop_session_watchdog(cur_wd)
+                foreign_seen = prev_foreign or bool(getattr(cur_wd, "foreign_origin_seen", False))
                 uff_guard.restore_after(foreign_origin_seen=foreign_seen)
 
 
@@ -636,9 +654,9 @@ def origin_session() -> Iterator[Any]:
 
         if need_recover:
             old_wd = _SHARED_ORIGIN_STATE.get("watchdog")
+            _stop_session_watchdog(old_wd)
             if bool(getattr(old_wd, "foreign_origin_seen", False)):
                 _SHARED_ORIGIN_STATE["foreign_origin_seen"] = True
-            _stop_session_watchdog(old_wd)
             _SHARED_ORIGIN_STATE["watchdog"] = None
             old_owned = set(_SHARED_ORIGIN_STATE.get("owned_pids") or ())
             _SHARED_ORIGIN_STATE["owned_pids"] = set()
@@ -709,7 +727,6 @@ def origin_session() -> Iterator[Any]:
                 raise wd.blocked_error from exc
             raise
         finally:
-            foreign_seen = bool(getattr(wd, "foreign_origin_seen", False))
             _reset_session_overlay_state()
             try:
                 exc_exit = _safe_origin_exit(op, owned_pids=owned_pids)
@@ -721,6 +738,7 @@ def origin_session() -> Iterator[Any]:
                     )
             finally:
                 _stop_session_watchdog(wd)
+                foreign_seen = bool(getattr(wd, "foreign_origin_seen", False))
                 uff_guard.restore_after(foreign_origin_seen=foreign_seen)
 
 
