@@ -41,6 +41,7 @@ from layout_solver import (
     _normalize_positive_ratios,
     _normalize_share_axis_mode,
     align_dual_y_zero_bounds,
+    align_shared_y1_with_y2_zero_bounds,
     expand_visual_top_headroom_bounds,
     _quantize_rect_mm_to_lu,
     _to_jsonable,
@@ -2085,7 +2086,7 @@ def _compute_auto_zero_aligned_limits(layer: LayerSpec, default_top_pad: float =
     min_v, max_v = min(all_vals), max(all_vals)
     if min_v >= 0.0:
         hi = max_v * default_top_pad if max_v > 0 else 1.0
-        return (0.0, round(hi, 6))
+        return (0.0, float(hi))
     return None
 
 
@@ -9544,6 +9545,7 @@ def compile_config_to_figure_spec(
     top_line_only = bool(work_cfg.get("line_only", False))
     top_marker_every = _validate_marker_every(work_cfg.get("marker_every"), field_name="marker_every")
     top_y_headroom = _validate_y_headroom_pct(work_cfg.get("y_headroom_pct"), field_name="y_headroom_pct")
+    y1_user_explicit = {i_p: (p_o.y1_axis.limits is not None) for i_p, p_o in enumerate(fig_spec.panels)}
     for pnl_sp in fig_spec.panels:
         if top_line_only or top_marker_every is not None:
             for ly_sp in pnl_sp.layers:
@@ -9653,25 +9655,100 @@ def compile_config_to_figure_spec(
                             is_log=False,
                         )
                         if hi_lim > lo_lim:
-                            ax_obj.limits = (round(lo_lim, 6), round(hi_lim, 6))
+                            ax_obj.limits = (float(lo_lim), float(hi_lim))
 
-        # Jointly align dual-Y zero fractions whenever align_zero=True and both linear axes have resolved limits.
-        if (
-            pnl_sp.align_zero
-            and pnl_sp.y2_axis is not None
-            and pnl_sp.y1_axis.limits is not None
-            and pnl_sp.y2_axis.limits is not None
-            and pnl_sp.y1_axis.scale != "log10"
-            and pnl_sp.y2_axis.scale != "log10"
-            and bool(pnl_sp.y1_axis.invert) == bool(pnl_sp.y2_axis.invert)
-        ):
-            y1_desc = float(pnl_sp.y1_axis.limits[0]) > float(pnl_sp.y1_axis.limits[1])
-            y2_desc = float(pnl_sp.y2_axis.limits[0]) > float(pnl_sp.y2_axis.limits[1])
-            (a1_lo, a1_hi), (a2_lo, a2_hi) = align_dual_y_zero_bounds(
-                pnl_sp.y1_axis.limits, pnl_sp.y2_axis.limits
+    # Jointly align dual-Y zero fractions per shared-Y group (so share_y="all"/"row"/share_y_with never drifts!)
+    n_pnls = len(fig_spec.panels)
+    if n_pnls > 0:
+        parent_y = list(range(n_pnls))
+
+        def _find_y(x: int) -> int:
+            while parent_y[x] != x:
+                parent_y[x] = parent_y[parent_y[x]]
+                x = parent_y[x]
+            return x
+
+        def _union_y(a: int, b: int) -> None:
+            ra, rb = _find_y(a), _find_y(b)
+            if ra != rb:
+                parent_y[rb] = ra
+
+        share_y_mode = fig_spec.layout.share_y if fig_spec.layout is not None else "none"
+        if share_y_mode == "all":
+            for i_p in range(1, n_pnls):
+                _union_y(0, i_p)
+        elif share_y_mode == "row":
+            by_row_span: Dict[Tuple[int, int], int] = {}
+            for i_p, p_obj in enumerate(fig_spec.panels):
+                rk = (p_obj.row, p_obj.row + p_obj.row_span)
+                if rk in by_row_span:
+                    _union_y(by_row_span[rk], i_p)
+                else:
+                    by_row_span[rk] = i_p
+        pid_to_idx = {p_obj.panel_id: i_p for i_p, p_obj in enumerate(fig_spec.panels)}
+        for i_p, p_obj in enumerate(fig_spec.panels):
+            if p_obj.share_y_with and p_obj.share_y_with in pid_to_idx:
+                _union_y(i_p, pid_to_idx[p_obj.share_y_with])
+
+        y_grp_members: Dict[int, List[int]] = {}
+        for i_p in range(n_pnls):
+            y_grp_members.setdefault(_find_y(i_p), []).append(i_p)
+
+        for grp_idxs in y_grp_members.values():
+            grp_pnls = [fig_spec.panels[i_p] for i_p in grp_idxs]
+            if any(p_g.y1_axis.scale == "log10" for p_g in grp_pnls):
+                continue
+            y1_invs = {bool(p_g.y1_axis.invert) for p_g in grp_pnls}
+            if len(y1_invs) > 1:
+                continue
+            y1_inv_g = next(iter(y1_invs))
+            # If y_headroom_pct auto-computed per-panel y1 limits on a shared-Y group without user-explicit y1 limits,
+            # unify them to a single group envelope so solve_figure_layout_inches never hits ERR_SHARED_AXIS_CONFLICT.
+            if len(grp_pnls) >= 2 and not any(y1_user_explicit.get(i_p, False) for i_p in grp_idxs):
+                auto_y1s = [p_g.y1_axis.limits for p_g in grp_pnls if p_g.y1_axis.limits is not None]
+                if auto_y1s:
+                    u_lo = min(min(float(l[0]), float(l[1])) for l in auto_y1s)
+                    u_hi = max(max(float(l[0]), float(l[1])) for l in auto_y1s)
+                    for p_g in grp_pnls:
+                        p_g.y1_axis.limits = (u_lo, u_hi)
+            y1_resolved_lims = [p_g.y1_axis.limits for p_g in grp_pnls if p_g.y1_axis.limits is not None]
+            if not y1_resolved_lims:
+                continue
+            # Ensure existing explicit y1 limits in a shared-Y group are compatible before unifying
+            y1_asc_set = [(min(float(l[0]), float(l[1])), max(float(l[0]), float(l[1]))) for l in y1_resolved_lims]
+            if any(abs(a[0] - y1_asc_set[0][0]) > 1e-6 or abs(a[1] - y1_asc_set[0][1]) > 1e-6 for a in y1_asc_set[1:]):
+                continue
+            y2_targets_g: List[Tuple[int, Tuple[float, float], bool]] = []
+            for p_g_idx, p_g in enumerate(grp_pnls):
+                if (
+                    p_g.align_zero
+                    and p_g.y2_axis is not None
+                    and p_g.y2_axis.limits is not None
+                    and p_g.y2_axis.scale != "log10"
+                    and bool(p_g.y2_axis.invert) == y1_inv_g
+                ):
+                    y2_desc_g = float(p_g.y2_axis.limits[0]) > float(p_g.y2_axis.limits[1])
+                    y2_targets_g.append((p_g_idx, p_g.y2_axis.limits, y2_desc_g))
+            if not y2_targets_g:
+                continue
+            # Only update shared y1 at compile time if ALL panels in the group have resolved y1 limits (or group size == 1)
+            if len(grp_pnls) > 1 and len(y1_resolved_lims) != len(grp_pnls):
+                continue
+            y1_final_g, y2_finals_g = align_shared_y1_with_y2_zero_bounds(
+                y1_asc_set[0], [t[1] for t in y2_targets_g]
             )
-            pnl_sp.y1_axis.limits = (a1_hi, a1_lo) if y1_desc else (a1_lo, a1_hi)
-            pnl_sp.y2_axis.limits = (a2_hi, a2_lo) if y2_desc else (a2_lo, a2_hi)
+            for p_g in grp_pnls:
+                y1_desc_p = p_g.y1_axis.limits is not None and float(p_g.y1_axis.limits[0]) > float(p_g.y1_axis.limits[1])
+                p_g.y1_axis.limits = (y1_final_g[1], y1_final_g[0]) if y1_desc_p else (y1_final_g[0], y1_final_g[1])
+            for (p_g_idx, _orig_l2, y2_desc_g), y2_f in zip(y2_targets_g, y2_finals_g):
+                p_g = grp_pnls[p_g_idx]
+                assert p_g.y2_axis is not None
+                p_g.y2_axis.limits = (y2_f[1], y2_f[0]) if y2_desc_g else (y2_f[0], y2_f[1])
+
+    # Re-solve cached layout_plan AFTER headroom & shared-Y dual-Y zero alignment so layout_plan never goes stale!
+    if fig_spec.layout is not None:
+        solved_plan_final = solve_figure_layout_inches(fig_spec, runtime_spec)
+        fig_spec.meta["layout_plan"] = solved_plan_final.to_dict()
 
     if isinstance(work_cfg.get("export"), dict) or work_cfg.get("trim_pad_px") is not None:
         fig_spec.meta["export_spec"] = ot.resolve_export_spec(work_cfg, journal_spec=fig_spec.journal_spec)

@@ -8671,6 +8671,43 @@ def _render_multi_panel_composite_page(
                 show_title=y1_plan_eff.show_title,
             )
 
+        y2_aligned_pre: Optional[Tuple[float, float]] = None
+        if (
+            panel.align_zero
+            and y2_layers
+            and panel.y2_axis is not None
+            and panel.y1_axis.scale != "log10"
+            and panel.y2_axis.scale != "log10"
+            and bool(panel.y1_axis.invert) == bool(panel.y2_axis.invert)
+        ):
+            _, y2_b_pre = _infer_panel_xy_bounds(panel, y_axis_filter="y2", reserve_top_legend_space=False)
+            if panel.y2_axis.limits is not None:
+                y2_b_pre = (float(min(panel.y2_axis.limits)), float(max(panel.y2_axis.limits)))
+            if y1_plan_eff is not None and y1_plan_eff.limits is not None:
+                y1_b_pre = (float(min(y1_plan_eff.limits)), float(max(y1_plan_eff.limits)))
+            elif panel.y1_axis.limits is not None:
+                y1_b_pre = (float(min(panel.y1_axis.limits)), float(max(panel.y1_axis.limits)))
+            else:
+                _, y1_b_pre = _infer_panel_xy_bounds(
+                    panel, y_axis_filter="y1", reserve_top_legend_space=auto_itop_mp
+                )
+            y1_al_mp, y2_al_mp = ls.align_dual_y_zero_bounds(y1_b_pre, y2_b_pre)
+            y2_aligned_pre = y2_al_mp
+            if y1_plan_eff is not None and y1_plan_eff.share_group is None:
+                y1_plan_eff = ls.AxisPlan(
+                    share_group=y1_plan_eff.share_group,
+                    limits=y1_al_mp,
+                    major_step=(
+                        float(panel.y1_axis.major_step)
+                        if panel.y1_axis.major_step is not None
+                        else ob.compute_nice_linear_step(y1_al_mp[0], y1_al_mp[1], max_ticks=5)
+                    ),
+                    invert=y1_plan_eff.invert,
+                    scale=y1_plan_eff.scale,
+                    label_mode=y1_plan_eff.label_mode,
+                    show_title=y1_plan_eff.show_title,
+                )
+
         x_b, y_b = _apply_single_axis_layer_style(
             op,
             gp,
@@ -8828,12 +8865,42 @@ def _render_multi_panel_composite_page(
             gl_y2.set_xlim(xf_y2, xt_y2)
             gl_y2.lt_exec(f"layer.x.from={xf_y2}; layer.x.to={xt_y2};")
 
-            _, y2_b = _infer_panel_xy_bounds(panel, y_axis_filter="y2", reserve_top_legend_space=False)
-            if y2_ax.limits is not None:
-                y2_b = (float(min(y2_ax.limits)), float(max(y2_ax.limits)))
+            if y2_aligned_pre is not None:
+                y2_b = y2_aligned_pre
+            else:
+                _, y2_b = _infer_panel_xy_bounds(panel, y_axis_filter="y2", reserve_top_legend_space=False)
+                if y2_ax.limits is not None:
+                    y2_b = (float(min(y2_ax.limits)), float(max(y2_ax.limits)))
+            if (
+                panel.align_zero
+                and not y2_is_log
+                and panel.y1_axis.scale != "log10"
+                and bool(panel.y1_axis.invert) == bool(y2_inv)
+            ):
+                y1_chk_b, y2_b = ls.align_dual_y_zero_bounds(y_b, y2_b)
+                if (
+                    (y1_plan_eff is None or y1_plan_eff.share_group is None)
+                    and (abs(y1_chk_b[0] - min(y_b)) > 1e-12 or abs(y1_chk_b[1] - max(y_b)) > 1e-12)
+                ):
+                    y_b = y1_chk_b
+                    ob.activate_layer(op, gp, cur_lay_num)
+                    yf_y1_fix, yt_y1_fix = (y_b[1], y_b[0]) if panel.y1_axis.invert else (y_b[0], y_b[1])
+                    gl_p.set_ylim(yf_y1_fix, yt_y1_fix)
+                    gl_p.lt_exec(f"layer.y.from={yf_y1_fix}; layer.y.to={yt_y1_fix};")
+                    ob.activate_layer(op, gp, y2_lay_num)
             yf_y2, yt_y2 = (y2_b[1], y2_b[0]) if y2_inv else (y2_b[0], y2_b[1])
-            gl_y2.set_ylim(yf_y2, yt_y2)
-            gl_y2.lt_exec(f"layer.y.from={yf_y2}; layer.y.to={yt_y2};")
+            if y2_inv:
+                step_y2_pre = (
+                    abs(float(y2_ax.major_step))
+                    if (y2_ax.major_step is not None and abs(float(y2_ax.major_step)) > 0 and not y2_is_log)
+                    else (abs(float(ob.compute_nice_linear_step(y2_b[0], y2_b[1], max_ticks=4) or 0.0)) if not y2_is_log else 0.0)
+                )
+                inc_pre_cmd = f" layer.y.inc={-step_y2_pre};" if step_y2_pre > 0.0 else ""
+                gl_y2.lt_exec(f"layer.y.from={yf_y2}; layer.y.to={yt_y2};{inc_pre_cmd}")
+                gl_y2.set_ylim(yf_y2, yt_y2)
+            else:
+                gl_y2.set_ylim(yf_y2, yt_y2)
+                gl_y2.lt_exec(f"layer.y.from={yf_y2}; layer.y.to={yt_y2};")
 
             step_y2: Optional[float] = None
             if y2_ax.major_step is not None and abs(float(y2_ax.major_step)) > 0 and not y2_is_log:

@@ -1378,7 +1378,34 @@ class TestV973ConvergenceUnit(unittest.TestCase):
             self.assertEqual(res_eio["status"], "error")
             self.assertFalse(res_eio["opju_committed"])
             self.assertEqual(out_ex.read_bytes(), b"ORIGINAL_SACRED_OPJU")
-            self.assertFalse(any(p.name.startswith(".") and ".tmp" in p.name for p in base.iterdir()))
+            self.assertFalse(any(p.name.startswith(".") and ".tmp" in p.name for p in base.rglob("*")))
+
+            # Suggestion #1: First fsync (backup) succeeds, SECOND fsync (main .opju) raises EIO -> MUST abort & preserve original + leave zero recursive .tmp files!
+            fsync_calls = {"n": 0}
+            orig_fsync = ono.os.fsync
+
+            def _fsync_fail_second(fd):
+                fsync_calls["n"] += 1
+                if fsync_calls["n"] == 2:
+                    raise OSError(errno.EIO, "Simulated main output disk EIO after backup")
+                return orig_fsync(fd)
+
+            with (
+                mock.patch.object(ono.os, "fsync", side_effect=_fsync_fail_second),
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess5),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value=fake_snap),
+                mock.patch.object(ono.oc, "compose_layout_set_obj_rect", return_value=None),
+                mock.patch.object(ono.ob, "save_working_project", side_effect=lambda _op, dst, **_k: Path(dst).write_bytes(b"NEW_OPJU_2")),
+            ):
+                res_eio2 = ono.sync_compose_layout(ref_p, tgt_p, output_opju=out_ex, overwrite=True)
+            self.assertEqual(fsync_calls["n"], 2)
+            self.assertEqual(res_eio2["status"], "error")
+            self.assertFalse(res_eio2["opju_committed"])
+            self.assertEqual(out_ex.read_bytes(), b"ORIGINAL_SACRED_OPJU")
+            self.assertFalse(any(p.name.startswith(".") and ".tmp" in p.name for p in base.rglob("*")))
 
             # Unsupported EINVAL on fsync still commits cleanly
             src_ok = base / "src_ok.bin"
@@ -1464,7 +1491,7 @@ class TestV973ConvergenceUnit(unittest.TestCase):
         self.assertAlmostEqual(_zero_frac(mb1), _zero_frac(mb2), places=5)
         self.assertEqual(mb2, (-10.0, 50.0))
 
-        # Case 3e: Offline preview dual-Y aligns zero even when legend_style="none"
+        # Case 3e: Offline preview dual-Y aligns zero even when legend_style="none" & verifies BOTH rendered Matplotlib axes!
         with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r5_plt_") as td:
             cfg_off_dy = {
                 **cfg_3b,
@@ -1473,9 +1500,134 @@ class TestV973ConvergenceUnit(unittest.TestCase):
             }
             fig_off = cg.compile_config_to_figure_spec(cfg_off_dy)
             qa_snap_dy: dict = {}
-            out_files = plt_off.render_figure_spec_offline_preview(fig_off, Path(td), qa_snapshot=qa_snap_dy)
+            captured_ylims: list[tuple[float, float]] = []
+            import matplotlib.pyplot as _mpl_plt
+
+            orig_close = _mpl_plt.close
+
+            def _capture_before_close(fig_arg=None):
+                if fig_arg is not None and hasattr(fig_arg, "axes"):
+                    for ax_c in fig_arg.axes:
+                        captured_ylims.append(tuple(float(v) for v in ax_c.get_ylim()))
+                return orig_close(fig_arg)
+
+            with mock.patch.object(_mpl_plt, "close", side_effect=_capture_before_close):
+                out_files = plt_off.render_figure_spec_offline_preview(fig_off, Path(td), qa_snapshot=qa_snap_dy)
             self.assertTrue(out_files)
             self.assertEqual(qa_snap_dy.get("preview_fidelity"), "approximate_offline")
+            self.assertGreaterEqual(len(captured_ylims), 2)
+            mpl_y1, mpl_y2 = captured_ylims[0], captured_ylims[1]
+            # Both inverted: mpl_y[0] > mpl_y[1], contains all data, exact matching zero fraction!
+            self.assertGreater(mpl_y1[0], mpl_y1[1])
+            self.assertGreater(mpl_y2[0], mpl_y2[1])
+            self.assertGreaterEqual(mpl_y1[0], 80.0)
+            self.assertLessEqual(mpl_y2[1], -10.0)
+            self.assertAlmostEqual(_zero_frac(mpl_y1), _zero_frac(mpl_y2), places=5)
+
+        # Round-6 Blocker #1: Micro-scale scientific ranges (1e-6 / 1e-7) MUST preserve full float precision without 6-decimal truncation!
+        cfg_micro = {
+            "mode": "dual_y_combo",
+            "title": "MicroScale",
+            "categories": ["C1", "C2"],
+            "align_zero": True,
+            "left_y": {"geom": "line_scatter", "limits": [-1.4e-6, 4.2e-6], "label": "Current (A)", "series": [{"name": "I", "y": [-1.2e-6, 4.0e-6]}]},
+            "right_y": {"geom": "line_scatter", "limits": [-1.0, 3.0], "label": "Potential (V)", "series": [{"name": "V", "y": [-0.8, 2.5]}]},
+        }
+        fig_micro = cg.compile_config_to_figure_spec(cfg_micro)
+        ml1 = fig_micro.panels[0].y1_axis.limits
+        ml2 = fig_micro.panels[0].y2_axis.limits
+        self.assertAlmostEqual(ml1[0], -1.4e-6, places=12)
+        self.assertAlmostEqual(ml1[1], 4.2e-6, places=12)
+        self.assertAlmostEqual(_zero_frac(ml1), 0.25, places=6)
+        self.assertAlmostEqual(_zero_frac(ml2), 0.25, places=6)
+
+        nano_b1, nano_b2 = ls.align_dual_y_zero_bounds((-1e-7, 3e-7), (-1.0, 3.0))
+        self.assertGreater(nano_b1[1] - nano_b1[0], 3.9e-7)
+        self.assertAlmostEqual(nano_b1[0], -1e-7, places=14)
+        self.assertAlmostEqual(nano_b1[1], 3e-7, places=14)
+        self.assertAlmostEqual(_zero_frac(nano_b1), _zero_frac(nano_b2), places=6)
+
+        # Round-6 Blocker #2: Shared Y group (grid 1x2, share_y="all") solves unified y1 across ALL panels with ZERO ERR_SHARED_AXIS_CONFLICT!
+        cfg_share_y = {
+            "mode": "chart_grammar",
+            "title": "SharedYDualY",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {
+                    "panel_id": "P1",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "R1", "limits": [-10.0, 50.0]},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L1", "x": [1, 2], "y": [10, 90]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "R1", "x": [1, 2], "y": [-5, 45]}]},
+                    ],
+                },
+                {
+                    "panel_id": "P2",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "R2", "limits": [-25.0, 50.0]},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L2", "x": [1, 2], "y": [20, 80]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "R2", "x": [1, 2], "y": [-20, 40]}]},
+                    ],
+                },
+            ],
+        }
+        fig_sy = cg.compile_config_to_figure_spec(cfg_share_y)
+        self.assertEqual(fig_sy.panels[0].y1_axis.limits, fig_sy.panels[1].y1_axis.limits)
+        self.assertEqual(fig_sy.panels[0].y1_axis.limits, (-50.0, 100.0))
+        for p_sy in fig_sy.panels:
+            self.assertAlmostEqual(_zero_frac(p_sy.y1_axis.limits), _zero_frac(p_sy.y2_axis.limits), places=6)
+        # Re-solving layout MUST NOT raise ERR_SHARED_AXIS_CONFLICT and layout_plan MUST match final unified y1!
+        re_plan_sy = ls.solve_figure_layout_inches(fig_sy, ob.get_active_spec())
+        self.assertEqual(re_plan_sy.placements[0].y1_plan.limits, (-50.0, 100.0))
+        self.assertEqual(re_plan_sy.placements[1].y1_plan.limits, (-50.0, 100.0))
+        self.assertEqual(fig_sy.meta["layout_plan"]["placements"][0]["y1_plan"]["limits"], [-50.0, 100.0])
+
+        # Round-6 Blocker #3: Explicit grid 1x1 with auto y2 [-10, 50] & explicit y1 [0, 100] aligns BOTH in LayoutPlan AND in _render_multi_panel_page!
+        cfg_grid1x1 = {
+            "mode": "chart_grammar",
+            "title": "Grid1x1AutoY2",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 1},
+            "panels": [
+                {
+                    "panel_id": "P1",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "Right"},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L", "x": [1, 2], "y": [10, 90]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "R", "x": [1, 2], "y": [-10.0, 50.0]}]},
+                    ],
+                }
+            ],
+        }
+        fig_g11 = cg.compile_config_to_figure_spec(cfg_grid1x1)
+        plan_g11 = ls.solve_figure_layout_inches(fig_g11, ob.get_active_spec())
+        y1_pl_g11 = plan_g11.placements[0].y1_plan.limits
+        _, y2_inf_g11 = ornd._infer_panel_xy_bounds(fig_g11.panels[0], y_axis_filter="y2", reserve_top_legend_space=False)
+        self.assertLess(y1_pl_g11[0], 0.0, f"LayoutPlan failed to expand y1 for auto y2: {y1_pl_g11}")
+        self.assertAlmostEqual(_zero_frac(y1_pl_g11), _zero_frac(y2_inf_g11), places=5)
+
+        # Shared-Y + y_headroom_pct with differing panel data ranges MUST unify cleanly without ERR_SHARED_AXIS_CONFLICT!
+        cfg_sy_hr = {
+            "mode": "chart_grammar",
+            "title": "SharedYHeadroom",
+            "y_headroom_pct": 20.0,
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {"panel_id": "A", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y"}, "layers": [{"mark": "line", "series": [{"name": "S1", "x": [1, 2], "y": [0, 100]}]}]},
+                {"panel_id": "B", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y"}, "layers": [{"mark": "line", "series": [{"name": "S2", "x": [1, 2], "y": [0, 50]}]}]},
+            ],
+        }
+        fig_sy_hr = cg.compile_config_to_figure_spec(cfg_sy_hr)
+        self.assertEqual(fig_sy_hr.panels[0].y1_axis.limits, fig_sy_hr.panels[1].y1_axis.limits)
+        self.assertGreaterEqual(fig_sy_hr.panels[0].y1_axis.limits[1], 120.0)
 
 
 class TestV973LiveOriginConvergence(unittest.TestCase):

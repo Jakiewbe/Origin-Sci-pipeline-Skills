@@ -1063,7 +1063,48 @@ def solve_figure_layout_inches(
         x_group_resolved[root] = _resolve_group_axis_limits(members, is_x=True)
     y_group_resolved: Dict[int, Tuple[Tuple[float, float], Optional[float], bool, str]] = {}
     for root, members in y_groups.items():
-        y_group_resolved[root] = _resolve_group_axis_limits(members, is_x=False)
+        y_lims_g, y_step_g, y_inv_g, y_sc_g = _resolve_group_axis_limits(members, is_x=False)
+        if y_sc_g != "log10":
+            y2_align_targets: List[Tuple[float, float]] = []
+            for m_idx in members:
+                pm = panels[m_idx]
+                if (
+                    bool(getattr(pm, "align_zero", False))
+                    and pm.y2_axis is not None
+                    and pm.y2_axis.scale != "log10"
+                    and bool(y_inv_g) == bool(pm.y2_axis.invert)
+                    and any(ly.y_axis == "y2" for ly in pm.layers)
+                ):
+                    if pm.y2_axis.limits is not None:
+                        y2_lo_m = min(float(pm.y2_axis.limits[0]), float(pm.y2_axis.limits[1]))
+                        y2_hi_m = max(float(pm.y2_axis.limits[0]), float(pm.y2_axis.limits[1]))
+                        y2_align_targets.append((y2_lo_m, y2_hi_m))
+                    else:
+                        _, (y2_dlo, y2_dhi) = compute_panel_data_bounds(pm, "y2")
+                        if math.isfinite(y2_dlo) and math.isfinite(y2_dhi):
+                            if y2_dhi <= y2_dlo:
+                                y2_dhi = y2_dlo + 1.0
+                            ry2_m = ot.compute_nice_axis_range(
+                                y2_dlo,
+                                y2_dhi,
+                                axis_kind="quantitative",
+                                zero_anchor=True,
+                                zero_breath_frac=0.0,
+                                top_legend_headroom=False,
+                            )
+                            y2_align_targets.append((float(ry2_m["from"]), float(ry2_m["to"])))
+            if y2_align_targets:
+                y1_aligned_g, _ = align_shared_y1_with_y2_zero_bounds(y_lims_g, y2_align_targets)
+                if y1_aligned_g != y_lims_g:
+                    y_lims_g = y1_aligned_g
+                    explicit_step_g = next(
+                        (float(panels[m_i].y1_axis.major_step) for m_i in members if panels[m_i].y1_axis.major_step is not None),
+                        None,
+                    )
+                    if explicit_step_g is None:
+                        rng_ag = ot.compute_nice_axis_range(y_lims_g[0], y_lims_g[1], axis_kind="quantitative")
+                        y_step_g = abs(float(rng_ag["inc"]))
+        y_group_resolved[root] = (y_lims_g, y_step_g, y_inv_g, y_sc_g)
 
     # Map panel index -> its group root for fast lookup
     x_root_by_idx = {m: root for root, members in x_groups.items() for m in members}
@@ -2730,7 +2771,27 @@ def align_dual_y_zero_bounds(
             hi2 = -lo2
             lo1 = -hi1
 
-    return (round(lo1, 6), round(hi1, 6)), (round(lo2, 6), round(hi2, 6))
+    return (float(lo1), float(hi1)), (float(lo2), float(hi2))
+
+
+def align_shared_y1_with_y2_zero_bounds(
+    y1_bounds: Tuple[float, float],
+    y2_bounds_list: Sequence[Tuple[float, float]],
+) -> Tuple[Tuple[float, float], List[Tuple[float, float]]]:
+    """
+    Jointly align a shared linear `y1` axis against one or more paired `y2` axes so every panel
+    in a shared-Y group keeps identical `y1` limits AND matches `-lo / (hi - lo)` with its own `y2`.
+    """
+    y1_cur = (min(float(y1_bounds[0]), float(y1_bounds[1])), max(float(y1_bounds[0]), float(y1_bounds[1])))
+    y2_cur = [
+        (min(float(b[0]), float(b[1])), max(float(b[0]), float(b[1])))
+        for b in y2_bounds_list
+    ]
+    for idx in range(len(y2_cur)):
+        y1_cur, y2_cur[idx] = align_dual_y_zero_bounds(y1_cur, y2_cur[idx])
+    for idx in range(len(y2_cur)):
+        y1_cur, y2_cur[idx] = align_dual_y_zero_bounds(y1_cur, y2_cur[idx])
+    return y1_cur, y2_cur
 
 
 def compute_colorbar_title_x_pct(
