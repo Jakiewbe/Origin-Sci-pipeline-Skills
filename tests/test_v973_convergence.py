@@ -1978,6 +1978,117 @@ class TestV973ConvergenceUnit(unittest.TestCase):
         self.assertTrue(any("layer.y.inc=10.0;" in c for c in lt_cmds_by_layer.get(1, [])), lt_cmds_by_layer.get(1))
         self.assertTrue(any("layer.y.inc=10.0;" in c for c in lt_cmds_by_layer.get(3, [])), lt_cmds_by_layer.get(3))
 
+        # Round-9 Blocker #1: Shared log10 [1, 1e6] vs [1e-6, 1e6] AND 1e12-offset [1e12, 1e12+0.2] vs [1e12, 1e12+0.4] MUST conflict!
+        cfg_log_conflict = {
+            "mode": "chart_grammar",
+            "title": "LogSharedConflict",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {"panel_id": "A", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "scale": "log10", "limits": [1.0, 1e6]}, "layers": [{"mark": "line", "series": [{"name": "S1", "x": [1, 2], "y": [10.0, 1e5]}]}]},
+                {"panel_id": "B", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "scale": "log10", "limits": [1e-6, 1e6]}, "layers": [{"mark": "line", "series": [{"name": "S2", "x": [1, 2], "y": [1e-5, 1e5]}]}]},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "ERR_SHARED_AXIS_CONFLICT"):
+            cg.compile_config_to_figure_spec(cfg_log_conflict)
+        self.assertTrue(
+            any(f.get("level") == "ERROR_LAYOUT_SHARED_AXIS_CONFLICT" for f in val_mod.audit_figure_layout(cfg_log_conflict))
+        )
+
+        cfg_1e12_conflict = {
+            "mode": "chart_grammar",
+            "title": "Offset1e12Conflict",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {"panel_id": "A", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "limits": [1e12, 1e12 + 0.2]}, "layers": [{"mark": "line", "series": [{"name": "S1", "x": [1, 2], "y": [1e12 + 0.05, 1e12 + 0.15]}]}]},
+                {"panel_id": "B", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "limits": [1e12, 1e12 + 0.4]}, "layers": [{"mark": "line", "series": [{"name": "S2", "x": [1, 2], "y": [1e12 + 0.05, 1e12 + 0.39]}]}]},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "ERR_SHARED_AXIS_CONFLICT"):
+            cg.compile_config_to_figure_spec(cfg_1e12_conflict)
+        self.assertTrue(
+            any(f.get("level") == "ERROR_LAYOUT_SHARED_AXIS_CONFLICT" for f in val_mod.audit_figure_layout(cfg_1e12_conflict))
+        )
+
+        # Round-9 Blocker #2: slope_triangle(axis="y2", value=-15) derived endpoint -14 MUST match between LayoutPlan and renderer!
+        cfg_slope_y2 = {
+            "mode": "chart_grammar",
+            "title": "SlopeY2Parity",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {
+                    "panel_id": "P1",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "R1"},
+                    "guides": [{"kind": "slope_triangle", "axis": "y2", "x": 1.0, "x2": 2.0, "y": 1.0, "value": -15.0}],
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L1", "x": [1, 2], "y": [10, 90]}]},
+                        {"mark": "line", "y_axis": "y2", "show_value_labels": True, "label_placement": "below", "series": [{"name": "R1", "x": [1, 2], "y": [-13.0, 1.0]}]},
+                    ],
+                },
+                {
+                    "panel_id": "P2",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "R2", "limits": [0.0, 100.0]},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L2", "x": [1, 2], "y": [20, 80]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "R2", "x": [1, 2], "y": [5, 90]}]},
+                    ],
+                },
+            ],
+        }
+        fig_sl = cg.compile_config_to_figure_spec(cfg_slope_y2)
+        plan_sl = ls.solve_figure_layout_inches(fig_sl, ob.get_active_spec())
+        _, y2_inf_sl = ornd._infer_panel_xy_bounds(fig_sl.panels[0], y_axis_filter="y2", reserve_top_legend_space=False)
+        self.assertAlmostEqual(_zero_frac(plan_sl.placements[0].y1_plan.limits), _zero_frac(y2_inf_sl), places=5)
+        self.assertEqual(plan_sl.placements[0].y1_plan.limits, (-600.0, 100.0))
+
+        # Round-9 Blocker #3: Sub-nanoscale auto y2 [-5e-10, 1.5e-9] tampered to [0, 1.8e-9] MUST fail audit (never swallowed by 1e-9 floor)!
+        cfg_subnano = {
+            "mode": "chart_grammar",
+            "title": "SubNanoAudit",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 1},
+            "panels": [
+                {
+                    "panel_id": "P1",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "SubNano"},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L", "x": [1, 2], "y": [10, 90]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "R", "x": [1, 2], "y": [-5e-10, 1.5e-9]}]},
+                    ],
+                }
+            ],
+        }
+        fig_sn = cg.compile_config_to_figure_spec(cfg_subnano)
+        plan_sn = ls.solve_figure_layout_inches(fig_sn, ob.get_active_spec())
+        _, y2_sn = ornd._infer_panel_xy_bounds(fig_sn.panels[0], y_axis_filter="y2", reserve_top_legend_space=False)
+        self.assertLess(y2_sn[0], -4e-10)
+        sn_snap_tampered = {
+            "graphs": [
+                {
+                    "graph_name": "GSubNano",
+                    "axis_targets": [
+                        {"layer_num": 1, "axis": "x", "scale": "linear", "invert": False, "limits": list(plan_sn.placements[0].x_plan.limits)},
+                        {"layer_num": 1, "axis": "y", "scale": "linear", "invert": False, "limits": list(plan_sn.placements[0].y1_plan.limits)},
+                        {"layer_num": 2, "axis": "y", "scale": "linear", "invert": False, "limits": list(y2_sn)},
+                    ],
+                    "layers": [
+                        {"layer_num": 1, "axes": {"x": {"from": plan_sn.placements[0].x_plan.limits[0], "to": plan_sn.placements[0].x_plan.limits[1], "scale": "linear"}, "y": {"from": plan_sn.placements[0].y1_plan.limits[0], "to": plan_sn.placements[0].y1_plan.limits[1], "scale": "linear"}}, "visual_objects": []},
+                        {"layer_num": 2, "axes": {"x": {"from": 1.0, "to": 2.0, "scale": "linear"}, "y": {"from": 0.0, "to": y2_sn[1], "scale": "linear"}}, "visual_objects": []},
+                    ],
+                }
+            ]
+        }
+        aud_sn = val_mod.audit_rendered_deliverables([], fig_spec=fig_sn, opju_snapshot=sn_snap_tampered, layout_plan=plan_sn, offline_mode=True)
+        sn_errs = [e for e in (aud_sn.get("blocking_errors") or []) if e.get("code") == "ERR_RENDER_AXIS_LIMITS" and e.get("layer_num") == 2]
+        self.assertTrue(sn_errs, f"Sub-nanoscale tampered y2=0 bypassed validator audit! {aud_sn}")
+
 
 class TestV973LiveOriginConvergence(unittest.TestCase):
     """Host live OriginPro 2024 gate validating inverted-Y headroom, sync-layout --panel-map, and UFF telemetry."""
@@ -2223,6 +2334,70 @@ class TestV973LiveOriginConvergence(unittest.TestCase):
                 places=3,
                 msg=f"Live OriginPro dual-Y zero lines misaligned: y1={y1_ax_live} ({zf1_live:.4f}), y2={y2_ax_live} ({zf2_live:.4f})",
             )
+
+            # Live OriginPro 2024 composite dual-Y (grid 1x2, share_y="all") + real audit_rendered_deliverables!
+            fig_comp_live = cg.compile_config_to_figure_spec(
+                {
+                    "mode": "chart_grammar",
+                    "title": "V973_CompDualY_Live",
+                    "output_dir": str(base / "src_comp_dy"),
+                    "journal_spec": "nature_double_183mm",
+                    "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+                    "panels": [
+                        {
+                            "panel_id": "P1",
+                            "align_zero": True,
+                            "x_axis": {"label": "Time", "unit": "h"},
+                            "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                            "y2_axis": {"label": "Right A"},
+                            "layers": [
+                                {"mark": "line", "y_axis": "y1", "series": [{"name": "L1", "x": [1, 2, 3], "y": [10, 50, 90]}]},
+                                {"mark": "line", "y_axis": "y2", "series": [{"name": "R1", "x": [1, 2, 3], "y": [-10.0, 20.0, 50.0]}]},
+                            ],
+                        },
+                        {
+                            "panel_id": "P2",
+                            "align_zero": True,
+                            "x_axis": {"label": "Time", "unit": "h"},
+                            "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                            "y2_axis": {"label": "Right B", "limits": [0.0, 100.0]},
+                            "layers": [
+                                {"mark": "line", "y_axis": "y1", "series": [{"name": "L2", "x": [1, 2, 3], "y": [20, 60, 80]}]},
+                                {"mark": "line", "y_axis": "y2", "series": [{"name": "R2", "x": [1, 2, 3], "y": [10.0, 45.0, 85.0]}]},
+                            ],
+                        },
+                    ],
+                }
+            )
+            plan_comp_live = ls.solve_figure_layout_inches(fig_comp_live, ob.get_active_spec())
+            res_comp_live = ornd.render_figure_spec_origin(fig_comp_live, base / "src_comp_dy")
+            self.assertTrue(Path(res_comp_live["opju"]).is_file())
+            self.assertEqual(res_comp_live["origin_compat"]["uff_hygiene_guard"]["status"], "restored")
+            comp_lyrs = res_comp_live["opju_snapshot"]["graphs"][0]["layers"]
+            self.assertGreaterEqual(len(comp_lyrs), 4)
+            cy1_a = comp_lyrs[0]["axes"]["y"]
+            cy2_a = comp_lyrs[1]["axes"]["y"]
+            cy1_b = comp_lyrs[2]["axes"]["y"]
+            cy2_b = comp_lyrs[3]["axes"]["y"]
+            self.assertAlmostEqual(cy1_a["from"], cy1_b["from"], places=2)
+            self.assertAlmostEqual(cy1_a["to"], cy1_b["to"], places=2)
+            zfa1 = (0.0 - cy1_a["from"]) / (cy1_a["to"] - cy1_a["from"])
+            zfa2 = (0.0 - cy2_a["from"]) / (cy2_a["to"] - cy2_a["from"])
+            zfb1 = (0.0 - cy1_b["from"]) / (cy1_b["to"] - cy1_b["from"])
+            zfb2 = (0.0 - cy2_b["from"]) / (cy2_b["to"] - cy2_b["from"])
+            self.assertAlmostEqual(zfa1, zfa2, places=3)
+            self.assertAlmostEqual(zfb1, zfb2, places=3)
+            aud_comp_live = val_mod.audit_rendered_deliverables(
+                res_comp_live["all_exported_files"],
+                fig_spec=fig_comp_live,
+                opju_snapshot=res_comp_live["opju_snapshot"],
+                layout_plan=plan_comp_live,
+                offline_mode=False,
+            )
+            comp_lim_errs = [
+                e for e in (aud_comp_live.get("blocking_errors") or []) if e.get("code") == "ERR_RENDER_AXIS_LIMITS"
+            ]
+            self.assertEqual(comp_lim_errs, [], f"Live composite dual-Y failed axis audit: {comp_lim_errs}")
 
 
 if __name__ == "__main__":

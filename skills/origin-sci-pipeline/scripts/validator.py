@@ -2532,9 +2532,10 @@ def audit_figure_layout(
                 if any(c != base_c for _p, c in cats_seen[1:]):
                     _add("ERROR_LAYOUT_SHARED_AXIS_CONFLICT", grp_reg, f"Incompatible categorical axis order in {grp_reg}.")
             if len(explicit_lims) >= 2:
+                eff_sh_scale = next(iter(scales)) if len(scales) == 1 else "linear"
                 b_lo, b_hi = explicit_lims[0][1]
                 for p_id, (lo, hi) in explicit_lims[1:]:
-                    if not ls.axis_limits_match((lo, hi), (b_lo, b_hi)):
+                    if not ls.axis_limits_match((lo, hi), (b_lo, b_hi), scale=eff_sh_scale):
                         _add(
                             "ERROR_LAYOUT_SHARED_AXIS_CONFLICT",
                             grp_reg,
@@ -6550,13 +6551,7 @@ def audit_rendered_deliverables(
                     a_lo, a_hi = min(float(act_from), float(act_to)), max(float(act_from), float(act_to))
                     t_lo, t_hi = min(tgt_lims[0], tgt_lims[1]), max(tgt_lims[0], tgt_lims[1])
                     eff_sc = _norm_axis_scale_tok(tgt.get("scale") or act_scale)
-                    if eff_sc == "log10" and a_lo > 0 and a_hi > 0 and t_lo > 0 and t_hi > 0:
-                        lim_ok = (abs(math.log10(a_lo) - math.log10(t_lo)) <= 1e-5) and (
-                            abs(math.log10(a_hi) - math.log10(t_hi)) <= 1e-5
-                        )
-                    else:
-                        tol_lim = max(1e-9, 1e-6 * max(abs(t_lo), abs(t_hi), abs(t_hi - t_lo)))
-                        lim_ok = (abs(a_lo - t_lo) <= tol_lim) and (abs(a_hi - t_hi) <= tol_lim)
+                    lim_ok = ls.axis_limits_match((a_lo, a_hi), (t_lo, t_hi), scale=eff_sc)
                     if not lim_ok:
                         _add_err(
                             "ERR_RENDER_AXIS_LIMITS",

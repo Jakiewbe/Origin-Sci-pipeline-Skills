@@ -570,6 +570,33 @@ def compute_panel_data_bounds(
                 if g.kind == "vline" and g.value is not None:
                     xs.append(float(g.value))
             continue
+        if ly.mark == "dumbbell_slope":
+            for s in ly.series:
+                xs.extend(_finite_floats(s.x))
+                if s.meta.get("baseline") is not None:
+                    xs.extend(_finite_floats([s.meta["baseline"]]))
+                k_items = len(s.y or s.x or ly.categories or [])
+                if k_items > 0:
+                    ys.extend([0.5, float(k_items) + 0.5])
+            continue
+        if ly.mark == "ridge_joyplot":
+            for s in ly.series:
+                xs.extend(_finite_floats(s.x))
+                ys.extend(_finite_floats(s.y))
+                if s.meta.get("baseline_y") is not None:
+                    ys.extend(_finite_floats([s.meta["baseline_y"]]))
+            continue
+        if ly.mark == "bubble_4d":
+            for s in ly.series:
+                xv_b = _finite_floats(s.x)
+                if xv_b:
+                    x_sp_b = max(max(xv_b) - min(xv_b), 1.0)
+                    xs.extend([min(xv_b) - 0.08 * x_sp_b, max(xv_b) + 0.08 * x_sp_b])
+                yv_b = _finite_floats(s.y)
+                if yv_b:
+                    y_sp_b = max(max(yv_b) - min(yv_b), 1.0)
+                    ys.extend([min(yv_b) - 0.08 * y_sp_b, max(yv_b) + 0.08 * y_sp_b])
+            continue
         if ly.mark == "energy_step":
             n_m = len(ly.categories) if ly.categories else max((len(s.y or []) for s in ly.series), default=2)
             hw_e = float(ly.style_overrides.get("plateau_half_width", 0.28))
@@ -642,6 +669,36 @@ def compute_panel_data_bounds(
             ys.append(gy1)
             if g.y_end is not None:
                 ys.append(float(g.y_end))
+            elif g.value is not None:
+                m_sl = float(g.value)
+                is_lx = panel.x_axis.scale == "log10"
+                is_ly = (
+                    (panel.y2_axis.scale == "log10")
+                    if (y_axis == "y2" and panel.y2_axis is not None)
+                    else (panel.y1_axis.scale == "log10")
+                )
+                try:
+                    if is_lx and is_ly and gx1 > 0 and gx2 > 0 and gy1 > 0:
+                        ys.append(gy1 * ((gx2 / gx1) ** m_sl))
+                    elif (not is_lx) and is_ly and gy1 > 0:
+                        ys.append(10.0 ** (math.log10(gy1) + m_sl * (gx2 - gx1)))
+                    elif is_lx and (not is_ly) and gx1 > 0 and gx2 > 0:
+                        ys.append(gy1 + m_sl * (math.log10(gx2) - math.log10(gx1)))
+                    else:
+                        ys.append(gy1 + m_sl * (gx2 - gx1))
+                except Exception:
+                    pass
+
+    sig_bracket_ys = [
+        float(g.value)
+        for g in panel.guides
+        if g.kind == "sig_bracket" and g.axis == y_axis and g.value is not None
+    ]
+    if sig_bracket_ys:
+        max_sig_y = max(sig_bracket_ys)
+        min_base_y = min(ys) if ys else 0.0
+        base_span = max(max_sig_y - min(0.0, min_base_y), (max(ys) - min_base_y) if ys else 1.0, 1e-6)
+        ys.append(max_sig_y + 0.14 * base_span)
 
     if not xs:
         if panel.x_axis.limits is not None:
@@ -1007,7 +1064,7 @@ def solve_figure_layout_inches(
         if len(explicit_lims) >= 2:
             ref_lo, ref_hi = explicit_lims[0]
             for lo_e, hi_e in explicit_lims[1:]:
-                if not axis_limits_match((lo_e, hi_e), (ref_lo, ref_hi)):
+                if not axis_limits_match((lo_e, hi_e), (ref_lo, ref_hi), scale=scale):
                     raise ValueError(
                         f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has conflicting explicit limits {explicit_lims}."
                     )
@@ -2772,15 +2829,31 @@ def align_dual_y_zero_bounds(
     return (float(lo1), float(hi1)), (float(lo2), float(hi2))
 
 
-def axis_limits_match(lim_a: Tuple[float, float], lim_b: Tuple[float, float]) -> bool:
+def axis_limits_match(
+    lim_a: Tuple[float, float],
+    lim_b: Tuple[float, float],
+    *,
+    scale: str = "linear",
+) -> bool:
     """
-    Span-aware equality for shared-axis explicit limits.
-    Handles both sub-micro scales (`1e-7`) and large-offset narrow spans (`[1e6, 1e6 + 0.2]`).
+    Scale- and span-aware equality for shared-axis limits and rendered axis readback audits.
+    - `log10`: compares in decade space (`<= 1e-5` decades), rejecting `[1, 1e6]` vs `[1e-6, 1e6]`.
+    - `linear`: strictly bounded by `1e-6 * span` (never inflated by large offsets like `1e12`
+      and never floored at `1e-9` so sub-nano ranges like `[-8e-10, 1.8e-9]` remain exact).
     """
     lo_a, hi_a = min(float(lim_a[0]), float(lim_a[1])), max(float(lim_a[0]), float(lim_a[1]))
     lo_b, hi_b = min(float(lim_b[0]), float(lim_b[1])), max(float(lim_b[0]), float(lim_b[1]))
+    if not (math.isfinite(lo_a) and math.isfinite(hi_a) and math.isfinite(lo_b) and math.isfinite(hi_b)):
+        return False
+    if str(scale or "linear").strip().lower() == "log10":
+        if lo_a <= 0.0 or hi_a <= 0.0 or lo_b <= 0.0 or hi_b <= 0.0:
+            return False
+        return (
+            abs(math.log10(lo_a) - math.log10(lo_b)) <= 1e-5
+            and abs(math.log10(hi_a) - math.log10(hi_b)) <= 1e-5
+        )
     span = max(hi_a - lo_a, hi_b - lo_b)
-    tol = max(1e-6 * span, 1e-12 * max(abs(lo_a), abs(hi_a), abs(lo_b), abs(hi_b), 1.0))
+    tol = 1e-6 * span
     return abs(lo_a - lo_b) <= tol and abs(hi_a - hi_b) <= tol
 
 
@@ -2807,6 +2880,22 @@ def compute_quantitative_y_nice_bounds(
             top_legend_headroom=bool(reserve_top_legend_space and not invert),
         )
         return float(ry_100["from"]), float(ry_100["to"])
+
+    if any(ly.mark == "km_step" for ly in ax_layers):
+        return (0.0, 105.0 if float(y_hi) > 1.5 else 1.05)
+    if any(ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box") for ly in ax_layers):
+        lo_s, hi_s = float(y_lo), float(y_hi)
+        if hi_s <= lo_s:
+            hi_s = lo_s + 1.0
+        ry_st = ot.compute_nice_axis_range(
+            lo_s - 0.04 * (hi_s - lo_s),
+            hi_s,
+            axis_kind="quantitative",
+            zero_anchor=False,
+            zero_breath_frac=0.0,
+            top_legend_headroom=bool(reserve_top_legend_space and not invert),
+        )
+        return float(ry_st["from"]), float(ry_st["to"])
 
     lo_v, hi_v = float(y_lo), float(y_hi)
     if hi_v <= lo_v:
