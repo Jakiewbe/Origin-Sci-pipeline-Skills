@@ -286,7 +286,7 @@ def _interprocess_origin_lock(timeout_s: float = 120.0) -> Iterator[None]:
         fh.close()
 
 
-def _safe_origin_exit(op: Any, *, owned_pids: Optional[set[int]] = None, drain_timeout_sec: float = 3.0) -> Optional[BaseException]:
+def _safe_origin_exit(op: Any, *, owned_pids: Optional[set[int]] = None, drain_timeout_sec: float = 5.0) -> Optional[BaseException]:
     """
     Safely tear down an active `originpro` COM session without spawning a new `Origin64.exe`
     when `op.po._app` is already None, and always clear `op.po._app = None` on exit error so
@@ -323,7 +323,7 @@ def _safe_origin_exit(op: Any, *, owned_pids: Optional[set[int]] = None, drain_t
             while time.monotonic() < deadline:
                 try:
                     live = set(oc.list_origin_process_pids())
-                except Exception:
+                except (Exception, StopIteration):
                     break
                 if not (live & set(owned_pids)):
                     break
@@ -454,11 +454,21 @@ def _is_fatal_origin_com_error(exc: BaseException, op: Any) -> bool:
     )
 
 
-def _open_fresh_origin_handle(op: Any, *, operation: str = "origin_session") -> Set[int]:
+def _open_fresh_origin_handle(
+    op: Any,
+    *,
+    operation: str = "origin_session",
+    uff_guard: Optional[Any] = None,
+) -> Set[int]:
     last_err: Optional[BaseException] = None
     owned_pids: Set[int] = set()
+    guard_captured = False
     for attempt in range(3):
-        pids_before = oc.list_origin_process_pids()
+        inv_before = oc.inspect_origin_process_inventory()
+        pids_before = set(inv_before.pids)
+        if uff_guard is not None and not guard_captured:
+            uff_guard.capture_before(pre_inventory=inv_before)
+            guard_captured = True
         try:
             op.set_show(False)
             op.new()
@@ -493,6 +503,20 @@ def _stop_session_watchdog(wd: Optional[Any]) -> None:
             pass
 
 
+def _collect_owned_creation_times(owned_pids: Set[int]) -> Dict[int, int]:
+    if not owned_pids or os.name != "nt":
+        return {}
+    out: Dict[int, int] = {}
+    for pid in owned_pids:
+        try:
+            ct, _exe = oc._query_win32_process_creation_time_and_exe(int(pid))
+            if ct is not None:
+                out[int(pid)] = int(ct)
+        except Exception:
+            continue
+    return out
+
+
 @contextmanager
 def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
     """
@@ -504,16 +528,17 @@ def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
         yield _SHARED_ORIGIN_STATE["op"]
         return
 
-    try:
-        import originpro as op
-    except Exception as exc:
-        oc.record_session_diagnostic(
-            oc.format_origin_failure_report(exc, stage="session_start", operation="import_originpro")
-        )
-        raise
-
     with _interprocess_origin_lock():
         _reset_session_overlay_state()
+        uff_guard = oc.OriginUffHygieneGuard()
+        try:
+            import originpro as op
+        except Exception as exc:
+            oc.record_session_diagnostic(
+                oc.format_origin_failure_report(exc, stage="session_start", operation="import_originpro")
+            )
+            raise
+
         _SHARED_ORIGIN_STATE.update(
             {
                 "active": False,
@@ -525,10 +550,17 @@ def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
                 "recoveries": 0,
                 "owned_pids": set(),
                 "watchdog": None,
+                "uff_guard": uff_guard,
+                "foreign_origin_seen": False,
             }
         )
-        owned_pids = _open_fresh_origin_handle(op, operation="shared_origin_session")
-        wd = oc.OriginModalWatchdog(owned_pids).start() if owned_pids else None
+        try:
+            owned_pids = _open_fresh_origin_handle(op, operation="shared_origin_session", uff_guard=uff_guard)
+        except BaseException:
+            uff_guard.restore_after()
+            raise
+        owned_cts = _collect_owned_creation_times(owned_pids)
+        wd = oc.OriginModalWatchdog(owned_pids, owned_creation_times=owned_cts).start() if owned_pids else None
         _SHARED_ORIGIN_STATE["active"] = True
         _SHARED_ORIGIN_STATE["op"] = op
         _SHARED_ORIGIN_STATE["cold_starts"] = 1
@@ -547,11 +579,16 @@ def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
             cur_op = _SHARED_ORIGIN_STATE.get("op") or op
             cur_wd = _SHARED_ORIGIN_STATE.get("watchdog")
             cur_owned = set(_SHARED_ORIGIN_STATE.get("owned_pids") or ())
+            foreign_seen = bool(_SHARED_ORIGIN_STATE.get("foreign_origin_seen")) or bool(
+                getattr(cur_wd, "foreign_origin_seen", False)
+            )
             _SHARED_ORIGIN_STATE["active"] = False
             _SHARED_ORIGIN_STATE["op"] = None
             _SHARED_ORIGIN_STATE["strict_isolation"] = False
             _SHARED_ORIGIN_STATE["owned_pids"] = set()
             _SHARED_ORIGIN_STATE["watchdog"] = None
+            _SHARED_ORIGIN_STATE["uff_guard"] = None
+            _SHARED_ORIGIN_STATE["foreign_origin_seen"] = False
             _reset_session_overlay_state()
             try:
                 exc_exit = _safe_origin_exit(cur_op, owned_pids=cur_owned)
@@ -563,6 +600,7 @@ def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
                     )
             finally:
                 _stop_session_watchdog(cur_wd)
+                uff_guard.restore_after(foreign_origin_seen=foreign_seen)
 
 
 @contextmanager
@@ -594,14 +632,21 @@ def origin_session() -> Iterator[Any]:
                 need_recover = True
 
         if need_recover:
-            _stop_session_watchdog(_SHARED_ORIGIN_STATE.get("watchdog"))
+            old_wd = _SHARED_ORIGIN_STATE.get("watchdog")
+            if bool(getattr(old_wd, "foreign_origin_seen", False)):
+                _SHARED_ORIGIN_STATE["foreign_origin_seen"] = True
+            _stop_session_watchdog(old_wd)
             _SHARED_ORIGIN_STATE["watchdog"] = None
+            old_owned = set(_SHARED_ORIGIN_STATE.get("owned_pids") or ())
             _SHARED_ORIGIN_STATE["owned_pids"] = set()
-            _safe_origin_exit(op)
+            _safe_origin_exit(op, owned_pids=old_owned)
             _reset_session_overlay_state()
             new_pids = _open_fresh_origin_handle(op, operation="shared_origin_recover")
+            new_cts = _collect_owned_creation_times(new_pids)
             _SHARED_ORIGIN_STATE["owned_pids"] = set(new_pids)
-            _SHARED_ORIGIN_STATE["watchdog"] = oc.OriginModalWatchdog(new_pids).start() if new_pids else None
+            _SHARED_ORIGIN_STATE["watchdog"] = (
+                oc.OriginModalWatchdog(new_pids, owned_creation_times=new_cts).start() if new_pids else None
+            )
             _SHARED_ORIGIN_STATE["healthy"] = True
             _SHARED_ORIGIN_STATE["cold_starts"] = int(_SHARED_ORIGIN_STATE.get("cold_starts") or 0) + 1
             _SHARED_ORIGIN_STATE["recoveries"] = int(_SHARED_ORIGIN_STATE.get("recoveries") or 0) + 1
@@ -632,18 +677,24 @@ def origin_session() -> Iterator[Any]:
                     _SHARED_ORIGIN_STATE["healthy"] = False
         return
 
-    try:
-        import originpro as op
-    except Exception as exc:
-        oc.record_session_diagnostic(
-            oc.format_origin_failure_report(exc, stage="session_start", operation="import_originpro")
-        )
-        raise
-
     with _interprocess_origin_lock():
         _reset_session_overlay_state()
-        owned_pids = _open_fresh_origin_handle(op, operation="origin_session")
-        wd = oc.OriginModalWatchdog(owned_pids).start() if owned_pids else None
+        uff_guard = oc.OriginUffHygieneGuard()
+        try:
+            import originpro as op
+        except Exception as exc:
+            oc.record_session_diagnostic(
+                oc.format_origin_failure_report(exc, stage="session_start", operation="import_originpro")
+            )
+            raise
+
+        try:
+            owned_pids = _open_fresh_origin_handle(op, operation="origin_session", uff_guard=uff_guard)
+        except BaseException:
+            uff_guard.restore_after()
+            raise
+        owned_cts = _collect_owned_creation_times(owned_pids)
+        wd = oc.OriginModalWatchdog(owned_pids, owned_creation_times=owned_cts).start() if owned_pids else None
 
         try:
             yield op
@@ -652,6 +703,7 @@ def origin_session() -> Iterator[Any]:
                 raise wd.blocked_error from exc
             raise
         finally:
+            foreign_seen = bool(getattr(wd, "foreign_origin_seen", False))
             _reset_session_overlay_state()
             try:
                 exc_exit = _safe_origin_exit(op, owned_pids=owned_pids)
@@ -663,6 +715,7 @@ def origin_session() -> Iterator[Any]:
                     )
             finally:
                 _stop_session_watchdog(wd)
+                uff_guard.restore_after(foreign_origin_seen=foreign_seen)
 
 
 def _needs_com_text_shield(caps: Optional[Any] = None) -> bool:

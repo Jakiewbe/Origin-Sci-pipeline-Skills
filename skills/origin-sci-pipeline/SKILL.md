@@ -7,7 +7,7 @@ description: OriginPro plotting (v9.7): CSV/Excel to editable .opju/.opj, EMF-fr
 
 > **Entry** (`<RUN>`): Windows `powershell -ExecutionPolicy Bypass -File "<SKILL_DIR>/scripts/invoke_sciorigin.ps1"` | Cross-platform/offline `python3 -B "<SKILL_DIR>/scripts/run_pipeline.py"` (`--skip-origin` only if Origin unavailable).
 
-1. **自检 / Check Origin**: `<RUN> doctor` (`doctor --live [--report compat.json]` for 5s OriginPro 2021–2026+ live probe).
+1. **自检 / Check Origin**: `<RUN> doctor` (`--live` 5s probe; `--uff-audit`, `uff-clean --dry-run`, `uff-rollback` for UFF).
 2. **智能起稿 / Smart Propose**: `<RUN> propose <data.csv|xlsx> -o task.json [--journal-spec nature_single_89mm] [--style-preset style_electrochem]`
    - Auto-pairs `*_SD`/`*_SE`/`*_err`/`±`/`误差` -> `y_err_col`, splits incompatible units into dual-Y/2-panel, sets pure line when `N>40`, rotates crowded X labels, declares `assumptions` + `alternatives`.
    - Marks: `"line"`, `"scatter"`, `"bar"`, `"stacked_bar"`, `"box"`, `"violin"`, `"heatmap"`, `"area"`, `"errorbar"`. Run `<RUN> validate task.json` for `field_path` + `valid_values` + `fix_hint`.
@@ -23,7 +23,7 @@ description: OriginPro plotting (v9.7): CSV/Excel to editable .opju/.opj, EMF-fr
   - **Style across modes**: `extract-style <tpl|theme|opju> -o custom_style.json [--paper-style-out paper_style.json]`.
   - **1:1 reuse**: `init-template render_template --from <tpl.otpu|theme.oth> [--data <csv>] -o task.json` or `update_existing --from <old.opju>`.
 - **Compose & GUI Round-Trip**: `compose_figure` defaults to EMF-free direct raster (`export.layout_backend: "auto"`) with live-linked `.opju` `LayoutPage` + editable `(a)–(f)` tags; `layout.align_mode: "plot_frame"` locks equal frame heights & column left-frames. After GUI edits: `export-compose <file.opju> -o <out.tif>` (read-only 1:1 re-export) or `sync-layout --from <ref.opju> --to <target.opju>` (1:1 panel/tag sync).
-- **Protected outputs & Batch**: Pre-existing/GUI-edited files block with `ERR_TARGET_EXISTS_PROTECTED` -> use fresh dir, `--stage --batch-id <id>` + `deploy`/`rollback`, or `--overwrite` (`_backups/`). `audit-opju [--strict] <dir|file.opju>`; `run-batch` shares COM; `audit-paper paper_manifest.json` audits cross-figure consistency; L3 needs `--allow-origin-extension`; set `SCIORIGIN_PYTHON` to skip discovery.
+- **Protected outputs & UFF**: Existing/GUI-edited files block (`ERR_TARGET_EXISTS_PROTECTED`) -> fresh dir, `--stage`+`deploy`/`rollback`, or `--overwrite`. Never run raw `template_saveas`/`changeUFF`; COM sessions auto-guard UFF. `audit-opju`, `run-batch`, `audit-paper`, L3 `--allow-origin-extension`, `SCIORIGIN_PYTHON`.
 
 ## Key Contracts & `.opju` Editing / PPT
 - **Style & Deconvolution**: `export.crop: "page"` keeps exact width (`tight_in_page` + `trim_pad_px: 24`); `export.clean_delivery: true` strips intermediate JSON/previews on pass. Deconvolution/stacking: `baseline_ref`/`stack_group`, `show_ticks: false`, `fixed_layer_scale: true`, `lock_legend_pt: true`, `legend_ncols`, `legend_grid_align: true`.

@@ -419,7 +419,14 @@ def parse_origin_extension_labtalk(
             continue
         m = _EXT_LABTALK_LINE_RE.match(code_part)
         if not m:
-            msg = f"Disallowed LabTalk syntax at line {line_no}: {code_part!r}."
+            m_uff = re.search(r"\b(template_saveas|window_saveas|changeUFF)\b", code_part, re.IGNORECASE)
+            if m_uff:
+                msg = (
+                    f"Disallowed global Origin UFF/template mutation command {m_uff.group(1)!r} at line {line_no}: "
+                    "mutating user_templates.xml or User Files Folder from extensions is forbidden."
+                )
+            else:
+                msg = f"Disallowed LabTalk syntax at line {line_no}: {code_part!r}."
             rec = dict(receipt_base or _make_extension_receipt(kind="labtalk"))
             rec["status"] = "rejected"
             rec["error_code"] = "ERR_EXTENSION_COMMAND"

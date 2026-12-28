@@ -24,10 +24,13 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+import shutil
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
+import xml.etree.ElementTree as ET
 
 
 _YEAR_TO_VERSION: Dict[str, float] = {
@@ -1875,6 +1878,35 @@ def detect_installed_origins() -> Dict[str, Any]:
         preferred_version=detected_ver,
         active_exe=active_exe,
     )
+    uff_hygiene = audit_origin_uff_hygiene(
+        uff_dir=uff_snap["user_files_dir"],
+        include_details=False,
+    )
+    if uff_hygiene.get("has_pollution"):
+        pol_cnt = int(uff_hygiene.get("total_polluted_items") or 0)
+        tpl_ext = int((uff_hygiene.get("templates") or {}).get("external_total") or 0)
+        tpl_miss = int((uff_hygiene.get("templates") or {}).get("external_missing") or 0)
+        mru_bad = int((uff_hygiene.get("recent_files") or {}).get("polluted_count") or 0)
+        stray_cnt = int((uff_hygiene.get("stray_exports") or {}).get("count") or 0)
+        diagnostics.append(
+            OriginDiagnostic(
+                code="WARN_ORIGIN_UFF_POLLUTED",
+                severity="warning",
+                stage="doctor",
+                operation="check_uff_hygiene",
+                detail=(
+                    f"Detected {pol_cnt} potential UFF hygiene issue(s) in Origin User Files "
+                    f"(external_templates={tpl_ext}, dead_template_links={tpl_miss}, "
+                    f"temp_or_stale_mru={mru_bad}, stray_mangled_exports={stray_cnt})."
+                ),
+                hints=(
+                    RemediationHint(
+                        "audit_and_clean_uff",
+                        "Preview safely with: invoke_sciorigin.ps1 uff-clean --dry-run (or doctor --uff-audit).",
+                    ),
+                ),
+            )
+        )
     summary_zh, summary_en = _build_doctor_summaries(
         platform_name=sys.platform,
         caps=caps,
@@ -1905,6 +1937,7 @@ def detect_installed_origins() -> Dict[str, Any]:
         "bundled_pythons": bundled_pythons,
         "user_files_dir": uff_snap["user_files_dir"],
         "user_asset_counts": uff_snap["counts"],
+        "uff_hygiene": uff_hygiene,
         "live_profile_cached": bool(cached_profile is not None),
         "cached_live_profile": cached_profile,
         "capabilities": caps.to_dict(),
@@ -1924,6 +1957,7 @@ _ASSET_SCAN_SKIP_DIRS = frozenset(
         ".hg",
         ".svn",
         "__pycache__",
+        "_sciorigin_uff_backups",
         "apps",
         "autosave",
         "backup",
@@ -2663,6 +2697,48 @@ def get_lt_str_safe(op: Any, var_name: str) -> str:
     if hasattr(op, "po") and hasattr(op.po, "LT_get_str"):
         return str(op.po.LT_get_str(var_name) or "")
     return ""
+
+
+def _normalize_export_dir_cmp(raw: str) -> str:
+    s = str(raw or "").strip().replace("/", "\\").rstrip("\\")
+    return s.lower() if os.name == "nt" else s
+
+
+@contextmanager
+def bound_origin_export_dir(op: Any, output_dir: Union[str, Path]):
+    """
+    Strictly bind `output_dir` into LabTalk string variable `__so_exp_dir$` and verify readback.
+    Never falls back to raw string interpolation into `expGraph` (which lets LabTalk eat Windows
+    backslashes and drop mangled files into Origin's User Files Folder).
+    """
+    resolved = Path(output_dir).resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    resolved_str = str(resolved)
+    try:
+        bound = set_lt_str_safe(op, "__so_exp_dir$", resolved_str, quiet=False)
+    except Exception as exc:
+        raise RuntimeError(
+            f"ERR_EXPORT_DIR_BIND_FAILED: Failed to bind LabTalk export directory '__so_exp_dir$' to '{resolved_str}': {exc}"
+        ) from exc
+    if not bound:
+        raise RuntimeError(
+            f"ERR_EXPORT_DIR_BIND_FAILED: LabTalk string binding returned False for '{resolved_str}'."
+        )
+    if hasattr(op, "get_lt_str") or (hasattr(op, "po") and hasattr(op.po, "LT_get_str")):
+        actual = get_lt_str_safe(op, "__so_exp_dir$")
+        if _normalize_export_dir_cmp(actual) != _normalize_export_dir_cmp(resolved_str):
+            raise RuntimeError(
+                f"ERR_EXPORT_DIR_BIND_FAILED: Readback mismatch for '__so_exp_dir$': "
+                f"expected '{resolved_str}', got '{actual}'."
+            )
+    try:
+        yield "%(__so_exp_dir$)"
+    finally:
+        try:
+            if hasattr(op, "lt_exec"):
+                op.lt_exec("del -vs __so_exp_dir$;")
+        except Exception:
+            pass
 
 
 def lt_float_safe(op: Any, expr: str, default: float = float("nan")) -> float:
@@ -3854,15 +3930,14 @@ def safe_expgraph_tif_and_png(
                     tmp_tif = out_p / f"{tmp_stem}.tif"
                     cand: Optional[Path] = None
                     try:
-                        has_exp_dir = set_lt_str_safe(op, "__so_exp_dir$", str(out_p), quiet=True)
-                        exp_path_arg = "%(__so_exp_dir$)" if has_exp_dir else str(out_p)
-                        set_lt_str_safe(op, "__LASTEXP", "", quiet=True)
-                        op.lt_exec(
-                            f'expGraph type:=tif filename:="{tmp_stem}" path:="{exp_path_arg}" overwrite:={ow_val} '
-                            f"tr.Margin:={m_val} {size_clause}"
-                            f"tr2.TIF.dotsperinch:={dpi_val} {lzw_cl}-sw;"
-                        )
-                        last_exp = get_lt_str_safe(op, "__LASTEXP")
+                        with bound_origin_export_dir(op, out_p):
+                            set_lt_str_safe(op, "__LASTEXP", "", quiet=True)
+                            op.lt_exec(
+                                f'expGraph type:=tif filename:="{tmp_stem}" path:="%(__so_exp_dir$)" overwrite:={ow_val} '
+                                f"tr.Margin:={m_val} {size_clause}"
+                                f"tr2.TIF.dotsperinch:={dpi_val} {lzw_cl}-sw;"
+                            )
+                            last_exp = get_lt_str_safe(op, "__LASTEXP")
                         cand = _resolve_owned_expgraph_file(last_exp, tmp_tif, tmp_stem)
                         if cand is not None:
                             with Image.open(io.BytesIO(cand.read_bytes())) as it:
@@ -3889,6 +3964,10 @@ def safe_expgraph_tif_and_png(
                                         f"expGraph TIFF fell back to tr.Margin:={m_val} (overwrite:={ow_val}) on {c.release_name}."
                                     )
                                 break
+                    except RuntimeError as exc:
+                        if "ERR_EXPORT_DIR_BIND_FAILED" in str(exc):
+                            raise
+                        continue
                     except Exception:
                         continue
                     finally:
@@ -4011,14 +4090,13 @@ def safe_expgraph_tif_and_png(
                     tmp_png = out_p / f"{tmp_stem_p}.png"
                     cand_p: Optional[Path] = None
                     try:
-                        has_exp_dir = set_lt_str_safe(op, "__so_exp_dir$", str(out_p), quiet=True)
-                        exp_path_arg = "%(__so_exp_dir$)" if has_exp_dir else str(out_p)
-                        set_lt_str_safe(op, "__LASTEXP", "", quiet=True)
-                        op.lt_exec(
-                            f'expGraph type:=png filename:="{tmp_stem_p}" path:="{exp_path_arg}" overwrite:={ow_val} '
-                            f"tr.Margin:={m_val} {size_clause}tr2.PNG.dotsperinch:={dpi_val} -sw;"
-                        )
-                        last_p = get_lt_str_safe(op, "__LASTEXP")
+                        with bound_origin_export_dir(op, out_p):
+                            set_lt_str_safe(op, "__LASTEXP", "", quiet=True)
+                            op.lt_exec(
+                                f'expGraph type:=png filename:="{tmp_stem_p}" path:="%(__so_exp_dir$)" overwrite:={ow_val} '
+                                f"tr.Margin:={m_val} {size_clause}tr2.PNG.dotsperinch:={dpi_val} -sw;"
+                            )
+                            last_p = get_lt_str_safe(op, "__LASTEXP")
                         cand_p = _resolve_owned_expgraph_file(last_p, tmp_png, tmp_stem_p)
                         if cand_p is not None:
                             if cand_p.resolve() != png_path.resolve():
@@ -4027,6 +4105,10 @@ def safe_expgraph_tif_and_png(
                             png_backend = "expgraph"
                             eff_png_margin = int(m_val)
                             break
+                    except RuntimeError as exc:
+                        if "ERR_EXPORT_DIR_BIND_FAILED" in str(exc):
+                            raise
+                        continue
                     except Exception:
                         continue
                     finally:
@@ -4249,14 +4331,13 @@ def safe_expgraph_pdf(
                 tmp_pdf = out_p / f"{tmp_stem}.pdf"
                 cand: Optional[Path] = None
                 try:
-                    has_exp_dir = set_lt_str_safe(op, "__so_exp_dir$", str(out_p), quiet=True)
-                    exp_path_arg = "%(__so_exp_dir$)" if has_exp_dir else str(out_p)
-                    set_lt_str_safe(op, "__LASTEXP", "", quiet=True)
-                    op.lt_exec(
-                        f'expGraph type:=pdf filename:="{tmp_stem}" path:="{exp_path_arg}" overwrite:={ow_val} '
-                        f"tr.Margin:={m_val} {size_clause}{embed_cl}-sw;"
-                    )
-                    last_exp = get_lt_str_safe(op, "__LASTEXP")
+                    with bound_origin_export_dir(op, out_p):
+                        set_lt_str_safe(op, "__LASTEXP", "", quiet=True)
+                        op.lt_exec(
+                            f'expGraph type:=pdf filename:="{tmp_stem}" path:="%(__so_exp_dir$)" overwrite:={ow_val} '
+                            f"tr.Margin:={m_val} {size_clause}{embed_cl}-sw;"
+                        )
+                        last_exp = get_lt_str_safe(op, "__LASTEXP")
                     cand = _resolve_owned_expgraph_file(last_exp, tmp_pdf, tmp_stem)
                     if cand is not None:
                         if cand.resolve() != pdf_p.resolve():
@@ -4278,6 +4359,10 @@ def safe_expgraph_pdf(
                                 }
                             )
                         return resolved_pdf
+                except RuntimeError as exc:
+                    if "ERR_EXPORT_DIR_BIND_FAILED" in str(exc):
+                        raise
+                    continue
                 except Exception:
                     continue
                 finally:
@@ -6650,7 +6735,12 @@ def _detect_text_overline_in_png(png_bytes: bytes) -> Dict[str, Any]:
     }
 
 
-def _safe_teardown_probe_op(op: Any) -> None:
+def _safe_teardown_probe_op(
+    op: Any,
+    *,
+    owned_pids: Optional[Set[int]] = None,
+    drain_timeout_sec: float = 5.0,
+) -> None:
     """Close only the COM handle opened by live doctor probes; never terminates existing Origin64.exe processes."""
     if op is None:
         return
@@ -6672,6 +6762,16 @@ def _safe_teardown_probe_op(op: Any) -> None:
             po_obj._app = None
         except Exception:
             pass
+    if owned_pids and drain_timeout_sec > 0.0:
+        deadline = time.monotonic() + float(drain_timeout_sec)
+        while time.monotonic() < deadline:
+            try:
+                live = set(list_origin_process_pids())
+            except Exception:
+                break
+            if not (live & set(owned_pids)):
+                break
+            time.sleep(0.1)
 
 
 def _probe_live_save_opju(op: Any, tmp_dir: Path, caps: OriginCapabilities) -> Dict[str, Any]:
@@ -6996,17 +7096,13 @@ def _probe_live_export_lzw_tiff_pdf(op: Any, tmp_dir: Path, caps: OriginCapabili
                     tif_comp = str(im_t.info.get("compression") or "")
                 tif_ok = (tif_mode == "RGB") and ("lzw" in tif_comp.lower())
         else:
-            set_lt_str_safe(op, "__so_dp_ed$", str(tmp_dir))
             gn = str(getattr(gp, "name", "") or "DocProbeExp")
-            op.lt_exec(
-                f'win -a "{gn}"; '
-                'expGraph type:=tif filename:="doctor_probe_export" path:="%(__so_dp_ed$)" overwrite:=replace '
-                'tr.Margin:=2 tr1.Unit:=0 tr1.Width:=2 tr2.TIF.dotsperinch:=150 tr2.TIF.compression:=LZW -sw;'
-            )
-            try:
-                op.lt_exec("del -vs __so_dp_ed$;")
-            except Exception:
-                pass
+            with bound_origin_export_dir(op, tmp_dir):
+                op.lt_exec(
+                    f'win -a "{gn}"; '
+                    'expGraph type:=tif filename:="doctor_probe_export" path:="%(__so_exp_dir$)" overwrite:=replace '
+                    'tr.Margin:=2 tr1.Unit:=0 tr1.Width:=2 tr2.TIF.dotsperinch:=150 tr2.TIF.compression:=LZW -sw;'
+                )
             tif_path = tmp_dir / "doctor_probe_export.tif"
             if tif_path.is_file() and tif_path.stat().st_size > 4:
                 magic = tif_path.read_bytes()[:4]
@@ -7178,6 +7274,9 @@ def run_live_doctor_probes(
     op: Any = None
     cm_handle: Any = None
     owned_com_session = False
+    probe_owned_pids: Set[int] = set()
+    probe_uff_guard: Optional["OriginUffHygieneGuard"] = None
+    probe_wd: Optional["OriginModalWatchdog"] = None
     diagnostics_extra: List[Dict[str, Any]] = []
 
     try:
@@ -7189,13 +7288,30 @@ def run_live_doctor_probes(
             else:
                 op = created
         else:
+            probe_uff_guard = OriginUffHygieneGuard()
+            probe_uff_guard.capture_before()
+            pids_before_probe = list_origin_process_pids()
             import originpro as op_mod
 
             op = op_mod
             owned_com_session = True
             op.set_show(False)
             op.new()
+            probe_owned_pids = list_origin_process_pids() - pids_before_probe
+            if probe_owned_pids:
+                probe_wd = OriginModalWatchdog(probe_owned_pids).start()
     except Exception as exc:
+        if probe_wd is not None:
+            try:
+                probe_wd.stop()
+            except Exception:
+                pass
+        if owned_com_session:
+            _safe_teardown_probe_op(op, owned_pids=probe_owned_pids)
+        if probe_uff_guard is not None:
+            probe_uff_guard.restore_after(
+                foreign_origin_seen=bool(getattr(probe_wd, "foreign_origin_seen", False))
+            )
         diag = format_origin_failure_report(exc, stage="doctor_live", operation="open_origin_session")
         diagnostics_extra.append(diag.to_dict())
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -7257,13 +7373,21 @@ def run_live_doctor_probes(
             except Exception:
                 pass
     finally:
+        probe_foreign_seen = bool(getattr(probe_wd, "foreign_origin_seen", False))
+        if probe_wd is not None:
+            try:
+                probe_wd.stop()
+            except Exception:
+                pass
         if cm_handle is not None:
             try:
                 cm_handle.__exit__(None, None, None)
             except Exception:
                 pass
         elif owned_com_session:
-            _safe_teardown_probe_op(op)
+            _safe_teardown_probe_op(op, owned_pids=probe_owned_pids)
+        if probe_uff_guard is not None:
+            probe_uff_guard.restore_after(foreign_origin_seen=probe_foreign_seen)
 
     ovl_probe = probes.get("com_text_overline") or {}
     needs_shield = bool(ovl_probe.get("needs_com_text_shield", True))
@@ -7404,10 +7528,82 @@ class OriginModalBlockedError(RuntimeError):
         self.dialogs: List[Dict[str, Any]] = [dict(d) for d in (dialogs or ())]
 
 
-def list_origin_process_pids() -> Set[int]:
-    """Return currently running Origin64.exe / Origin.exe PIDs on Windows (empty set on non-Windows)."""
+@dataclass(frozen=True)
+class OriginProcessInfo:
+    pid: int
+    creation_time_100ns: Optional[int] = None
+    executable: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class OriginProcessInventory:
+    status: Literal["complete", "partial", "unknown"]
+    processes: Tuple[OriginProcessInfo, ...] = ()
+    errors: Tuple[str, ...] = ()
+
+    @property
+    def pids(self) -> Set[int]:
+        return {int(p.pid) for p in self.processes}
+
+
+def _query_win32_process_creation_time_and_exe(pid: int) -> Tuple[Optional[int], Optional[str]]:
+    """Query Win32 process creation time (100ns FILETIME ticks) and full executable path for a PID."""
+    if os.name != "nt" or not isinstance(pid, int) or pid <= 0:
+        return None, None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return None, None
+        try:
+            ct = wintypes.FILETIME()
+            et = wintypes.FILETIME()
+            kt = wintypes.FILETIME()
+            ut = wintypes.FILETIME()
+            c_ticks: Optional[int] = None
+            if bool(kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut))):
+                c_ticks = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+            exe_path: Optional[str] = None
+            buf_len = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(1024)
+            if bool(kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len))):
+                exe_path = str(buf.value or "").strip() or None
+            return c_ticks, exe_path
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None, None
+
+
+def _enumerate_origin_pids_win32_with_status() -> Tuple[Literal["complete", "unknown"], Set[int], List[str]]:
+    """Enumerate running Origin64.exe / Origin.exe PIDs with explicit completeness status."""
     if os.name != "nt":
-        return set()
+        return "complete", set(), []
+    errors: List[str] = []
     try:
         import ctypes
         from ctypes import wintypes
@@ -7453,9 +7649,10 @@ def list_origin_process_pids() -> Set[int]:
                     ok = bool(kernel32.Process32NextW(snap, ctypes.byref(entry)))
             finally:
                 kernel32.CloseHandle(snap)
-            return pids
-    except Exception:
-        pass
+            return "complete", pids, []
+        errors.append("CreateToolhelp32Snapshot returned INVALID_HANDLE_VALUE")
+    except Exception as exc:
+        errors.append(f"Toolhelp32 failed: {exc}")
 
     # Fallback: tasklist CSV (locale-independent numeric PID in column 2)
     try:
@@ -7471,15 +7668,55 @@ def list_origin_process_pids() -> Set[int]:
                 timeout=5.0,
                 check=False,
             )
+            if proc.returncode != 0:
+                errors.append(f"tasklist({img}) returned exit code {proc.returncode}")
+                return "unknown", set(), errors
             for row in csv.reader((proc.stdout or "").splitlines()):
                 if len(row) >= 2 and row[0].strip().lower() == img.lower():
                     try:
                         pids_fb.add(int(row[1].strip()))
                     except ValueError:
                         pass
-        return pids_fb
-    except Exception:
-        return set()
+        return "complete", pids_fb, errors
+    except Exception as exc:
+        errors.append(f"tasklist fallback failed: {exc}")
+        return "unknown", set(), errors
+
+
+def list_origin_process_pids() -> Set[int]:
+    """Return currently running Origin64.exe / Origin.exe PIDs on Windows (empty set on non-Windows)."""
+    _status, pids, _errs = _enumerate_origin_pids_win32_with_status()
+    return pids
+
+
+_DEFAULT_LIST_ORIGIN_PROCESS_PIDS = list_origin_process_pids
+
+
+def inspect_origin_process_inventory() -> OriginProcessInventory:
+    """
+    Enumerate running Origin processes with explicit completeness status (`complete` | `partial` | `unknown`)
+    and Win32 creation-time identity (for safe PID-reuse checks and UFF maintenance exclusivity).
+    Respects monkeypatched `list_origin_process_pids` in unit tests.
+    """
+    if list_origin_process_pids is not _DEFAULT_LIST_ORIGIN_PROCESS_PIDS:
+        try:
+            mocked_pids = sorted({int(p) for p in list_origin_process_pids() if isinstance(p, int) and p > 0})
+            return OriginProcessInventory(
+                status="complete",
+                processes=tuple(OriginProcessInfo(pid=p) for p in mocked_pids),
+                errors=(),
+            )
+        except Exception as exc:
+            return OriginProcessInventory(status="unknown", processes=(), errors=(str(exc),))
+
+    status, pids, errs = _enumerate_origin_pids_win32_with_status()
+    if status != "complete":
+        return OriginProcessInventory(status="unknown", processes=(), errors=tuple(errs))
+    procs: List[OriginProcessInfo] = []
+    for pid in sorted(pids):
+        ct, exe = _query_win32_process_creation_time_and_exe(pid)
+        procs.append(OriginProcessInfo(pid=pid, creation_time_100ns=ct, executable=exe))
+    return OriginProcessInventory(status="complete", processes=tuple(procs), errors=tuple(errs))
 
 
 def find_modal_dialogs_for_pids(target_pids: Sequence[int]) -> List[Dict[str, Any]]:
@@ -7568,10 +7805,16 @@ def find_modal_dialogs_for_pids(target_pids: Sequence[int]) -> List[Dict[str, An
         return []
 
 
-def _terminate_owned_origin_pid(pid: int) -> bool:
-    """Terminate a single strictly owned Origin64.exe PID via Win32 TerminateProcess."""
+def _terminate_owned_origin_pid(pid: int, *, expected_creation_time: Optional[int] = None) -> bool:
+    """Terminate a single strictly owned Origin64.exe PID via Win32 TerminateProcess (verifying creation time when known)."""
     if os.name != "nt" or not isinstance(pid, int) or pid <= 0:
         return False
+    if expected_creation_time is not None:
+        cur_ct, cur_exe = _query_win32_process_creation_time_and_exe(pid)
+        if cur_ct is None or int(cur_ct) != int(expected_creation_time):
+            return False
+        if cur_exe and Path(cur_exe).name.lower() not in _ORIGIN_EXE_NAMES:
+            return False
     try:
         import ctypes
         from ctypes import wintypes
@@ -7604,7 +7847,8 @@ def _modal_watchdog_env_enabled() -> bool:
 class OriginModalWatchdog:
     """
     Background Win32 modal-dialog watchdog scoped strictly to newly spawned owned Origin PIDs.
-    Never inspects or terminates pre-existing user Origin64.exe processes.
+    Never inspects or terminates pre-existing user Origin64.exe processes, and records whether
+    any foreign (concurrent user GUI) Origin process appears during the session.
     """
 
     def __init__(
@@ -7617,6 +7861,9 @@ class OriginModalWatchdog:
         enabled: Optional[bool] = None,
         dialog_finder: Optional[Callable[[Sequence[int]], List[Dict[str, Any]]]] = None,
         terminator: Optional[Callable[[int], bool]] = None,
+        owned_creation_times: Optional[Dict[int, int]] = None,
+        track_foreign_pids: bool = True,
+        process_lister: Optional[Callable[[], Set[int]]] = None,
     ) -> None:
         self._target_pids: Tuple[int, ...] = tuple(sorted({int(p) for p in target_pids if isinstance(p, int) and p > 0}))
         self._poll_interval_s = max(0.02, float(poll_interval_s))
@@ -7625,11 +7872,17 @@ class OriginModalWatchdog:
         self._enabled = _modal_watchdog_env_enabled() if enabled is None else bool(enabled)
         self._dialog_finder = dialog_finder or find_modal_dialogs_for_pids
         self._terminator = terminator or _terminate_owned_origin_pid
+        self._owned_creation_times: Dict[int, int] = {
+            int(k): int(v) for k, v in (owned_creation_times or {}).items() if isinstance(k, int) and isinstance(v, int)
+        }
+        self._track_foreign_pids = bool(track_foreign_pids)
+        self._process_lister = process_lister
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._blocked_error: Optional[OriginModalBlockedError] = None
         self._terminated_pids: List[int] = []
+        self._foreign_origin_seen: bool = False
 
     @property
     def blocked_error(self) -> Optional[OriginModalBlockedError]:
@@ -7640,6 +7893,11 @@ class OriginModalWatchdog:
     def terminated_pids(self) -> List[int]:
         with self._lock:
             return list(self._terminated_pids)
+
+    @property
+    def foreign_origin_seen(self) -> bool:
+        with self._lock:
+            return bool(self._foreign_origin_seen)
 
     def check_blocked(self) -> None:
         err = self.blocked_error
@@ -7674,7 +7932,17 @@ class OriginModalWatchdog:
 
     def _run(self) -> None:
         first_seen_mono: Optional[float] = None
+        target_set = set(self._target_pids)
         while not self._stop_event.is_set():
+            if self._track_foreign_pids and (self._process_lister is not None or os.name == "nt"):
+                try:
+                    lister = self._process_lister or list_origin_process_pids
+                    cur_pids = set(lister() or ())
+                    if cur_pids - target_set:
+                        with self._lock:
+                            self._foreign_origin_seen = True
+                except Exception:
+                    pass
             try:
                 dialogs = self._dialog_finder(self._target_pids) or []
             except Exception:
@@ -7710,7 +7978,14 @@ class OriginModalWatchdog:
                         pass
                     if self._terminate_on_block and blk_pid in self._target_pids:
                         try:
-                            if self._terminator(blk_pid):
+                            if self._terminator is _terminate_owned_origin_pid:
+                                ok_term = self._terminator(
+                                    blk_pid,
+                                    expected_creation_time=self._owned_creation_times.get(blk_pid),
+                                )
+                            else:
+                                ok_term = self._terminator(blk_pid)
+                            if ok_term:
                                 with self._lock:
                                     self._terminated_pids.append(blk_pid)
                         except Exception:
@@ -7803,7 +8078,18 @@ def inspect_active_origin_readonly() -> Dict[str, Any]:
         proj_name = _lt_str("%G")
         active_win = _lt_str("%H")
         mod_val = _lt_num("doc.modified")
-        modified = bool(mod_val is not None and mod_val != 0.0)
+        if mod_val is None:
+            return {
+                "status": "error",
+                "error_code": "ERR_ACTIVE_ORIGIN_STATE_UNKNOWN",
+                "detail": (
+                    "Could not read `doc.modified` from the active OriginPro window; refusing to assume "
+                    "the open project has no unsaved edits. Save in OriginPro (Ctrl+S) and retry."
+                ),
+                "active_window": active_win or None,
+                "modified": None,
+            }
+        modified = bool(mod_val != 0.0)
 
         resolved_path: Optional[Path] = None
         if proj_dir and proj_name:
@@ -7860,3 +8146,1490 @@ def inspect_active_origin_readonly() -> Dict[str, Any]:
 
 
 
+
+
+# =============================================================================
+# UFF Hygiene Guard, Static Audit, Byte-Preserving Cleanup & 3-State Rollback (v9.7.1)
+# =============================================================================
+
+_UFF_GUARDED_REL_FILES: Tuple[str, ...] = (
+    "user_templates.xml",
+    "MRFiles.ini",
+    "OriginProjHistory.txt",
+    "OIMG.INI",
+    "OPDF.INI",
+    "CustomColors.ini",
+    "MenuCmdRecent_C.txt",
+    "Themes/AnalysisAndReportTable/0-expGraph-Last used.ois",
+)
+
+_UFF_GUARDED_DIALOG_NAMES: Tuple[str, ...] = (
+    "expGraph",
+    "expG2img",
+    "template_saveas",
+)
+
+_UFF_AUTOMATION_PATH_MARKERS: Tuple[str, ...] = (
+    "\\_staging\\.tx_work_",
+    "/_staging/.tx_work_",
+    "\\appdata\\local\\temp\\sciorigin_",
+    "/appdata/local/temp/sciorigin_",
+    "\\appdata\\local\\temp\\originsci_",
+    "/appdata/local/temp/originsci_",
+    "\\temp\\sciorigin_",
+    "/temp/sciorigin_",
+    "\\temp\\originsci_",
+    "/temp/originsci_",
+)
+
+_STRAY_MANGLED_EXPORT_RE = re.compile(
+    r"^[A-Za-z]Users.+?(?:Desktop|AppData|Documents|gemini|scratch|Temp).+?\.(?:pdf|png|tif|tiff|jpg|jpeg|bmp)$",
+    re.IGNORECASE,
+)
+
+_XML_SECTION_RE_TEMPLATE = r"(<{tag}\b[^>]*>)(.*?)(</{tag}>)"
+_XML_T_NODE_RE = re.compile(r"<T\b[^>]*?(?:/>|>.*?</T>)", re.DOTALL)
+_INI_FILE_ENTRY_RE = re.compile(r"^(File\d+)\s*=\s*(.*)$", re.IGNORECASE)
+_HISTORY_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+)(.+)$")
+
+_LAST_UFF_GUARD_REPORT: Optional[Dict[str, Any]] = None
+
+
+def get_last_uff_guard_report() -> Optional[Dict[str, Any]]:
+    """Return a copy of the most recent `OriginUffHygieneGuard` telemetry report, if any."""
+    return dict(_LAST_UFF_GUARD_REPORT) if isinstance(_LAST_UFF_GUARD_REPORT, dict) else None
+
+
+def _uff_guard_env_enabled() -> bool:
+    raw_dis = str(os.environ.get("SCIORIGIN_DISABLE_UFF_GUARD", "0") or "0").strip().lower()
+    if raw_dis in ("1", "true", "yes", "on"):
+        return False
+    raw_en = str(os.environ.get("SCIORIGIN_UFF_GUARD", "1") or "1").strip().lower()
+    return raw_en not in ("0", "false", "no", "off")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write_bytes(target: Path, data: bytes, *, retries: int = 8) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.sciorigin_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    tmp.write_bytes(data)
+    last_exc: Optional[BaseException] = None
+    try:
+        for attempt in range(max(1, int(retries))):
+            try:
+                os.replace(tmp, target)
+                return
+            except OSError as exc:
+                last_exc = exc
+                time.sleep(min(0.25, 0.04 * (attempt + 1)))
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _decode_text_preserving_meta(raw: bytes, *, label: str = "file") -> Tuple[str, str, bytes, str, bool]:
+    """
+    Strictly decode raw file bytes without `errors='ignore'`, preserving exact encoding, BOM,
+    newline style (`\\r\\n` vs `\\n`), and trailing newline presence.
+    Returns `(text, encoding, bom_bytes, newline, has_trailing_newline)`.
+    """
+    if raw.startswith(b"\xff\xfe"):
+        bom = b"\xff\xfe"
+        enc = "utf-16-le"
+        text = raw[2:].decode(enc, errors="strict")
+    elif raw.startswith(b"\xfe\xff"):
+        bom = b"\xfe\xff"
+        enc = "utf-16-be"
+        text = raw[2:].decode(enc, errors="strict")
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        bom = b"\xef\xbb\xbf"
+        enc = "utf-8"
+        text = raw[3:].decode(enc, errors="strict")
+    else:
+        bom = b""
+        text = ""
+        enc = ""
+        for cand_enc in ("utf-8", "gb18030"):
+            try:
+                text = raw.decode(cand_enc, errors="strict")
+                enc = cand_enc
+                break
+            except UnicodeDecodeError:
+                continue
+        if not enc:
+            raise ValueError(
+                f"ERR_UFF_ENCODING_UNSUPPORTED: Cannot strictly decode {label} (unsupported byte encoding)."
+            )
+    newline = "\r\n" if "\r\n" in text else "\n"
+    has_trailing = text.endswith("\r\n") or text.endswith("\n")
+    return text, enc, bom, newline, has_trailing
+
+
+def _encode_text_preserving_meta(text: str, encoding: str, bom: bytes) -> bytes:
+    return bom + text.encode(encoding, errors="strict")
+
+
+def _norm_path_for_prefix(raw: Union[str, Path]) -> str:
+    s = str(raw or "").strip().replace("/", "\\")
+    while "\\\\" in s and not s.startswith("\\\\"):
+        s = s.replace("\\\\", "\\")
+    if len(s) > 3:
+        s = s.rstrip("\\")
+    return s.lower() if os.name == "nt" else s
+
+
+def _path_under_root(candidate: Union[str, Path], root: Union[str, Path]) -> bool:
+    c_norm = _norm_path_for_prefix(candidate)
+    r_norm = _norm_path_for_prefix(root)
+    if not c_norm or not r_norm:
+        return False
+    if c_norm == r_norm:
+        return True
+    sep = "\\" if os.name == "nt" else "/"
+    return c_norm.startswith(r_norm.rstrip(sep) + sep)
+
+
+def _is_unc_or_unmounted_path(raw_path: str) -> bool:
+    s = str(raw_path or "").strip()
+    if s.startswith("\\\\") or s.startswith("//"):
+        return True
+    if len(s) >= 2 and s[1] == ":" and s[0].isalpha():
+        drive_root = Path(f"{s[0]}:\\")
+        try:
+            return not drive_root.exists()
+        except OSError:
+            return True
+    return False
+
+
+def _is_automation_temp_path(raw_path: str) -> bool:
+    low = str(raw_path or "").strip().lower().replace("/", "\\")
+    if not low:
+        return False
+    for mk in _UFF_AUTOMATION_PATH_MARKERS:
+        if mk.replace("/", "\\") in low:
+            return True
+    if "\\.gemini\\antigravity\\brain\\" in low and "\\_staging\\" in low:
+        return True
+    return False
+
+
+def _expand_external_roots(raw_roots: Sequence[Union[str, Path]]) -> List[Path]:
+    out: List[Path] = []
+    seen: Set[str] = set()
+    for raw in (raw_roots or ()):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        for cand in (Path(s), Path(s).resolve()):
+            k = _norm_path_for_prefix(cand)
+            if k and k not in seen:
+                seen.add(k)
+                out.append(cand)
+    return out
+
+
+def _matches_any_external_root(raw_path: str, roots: Sequence[Path]) -> bool:
+    if not roots or not str(raw_path or "").strip():
+        return False
+    cands = [str(raw_path)]
+    try:
+        p = Path(str(raw_path))
+        if p.exists():
+            cands.append(str(p.resolve()))
+    except OSError:
+        pass
+    for c_str in cands:
+        for rt in roots:
+            if _path_under_root(c_str, rt):
+                return True
+    return False
+
+
+def _discover_origin_dialog_registry_targets(
+    *,
+    dialog_names: Sequence[str] = _UFF_GUARDED_DIALOG_NAMES,
+) -> List[Dict[str, Any]]:
+    """
+    Enumerate HKCU `Software\\OriginLab\\Origin *\\International\\Dialogs\\<dlg>` `PathTrack`
+    values across installed Origin versions without creating or mutating any registry key.
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except Exception:
+        return []
+
+    out: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for base in (r"Software\OriginLab", r"Software\WOW6432Node\OriginLab"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as k_base:
+                idx = 0
+                while True:
+                    try:
+                        ver_sub = winreg.EnumKey(k_base, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    if not ver_sub.lower().startswith("origin"):
+                        continue
+                    for dlg in dialog_names:
+                        subkey = f"{base}\\{ver_sub}\\International\\Dialogs\\{dlg}"
+                        key_id = (subkey.lower(), "pathtrack")
+                        if key_id in seen:
+                            continue
+                        try:
+                            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as k_dlg:
+                                try:
+                                    val, vtype = winreg.QueryValueEx(k_dlg, "PathTrack")
+                                    existed = True
+                                except FileNotFoundError:
+                                    val, vtype, existed = None, winreg.REG_SZ, False
+                        except OSError:
+                            continue
+                        seen.add(key_id)
+                        out.append(
+                            {
+                                "subkey": subkey,
+                                "dialog": dlg,
+                                "version_key": ver_sub,
+                                "value_name": "PathTrack",
+                                "existed": existed,
+                                "reg_type": int(vtype),
+                                "value": val if isinstance(val, str) else (str(val) if val is not None else None),
+                            }
+                        )
+        except OSError:
+            continue
+    return out
+
+
+def _read_single_hkcu_value(subkey: str, value_name: str) -> Tuple[bool, Optional[int], Optional[Any]]:
+    if os.name != "nt":
+        return False, None, None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as k:
+            try:
+                val, vtype = winreg.QueryValueEx(k, value_name)
+                return True, int(vtype), val
+            except FileNotFoundError:
+                return False, None, None
+    except OSError:
+        return False, None, None
+
+
+def _write_single_hkcu_value(
+    subkey: str,
+    value_name: str,
+    *,
+    existed: bool,
+    reg_type: Optional[int],
+    value: Optional[Any],
+) -> None:
+    if os.name != "nt":
+        return
+    import winreg
+
+    if not existed:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as k:
+                try:
+                    winreg.DeleteValue(k, value_name)
+                except FileNotFoundError:
+                    pass
+        except OSError:
+            pass
+        return
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, value_name, 0, int(reg_type if reg_type is not None else winreg.REG_SZ), value)
+
+
+class OriginUffHygieneGuard:
+    """
+    Concurrency-safe session guard preventing headless OriginPro COM sessions from polluting the
+    user's Origin User Files Folder (`user_templates.xml`, `MRFiles.ini`, `OriginProjHistory.txt`,
+    `OIMG.INI`, `OPDF.INI`, `CustomColors.ini`, `MenuCmdRecent_C.txt`, `0-expGraph-Last used.ois`)
+    and HKCU dialog `PathTrack` values.
+
+    Safety invariants:
+    - Never modifies `HKCU\\...\\International\\Path` or `Origin.ini` (zero risk of hijacking UFF).
+    - Captures snapshots ONLY when `inspect_origin_process_inventory()` proves zero running Origin
+      processes (`status == 'complete'` and `len == 0`) BEFORE session launch.
+    - Restores AFTER session exit ONLY when zero foreign Origin processes appeared during the
+      session AND `inspect_origin_process_inventory()` proves zero running Origin processes AFTER
+      owned PIDs have exited — so concurrent user GUI template/DPI edits are NEVER overwritten.
+    """
+
+    def __init__(
+        self,
+        *,
+        uff_dir: Optional[Union[str, Path]] = None,
+        enabled: Optional[bool] = None,
+        guard_registry: bool = True,
+        inventory_fn: Optional[Callable[[], OriginProcessInventory]] = None,
+    ) -> None:
+        self._enabled = _uff_guard_env_enabled() if enabled is None else bool(enabled)
+        self._guard_registry = bool(guard_registry and os.name == "nt")
+        self._inventory_fn = inventory_fn or inspect_origin_process_inventory
+        self._uff_dir: Optional[Path] = None
+        if uff_dir is not None and str(uff_dir).strip():
+            cand = Path(str(uff_dir).strip())
+            if cand.is_dir():
+                self._uff_dir = cand.resolve()
+        else:
+            try:
+                u_dirs, _ = discover_origin_user_files_dirs()
+                if u_dirs:
+                    self._uff_dir = u_dirs[0].resolve()
+            except Exception:
+                self._uff_dir = None
+
+        self._captured: bool = False
+        self._exclusive_eligible: bool = False
+        self._skip_reason: Optional[str] = None
+        self._foreign_seen: bool = False
+        self._file_snapshots: Dict[Path, Tuple[bool, Optional[bytes], Optional[str]]] = {}
+        self._reg_snapshots: List[Dict[str, Any]] = []
+        self._report: Optional[Dict[str, Any]] = None
+
+    @property
+    def report(self) -> Optional[Dict[str, Any]]:
+        return dict(self._report) if isinstance(self._report, dict) else None
+
+    def mark_foreign_origin_seen(self) -> None:
+        self._foreign_seen = True
+
+    def capture_before(self, *, pre_inventory: Optional[OriginProcessInventory] = None) -> Dict[str, Any]:
+        if not self._enabled:
+            self._skip_reason = "disabled_by_env"
+            return {"status": "disabled", "exclusive_eligible": False}
+        if self._uff_dir is None or not self._uff_dir.is_dir():
+            self._skip_reason = "uff_not_found"
+            return {"status": "skipped", "reason": self._skip_reason, "exclusive_eligible": False}
+
+        inv = pre_inventory if pre_inventory is not None else self._inventory_fn()
+        if inv.status != "complete":
+            self._skip_reason = "inventory_unverified_before"
+            return {"status": "skipped", "reason": self._skip_reason, "exclusive_eligible": False}
+        if inv.processes:
+            self._skip_reason = "concurrent_gui_before"
+            self._foreign_seen = True
+            return {
+                "status": "skipped",
+                "reason": self._skip_reason,
+                "exclusive_eligible": False,
+                "preexisting_pids": sorted(inv.pids),
+            }
+
+        self._file_snapshots.clear()
+        for rel in _UFF_GUARDED_REL_FILES:
+            fp = self._uff_dir / rel
+            if fp.is_file():
+                try:
+                    raw = fp.read_bytes()
+                    self._file_snapshots[fp] = (True, raw, _sha256_bytes(raw))
+                except OSError:
+                    continue
+            else:
+                self._file_snapshots[fp] = (False, None, None)
+
+        self._reg_snapshots = _discover_origin_dialog_registry_targets() if self._guard_registry else []
+        self._captured = True
+        self._exclusive_eligible = True
+        return {
+            "status": "captured",
+            "uff_dir": str(self._uff_dir),
+            "exclusive_eligible": True,
+            "guarded_files": len(self._file_snapshots),
+            "guarded_registry_values": len(self._reg_snapshots),
+        }
+
+    def restore_after(self, *, foreign_origin_seen: bool = False) -> Dict[str, Any]:
+        global _LAST_UFF_GUARD_REPORT
+        if not self._enabled:
+            rep = {"status": "disabled", "restored_files": [], "restored_registry": []}
+            self._report = rep
+            _LAST_UFF_GUARD_REPORT = rep
+            return rep
+
+        if foreign_origin_seen:
+            self._foreign_seen = True
+
+        if not self._captured or not self._exclusive_eligible:
+            rep = {
+                "status": "skipped",
+                "reason": self._skip_reason or "not_captured",
+                "restored_files": [],
+                "restored_registry": [],
+            }
+            self._report = rep
+            _LAST_UFF_GUARD_REPORT = rep
+            return rep
+
+        if self._foreign_seen:
+            rep = {
+                "status": "skipped_concurrent_gui",
+                "reason": "foreign_origin_seen_during_session",
+                "restored_files": [],
+                "restored_registry": [],
+            }
+            record_compat_warning(
+                "Detected concurrent interactive OriginPro process during headless run; skipped automatic UFF restore to protect GUI edits."
+            )
+            self._report = rep
+            _LAST_UFF_GUARD_REPORT = rep
+            return rep
+
+        inv_after = self._inventory_fn()
+        if inv_after.status != "complete":
+            rep = {
+                "status": "skipped_inventory_unverified",
+                "reason": "inventory_unverified_after",
+                "restored_files": [],
+                "restored_registry": [],
+            }
+            self._report = rep
+            _LAST_UFF_GUARD_REPORT = rep
+            return rep
+        if inv_after.processes:
+            rep = {
+                "status": "skipped_concurrent_gui",
+                "reason": "origin_still_running_after_exit",
+                "remaining_pids": sorted(inv_after.pids),
+                "restored_files": [],
+                "restored_registry": [],
+            }
+            record_compat_warning(
+                "OriginPro process remained active after session exit; skipped automatic UFF restore to avoid racing live Origin."
+            )
+            self._report = rep
+            _LAST_UFF_GUARD_REPORT = rep
+            return rep
+
+        restored_files: List[str] = []
+        errors: List[str] = []
+        for fp, (existed_before, orig_bytes, orig_sha) in self._file_snapshots.items():
+            try:
+                if existed_before and orig_bytes is not None:
+                    cur_same = False
+                    if fp.is_file():
+                        cur_raw = fp.read_bytes()
+                        cur_same = _sha256_bytes(cur_raw) == orig_sha
+                    if not cur_same:
+                        _atomic_write_bytes(fp, orig_bytes)
+                        restored_files.append(str(fp.relative_to(self._uff_dir)) if self._uff_dir else fp.name)
+                elif (not existed_before) and fp.is_file():
+                    fp.unlink()
+                    restored_files.append(str(fp.relative_to(self._uff_dir)) if self._uff_dir else fp.name)
+            except OSError as exc:
+                errors.append(f"{fp.name}: {exc}")
+
+        restored_reg: List[str] = []
+        if self._guard_registry and self._reg_snapshots:
+            for item in self._reg_snapshots:
+                subkey = str(item["subkey"])
+                vname = str(item["value_name"])
+                try:
+                    cur_ex, cur_tp, cur_val = _read_single_hkcu_value(subkey, vname)
+                    orig_ex = bool(item["existed"])
+                    orig_tp = item["reg_type"]
+                    orig_val = item["value"]
+                    if (cur_ex != orig_ex) or (orig_ex and (cur_tp != orig_tp or cur_val != orig_val)):
+                        _write_single_hkcu_value(
+                            subkey,
+                            vname,
+                            existed=orig_ex,
+                            reg_type=orig_tp,
+                            value=orig_val,
+                        )
+                        restored_reg.append(f"{item['version_key']}:{item['dialog']}:{vname}")
+                except OSError as exc:
+                    errors.append(f"registry:{subkey}: {exc}")
+
+        rep = {
+            "status": "restored" if not errors else "partial_error",
+            "uff_dir": str(self._uff_dir) if self._uff_dir else None,
+            "restored_files": restored_files,
+            "restored_registry": restored_reg,
+            "errors": errors,
+        }
+        self._report = rep
+        _LAST_UFF_GUARD_REPORT = rep
+        return rep
+
+
+def _default_uff_vault_dir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return (base / "OriginSci" / "UffVault").resolve()
+
+
+def _validate_vault_outside_uff(vault_dir: Path, uff_root: Path) -> Path:
+    """Verify backup vault path does not overlap UFF or Origin install directories (following symlinks/junctions)."""
+    v_res = Path(os.path.realpath(str(vault_dir))).resolve()
+    u_dirs, s_dirs = discover_origin_user_files_dirs()
+    forbidden: List[Path] = [Path(os.path.realpath(str(uff_root))).resolve()]
+    for d in list(u_dirs) + list(s_dirs):
+        try:
+            forbidden.append(Path(os.path.realpath(str(d))).resolve())
+        except OSError:
+            continue
+    for f_dir in forbidden:
+        if _path_under_root(v_res, f_dir):
+            raise ValueError(
+                f"ERR_UFF_VAULT_INSIDE_SCAN_ROOT: Backup vault '{v_res}' must live outside Origin User Files / install folder '{f_dir}'."
+            )
+    return v_res
+
+
+def _classify_user_template_entry(
+    *,
+    label: str,
+    raw_path: str,
+    uff_root: Path,
+    include_external_roots: Sequence[Path],
+) -> Tuple[str, str]:
+    """
+    Classify one `<T>` entry from `user_templates.xml` into:
+      - `uff_native` (PROTECTED: empty `<Path>` or relative path inside UFF)
+      - `external_confirmed` (outside UFF AND matches temp/automation markers or explicit `include_external_roots`)
+      - `external_missing` (outside UFF, local mounted drive, target file does not exist)
+      - `external_unverified` (outside UFF on UNC/unmounted drive; never auto-deleted)
+      - `external_other` (existing external template outside UFF; kept unless `--remove-all-external`)
+    Returns `(classification, resolved_display_path)`.
+    """
+    p_str = str(raw_path or "").strip()
+    if not p_str:
+        return "uff_native", str(uff_root / label)
+    if p_str.startswith(".\\") or p_str.startswith("./") or not Path(p_str).is_absolute():
+        cand = (uff_root / p_str / label)
+        try:
+            cand_res = cand.resolve()
+        except OSError:
+            cand_res = cand
+        if _path_under_root(cand_res, uff_root):
+            return "uff_native", str(cand_res)
+    full_str = str(Path(p_str) / label)
+    if _path_under_root(full_str, uff_root):
+        return "uff_native", full_str
+    if _is_automation_temp_path(full_str) or _matches_any_external_root(full_str, include_external_roots):
+        return "external_confirmed", full_str
+    if _is_unc_or_unmounted_path(full_str):
+        return "external_unverified", full_str
+    try:
+        exists = Path(full_str).exists()
+    except OSError:
+        return "external_unverified", full_str
+    if not exists:
+        return "external_missing", full_str
+    return "external_other", full_str
+
+
+def _analyze_and_patch_user_templates_xml(
+    xml_path: Path,
+    *,
+    uff_root: Path,
+    include_external_roots: Sequence[Path],
+    remove_all_external: bool,
+) -> Dict[str, Any]:
+    """
+    Read-only parse + byte-preserving `<T>` splice planner for `user_templates.xml`.
+    Never re-serializes kept `<T>` nodes; verifies 1:1 ET structural parity before and after splicing.
+    """
+    if not xml_path.is_file():
+        return {
+            "exists": False,
+            "total": 0,
+            "uff_native": 0,
+            "external_confirmed": 0,
+            "external_missing": 0,
+            "external_unverified": 0,
+            "external_other": 0,
+            "external_total": 0,
+            "to_remove_count": 0,
+            "removed_samples": [],
+            "kept_external_samples": [],
+            "patched_bytes": None,
+            "before_sha256": None,
+        }
+
+    raw_bytes = xml_path.read_bytes()
+    before_sha = _sha256_bytes(raw_bytes)
+    text, enc, bom, _nl, _trail = _decode_text_preserving_meta(raw_bytes, label=xml_path.name)
+    if re.search(r"<!(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
+        raise ValueError(f"ERR_UFF_XML_UNSAFE: Refusing XML containing DOCTYPE/ENTITY declarations: {xml_path}")
+
+    root = ET.fromstring(raw_bytes)
+    counts = {
+        "total": 0,
+        "uff_native": 0,
+        "external_confirmed": 0,
+        "external_missing": 0,
+        "external_unverified": 0,
+        "external_other": 0,
+    }
+    removed_entries: List[Dict[str, str]] = []
+    kept_external_entries: List[Dict[str, str]] = []
+    spans_to_delete: List[Tuple[int, int]] = []
+    expected_kept_canonical: Dict[str, List[bytes]] = {}
+
+    for sec_tag in ("Graph", "Workbook", "Matrixbook"):
+        sec_el = root.find(sec_tag)
+        if sec_el is None:
+            continue
+        et_nodes = list(sec_el.findall("T"))
+        if not et_nodes:
+            continue
+
+        sec_rx = re.compile(_XML_SECTION_RE_TEMPLATE.format(tag=re.escape(sec_tag)), re.DOTALL)
+        m_sec = sec_rx.search(text)
+        if m_sec is None:
+            raise ValueError(f"ERR_UFF_XML_SPAN_MISMATCH: Could not locate <{sec_tag}> section span in {xml_path.name}.")
+        body_start = m_sec.start(2)
+        body_text = m_sec.group(2)
+        t_matches = list(_XML_T_NODE_RE.finditer(body_text))
+        if len(t_matches) != len(et_nodes):
+            raise ValueError(
+                f"ERR_UFF_XML_SPAN_MISMATCH: Section <{sec_tag}> regex matched {len(t_matches)} <T> nodes vs ET {len(et_nodes)}."
+            )
+
+        kept_canon: List[bytes] = []
+        for et_node, m_t in zip(et_nodes, t_matches):
+            span_txt = m_t.group(0)
+            reparsed_t = ET.fromstring(span_txt.encode("utf-8"))
+            label = str(et_node.attrib.get("Label") or "")
+            raw_p = str(et_node.findtext("Path") or "").strip()
+            if str(reparsed_t.attrib.get("Label") or "") != label or str(reparsed_t.findtext("Path") or "").strip() != raw_p:
+                raise ValueError(
+                    f"ERR_UFF_XML_SPAN_MISMATCH: Span/ET node mismatch for Label={label!r} in <{sec_tag}>."
+                )
+            cls, full_disp = _classify_user_template_entry(
+                label=label,
+                raw_path=raw_p,
+                uff_root=uff_root,
+                include_external_roots=include_external_roots,
+            )
+            counts["total"] += 1
+            counts[cls] += 1
+
+            should_remove = (
+                cls in ("external_confirmed", "external_missing")
+                or (remove_all_external and cls == "external_other")
+            )
+            if should_remove:
+                s_abs = body_start + m_t.start()
+                e_abs = body_start + m_t.end()
+                # Also consume a single trailing newline/indent if present on pretty-printed XML
+                if e_abs < len(text) and text[e_abs : e_abs + 2] == "\r\n":
+                    e_abs += 2
+                elif e_abs < len(text) and text[e_abs : e_abs + 1] == "\n":
+                    e_abs += 1
+                spans_to_delete.append((s_abs, e_abs))
+                removed_entries.append(
+                    {
+                        "section": sec_tag,
+                        "label": label,
+                        "category": str(et_node.findtext("Category") or ""),
+                        "reason": cls,
+                        "path": full_disp,
+                    }
+                )
+            else:
+                kept_canon.append(ET.tostring(et_node, encoding="utf-8"))
+                if cls != "uff_native":
+                    kept_external_entries.append(
+                        {
+                            "section": sec_tag,
+                            "label": label,
+                            "category": str(et_node.findtext("Category") or ""),
+                            "classification": cls,
+                            "path": full_disp,
+                        }
+                    )
+        expected_kept_canonical[sec_tag] = kept_canon
+
+    patched_bytes: Optional[bytes] = None
+    if spans_to_delete:
+        chunks: List[str] = []
+        cursor = 0
+        for s_i, e_i in sorted(spans_to_delete):
+            if s_i < cursor:
+                raise ValueError("ERR_UFF_XML_SPAN_MISMATCH: Overlapping XML deletion spans.")
+            chunks.append(text[cursor:s_i])
+            cursor = e_i
+        chunks.append(text[cursor:])
+        patched_text = "".join(chunks)
+        patched_bytes = _encode_text_preserving_meta(patched_text, enc, bom)
+
+        # Strict post-patch XML round-trip verification: every kept <T> node MUST match 1:1 in exact order!
+        verify_root = ET.fromstring(patched_bytes)
+        for sec_tag, exp_list in expected_kept_canonical.items():
+            sec_v = verify_root.find(sec_tag)
+            got_list = [ET.tostring(t, encoding="utf-8") for t in (sec_v.findall("T") if sec_v is not None else [])]
+            if got_list != exp_list:
+                raise ValueError(
+                    f"ERR_UFF_XML_VERIFY_FAILED: Post-splice verification failed for <{sec_tag}> "
+                    f"(expected {len(exp_list)} kept nodes, got {len(got_list)})."
+                )
+
+    external_total = (
+        counts["external_confirmed"]
+        + counts["external_missing"]
+        + counts["external_unverified"]
+        + counts["external_other"]
+    )
+    return {
+        "exists": True,
+        "path": str(xml_path),
+        "before_sha256": before_sha,
+        **counts,
+        "external_total": external_total,
+        "to_remove_count": len(removed_entries),
+        "removed_samples": removed_entries[:15],
+        "removed_all": removed_entries,
+        "kept_external_count": len(kept_external_entries),
+        "kept_external_samples": kept_external_entries[:10],
+        "patched_bytes": patched_bytes,
+    }
+
+
+def _analyze_and_patch_mrfiles_ini(
+    ini_path: Path,
+    *,
+    uff_root: Path,
+    include_external_roots: Sequence[Path],
+    remove_all_external: bool,
+) -> Dict[str, Any]:
+    """Encoding- & newline-preserving surgical cleaner for `MRFiles.ini` (`[Recent File List]` & `[Recent Graphs]`)."""
+    if not ini_path.is_file():
+        return {
+            "exists": False,
+            "total_entries": 0,
+            "polluted_count": 0,
+            "removed_samples": [],
+            "patched_bytes": None,
+            "before_sha256": None,
+        }
+
+    raw_bytes = ini_path.read_bytes()
+    before_sha = _sha256_bytes(raw_bytes)
+    text, enc, bom, nl, has_trail = _decode_text_preserving_meta(raw_bytes, label=ini_path.name)
+    lines = text.splitlines()
+
+    target_sections = {"[recent file list]", "[recent graphs]"}
+    cur_sec_low = ""
+    sec_buf: List[Tuple[str, str]] = []  # (key, value)
+    out_lines: List[str] = []
+    total_entries = 0
+    removed: List[Dict[str, str]] = []
+
+    def _flush_section() -> None:
+        nonlocal sec_buf
+        if not sec_buf:
+            return
+        idx = 1
+        for _orig_k, val in sec_buf:
+            out_lines.append(f"File{idx}={val}")
+            idx += 1
+        sec_buf = []
+
+    for ln in lines:
+        s_strip = ln.strip()
+        if s_strip.startswith("[") and s_strip.endswith("]"):
+            _flush_section()
+            cur_sec_low = s_strip.lower()
+            out_lines.append(ln)
+            continue
+        if cur_sec_low in target_sections:
+            m_f = _INI_FILE_ENTRY_RE.match(ln)
+            if m_f:
+                total_entries += 1
+                val = m_f.group(2).strip()
+                reason: Optional[str] = None
+                if _is_automation_temp_path(val) or _matches_any_external_root(val, include_external_roots):
+                    reason = "automation_or_selected_external"
+                elif cur_sec_low == "[recent graphs]" and remove_all_external and Path(val).is_absolute() and not _path_under_root(val, uff_root):
+                    reason = "external_graph_template"
+                elif val and not _is_unc_or_unmounted_path(val) and Path(val).is_absolute():
+                    try:
+                        if not Path(val).exists():
+                            reason = "missing_target"
+                    except OSError:
+                        pass
+                if reason is not None:
+                    removed.append({"section": cur_sec_low, "path": val, "reason": reason})
+                else:
+                    sec_buf.append((m_f.group(1), m_f.group(2)))
+                continue
+        out_lines.append(ln)
+    _flush_section()
+
+    patched_bytes: Optional[bytes] = None
+    if removed:
+        patched_text = nl.join(out_lines) + (nl if has_trail else "")
+        patched_bytes = _encode_text_preserving_meta(patched_text, enc, bom)
+
+    return {
+        "exists": True,
+        "path": str(ini_path),
+        "before_sha256": before_sha,
+        "encoding": enc,
+        "total_entries": total_entries,
+        "polluted_count": len(removed),
+        "removed_samples": removed[:15],
+        "patched_bytes": patched_bytes,
+    }
+
+
+def _analyze_and_patch_proj_history(
+    hist_path: Path,
+    *,
+    include_external_roots: Sequence[Path],
+) -> Dict[str, Any]:
+    """Encoding- & newline-preserving surgical cleaner for `OriginProjHistory.txt`."""
+    if not hist_path.is_file():
+        return {
+            "exists": False,
+            "total_lines": 0,
+            "polluted_count": 0,
+            "removed_samples": [],
+            "patched_bytes": None,
+            "before_sha256": None,
+        }
+
+    raw_bytes = hist_path.read_bytes()
+    before_sha = _sha256_bytes(raw_bytes)
+    text, enc, bom, nl, has_trail = _decode_text_preserving_meta(raw_bytes, label=hist_path.name)
+    lines = text.splitlines()
+    kept_lines: List[str] = []
+    removed: List[str] = []
+    for ln in lines:
+        m = _HISTORY_LINE_RE.match(ln.strip())
+        path_part = m.group(2).strip() if m else ln.strip()
+        if _is_automation_temp_path(path_part) or _matches_any_external_root(path_part, include_external_roots):
+            removed.append(ln.strip())
+        else:
+            kept_lines.append(ln)
+
+    patched_bytes: Optional[bytes] = None
+    if removed:
+        patched_text = nl.join(kept_lines) + (nl if has_trail and kept_lines else "")
+        patched_bytes = _encode_text_preserving_meta(patched_text, enc, bom)
+
+    return {
+        "exists": True,
+        "path": str(hist_path),
+        "before_sha256": before_sha,
+        "encoding": enc,
+        "total_lines": len(lines),
+        "polluted_count": len(removed),
+        "removed_samples": removed[:10],
+        "patched_bytes": patched_bytes,
+    }
+
+
+def _analyze_stray_mangled_exports(uff_root: Path) -> Dict[str, Any]:
+    """Detect top-level UFF files created when LabTalk ate Windows backslashes (e.g. `CUsers...pdf`)."""
+    hits: List[Dict[str, Any]] = []
+    if uff_root.is_dir():
+        for entry in sorted(uff_root.iterdir(), key=lambda p: p.name.lower()):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if _STRAY_MANGLED_EXPORT_RE.match(entry.name):
+                try:
+                    sz = entry.stat().st_size
+                except OSError:
+                    sz = 0
+                hits.append({"name": entry.name, "path": str(entry.resolve()), "size_bytes": int(sz)})
+    return {"count": len(hits), "files": hits}
+
+
+def _analyze_registry_pathtracks(
+    *,
+    uff_root: Path,
+    include_external_roots: Sequence[Path],
+    remove_all_external: bool,
+) -> Dict[str, Any]:
+    """Inspect HKCU Origin dialog `PathTrack` entries for automation temp or approved external paths."""
+    targets = _discover_origin_dialog_registry_targets()
+    plans: List[Dict[str, Any]] = []
+    total_removed = 0
+    for item in targets:
+        if not item.get("existed") or not isinstance(item.get("value"), str):
+            continue
+        raw_val = str(item["value"])
+        segs = [s for s in raw_val.split("|") if s != ""]
+        kept_segs: List[str] = []
+        rem_segs: List[str] = []
+        dlg_low = str(item.get("dialog") or "").lower()
+        for seg in segs:
+            drop = _is_automation_temp_path(seg) or _matches_any_external_root(seg, include_external_roots)
+            if (not drop) and dlg_low == "template_saveas" and remove_all_external and Path(seg).is_absolute() and not _path_under_root(seg, uff_root):
+                drop = True
+            if drop:
+                rem_segs.append(seg)
+            else:
+                kept_segs.append(seg)
+        if rem_segs:
+            total_removed += len(rem_segs)
+            plans.append(
+                {
+                    "subkey": item["subkey"],
+                    "dialog": item["dialog"],
+                    "version_key": item["version_key"],
+                    "value_name": item["value_name"],
+                    "reg_type": item["reg_type"],
+                    "before_value": raw_val,
+                    "after_value": "|".join(kept_segs),
+                    "removed_segments": rem_segs,
+                    "kept_count": len(kept_segs),
+                }
+            )
+    return {
+        "checked_keys": len(targets),
+        "polluted_keys": len(plans),
+        "polluted_segments": total_removed,
+        "plans": plans,
+    }
+
+
+def audit_origin_uff_hygiene(
+    *,
+    uff_dir: Optional[Union[str, Path]] = None,
+    include_external_roots: Sequence[Union[str, Path]] = (),
+    remove_all_external: bool = False,
+    include_details: bool = True,
+) -> Dict[str, Any]:
+    """
+    Zero-COM, strictly read-only audit of Origin User Files Folder hygiene:
+    `user_templates.xml`, `MRFiles.ini`, `OriginProjHistory.txt`, stray mangled exports,
+    and HKCU dialog `PathTrack` registry values.
+    """
+    resolved_uff: Optional[Path] = None
+    if uff_dir is not None and str(uff_dir).strip():
+        cand = Path(str(uff_dir).strip())
+        if cand.is_dir():
+            resolved_uff = cand.resolve()
+    else:
+        u_dirs, _ = discover_origin_user_files_dirs()
+        if u_dirs:
+            resolved_uff = u_dirs[0].resolve()
+
+    if resolved_uff is None:
+        return {
+            "status": "not_found",
+            "uff_dir": None,
+            "has_pollution": False,
+            "total_polluted_items": 0,
+        }
+
+    ext_roots = _expand_external_roots(include_external_roots)
+    inv = inspect_origin_process_inventory()
+
+    tpl_info = _analyze_and_patch_user_templates_xml(
+        resolved_uff / "user_templates.xml",
+        uff_root=resolved_uff,
+        include_external_roots=ext_roots,
+        remove_all_external=bool(remove_all_external),
+    )
+    mru_info = _analyze_and_patch_mrfiles_ini(
+        resolved_uff / "MRFiles.ini",
+        uff_root=resolved_uff,
+        include_external_roots=ext_roots,
+        remove_all_external=bool(remove_all_external),
+    )
+    hist_info = _analyze_and_patch_proj_history(
+        resolved_uff / "OriginProjHistory.txt",
+        include_external_roots=ext_roots,
+    )
+    stray_info = _analyze_stray_mangled_exports(resolved_uff)
+    reg_info = _analyze_registry_pathtracks(
+        uff_root=resolved_uff,
+        include_external_roots=ext_roots,
+        remove_all_external=bool(remove_all_external),
+    )
+
+    total_polluted = (
+        int(tpl_info.get("external_total") or 0)
+        + int(mru_info.get("polluted_count") or 0)
+        + int(hist_info.get("polluted_count") or 0)
+        + int(stray_info.get("count") or 0)
+        + int(reg_info.get("polluted_segments") or 0)
+    )
+
+    tpl_summary: Dict[str, Any] = {
+        "exists": bool(tpl_info.get("exists")),
+        "total": int(tpl_info.get("total") or 0),
+        "uff_native": int(tpl_info.get("uff_native") or 0),
+        "external_confirmed": int(tpl_info.get("external_confirmed") or 0),
+        "external_missing": int(tpl_info.get("external_missing") or 0),
+        "external_unverified": int(tpl_info.get("external_unverified") or 0),
+        "external_other": int(tpl_info.get("external_other") or 0),
+        "external_total": int(tpl_info.get("external_total") or 0),
+        "removable_with_current_flags": int(tpl_info.get("to_remove_count") or 0),
+    }
+    mru_summary: Dict[str, Any] = {
+        "exists": bool(mru_info.get("exists")),
+        "total_entries": int(mru_info.get("total_entries") or 0),
+        "polluted_count": int(mru_info.get("polluted_count") or 0),
+    }
+    hist_summary: Dict[str, Any] = {
+        "exists": bool(hist_info.get("exists")),
+        "total_lines": int(hist_info.get("total_lines") or 0),
+        "polluted_count": int(hist_info.get("polluted_count") or 0),
+    }
+    stray_summary: Dict[str, Any] = {"count": int(stray_info.get("count") or 0)}
+    reg_summary: Dict[str, Any] = {
+        "checked_keys": int(reg_info.get("checked_keys") or 0),
+        "polluted_keys": int(reg_info.get("polluted_keys") or 0),
+        "polluted_segments": int(reg_info.get("polluted_segments") or 0),
+    }
+
+    if include_details:
+        tpl_summary["removed_samples"] = tpl_info.get("removed_samples") or []
+        tpl_summary["kept_external_samples"] = tpl_info.get("kept_external_samples") or []
+        mru_summary["removed_samples"] = mru_info.get("removed_samples") or []
+        hist_summary["removed_samples"] = hist_info.get("removed_samples") or []
+        stray_summary["files"] = stray_info.get("files") or []
+        reg_summary["plans"] = [
+            {
+                "version_key": p["version_key"],
+                "dialog": p["dialog"],
+                "removed_count": len(p["removed_segments"]),
+                "removed_samples": p["removed_segments"][:8],
+                "kept_count": p["kept_count"],
+            }
+            for p in (reg_info.get("plans") or [])
+        ]
+
+    return {
+        "status": "ok",
+        "audit_mode": "static",
+        "uff_dir": str(resolved_uff) if include_details else None,
+        "process_inventory_status": inv.status,
+        "origin_running": bool(inv.processes),
+        "maintenance_safe_now": bool(inv.status == "complete" and not inv.processes),
+        "has_pollution": bool(total_polluted > 0),
+        "total_polluted_items": total_polluted,
+        "templates": tpl_summary,
+        "recent_files": mru_summary,
+        "project_history": hist_summary,
+        "stray_exports": stray_summary,
+        "registry_pathtrack": reg_summary,
+    }
+
+
+def _require_no_running_origin_for_maintenance(
+    inventory_fn: Callable[[], OriginProcessInventory] = inspect_origin_process_inventory,
+) -> None:
+    inv = inventory_fn()
+    if inv.status != "complete":
+        raise RuntimeError(
+            "ERR_PROCESS_INVENTORY_UNVERIFIED: Could not verify Origin process inventory cleanly; "
+            "refusing to modify Origin User Files Folder."
+        )
+    if inv.processes:
+        raise RuntimeError(
+            f"ERR_ORIGIN_RUNNING: OriginPro is currently running (PIDs: {sorted(inv.pids)}). "
+            "Close all OriginPro windows first so in-memory XML/INI caches do not overwrite changes."
+        )
+
+
+def clean_origin_uff(
+    *,
+    uff_dir: Optional[Union[str, Path]] = None,
+    apply: bool = False,
+    include_external_roots: Sequence[Union[str, Path]] = (),
+    remove_all_external: bool = False,
+    prune_stray_exports: bool = False,
+    clean_registry: bool = True,
+    vault_dir: Optional[Union[str, Path]] = None,
+    inventory_fn: Callable[[], OriginProcessInventory] = inspect_origin_process_inventory,
+) -> Dict[str, Any]:
+    """
+    Safe, backup-vault-backed cleaner for Origin User Files Folder pollution.
+    - Defaults to read-only dry-run (`apply=False`).
+    - Never deletes any `.otpu` template file on disk; only removes targeted XML registrations.
+    - Preserves all UFF-native personal templates (`uff_native`) byte-for-byte.
+    - Stores `.blob` backups + SHA-256 manifest strictly OUTSIDE UFF before any write.
+    - Refuses to write if any OriginPro process is running or process inventory is unverified.
+    """
+    if uff_dir is not None and str(uff_dir).strip():
+        resolved_uff = Path(str(uff_dir).strip()).resolve()
+        if not resolved_uff.is_dir():
+            raise FileNotFoundError(f"ERR_UFF_NOT_FOUND: Origin User Files directory does not exist: {resolved_uff}")
+    else:
+        u_dirs, _ = discover_origin_user_files_dirs()
+        if not u_dirs:
+            raise FileNotFoundError("ERR_UFF_NOT_FOUND: Could not discover Origin User Files Folder.")
+        resolved_uff = u_dirs[0].resolve()
+
+    ext_roots = _expand_external_roots(include_external_roots)
+    vault_root_raw = Path(str(vault_dir)).resolve() if (vault_dir is not None and str(vault_dir).strip()) else _default_uff_vault_dir()
+    vault_root = _validate_vault_outside_uff(vault_root_raw, resolved_uff)
+
+    if apply:
+        _require_no_running_origin_for_maintenance(inventory_fn)
+
+    tpl_plan = _analyze_and_patch_user_templates_xml(
+        resolved_uff / "user_templates.xml",
+        uff_root=resolved_uff,
+        include_external_roots=ext_roots,
+        remove_all_external=bool(remove_all_external),
+    )
+    mru_plan = _analyze_and_patch_mrfiles_ini(
+        resolved_uff / "MRFiles.ini",
+        uff_root=resolved_uff,
+        include_external_roots=ext_roots,
+        remove_all_external=bool(remove_all_external),
+    )
+    hist_plan = _analyze_and_patch_proj_history(
+        resolved_uff / "OriginProjHistory.txt",
+        include_external_roots=ext_roots,
+    )
+    stray_plan = _analyze_stray_mangled_exports(resolved_uff)
+    reg_plan = (
+        _analyze_registry_pathtracks(
+            uff_root=resolved_uff,
+            include_external_roots=ext_roots,
+            remove_all_external=bool(remove_all_external),
+        )
+        if clean_registry
+        else {"checked_keys": 0, "polluted_keys": 0, "polluted_segments": 0, "plans": []}
+    )
+
+    file_ops: List[Tuple[str, Path, bytes, str, bytes]] = []
+    for label_k, plan_d in (
+        ("user_templates.xml", tpl_plan),
+        ("MRFiles.ini", mru_plan),
+        ("OriginProjHistory.txt", hist_plan),
+    ):
+        if plan_d.get("patched_bytes") is not None:
+            fp = Path(str(plan_d["path"]))
+            before_raw = fp.read_bytes()
+            file_ops.append((label_k, fp, before_raw, str(plan_d["before_sha256"]), bytes(plan_d["patched_bytes"])))
+
+    quarantine_ops: List[Path] = [Path(it["path"]) for it in (stray_plan.get("files") or [])] if prune_stray_exports else []
+    reg_ops: List[Dict[str, Any]] = list(reg_plan.get("plans") or [])
+
+    summary = {
+        "mode": "apply" if apply else "dry_run",
+        "uff_dir": str(resolved_uff),
+        "vault_root": str(vault_root),
+        "templates": {
+            "total": int(tpl_plan.get("total") or 0),
+            "uff_native_protected": int(tpl_plan.get("uff_native") or 0),
+            "removing": int(tpl_plan.get("to_remove_count") or 0),
+            "kept_external": int(tpl_plan.get("kept_external_count") or 0),
+            "removed_samples": tpl_plan.get("removed_samples") or [],
+            "kept_external_samples": tpl_plan.get("kept_external_samples") or [],
+        },
+        "recent_files": {
+            "total_entries": int(mru_plan.get("total_entries") or 0),
+            "removing": int(mru_plan.get("polluted_count") or 0),
+            "removed_samples": mru_plan.get("removed_samples") or [],
+        },
+        "project_history": {
+            "total_lines": int(hist_plan.get("total_lines") or 0),
+            "removing": int(hist_plan.get("polluted_count") or 0),
+            "removed_samples": hist_plan.get("removed_samples") or [],
+        },
+        "stray_exports": {
+            "detected": int(stray_plan.get("count") or 0),
+            "quarantining": len(quarantine_ops),
+            "files": [p.name for p in quarantine_ops],
+        },
+        "registry_pathtrack": {
+            "keys_modifying": len(reg_ops),
+            "segments_removing": int(reg_plan.get("polluted_segments") or 0),
+            "keys": [f"{r['version_key']}:{r['dialog']}" for r in reg_ops],
+        },
+        "unrecoverable_note": (
+            "Cleaning removes confirmed pollution entries cleanly, but previously evicted MRU history "
+            "or overwritten INI preferences cannot be reconstructed without a pre-incident backup."
+        ),
+    }
+
+    if not apply:
+        return {"status": "dry_run", **summary}
+
+    if not file_ops and not quarantine_ops and not reg_ops:
+        return {"status": "noop", "detail": "No matching pollution entries to clean.", **summary}
+
+    # Re-check Origin exclusivity immediately before staging backups & committing writes
+    _require_no_running_origin_for_maintenance(inventory_fn)
+
+    backup_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8]
+    b_dir = vault_root / backup_id
+    before_dir = b_dir / "before"
+    quar_dir = b_dir / "quarantine"
+    before_dir.mkdir(parents=True, exist_ok=True)
+    if quarantine_ops:
+        quar_dir.mkdir(parents=True, exist_ok=True)
+
+    # Phase 1: Write ALL backup blobs and verify readback SHA-256 BEFORE modifying any UFF file or registry value
+    manifest_files: List[Dict[str, Any]] = []
+    for idx, (label_k, fp, before_raw, before_sha, after_raw) in enumerate(file_ops, start=1):
+        blob_rel = f"before/{idx:04d}.blob"
+        blob_p = b_dir / blob_rel
+        blob_p.write_bytes(before_raw)
+        if _sha256_bytes(blob_p.read_bytes()) != before_sha:
+            raise RuntimeError(f"ERR_UFF_BACKUP_VERIFY_FAILED: Backup readback hash mismatch for {fp.name}.")
+        manifest_files.append(
+            {
+                "label": label_k,
+                "target_path": str(fp.resolve()),
+                "backup_blob": blob_rel,
+                "before_sha256": before_sha,
+                "after_sha256": _sha256_bytes(after_raw),
+                "before_size": len(before_raw),
+                "after_size": len(after_raw),
+            }
+        )
+
+    manifest_quar: List[Dict[str, Any]] = []
+    for idx, qp in enumerate(quarantine_ops, start=1):
+        raw_q = qp.read_bytes()
+        q_sha = _sha256_bytes(raw_q)
+        q_rel = f"quarantine/{idx:04d}.blob"
+        q_blob = b_dir / q_rel
+        q_blob.write_bytes(raw_q)
+        if _sha256_bytes(q_blob.read_bytes()) != q_sha:
+            raise RuntimeError(f"ERR_UFF_BACKUP_VERIFY_FAILED: Quarantine readback hash mismatch for {qp.name}.")
+        manifest_quar.append(
+            {
+                "name": qp.name,
+                "original_path": str(qp.resolve()),
+                "quarantine_blob": q_rel,
+                "before_sha256": q_sha,
+                "size_bytes": len(raw_q),
+            }
+        )
+
+    manifest_reg: List[Dict[str, Any]] = [
+        {
+            "subkey": r["subkey"],
+            "dialog": r["dialog"],
+            "version_key": r["version_key"],
+            "value_name": r["value_name"],
+            "reg_type": int(r["reg_type"]),
+            "before_value": r["before_value"],
+            "after_value": r["after_value"],
+        }
+        for r in reg_ops
+    ]
+
+    manifest_doc: Dict[str, Any] = {
+        "schema_version": 1,
+        "backup_id": backup_id,
+        "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "uff_dir": str(resolved_uff),
+        "files": manifest_files,
+        "quarantined_files": manifest_quar,
+        "registry_values": manifest_reg,
+    }
+    _atomic_write_bytes(
+        b_dir / "manifest.json",
+        (json.dumps(manifest_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+    )
+
+    # Phase 2: Commit writes with automatic inverse rollback if any step fails
+    applied_files: List[Tuple[Path, bytes]] = []
+    applied_quar: List[Tuple[Path, bytes]] = []
+    applied_reg: List[Dict[str, Any]] = []
+    try:
+        _require_no_running_origin_for_maintenance(inventory_fn)
+        for _lbl, fp, before_raw, _bsha, after_raw in file_ops:
+            _atomic_write_bytes(fp, after_raw)
+            applied_files.append((fp, before_raw))
+        for item_q in manifest_quar:
+            orig_p = Path(item_q["original_path"])
+            raw_q = (b_dir / item_q["quarantine_blob"]).read_bytes()
+            orig_p.unlink()
+            applied_quar.append((orig_p, raw_q))
+        for item_r in manifest_reg:
+            _write_single_hkcu_value(
+                item_r["subkey"],
+                item_r["value_name"],
+                existed=True,
+                reg_type=item_r["reg_type"],
+                value=item_r["after_value"],
+            )
+            applied_reg.append(item_r)
+    except Exception as exc:
+        rb_errs: List[str] = []
+        for item_r in reversed(applied_reg):
+            try:
+                _write_single_hkcu_value(
+                    item_r["subkey"],
+                    item_r["value_name"],
+                    existed=True,
+                    reg_type=item_r["reg_type"],
+                    value=item_r["before_value"],
+                )
+            except Exception as re_exc:
+                rb_errs.append(f"reg:{item_r['subkey']}: {re_exc}")
+        for orig_p, raw_q in reversed(applied_quar):
+            try:
+                _atomic_write_bytes(orig_p, raw_q)
+            except Exception as re_exc:
+                rb_errs.append(f"quar:{orig_p.name}: {re_exc}")
+        for fp, before_raw in reversed(applied_files):
+            try:
+                _atomic_write_bytes(fp, before_raw)
+            except Exception as re_exc:
+                rb_errs.append(f"file:{fp.name}: {re_exc}")
+        raise RuntimeError(
+            f"ERR_UFF_CLEAN_COMMIT_FAILED: Cleanup failed and rolled back applied changes: {exc}"
+            + (f" (rollback errors: {rb_errs})" if rb_errs else "")
+        ) from exc
+
+    return {
+        "status": "applied",
+        "backup_id": backup_id,
+        "backup_dir": str(b_dir),
+        "manifest_path": str(b_dir / "manifest.json"),
+        **summary,
+    }
+
+
+def rollback_origin_uff(
+    *,
+    backup_id: Optional[str] = None,
+    backup_dir: Optional[Union[str, Path]] = None,
+    apply: bool = False,
+    vault_dir: Optional[Union[str, Path]] = None,
+    inventory_fn: Callable[[], OriginProcessInventory] = inspect_origin_process_inventory,
+) -> Dict[str, Any]:
+    """
+    3-state conflict-protected rollback from an OriginSci UFF backup vault entry.
+    - If current target matches `after_sha256` -> restores `before.blob`.
+    - If current target already matches `before_sha256` -> idempotent skip.
+    - If current target matches NEITHER (post-clean user edits!) -> aborts with
+      `ERR_UFF_ROLLBACK_CONFLICT` before modifying anything.
+    """
+    if backup_dir is not None and str(backup_dir).strip():
+        b_dir = Path(str(backup_dir).strip()).resolve()
+    elif backup_id is not None and str(backup_id).strip():
+        v_root = Path(str(vault_dir)).resolve() if (vault_dir is not None and str(vault_dir).strip()) else _default_uff_vault_dir()
+        b_dir = (v_root / str(backup_id).strip()).resolve()
+    else:
+        raise ValueError("ERR_INVALID_ARGUMENT: rollback_origin_uff requires backup_id or backup_dir.")
+
+    man_path = b_dir / "manifest.json"
+    if not man_path.is_file():
+        raise FileNotFoundError(f"ERR_UFF_BACKUP_NOT_FOUND: Backup manifest not found: {man_path}")
+
+    manifest = json.loads(man_path.read_text(encoding="utf-8"))
+    if apply:
+        _require_no_running_origin_for_maintenance(inventory_fn)
+
+    conflicts: List[Dict[str, Any]] = []
+    file_actions: List[Tuple[str, Path, bytes]] = []
+    quar_actions: List[Tuple[str, Path, bytes]] = []
+    reg_actions: List[Tuple[str, Dict[str, Any]]] = []
+
+    for item in manifest.get("files") or []:
+        fp = Path(str(item["target_path"]))
+        blob_p = b_dir / str(item["backup_blob"])
+        if not blob_p.is_file():
+            raise FileNotFoundError(f"ERR_UFF_BACKUP_CORRUPT: Missing backup blob {blob_p}")
+        before_raw = blob_p.read_bytes()
+        if _sha256_bytes(before_raw) != str(item["before_sha256"]):
+            raise RuntimeError(f"ERR_UFF_BACKUP_CORRUPT: Backup blob SHA-256 mismatch for {fp.name}")
+        cur_sha = _sha256_bytes(fp.read_bytes()) if fp.is_file() else None
+        if cur_sha == str(item["after_sha256"]):
+            file_actions.append(("restore", fp, before_raw))
+        elif cur_sha == str(item["before_sha256"]):
+            file_actions.append(("already_restored", fp, before_raw))
+        else:
+            conflicts.append(
+                {
+                    "kind": "file",
+                    "path": str(fp),
+                    "expected_after_sha256": item["after_sha256"],
+                    "expected_before_sha256": item["before_sha256"],
+                    "actual_sha256": cur_sha,
+                }
+            )
+
+    for item in manifest.get("quarantined_files") or []:
+        orig_p = Path(str(item["original_path"]))
+        q_blob = b_dir / str(item["quarantine_blob"])
+        if not q_blob.is_file():
+            raise FileNotFoundError(f"ERR_UFF_BACKUP_CORRUPT: Missing quarantine blob {q_blob}")
+        before_raw = q_blob.read_bytes()
+        if _sha256_bytes(before_raw) != str(item["before_sha256"]):
+            raise RuntimeError(f"ERR_UFF_BACKUP_CORRUPT: Quarantine blob SHA-256 mismatch for {orig_p.name}")
+        if not orig_p.exists():
+            quar_actions.append(("restore", orig_p, before_raw))
+        else:
+            cur_sha = _sha256_bytes(orig_p.read_bytes()) if orig_p.is_file() else None
+            if cur_sha == str(item["before_sha256"]):
+                quar_actions.append(("already_restored", orig_p, before_raw))
+            else:
+                conflicts.append({"kind": "quarantined_file", "path": str(orig_p), "actual_sha256": cur_sha})
+
+    for item in manifest.get("registry_values") or []:
+        cur_ex, _cur_tp, cur_val = _read_single_hkcu_value(str(item["subkey"]), str(item["value_name"]))
+        if cur_ex and cur_val == item["after_value"]:
+            reg_actions.append(("restore", item))
+        elif cur_ex and cur_val == item["before_value"]:
+            reg_actions.append(("already_restored", item))
+        else:
+            conflicts.append(
+                {
+                    "kind": "registry",
+                    "subkey": item["subkey"],
+                    "value_name": item["value_name"],
+                }
+            )
+
+    if conflicts:
+        raise RuntimeError(
+            f"ERR_UFF_ROLLBACK_CONFLICT: Refusing rollback because {len(conflicts)} target(s) changed after cleanup "
+            f"(protecting post-clean user edits): {conflicts[:5]}"
+        )
+
+    plan_summary = {
+        "backup_id": manifest.get("backup_id"),
+        "backup_dir": str(b_dir),
+        "files_to_restore": [str(fp) for act, fp, _ in file_actions if act == "restore"],
+        "files_already_restored": [str(fp) for act, fp, _ in file_actions if act == "already_restored"],
+        "quarantined_to_restore": [str(qp) for act, qp, _ in quar_actions if act == "restore"],
+        "registry_to_restore": [f"{r['version_key']}:{r['dialog']}" for act, r in reg_actions if act == "restore"],
+    }
+    if not apply:
+        return {"status": "dry_run", **plan_summary}
+
+    _require_no_running_origin_for_maintenance(inventory_fn)
+    for act, fp, before_raw in file_actions:
+        if act == "restore":
+            _atomic_write_bytes(fp, before_raw)
+    for act, qp, before_raw in quar_actions:
+        if act == "restore":
+            _atomic_write_bytes(qp, before_raw)
+    for act, r in reg_actions:
+        if act == "restore":
+            _write_single_hkcu_value(
+                str(r["subkey"]),
+                str(r["value_name"]),
+                existed=True,
+                reg_type=int(r["reg_type"]),
+                value=r["before_value"],
+            )
+    return {"status": "restored", **plan_summary}

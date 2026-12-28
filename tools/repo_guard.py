@@ -153,6 +153,16 @@ COM_STRING_RULES: List[Tuple[str, re.Pattern[str], str]] = [
         re.compile(r'\blabel\b[^;\n]*(?:-n\s+\S+|-(?:xb|yl|yr|xt|zf|zb|__expr__))\s+"[ \t]*"', re.IGNORECASE),
         'LabTalk `label -n/-xb/... " "` ignores whitespace-only strings and fails to create the GraphObject; pass `"_"` then assign `go.Text`.',
     ),
+    (
+        "COM-15",
+        re.compile(r"\b(?:template_saveas|window_saveas|changeUFF)(?:\s+\S|\s*;)", re.IGNORECASE),
+        "Never invoke LabTalk `template_saveas`, `window_saveas`, or `changeUFF` in skill scripts (mutates global Origin user_templates.xml or hijacks HKCU UFF).",
+    ),
+    (
+        "COM-16",
+        re.compile(r'\bexpGraph\b[^;\n]*\bpath:="(?!%\(__so_exp_dir\$\)")[^"]*"', re.IGNORECASE),
+        'LabTalk `expGraph` `path:=` must use `bound_origin_export_dir()` (`"%(__so_exp_dir$)"`), never raw interpolated paths (LabTalk eats Windows backslashes and drops mangled files into UFF).',
+    ),
 ]
 
 PRIVATE_PATH_RE = re.compile(

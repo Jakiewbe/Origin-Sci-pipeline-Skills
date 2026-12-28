@@ -68,8 +68,20 @@ def _run_doctor_command(
     live: bool = False,
     report: Optional[str] = None,
     force_refresh: bool = False,
+    uff_audit: bool = False,
+    uff_root: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Zero-numpy doctor dispatcher supporting `--live`, `--report <path>`, and `--force-refresh`."""
+    """Zero-numpy doctor dispatcher supporting `--live`, `--uff-audit`, `--report <path>`, and `--force-refresh`."""
+    if uff_audit and not live:
+        audit_fn = getattr(oc_mod, "audit_origin_uff_hygiene", None)
+        if callable(audit_fn):
+            out_uff = dict(audit_fn(uff_dir=uff_root, include_details=True))
+            if report:
+                rep_p = Path(report).resolve()
+                rep_p.parent.mkdir(parents=True, exist_ok=True)
+                rep_p.write_text(json.dumps(out_uff, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                out_uff["report_file"] = str(rep_p)
+            return out_uff
     if live:
         live_fn = getattr(oc_mod, "run_live_doctor_probes", None)
         if callable(live_fn):
@@ -95,6 +107,10 @@ def _run_doctor_command(
         return base
 
     base = dict(oc_mod.detect_installed_origins())
+    if uff_audit:
+        audit_fn = getattr(oc_mod, "audit_origin_uff_hygiene", None)
+        if callable(audit_fn):
+            base["uff_hygiene_detail"] = audit_fn(uff_dir=uff_root, include_details=True)
     if report:
         rep_p = Path(report).resolve()
         rep_p.parent.mkdir(parents=True, exist_ok=True)
@@ -133,6 +149,8 @@ if __name__ == "__main__":
         _doc_parser.add_argument("--debug-traceback", action="store_true", default=False)
         _doc_parser.add_argument("cmd", choices=["doctor", "check-origin"])
         _doc_parser.add_argument("--live", action="store_true", default=False)
+        _doc_parser.add_argument("--uff-audit", dest="uff_audit", action="store_true", default=False)
+        _doc_parser.add_argument("--uff-root", dest="uff_root", default=None)
         _doc_parser.add_argument("--report", dest="report", default=None)
         _doc_parser.add_argument("--force-refresh", dest="force_refresh", action="store_true", default=False)
         _doc_args = _doc_parser.parse_args(_raw_argv)
@@ -141,9 +159,65 @@ if __name__ == "__main__":
             live=bool(_doc_args.live),
             report=_doc_args.report,
             force_refresh=bool(_doc_args.force_refresh),
+            uff_audit=bool(_doc_args.uff_audit),
+            uff_root=_doc_args.uff_root,
         )
         print(json.dumps(_doc_out, ensure_ascii=False, indent=2))
         sys.exit(0)
+    if (not _has_help) and _args_no_dbg and _args_no_dbg[0] == "uff-clean":
+        import origin_compat as _oc_uff
+
+        _uc_parser = argparse.ArgumentParser(prog="run_pipeline.py uff-clean")
+        _uc_parser.add_argument("--debug-traceback", action="store_true", default=False)
+        _uc_parser.add_argument("cmd", choices=["uff-clean"])
+        _uc_parser.add_argument("--uff-root", dest="uff_root", default=None)
+        _uc_parser.add_argument("--dry-run", dest="dry_run", action="store_true", default=False)
+        _uc_parser.add_argument("--apply", dest="apply", action="store_true", default=False)
+        _uc_parser.add_argument("--include-external-root", dest="include_external_roots", action="append", default=[])
+        _uc_parser.add_argument("--remove-all-external", dest="remove_all_external", action="store_true", default=False)
+        _uc_parser.add_argument("--prune-stray-exports", dest="prune_stray_exports", action="store_true", default=False)
+        _uc_parser.add_argument("--no-registry", dest="no_registry", action="store_true", default=False)
+        _uc_parser.add_argument("--vault-dir", dest="vault_dir", default=None)
+        _uc_args = _uc_parser.parse_args(_raw_argv)
+        try:
+            _uc_out = _oc_uff.clean_origin_uff(
+                uff_dir=_uc_args.uff_root,
+                apply=bool(_uc_args.apply and not _uc_args.dry_run),
+                include_external_roots=_uc_args.include_external_roots,
+                remove_all_external=bool(_uc_args.remove_all_external),
+                prune_stray_exports=bool(_uc_args.prune_stray_exports),
+                clean_registry=not bool(_uc_args.no_registry),
+                vault_dir=_uc_args.vault_dir,
+            )
+            print(json.dumps(_uc_out, ensure_ascii=False, indent=2))
+            sys.exit(0)
+        except Exception as _uc_exc:
+            print(json.dumps({"status": "error", "error": str(_uc_exc)}, ensure_ascii=False, indent=2))
+            sys.exit(1)
+    if (not _has_help) and _args_no_dbg and _args_no_dbg[0] == "uff-rollback":
+        import origin_compat as _oc_rb
+
+        _urb_parser = argparse.ArgumentParser(prog="run_pipeline.py uff-rollback")
+        _urb_parser.add_argument("--debug-traceback", action="store_true", default=False)
+        _urb_parser.add_argument("cmd", choices=["uff-rollback"])
+        _urb_parser.add_argument("--backup-id", dest="backup_id", default=None)
+        _urb_parser.add_argument("--backup-dir", dest="backup_dir", default=None)
+        _urb_parser.add_argument("--dry-run", dest="dry_run", action="store_true", default=False)
+        _urb_parser.add_argument("--apply", dest="apply", action="store_true", default=False)
+        _urb_parser.add_argument("--vault-dir", dest="vault_dir", default=None)
+        _urb_args = _urb_parser.parse_args(_raw_argv)
+        try:
+            _urb_out = _oc_rb.rollback_origin_uff(
+                backup_id=_urb_args.backup_id,
+                backup_dir=_urb_args.backup_dir,
+                apply=bool(_urb_args.apply and not _urb_args.dry_run),
+                vault_dir=_urb_args.vault_dir,
+            )
+            print(json.dumps(_urb_out, ensure_ascii=False, indent=2))
+            sys.exit(0)
+        except Exception as _urb_exc:
+            print(json.dumps({"status": "error", "error": str(_urb_exc)}, ensure_ascii=False, indent=2))
+            sys.exit(1)
     if (not _has_help) and _args_no_dbg == ["list-packs"]:
         import packs as _pk_fast
 
@@ -5179,14 +5253,41 @@ def main() -> None:
     p_ltpl.add_argument("--include-system", dest="include_system", action="store_true", default=False, help="Also list built-in templates/themes in Origin install folder")
     p_ltpl.add_argument("--limit", dest="limit", type=int, default=200, help="Max items per category (default 200)")
 
-    p_doc = sub.add_parser("doctor", help="Detect installed Origin versions, active COM server, User Files templates, Python runtime, and compatibility tier")
+    p_doc = sub.add_parser("doctor", help="Detect installed Origin versions, active COM server, User Files templates, UFF hygiene, Python runtime, and compatibility tier")
     p_doc.add_argument("--live", action="store_true", default=False, help="Run live OriginPro COM capability probes (and refresh local profile cache)")
+    p_doc.add_argument("--uff-audit", dest="uff_audit", action="store_true", default=False, help="Return detailed read-only Origin User Files Folder (UFF) hygiene audit")
+    p_doc.add_argument("--uff-root", dest="uff_root", default=None, help="Explicit Origin User Files Folder override for --uff-audit")
     p_doc.add_argument("--report", dest="report", default=None, help="Write anonymized compatibility report JSON to this path")
     p_doc.add_argument("--force-refresh", dest="force_refresh", action="store_true", default=False, help="Bypass cached live probe profile when --live is set")
     p_chk = sub.add_parser("check-origin", help="Alias for 'doctor': inspect Origin multi-version compatibility")
     p_chk.add_argument("--live", action="store_true", default=False, help="Run live OriginPro COM capability probes")
+    p_chk.add_argument("--uff-audit", dest="uff_audit", action="store_true", default=False, help="Return detailed read-only UFF hygiene audit")
+    p_chk.add_argument("--uff-root", dest="uff_root", default=None, help="Explicit Origin User Files Folder override for --uff-audit")
     p_chk.add_argument("--report", dest="report", default=None, help="Write anonymized compatibility report JSON to this path")
     p_chk.add_argument("--force-refresh", dest="force_refresh", action="store_true", default=False, help="Bypass cached live probe profile when --live is set")
+
+    p_uc = sub.add_parser(
+        "uff-clean",
+        help="Read-only preview (--dry-run default) or backup-vault-backed cleanup (--apply) of polluted user_templates.xml, MRFiles.ini, OriginProjHistory.txt, and PathTrack entries",
+    )
+    p_uc.add_argument("--uff-root", dest="uff_root", default=None, help="Origin User Files Folder override (default: auto-discovered)")
+    p_uc.add_argument("--dry-run", dest="dry_run", action="store_true", default=False, help="Read-only preview (default unless --apply is set)")
+    p_uc.add_argument("--apply", dest="apply", action="store_true", default=False, help="Apply cleanup after verifying Origin is closed and writing verified backups outside UFF")
+    p_uc.add_argument("--include-external-root", dest="include_external_roots", action="append", default=[], help="Explicitly authorize removing external template/MRU/PathTrack entries under this root directory (repeatable)")
+    p_uc.add_argument("--remove-all-external", dest="remove_all_external", action="store_true", default=False, help="Also remove remaining external user_templates.xml registrations outside UFF (all UFF-native personal templates remain protected)")
+    p_uc.add_argument("--prune-stray-exports", dest="prune_stray_exports", action="store_true", default=False, help="Quarantine backslash-eaten stray export files (e.g. CUsers...pdf) from UFF root into backup vault")
+    p_uc.add_argument("--no-registry", dest="no_registry", action="store_true", default=False, help="Skip pruning HKCU Origin Dialog PathTrack registry values")
+    p_uc.add_argument("--vault-dir", dest="vault_dir", default=None, help="Backup vault directory override (must lie outside Origin User Files and install dirs)")
+
+    p_urb = sub.add_parser(
+        "uff-rollback",
+        help="3-state conflict-protected lossless rollback from an OriginSci UFF backup vault entry",
+    )
+    p_urb.add_argument("--backup-id", dest="backup_id", default=None, help="Backup ID inside the UFF backup vault")
+    p_urb.add_argument("--backup-dir", dest="backup_dir", default=None, help="Explicit backup directory containing manifest.json")
+    p_urb.add_argument("--dry-run", dest="dry_run", action="store_true", default=False, help="Preview rollback actions without writing (default unless --apply is set)")
+    p_urb.add_argument("--apply", dest="apply", action="store_true", default=False, help="Restore original files, quarantined exports, and registry values (refuses on post-clean conflict)")
+    p_urb.add_argument("--vault-dir", dest="vault_dir", default=None, help="Backup vault directory override")
 
     p_ext_st = sub.add_parser(
         "extract-style",
@@ -5410,6 +5511,25 @@ def main() -> None:
                 live=bool(getattr(args, "live", False)),
                 report=getattr(args, "report", None),
                 force_refresh=bool(getattr(args, "force_refresh", False)),
+                uff_audit=bool(getattr(args, "uff_audit", False)),
+                uff_root=getattr(args, "uff_root", None),
+            )
+        elif args.cmd == "uff-clean":
+            out = origin_compat.clean_origin_uff(
+                uff_dir=getattr(args, "uff_root", None),
+                apply=bool(getattr(args, "apply", False) and not getattr(args, "dry_run", False)),
+                include_external_roots=getattr(args, "include_external_roots", ()) or (),
+                remove_all_external=bool(getattr(args, "remove_all_external", False)),
+                prune_stray_exports=bool(getattr(args, "prune_stray_exports", False)),
+                clean_registry=not bool(getattr(args, "no_registry", False)),
+                vault_dir=getattr(args, "vault_dir", None),
+            )
+        elif args.cmd == "uff-rollback":
+            out = origin_compat.rollback_origin_uff(
+                backup_id=getattr(args, "backup_id", None),
+                backup_dir=getattr(args, "backup_dir", None),
+                apply=bool(getattr(args, "apply", False) and not getattr(args, "dry_run", False)),
+                vault_dir=getattr(args, "vault_dir", None),
             )
         elif args.cmd == "list-modes":
             grammar_modes = sorted(chart_grammar.SUPPORTED_GRAMMAR_MODES)
