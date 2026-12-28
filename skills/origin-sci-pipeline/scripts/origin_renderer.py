@@ -428,12 +428,12 @@ def _infer_panel_xy_bounds(
                 if s.x:
                     xv_b = [float(xv) for xv in s.x if isinstance(xv, (int, float))]
                     if xv_b:
-                        x_sp_b = max(max(xv_b) - min(xv_b), 1.0)
+                        x_sp_b = ls._scale_safe_positive_span(max(xv_b) - min(xv_b), *xv_b)
                         xs.extend([min(xv_b) - 0.08 * x_sp_b, max(xv_b) + 0.08 * x_sp_b])
                 if s.y:
                     yv_b = [float(yv) for yv in s.y if isinstance(yv, (int, float))]
                     if yv_b:
-                        y_sp_b = max(max(yv_b) - min(yv_b), 1.0)
+                        y_sp_b = ls._scale_safe_positive_span(max(yv_b) - min(yv_b), *yv_b)
                         ys.extend([min(yv_b) - 0.08 * y_sp_b, max(yv_b) + 0.08 * y_sp_b])
             continue
         if ly.mark == "energy_step":
@@ -545,7 +545,8 @@ def _infer_panel_xy_bounds(
     if sig_bracket_ys:
         max_sig_y = max(sig_bracket_ys)
         min_base_y = min(ys) if ys else 0.0
-        base_span = max(max_sig_y - min(0.0, min_base_y), (max(ys) - min_base_y) if ys else 1.0, 1e-6)
+        raw_sig_sp = max(max_sig_y - min(0.0, min_base_y), (max(ys) - min_base_y) if ys else 0.0)
+        base_span = ls._scale_safe_positive_span(raw_sig_sp, max_sig_y, min_base_y)
         ys.append(max_sig_y + 0.14 * base_span)
 
     has_2d_mat = any(ly.mark in ("contour_pseudocolor", "matrix_heatmap") for ly in panel.layers)
@@ -663,7 +664,7 @@ def _infer_panel_xy_bounds(
     elif ys:
         y_lo, y_hi = min(ys), max(ys)
         if y_hi <= y_lo:
-            y_hi = y_lo + 1.0
+            y_hi = y_lo + ls._scale_safe_positive_span(0.0, y_lo)
         span = y_hi - y_lo
         if target_ax.scale == "log10":
             pos_ys = [v for v in ys if v > 0]

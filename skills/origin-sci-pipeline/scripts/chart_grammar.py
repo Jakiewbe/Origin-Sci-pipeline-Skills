@@ -2091,6 +2091,26 @@ def _compute_auto_zero_aligned_limits(layer: LayerSpec, default_top_pad: float =
     return None
 
 
+def _validate_limits_pair(lims_raw: Any, *, field_name: str) -> Tuple[float, float]:
+    """Validate an axis `limits` 2-tuple strictly, rejecting bad lengths, bools, None, and non-finite values."""
+    if not isinstance(lims_raw, (list, tuple)) or len(lims_raw) != 2:
+        raise ValueError(f"{field_name} must have 2 elements, got {lims_raw!r}")
+    if (
+        isinstance(lims_raw[0], bool)
+        or isinstance(lims_raw[1], bool)
+        or lims_raw[0] is None
+        or lims_raw[1] is None
+    ):
+        raise ValueError(f"{field_name} elements must be numeric, not bool/None: {lims_raw!r}")
+    try:
+        v0, v1 = float(lims_raw[0]), float(lims_raw[1])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} elements must be numeric: {lims_raw!r}") from exc
+    if not (math.isfinite(v0) and math.isfinite(v1)):
+        raise ValueError(f"{field_name} must be finite, got {lims_raw!r}")
+    return v0, v1
+
+
 def _compile_dual_y_combo(
     cfg: Dict[str, Any],
     theme: Dict[str, Any],
@@ -2198,16 +2218,6 @@ def _compile_dual_y_combo(
         right_color = "#3E86DE"
     else:
         right_color = right_layer.series[0].color or "#D84B5C"
-
-    def _validate_limits_pair(lims_raw: Any, *, field_name: str) -> Tuple[float, float]:
-        if not isinstance(lims_raw, (list, tuple)) or len(lims_raw) != 2:
-            raise ValueError(f"{field_name} must have 2 elements, got {lims_raw!r}")
-        if isinstance(lims_raw[0], bool) or isinstance(lims_raw[1], bool):
-            raise ValueError(f"{field_name} elements must be numeric, not bool: {lims_raw!r}")
-        v0, v1 = float(lims_raw[0]), float(lims_raw[1])
-        if not (math.isfinite(v0) and math.isfinite(v1)):
-            raise ValueError(f"{field_name} must be finite, got {lims_raw!r}")
-        return v0, v1
 
     def _side_cfg_is_inverted(side_c: Dict[str, Any], *, side_name: str) -> bool:
         lims_c = side_c.get("limits")
@@ -3785,17 +3795,11 @@ def _compile_universal_chart_grammar(
         )
         y1_cats = y1_cfg.get("categories")
         has_hm_y1 = any(ly.mark == "matrix_heatmap" and ly.y_axis == "y1" for ly in p_layers)
-        y1_lims_val: Optional[Tuple[float, float]] = None
-        if y1_cfg.get("limits") is not None:
-            raw_y1_l = y1_cfg["limits"]
-            if not isinstance(raw_y1_l, (list, tuple)) or len(raw_y1_l) != 2:
-                raise ValueError(f"y1_axis.limits must have 2 elements, got {raw_y1_l!r}")
-            if isinstance(raw_y1_l[0], bool) or isinstance(raw_y1_l[1], bool):
-                raise ValueError(f"y1_axis.limits elements must be numeric, not bool: {raw_y1_l!r}")
-            lv0, lv1 = float(raw_y1_l[0]), float(raw_y1_l[1])
-            if not (math.isfinite(lv0) and math.isfinite(lv1)):
-                raise ValueError(f"y1_axis.limits must be finite, got {raw_y1_l!r}")
-            y1_lims_val = (lv0, lv1)
+        y1_lims_val: Optional[Tuple[float, float]] = (
+            _validate_limits_pair(y1_cfg["limits"], field_name="y1_axis.limits")
+            if y1_cfg.get("limits") is not None
+            else None
+        )
         y1_desc_limits = bool(y1_lims_val is not None and y1_lims_val[0] > y1_lims_val[1])
         if "invert" in y1_cfg and y1_cfg["invert"] is not None:
             y1_inv_val = bool(y1_cfg["invert"]) or y1_desc_limits
@@ -3853,17 +3857,11 @@ def _compile_universal_chart_grammar(
         y2_ax = None
         if has_y2 or y2_cfg is not None:
             y2_d = y2_cfg or {}
-            y2_lims_val: Optional[Tuple[float, float]] = None
-            if y2_d.get("limits") is not None:
-                raw_y2_l = y2_d["limits"]
-                if not isinstance(raw_y2_l, (list, tuple)) or len(raw_y2_l) != 2:
-                    raise ValueError(f"y2_axis.limits must have 2 elements, got {raw_y2_l!r}")
-                if isinstance(raw_y2_l[0], bool) or isinstance(raw_y2_l[1], bool):
-                    raise ValueError(f"y2_axis.limits elements must be numeric, not bool: {raw_y2_l!r}")
-                rv0, rv1 = float(raw_y2_l[0]), float(raw_y2_l[1])
-                if not (math.isfinite(rv0) and math.isfinite(rv1)):
-                    raise ValueError(f"y2_axis.limits must be finite, got {raw_y2_l!r}")
-                y2_lims_val = (rv0, rv1)
+            y2_lims_val: Optional[Tuple[float, float]] = (
+                _validate_limits_pair(y2_d["limits"], field_name="y2_axis.limits")
+                if y2_d.get("limits") is not None
+                else None
+            )
             y2_desc_limits = bool(y2_lims_val is not None and y2_lims_val[0] > y2_lims_val[1])
             y2_tp_cfg: Dict[str, Any] = dict(y2_d.get("tick_policy") or {}) if isinstance(y2_d.get("tick_policy"), dict) else {}
             y2_ax = AxisSpec(

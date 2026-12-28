@@ -590,11 +590,11 @@ def compute_panel_data_bounds(
             for s in ly.series:
                 xv_b = _finite_floats(s.x)
                 if xv_b:
-                    x_sp_b = max(max(xv_b) - min(xv_b), 1.0)
+                    x_sp_b = _scale_safe_positive_span(max(xv_b) - min(xv_b), *xv_b)
                     xs.extend([min(xv_b) - 0.08 * x_sp_b, max(xv_b) + 0.08 * x_sp_b])
                 yv_b = _finite_floats(s.y)
                 if yv_b:
-                    y_sp_b = max(max(yv_b) - min(yv_b), 1.0)
+                    y_sp_b = _scale_safe_positive_span(max(yv_b) - min(yv_b), *yv_b)
                     ys.extend([min(yv_b) - 0.08 * y_sp_b, max(yv_b) + 0.08 * y_sp_b])
             continue
         if ly.mark == "energy_step":
@@ -2896,7 +2896,7 @@ def compute_quantitative_y_nice_bounds(
     if any(ly.mark in ("stat_distribution", "stat_box_jitter", "violin_box") for ly in ax_layers):
         lo_s, hi_s = float(y_lo), float(y_hi)
         if hi_s <= lo_s:
-            hi_s = lo_s + 1.0
+            hi_s = lo_s + _scale_safe_positive_span(0.0, lo_s)
         ry_st = ot.compute_nice_axis_range(
             lo_s - 0.04 * (hi_s - lo_s),
             hi_s,
@@ -2909,7 +2909,7 @@ def compute_quantitative_y_nice_bounds(
 
     lo_v, hi_v = float(y_lo), float(y_hi)
     if hi_v <= lo_v:
-        hi_v = lo_v + 1.0
+        hi_v = lo_v + _scale_safe_positive_span(0.0, lo_v)
     span = hi_v - lo_v
 
     has_bar_mark = any("bar" in ly.mark for ly in ax_layers)

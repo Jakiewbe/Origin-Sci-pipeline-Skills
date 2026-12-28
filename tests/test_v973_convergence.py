@@ -2199,6 +2199,54 @@ class TestV973ConvergenceUnit(unittest.TestCase):
         self.assertEqual(fig_cg_both.panels[0].y1_axis.limits, (100.0, 0.0))
         self.assertEqual(fig_cg_both.panels[0].y2_axis.limits, (50.0, 0.0))
 
+        # Round-2 Full-Review Blocker #1: bubble_4d on sub-unit [0, 0.1] and sub-micro [0, 1e-7] MUST NOT inflate via 1.0 floor!
+        for scale_max in (0.1, 1e-7):
+            fig_b4d = cg.compile_config_to_figure_spec(
+                {
+                    "mode": "chart_grammar",
+                    "title": f"Bubble4D_{scale_max}",
+                    "x_axis": {"label": "X"},
+                    "y_axis": {"label": "Y"},
+                    "layers": [
+                        {
+                            "mark": "bubble_4d",
+                            "series": [
+                                {
+                                    "name": "B1",
+                                    "x": [0.0, scale_max],
+                                    "y": [0.0, scale_max],
+                                    "meta": {"size": [10.0, 20.0], "color_val": [1.0, 2.0]},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+            (bx_lo, bx_hi), (by_lo, by_hi) = ls.compute_panel_data_bounds(fig_b4d.panels[0], "y1")
+            self.assertAlmostEqual(bx_lo, -0.08 * scale_max, delta=1e-12 * scale_max)
+            self.assertAlmostEqual(bx_hi, 1.08 * scale_max, delta=1e-12 * scale_max)
+            self.assertAlmostEqual(by_lo, -0.08 * scale_max, delta=1e-12 * scale_max)
+            self.assertAlmostEqual(by_hi, 1.08 * scale_max, delta=1e-12 * scale_max)
+            ox_b, oy_b = ornd._infer_panel_xy_bounds(fig_b4d.panels[0], y_axis_filter="y1", reserve_top_legend_space=False)
+            self.assertLess(ox_b[1] - ox_b[0], 2.5 * scale_max, f"Renderer bubble_4d X blew up: {ox_b}")
+            self.assertLess(oy_b[1] - oy_b[0], 2.5 * scale_max, f"Renderer bubble_4d Y blew up: {oy_b}")
+
+        # Constant sub-micro zero-span data (1e-7) MUST scale by magnitude rather than +1.0!
+        ylo_const, yhi_const = ls.compute_quantitative_y_nice_bounds(fig_nb.panels[0], "y1", 1e-7, 1e-7)
+        self.assertLess(yhi_const - ylo_const, 5e-7, f"Constant 1e-7 data blew up to +1.0: {(ylo_const, yhi_const)}")
+
+        # Unified _validate_limits_pair rejects None element cleanly with ValueError (not TypeError)!
+        with self.assertRaisesRegex(ValueError, "y1_axis.limits"):
+            cg.compile_config_to_figure_spec(
+                {
+                    "mode": "chart_grammar",
+                    "title": "NoneLimit",
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "L", "limits": [None, 10.0]},
+                    "layers": [{"mark": "line", "series": [{"name": "L", "x": [1, 2], "y": [1, 2]}]}],
+                }
+            )
+
 
 class TestV973LiveOriginConvergence(unittest.TestCase):
     """Host live OriginPro 2024 gate validating inverted-Y headroom, sync-layout --panel-map, and UFF telemetry."""
