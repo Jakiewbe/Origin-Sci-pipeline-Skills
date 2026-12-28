@@ -5522,6 +5522,14 @@ def _render_dual_y_panel_page(
     top_100_pad_panel = 150.0 if (has_leg_any and bot_leg and top_leg) else (130.0 if has_leg_any else 100.0)
     x_b1, y1_bounds = _infer_panel_xy_bounds(panel, "y1", reserve_top_legend_space=has_leg_any)
     x_b2, y2_bounds = _infer_panel_xy_bounds(panel, "y2", reserve_top_legend_space=has_leg_any)
+    if (
+        panel.align_zero
+        and panel.y2_axis is not None
+        and panel.y1_axis.scale != "log10"
+        and panel.y2_axis.scale != "log10"
+        and bool(panel.y1_axis.invert) == bool(panel.y2_axis.invert)
+    ):
+        y1_bounds, y2_bounds = ls.align_dual_y_zero_bounds(y1_bounds, y2_bounds)
 
     cats = _extract_panel_categories(panel)
     n_cats = len(cats)
@@ -5584,7 +5592,7 @@ def _render_dual_y_panel_page(
         if is_cat_x and n_cats > 0:
             gl_target.lt_exec("layer.x.inc=1;")
 
-        if any(ly.mark == "bar_stacked_100pct" for ly in side_layers) and not ax_spec.invert:
+        if any(ly.mark == "bar_stacked_100pct" for ly in side_layers) and not ax_spec.invert and float(y_lim_use[0]) >= 0.0:
             eff_t100 = ob.apply_clamped_0_100_y_ticks(
                 op,
                 gp,

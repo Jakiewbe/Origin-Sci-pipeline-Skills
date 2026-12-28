@@ -21,6 +21,7 @@ import origin_theme as ot
 import tabular_core as tc
 from layout_solver import (
     _format_compose_panel_tag,
+    align_dual_y_zero_bounds,
     compose_axis_title_unit,
     expand_visual_top_headroom_bounds,
 )
@@ -2859,6 +2860,20 @@ def render_figure_spec_offline_preview(
                         # Single-source visual-top headroom expansion shared with Origin native renderer.
                         new_lo, new_hi = expand_visual_top_headroom_bounds(low, high, headroom_frac=0.25)
                         ax.set_ylim(new_lo, new_hi)
+
+            if (
+                ax2 is not None
+                and y1_spec is not None
+                and y2_spec is not None
+                and bool(getattr(panel, "align_zero", False))
+                and ax.get_yscale() == "linear"
+                and ax2.get_yscale() == "linear"
+                and bool(getattr(y1_spec, "invert", False)) == bool(getattr(y2_spec, "invert", False))
+            ):
+                inv_dual = bool(getattr(y1_spec, "invert", False))
+                (al1_lo, al1_hi), (al2_lo, al2_hi) = align_dual_y_zero_bounds(ax.get_ylim(), ax2.get_ylim())
+                ax.set_ylim((al1_hi, al1_lo) if inv_dual else (al1_lo, al1_hi))
+                ax2.set_ylim((al2_hi, al2_lo) if inv_dual else (al2_lo, al2_hi))
 
         if draft:
             preview_dpi = 120

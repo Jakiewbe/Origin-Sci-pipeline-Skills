@@ -40,6 +40,7 @@ from layout_solver import (
     _normalize_inner_label_mode,
     _normalize_positive_ratios,
     _normalize_share_axis_mode,
+    align_dual_y_zero_bounds,
     expand_visual_top_headroom_bounds,
     _quantize_rect_mm_to_lu,
     _to_jsonable,
@@ -2196,19 +2197,26 @@ def _compile_dual_y_combo(
     else:
         right_color = right_layer.series[0].color or "#D84B5C"
 
-    def _side_cfg_is_inverted(side_c: Dict[str, Any]) -> bool:
-        if bool(side_c.get("invert", False)):
-            return True
-        lims_c = side_c.get("limits")
-        if isinstance(lims_c, (list, tuple)) and len(lims_c) == 2:
-            try:
-                return float(lims_c[0]) > float(lims_c[1])
-            except (TypeError, ValueError):
-                return False
-        return False
+    def _validate_limits_pair(lims_raw: Any, *, field_name: str) -> Tuple[float, float]:
+        if not isinstance(lims_raw, (list, tuple)) or len(lims_raw) != 2:
+            raise ValueError(f"{field_name} must have 2 elements, got {lims_raw!r}")
+        if isinstance(lims_raw[0], bool) or isinstance(lims_raw[1], bool):
+            raise ValueError(f"{field_name} elements must be numeric, not bool: {lims_raw!r}")
+        v0, v1 = float(lims_raw[0]), float(lims_raw[1])
+        if not (math.isfinite(v0) and math.isfinite(v1)):
+            raise ValueError(f"{field_name} must be finite, got {lims_raw!r}")
+        return v0, v1
 
-    left_invert = _side_cfg_is_inverted(left_cfg)
-    right_invert = _side_cfg_is_inverted(right_cfg)
+    def _side_cfg_is_inverted(side_c: Dict[str, Any], *, side_name: str) -> bool:
+        lims_c = side_c.get("limits")
+        if lims_c is not None:
+            v0, v1 = _validate_limits_pair(lims_c, field_name=f"{side_name}.limits")
+            if v0 > v1:
+                return True
+        return bool(side_c.get("invert", False))
+
+    left_invert = _side_cfg_is_inverted(left_cfg, side_name="left_y")
+    right_invert = _side_cfg_is_inverted(right_cfg, side_name="right_y")
     if left_invert != right_invert:
         if "align_zero" in cfg and bool(cfg.get("align_zero")):
             raise ValueError(
@@ -2222,7 +2230,7 @@ def _compile_dual_y_combo(
     # Never pre-bake (0, 100) / positive top-pad limits when inverted or when explicit y_headroom_pct is active,
     # otherwise visual-top headroom & inverted legend padding would be skipped.
     y1_lims = (
-        tuple(left_cfg["limits"])
+        _validate_limits_pair(left_cfg["limits"], field_name="left_y.limits")
         if left_cfg.get("limits") is not None
         else (
             _compute_auto_zero_aligned_limits(left_layer)
@@ -2231,7 +2239,7 @@ def _compile_dual_y_combo(
         )
     )
     y2_lims = (
-        tuple(right_cfg["limits"])
+        _validate_limits_pair(right_cfg["limits"], field_name="right_y.limits")
         if right_cfg.get("limits") is not None
         else (
             _compute_auto_zero_aligned_limits(right_layer)
@@ -2240,10 +2248,12 @@ def _compile_dual_y_combo(
         )
     )
     if align_zero:
-        def _include_zero_preserve_order(lims_in: Optional[Tuple[Any, ...]]) -> Optional[Tuple[float, float]]:
-            if lims_in is None or len(lims_in) != 2:
+        def _include_zero_preserve_order(
+            lims_in: Optional[Tuple[Any, ...]], *, field_name: str
+        ) -> Optional[Tuple[float, float]]:
+            if lims_in is None:
                 return None
-            v0, v1 = float(lims_in[0]), float(lims_in[1])
+            v0, v1 = _validate_limits_pair(lims_in, field_name=field_name)
             lo_v, hi_v = min(v0, v1), max(v0, v1)
             if lo_v > 0.0:
                 lo_v = 0.0
@@ -2251,8 +2261,8 @@ def _compile_dual_y_combo(
                 hi_v = 0.0
             return (hi_v, lo_v) if v0 > v1 else (lo_v, hi_v)
 
-        y1_lims = _include_zero_preserve_order(y1_lims)
-        y2_lims = _include_zero_preserve_order(y2_lims)
+        y1_lims = _include_zero_preserve_order(y1_lims, field_name="left_y.limits")
+        y2_lims = _include_zero_preserve_order(y2_lims, field_name="right_y.limits")
 
     y1_ax = AxisSpec(
         which="y1",
@@ -9644,6 +9654,24 @@ def compile_config_to_figure_spec(
                         )
                         if hi_lim > lo_lim:
                             ax_obj.limits = (round(lo_lim, 6), round(hi_lim, 6))
+
+        # Jointly align dual-Y zero fractions whenever align_zero=True and both linear axes have resolved limits.
+        if (
+            pnl_sp.align_zero
+            and pnl_sp.y2_axis is not None
+            and pnl_sp.y1_axis.limits is not None
+            and pnl_sp.y2_axis.limits is not None
+            and pnl_sp.y1_axis.scale != "log10"
+            and pnl_sp.y2_axis.scale != "log10"
+            and bool(pnl_sp.y1_axis.invert) == bool(pnl_sp.y2_axis.invert)
+        ):
+            y1_desc = float(pnl_sp.y1_axis.limits[0]) > float(pnl_sp.y1_axis.limits[1])
+            y2_desc = float(pnl_sp.y2_axis.limits[0]) > float(pnl_sp.y2_axis.limits[1])
+            (a1_lo, a1_hi), (a2_lo, a2_hi) = align_dual_y_zero_bounds(
+                pnl_sp.y1_axis.limits, pnl_sp.y2_axis.limits
+            )
+            pnl_sp.y1_axis.limits = (a1_hi, a1_lo) if y1_desc else (a1_lo, a1_hi)
+            pnl_sp.y2_axis.limits = (a2_hi, a2_lo) if y2_desc else (a2_lo, a2_hi)
 
     if isinstance(work_cfg.get("export"), dict) or work_cfg.get("trim_pad_px") is not None:
         fig_spec.meta["export_spec"] = ot.resolve_export_spec(work_cfg, journal_spec=fig_spec.journal_spec)

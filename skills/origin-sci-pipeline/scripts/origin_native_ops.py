@@ -17,6 +17,7 @@ Layering invariants:
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import hashlib
 import io
@@ -4208,14 +4209,29 @@ def _atomic_move_no_overwrite(
         os.link(staged_src.name, dst_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         try:
             os.unlink(staged_src.name, dir_fd=dir_fd)
-        except OSError:
-            pass
+        except OSError as exc:
+            oc.record_compat_warning(
+                f"Committed {dst_path.name} atomically, but failed to unlink temp hardlink {staged_src.name}: {exc}"
+            )
         return
     os.link(str(staged_src), str(dst_path))
     try:
         os.unlink(str(staged_src))
-    except OSError:
-        pass
+    except OSError as exc:
+        oc.record_compat_warning(
+            f"Committed {dst_path.name} atomically, but failed to unlink temp hardlink {staged_src.name}: {exc}"
+        )
+
+
+_UNSUPPORTED_FSYNC_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if e is not None
+)
 
 
 def _atomic_copy_verified_derived_file(
@@ -4257,8 +4273,9 @@ def _atomic_copy_verified_derived_file(
                 f_out.flush()
                 try:
                     os.fsync(f_out.fileno())
-                except OSError:
-                    pass
+                except OSError as fsync_exc:
+                    if getattr(fsync_exc, "errno", None) not in _UNSUPPORTED_FSYNC_ERRNOS:
+                        raise
             try:
                 st_src = os.stat(src_file)
                 if posix_fd is not None:

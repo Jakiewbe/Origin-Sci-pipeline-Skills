@@ -2682,6 +2682,57 @@ def expand_visual_top_headroom_bounds(
     return a, max(b, req_top)
 
 
+def align_dual_y_zero_bounds(
+    bounds1: Tuple[float, float],
+    bounds2: Tuple[float, float],
+) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """
+    Single-source joint solver aligning `0.0` at the exact same relative axis fraction
+    `-lo / (hi - lo)` across two linear dual-Y bounds without clipping data or headroom.
+
+    Inputs may be ascending or descending; returns ascending `(lo1, hi1), (lo2, hi2)` pairs
+    satisfying `lo1 <= 0 <= hi1`, `lo2 <= 0 <= hi2`, and `-lo1 / (hi1 - lo1) == -lo2 / (hi2 - lo2)`.
+    """
+    lo1, hi1 = min(float(bounds1[0]), float(bounds1[1])), max(float(bounds1[0]), float(bounds1[1]))
+    lo2, hi2 = min(float(bounds2[0]), float(bounds2[1])), max(float(bounds2[0]), float(bounds2[1]))
+    if not (math.isfinite(lo1) and math.isfinite(hi1) and math.isfinite(lo2) and math.isfinite(hi2)):
+        return (lo1, hi1), (lo2, hi2)
+    if hi1 <= lo1 or hi2 <= lo2:
+        return (lo1, hi1), (lo2, hi2)
+
+    if lo1 > 0.0:
+        lo1 = 0.0
+    elif hi1 < 0.0:
+        hi1 = 0.0
+    if lo2 > 0.0:
+        lo2 = 0.0
+    elif hi2 < 0.0:
+        hi2 = 0.0
+
+    if hi1 > 0.0 and hi2 > 0.0:
+        r_star = max((-lo1) / hi1, (-lo2) / hi2)
+        lo1 = min(lo1, -r_star * hi1)
+        lo2 = min(lo2, -r_star * hi2)
+    elif hi1 == 0.0 and hi2 == 0.0:
+        pass
+    elif hi1 == 0.0 and hi2 > 0.0:
+        r2 = (-lo2) / hi2
+        if r2 > 0.0:
+            hi1 = (-lo1) / r2
+        else:
+            hi1 = -lo1
+            lo2 = -hi2
+    elif hi2 == 0.0 and hi1 > 0.0:
+        r1 = (-lo1) / hi1
+        if r1 > 0.0:
+            hi2 = (-lo2) / r1
+        else:
+            hi2 = -lo2
+            lo1 = -hi1
+
+    return (round(lo1, 6), round(hi1, 6)), (round(lo2, 6), round(hi2, 6))
+
+
 def compute_colorbar_title_x_pct(
     spec_x_pct: float,
     bar_w_pct: float,

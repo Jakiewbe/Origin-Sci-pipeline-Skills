@@ -1330,6 +1330,153 @@ class TestV973ConvergenceUnit(unittest.TestCase):
         self.assertEqual(fig_dpos.panels[0].y1_axis.limits, (100.0, 0.0))
         self.assertEqual(fig_dpos.panels[0].y2_axis.limits, (50.0, 0.0))
 
+    def test_12_round5_astra_fsync_limits_validation_and_joint_zero_solver(self):
+        import errno
+
+        def _zero_frac(lims):
+            lo, hi = min(float(lims[0]), float(lims[1])), max(float(lims[0]), float(lims[1]))
+            return (-lo) / (hi - lo)
+
+        # Blocker #1: Real os.fsync() I/O failure (EIO) MUST abort commit & preserve original file!
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r5_b1_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            out_ex = base / "target_keep.opju"
+            ref_p.write_bytes(b"REF_DATA")
+            tgt_p.write_bytes(b"TGT_DATA")
+            out_ex.write_bytes(b"ORIGINAL_SACRED_OPJU")
+            fake_snap = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [{"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]}],
+            }
+
+            class _FakeOp5:
+                def new(self):
+                    pass
+
+                def lt_exec(self, _cmd):
+                    pass
+
+            @contextlib.contextmanager
+            def _fake_sess5(s_state):
+                s_state["entered"] = True
+                yield _FakeOp5()
+
+            with (
+                mock.patch.object(ono.os, "fsync", side_effect=OSError(errno.EIO, "Simulated disk EIO")),
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess5),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value=fake_snap),
+                mock.patch.object(ono.oc, "compose_layout_set_obj_rect", return_value=None),
+                mock.patch.object(ono.ob, "save_working_project", side_effect=lambda _op, dst, **_k: Path(dst).write_bytes(b"NEW_OPJU")),
+            ):
+                res_eio = ono.sync_compose_layout(ref_p, tgt_p, output_opju=out_ex, overwrite=True)
+            self.assertEqual(res_eio["status"], "error")
+            self.assertFalse(res_eio["opju_committed"])
+            self.assertEqual(out_ex.read_bytes(), b"ORIGINAL_SACRED_OPJU")
+            self.assertFalse(any(p.name.startswith(".") and ".tmp" in p.name for p in base.iterdir()))
+
+            # Unsupported EINVAL on fsync still commits cleanly
+            src_ok = base / "src_ok.bin"
+            dst_ok = base / "dst_ok.bin"
+            src_ok.write_bytes(b"SYNC_OK")
+            with mock.patch.object(ono.os, "fsync", side_effect=OSError(errno.EINVAL, "fsync unsupported")):
+                ono._atomic_copy_verified_derived_file(src_ok, dst_ok, label="test_einval", overwrite=False, anchor_dir=base)
+            self.assertEqual(dst_ok.read_bytes(), b"SYNC_OK")
+
+            # Suggestion #1: POSIX post-link unlink failure records compat warning instead of silent swallow
+            oc.reset_session_compat_state()
+            with (
+                mock.patch.object(ono.os, "name", "posix"),
+                mock.patch.object(ono.os, "link", return_value=None),
+                mock.patch.object(ono.os, "unlink", side_effect=OSError(errno.EACCES, "mock unlink fail")),
+            ):
+                ono._atomic_move_no_overwrite(base / ".tmp_staged", base / "final.opju", dir_fd=None)
+            warns_after = oc.get_session_compat_warnings()
+            self.assertTrue(any("temp hardlink" in w for w in warns_after), warns_after)
+
+        # Blocker #2: Invalid limits length & NaN/Inf MUST raise ValueError in dual_y_combo (never silently drop/clamp!)
+        base_dy = {
+            "mode": "dual_y_combo",
+            "title": "BadLims",
+            "categories": ["C1", "C2"],
+            "align_zero": True,
+            "left_y": {"geom": "line_scatter", "label": "L", "series": [{"name": "L", "y": [20, 80]}]},
+            "right_y": {"geom": "line_scatter", "label": "R", "series": [{"name": "R", "y": [10, 50]}]},
+        }
+        for bad_lims in ([-5, 1, 2], [1, float("nan")], [float("-inf"), 10], [True, 10], [5]):
+            cfg_bad = json.loads(json.dumps(base_dy))
+            cfg_bad["left_y"]["limits"] = bad_lims
+            with self.assertRaises(ValueError, msg=f"Must reject invalid limits={bad_lims!r}"):
+                cg.compile_config_to_figure_spec(cfg_bad)
+
+        # Blocker #3: ALL 3 Astra dual-Y align_zero=True counterexamples + negative/mixed regimes!
+        # Case 3a: Left explicit [100, 10], Right auto [10, 50], invert=True, y_headroom_pct=20
+        cfg_3a = {
+            "mode": "dual_y_combo",
+            "title": "Astra3a",
+            "categories": ["C1", "C2"],
+            "align_zero": True,
+            "y_headroom_pct": 20.0,
+            "left_y": {"geom": "line_scatter", "limits": [100, 10], "label": "L", "series": [{"name": "L", "y": [20, 80]}]},
+            "right_y": {"geom": "line_scatter", "invert": True, "label": "R", "series": [{"name": "R", "y": [10, 50]}]},
+        }
+        fig_3a = cg.compile_config_to_figure_spec(cfg_3a)
+        self.assertAlmostEqual(_zero_frac(fig_3a.panels[0].y1_axis.limits), _zero_frac(fig_3a.panels[0].y2_axis.limits), places=5)
+        self.assertEqual(fig_3a.panels[0].y1_axis.limits, (100.0, -20.0))
+
+        # Case 3b: Left data [20, 80], Right mixed data [-10, 50], both invert=True, y_headroom_pct=20
+        cfg_3b = {
+            "mode": "dual_y_combo",
+            "title": "Astra3b",
+            "categories": ["C1", "C2"],
+            "align_zero": True,
+            "y_headroom_pct": 20.0,
+            "left_y": {"geom": "line_scatter", "invert": True, "label": "L", "series": [{"name": "L", "y": [20, 80]}]},
+            "right_y": {"geom": "line_scatter", "invert": True, "label": "R", "series": [{"name": "R", "y": [-10, 50]}]},
+        }
+        fig_3b = cg.compile_config_to_figure_spec(cfg_3b)
+        self.assertAlmostEqual(_zero_frac(fig_3b.panels[0].y1_axis.limits), _zero_frac(fig_3b.panels[0].y2_axis.limits), places=5)
+        self.assertLessEqual(min(fig_3b.panels[0].y2_axis.limits), -10.0)
+        self.assertGreaterEqual(max(fig_3b.panels[0].y1_axis.limits), 80.0)
+
+        # Case 3c: Asymmetric headroom (left 20%, right 10%), both invert=True
+        cfg_3c = {
+            "mode": "dual_y_combo",
+            "title": "Astra3c",
+            "categories": ["C1", "C2"],
+            "align_zero": True,
+            "left_y": {"geom": "line_scatter", "invert": True, "y_headroom_pct": 20.0, "label": "L", "series": [{"name": "L", "y": [20, 80]}]},
+            "right_y": {"geom": "line_scatter", "invert": True, "y_headroom_pct": 10.0, "label": "R", "series": [{"name": "R", "y": [10, 50]}]},
+        }
+        fig_3c = cg.compile_config_to_figure_spec(cfg_3c)
+        self.assertAlmostEqual(_zero_frac(fig_3c.panels[0].y1_axis.limits), _zero_frac(fig_3c.panels[0].y2_axis.limits), places=5)
+
+        # Case 3d: Joint solver negative-only vs positive-only / mixed-sign regimes
+        nb1, nb2 = ls.align_dual_y_zero_bounds((-50.0, 0.0), (0.0, 50.0))
+        self.assertAlmostEqual(_zero_frac(nb1), 0.5, places=5)
+        self.assertAlmostEqual(_zero_frac(nb2), 0.5, places=5)
+        mb1, mb2 = ls.align_dual_y_zero_bounds((-50.0, 0.0), (-10.0, 50.0))
+        self.assertAlmostEqual(_zero_frac(mb1), _zero_frac(mb2), places=5)
+        self.assertEqual(mb2, (-10.0, 50.0))
+
+        # Case 3e: Offline preview dual-Y aligns zero even when legend_style="none"
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r5_plt_") as td:
+            cfg_off_dy = {
+                **cfg_3b,
+                "legend_style": "none",
+                "output_dir": td,
+            }
+            fig_off = cg.compile_config_to_figure_spec(cfg_off_dy)
+            qa_snap_dy: dict = {}
+            out_files = plt_off.render_figure_spec_offline_preview(fig_off, Path(td), qa_snapshot=qa_snap_dy)
+            self.assertTrue(out_files)
+            self.assertEqual(qa_snap_dy.get("preview_fidelity"), "approximate_offline")
+
 
 class TestV973LiveOriginConvergence(unittest.TestCase):
     """Host live OriginPro 2024 gate validating inverted-Y headroom, sync-layout --panel-map, and UFF telemetry."""
@@ -1536,7 +1683,7 @@ class TestV973LiveOriginConvergence(unittest.TestCase):
             self.assertGreater(inv100_y["from"], inv100_y["to"], f"Live inverted 100% stack overwritten: {inv100_y}")
             self.assertLess(inv100_y["to"], -5.0, f"Live inverted 100% stack missing visual-top headroom: {inv100_y}")
 
-            # Verify live dual-Y inverted plot renders cleanly with zero UFF drift
+            # Verify live dual-Y inverted plot renders cleanly with aligned zero lines & zero UFF drift (Suggestion #2)
             fig_dual = cg.compile_config_to_figure_spec(
                 {
                     "mode": "chart_grammar",
@@ -1544,6 +1691,7 @@ class TestV973LiveOriginConvergence(unittest.TestCase):
                     "output_dir": str(base / "src_dual"),
                     "journal_spec": "nature_single_89mm",
                     "legend_style": "interior_top",
+                    "align_zero": True,
                     "x_axis": {"label": "Step"},
                     "y1_axis": {"label": "Depth", "invert": True},
                     "y2_axis": {"label": "Temp", "invert": True},
@@ -1558,8 +1706,22 @@ class TestV973LiveOriginConvergence(unittest.TestCase):
             self.assertEqual(res_dual["origin_compat"]["uff_hygiene_guard"]["status"], "restored")
             dual_layers = res_dual["opju_snapshot"]["graphs"][0]["layers"]
             self.assertGreaterEqual(len(dual_layers), 2)
-            self.assertGreater(dual_layers[0]["axes"]["y"]["from"], dual_layers[0]["axes"]["y"]["to"])
-            self.assertGreater(dual_layers[1]["axes"]["y"]["from"], dual_layers[1]["axes"]["y"]["to"])
+            y1_ax_live = dual_layers[0]["axes"]["y"]
+            y2_ax_live = dual_layers[1]["axes"]["y"]
+            self.assertGreater(y1_ax_live["from"], y1_ax_live["to"])
+            self.assertGreater(y2_ax_live["from"], y2_ax_live["to"])
+            self.assertLessEqual(y1_ax_live["to"], 0.0)
+            self.assertGreaterEqual(y1_ax_live["from"], 100.0)
+            self.assertLessEqual(y2_ax_live["to"], 0.0)
+            self.assertGreaterEqual(y2_ax_live["from"], 50.0)
+            zf1_live = (0.0 - y1_ax_live["to"]) / (y1_ax_live["from"] - y1_ax_live["to"])
+            zf2_live = (0.0 - y2_ax_live["to"]) / (y2_ax_live["from"] - y2_ax_live["to"])
+            self.assertAlmostEqual(
+                zf1_live,
+                zf2_live,
+                places=3,
+                msg=f"Live OriginPro dual-Y zero lines misaligned: y1={y1_ax_live} ({zf1_live:.4f}), y2={y2_ax_live} ({zf2_live:.4f})",
+            )
 
 
 if __name__ == "__main__":
