@@ -505,8 +505,10 @@ def _open_fresh_origin_handle(
                             not owned_pids
                             or (
                                 os.name == "nt"
-                                and out_creation_times is not None
-                                and any(int(p) not in out_creation_times for p in owned_pids)
+                                and (
+                                    out_creation_times is None
+                                    or any(int(p) not in out_creation_times for p in owned_pids)
+                                )
                             )
                         ):
                             uff_guard.mark_foreign_origin_seen()

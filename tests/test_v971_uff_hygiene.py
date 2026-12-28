@@ -1207,6 +1207,20 @@ class TestV971UffHygiene(unittest.TestCase):
             self.assertIn(f"File1={real_opju}\rtag\n", patched_mr)
             self.assertIn("File2=\rkeep\n", patched_mr)
 
+            # Trailing horizontal tab (\t) must NOT mask a real missing_target entry
+            missing_tab = base / "DoesNotExist_R5.opju"
+            mr_tab = (
+                "[Recent File List]\r\n"
+                f"File1={missing_tab}\t\r\n"
+                f"File2={real_opju}\r\n"
+            )
+            (uff / "MRFiles.ini").write_bytes(b"\xff\xfe" + mr_tab.encode("utf-16-le"))
+            mp_tab = oc._analyze_and_patch_mrfiles_ini(
+                uff / "MRFiles.ini", uff_root=uff, include_external_roots=[], remove_all_external=False
+            )
+            self.assertEqual(mp_tab["polluted_count"], 1)
+            self.assertNotIn("DoesNotExist_R5.opju", mp_tab["patched_bytes"][2:].decode("utf-16-le"))
+
         # 6. Blocker #6: Anonymized audit strips spaced/UNC/repr-escaped OS paths (verified on parsed JSON values!)
         def _collect_strings(obj):
             if isinstance(obj, str):
@@ -1260,9 +1274,13 @@ class TestV971UffHygiene(unittest.TestCase):
             self.assertNotIn(in_path, patched)
 
     def test_18_round4_blockers_all_5_astra_counterexamples_and_pinned_handle_mock(self):
-        # 1a. Blocker #1a: Unicode Kelvin sign 'K' (U+212A) MUST NOT match 'K' in path containment or rollback!
+        # 1a. Blocker #1a: Unicode Kelvin sign 'K' (U+212A) & non-BMP surrogate pairs MUST NOT bypass path containment!
         self.assertFalse(oc._path_under_root("D:\\Work\\\u212a\\MRFiles.ini", "D:\\Work\\K", _is_windows=True))
         self.assertTrue(oc._path_under_root("D:\\Work\\k\\MRFiles.ini", "D:\\Work\\K", _is_windows=True))
+        # Non-BMP emoji + drive-letter case difference must NOT truncate trailing separator in CompareStringOrdinal!
+        self.assertFalse(oc._path_under_root("d:\\\U0001f4c1\\UFF_EVIL\\foo.ini", "D:\\\U0001f4c1\\UFF", _is_windows=True))
+        self.assertFalse(oc._path_under_root("d:\\\U0001f4c1\U0001f52c\\UFF_EVIL\\foo.ini", "D:\\\U0001f4c1\U0001f52c\\UFF", _is_windows=True))
+        self.assertTrue(oc._path_under_root("d:\\\U0001f4c1\\UFF\\sub\\foo.ini", "D:\\\U0001f4c1\\UFF", _is_windows=True))
         with tempfile.TemporaryDirectory(prefix="uff_hyg_r4_kelvin_") as td:
             base = Path(td)
             dir_k = base / "K"

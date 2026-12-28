@@ -8380,8 +8380,10 @@ def _win32_create_new_exclusive_write(target: Path, data: bytes) -> None:
         while written < total:
             chunk = data[written : written + 65536]
             n_out = wintypes.DWORD(0)
-            if not kernel32.WriteFile(handle, chunk, len(chunk), ctypes.byref(n_out), None) or n_out.value == 0:
+            if not kernel32.WriteFile(handle, chunk, len(chunk), ctypes.byref(n_out), None):
                 raise ctypes.WinError(ctypes.get_last_error())
+            if n_out.value == 0:
+                raise OSError(f"Short write to '{target.name}'")
             written += int(n_out.value)
         if not kernel32.FlushFileBuffers(handle):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -8534,8 +8536,10 @@ def _win32_exclusive_cas_write(
             while written < total:
                 chunk = payload[written : written + 65536]
                 n_out = wintypes.DWORD(0)
-                if not kernel32.WriteFile(handle, chunk, len(chunk), ctypes.byref(n_out), None) or n_out.value == 0:
+                if not kernel32.WriteFile(handle, chunk, len(chunk), ctypes.byref(n_out), None):
                     raise ctypes.WinError(ctypes.get_last_error())
+                if n_out.value == 0:
+                    raise OSError(f"Short write to '{target.name}'")
                 written += int(n_out.value)
             if not kernel32.SetEndOfFile(handle):
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -8649,23 +8653,42 @@ def _atomic_write_bytes(
         fd = os.open(str(target), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            existing = os.pread(fd, max(1, os.fstat(fd).st_size), 0) if os.fstat(fd).st_size > 0 else b""
+            existing_buf = bytearray()
+            offset = 0
+            while True:
+                chunk = os.pread(fd, 65536, offset)
+                if not chunk:
+                    break
+                existing_buf.extend(chunk)
+                offset += len(chunk)
+            existing = bytes(existing_buf)
             cur_sha = _sha256_bytes(existing)
             if cur_sha != expected_existing_sha256:
                 raise RuntimeError(
                     f"ERR_UFF_TOCTOU_MODIFIED: File '{target.name}' changed on disk before exclusive write "
                     f"(expected {expected_existing_sha256}, got {cur_sha})."
                 )
-            os.lseek(fd, 0, os.SEEK_SET)
-            view = memoryview(data)
-            written = 0
-            while written < len(view):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError(f"Short write to '{target.name}'")
-                written += n
-            os.ftruncate(fd, len(data))
-            os.fsync(fd)
+
+            def _posix_rewrite_locked(payload: bytes) -> None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(f"Short write to '{target.name}'")
+                    written += n
+                os.ftruncate(fd, len(payload))
+                os.fsync(fd)
+
+            try:
+                _posix_rewrite_locked(data)
+            except Exception:
+                try:
+                    _posix_rewrite_locked(existing)
+                except Exception:
+                    pass
+                raise
         finally:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -8843,10 +8866,10 @@ def _win_ordinal_equal(a: str, b: str) -> bool:
     """
     Windows NTFS ordinal case-insensitive string equality via Win32 `CompareStringOrdinal`
     (treats `'K'` == `'k'` and `'K'` != `'K'` U+212A, matching Windows kernel rules).
+    Uses UTF-16 `WCHAR` unit counts (`len(s.encode('utf-16-le', errors='surrogatepass')) // 2`)
+    so non-BMP characters (surrogate pairs) never truncate trailing characters.
     Falls back to pure-ASCII case-folding when simulating Windows paths on non-Windows hosts.
     """
-    if len(a) != len(b):
-        return False
     if a == b:
         return True
     if os.name == "nt":
@@ -8854,14 +8877,20 @@ def _win_ordinal_equal(a: str, b: str) -> bool:
             import ctypes
             from ctypes import wintypes
 
+            cch_a = len(a.encode("utf-16-le", errors="surrogatepass")) // 2
+            cch_b = len(b.encode("utf-16-le", errors="surrogatepass")) // 2
+            if cch_a != cch_b:
+                return False
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CompareStringOrdinal.restype = ctypes.c_int
             kernel32.CompareStringOrdinal.argtypes = [
                 wintypes.LPCWSTR, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_int, wintypes.BOOL,
             ]
-            return int(kernel32.CompareStringOrdinal(a, len(a), b, len(b), True)) == 2
+            return int(kernel32.CompareStringOrdinal(a, cch_a, b, cch_b, True)) == 2
         except Exception:
             pass
+    if len(a) != len(b):
+        return False
     # Pure ASCII case-fold fallback (never folds non-ASCII like U+212A Kelvin sign into 'k')
     for ca, cb in zip(a, b):
         if ca == cb:
@@ -9626,7 +9655,7 @@ def _analyze_and_patch_mrfiles_ini(
                 eq_sep = m_f.group(2)
                 raw_rhs = m_f.group(3)
                 val = raw_rhs.strip(" \t")
-                has_ctrl = any(ord(ch) < 32 for ch in raw_rhs)
+                has_ctrl = any(ord(ch) < 32 for ch in val)
                 reason: Optional[str] = None
                 if _is_automation_temp_path(val) or _matches_any_external_root(val, include_external_roots):
                     reason = "automation_or_selected_external"
