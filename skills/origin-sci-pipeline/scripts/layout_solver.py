@@ -697,7 +697,8 @@ def compute_panel_data_bounds(
     if sig_bracket_ys:
         max_sig_y = max(sig_bracket_ys)
         min_base_y = min(ys) if ys else 0.0
-        base_span = max(max_sig_y - min(0.0, min_base_y), (max(ys) - min_base_y) if ys else 1.0, 1e-6)
+        raw_sig_sp = max(max_sig_y - min(0.0, min_base_y), (max(ys) - min_base_y) if ys else 0.0)
+        base_span = _scale_safe_positive_span(raw_sig_sp, max_sig_y, min_base_y)
         ys.append(max_sig_y + 0.14 * base_span)
 
     if not xs:
@@ -2732,6 +2733,15 @@ def axis_data_to_frac(
     return (v - a) / (b - a)
 
 
+def _scale_safe_positive_span(raw_span: float, *ref_vals: float) -> float:
+    """Return `raw_span` when strictly positive (preserving sub-micro/sub-nano scales), falling back only on degenerate 0-span."""
+    sp = float(raw_span)
+    if math.isfinite(sp) and sp > 0.0:
+        return sp
+    mag = max((abs(float(v)) for v in ref_vals if v is not None and math.isfinite(float(v))), default=0.0)
+    return (mag * 0.1) if mag > 0.0 else 1.0
+
+
 def expand_visual_top_headroom_bounds(
     lo: float,
     hi: float,
@@ -2760,20 +2770,20 @@ def expand_visual_top_headroom_bounds(
     if a > b:
         # Already inverted limits: `a` = visual bottom, `b` = visual top (smaller value)
         anchor_top = b if data_min is None else min(float(data_min), a)
-        span = max(a - anchor_top, a - b, 1e-6)
+        span = _scale_safe_positive_span(max(a - anchor_top, a - b), a, b, anchor_top)
         req_top = anchor_top - frac * span
         return a, min(b, req_top)
 
     if invert:
         # Data-ordered bounds on an inverted Y axis: `a` = visual top (smaller value), `b` = visual bottom
         anchor_top = a if data_min is None else min(float(data_min), b)
-        span = max(b - anchor_top, b - a, 1e-6)
+        span = _scale_safe_positive_span(max(b - anchor_top, b - a), a, b, anchor_top)
         req_top = anchor_top - frac * span
         return min(a, req_top), b
 
     # Normal ascending Y axis: `a` = visual bottom, `b` = visual top (larger value)
     anchor_top = b if data_max is None else max(float(data_max), a)
-    span = max(anchor_top - a, b - a, 1e-6)
+    span = _scale_safe_positive_span(max(anchor_top - a, b - a), a, b, anchor_top)
     req_top = anchor_top + frac * span
     return a, max(b, req_top)
 
@@ -2938,7 +2948,7 @@ def compute_quantitative_y_nice_bounds(
     y_hi_eff = hi_v
     zero_anchor_below = False
     if has_bar_mark and lo_v < 0.0:
-        bar_full_sp = max(max(0.0, hi_v) - lo_v, 1e-6)
+        bar_full_sp = _scale_safe_positive_span(max(0.0, hi_v) - lo_v, hi_v, lo_v)
         y_lo_eff = lo_v - (0.24 if has_lbl else 0.10) * bar_full_sp
         y_hi_eff = max(0.0, hi_v)
     elif has_below_lbl and not has_bar_mark:

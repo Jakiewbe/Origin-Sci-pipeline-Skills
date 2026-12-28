@@ -3785,12 +3785,24 @@ def _compile_universal_chart_grammar(
         )
         y1_cats = y1_cfg.get("categories")
         has_hm_y1 = any(ly.mark == "matrix_heatmap" and ly.y_axis == "y1" for ly in p_layers)
+        y1_lims_val: Optional[Tuple[float, float]] = None
+        if y1_cfg.get("limits") is not None:
+            raw_y1_l = y1_cfg["limits"]
+            if not isinstance(raw_y1_l, (list, tuple)) or len(raw_y1_l) != 2:
+                raise ValueError(f"y1_axis.limits must have 2 elements, got {raw_y1_l!r}")
+            if isinstance(raw_y1_l[0], bool) or isinstance(raw_y1_l[1], bool):
+                raise ValueError(f"y1_axis.limits elements must be numeric, not bool: {raw_y1_l!r}")
+            lv0, lv1 = float(raw_y1_l[0]), float(raw_y1_l[1])
+            if not (math.isfinite(lv0) and math.isfinite(lv1)):
+                raise ValueError(f"y1_axis.limits must be finite, got {raw_y1_l!r}")
+            y1_lims_val = (lv0, lv1)
+        y1_desc_limits = bool(y1_lims_val is not None and y1_lims_val[0] > y1_lims_val[1])
         if "invert" in y1_cfg and y1_cfg["invert"] is not None:
-            y1_inv_val = bool(y1_cfg["invert"])
+            y1_inv_val = bool(y1_cfg["invert"]) or y1_desc_limits
         elif "y_invert" in p_cfg and p_cfg["y_invert"] is not None:
-            y1_inv_val = bool(p_cfg["y_invert"])
+            y1_inv_val = bool(p_cfg["y_invert"]) or y1_desc_limits
         else:
-            y1_inv_val = bool(has_hm_y1)
+            y1_inv_val = bool(has_hm_y1) or y1_desc_limits
         y1_tp_cfg: Dict[str, Any] = dict(y1_cfg.get("tick_policy") or {}) if isinstance(y1_cfg.get("tick_policy"), dict) else {}
         y1_headroom = y1_cfg.get("y_headroom_pct", p_cfg.get("y_headroom_pct", cfg.get("y_headroom_pct")))
         y1_show_ticks: Optional[bool] = None
@@ -3807,7 +3819,7 @@ def _compile_universal_chart_grammar(
                 "dual_y_left" if has_y2 else ("categorical" if y1_cats else "quantitative"),
             ),
             scale=y1_cfg.get("scale", "linear"),
-            limits=tuple(y1_cfg["limits"]) if y1_cfg.get("limits") is not None else None,
+            limits=y1_lims_val,
             invert=y1_inv_val,
             categories=y1_cats,
             color=y1_cfg.get("color", "#111111"),
@@ -3841,6 +3853,18 @@ def _compile_universal_chart_grammar(
         y2_ax = None
         if has_y2 or y2_cfg is not None:
             y2_d = y2_cfg or {}
+            y2_lims_val: Optional[Tuple[float, float]] = None
+            if y2_d.get("limits") is not None:
+                raw_y2_l = y2_d["limits"]
+                if not isinstance(raw_y2_l, (list, tuple)) or len(raw_y2_l) != 2:
+                    raise ValueError(f"y2_axis.limits must have 2 elements, got {raw_y2_l!r}")
+                if isinstance(raw_y2_l[0], bool) or isinstance(raw_y2_l[1], bool):
+                    raise ValueError(f"y2_axis.limits elements must be numeric, not bool: {raw_y2_l!r}")
+                rv0, rv1 = float(raw_y2_l[0]), float(raw_y2_l[1])
+                if not (math.isfinite(rv0) and math.isfinite(rv1)):
+                    raise ValueError(f"y2_axis.limits must be finite, got {raw_y2_l!r}")
+                y2_lims_val = (rv0, rv1)
+            y2_desc_limits = bool(y2_lims_val is not None and y2_lims_val[0] > y2_lims_val[1])
             y2_tp_cfg: Dict[str, Any] = dict(y2_d.get("tick_policy") or {}) if isinstance(y2_d.get("tick_policy"), dict) else {}
             y2_ax = AxisSpec(
                 which="y2",
@@ -3848,8 +3872,8 @@ def _compile_universal_chart_grammar(
                 unit=y2_d.get("unit"),
                 axis_kind="dual_y_right",
                 scale=y2_d.get("scale", "linear"),
-                limits=tuple(y2_d["limits"]) if y2_d.get("limits") is not None else None,
-                invert=bool(y2_d.get("invert", False)),
+                limits=y2_lims_val,
+                invert=bool(y2_d.get("invert", False)) or y2_desc_limits,
                 color=right_col,
                 major_step=float(y2_d["major_step"]) if y2_d.get("major_step") is not None else None,
                 tick_policy=y2_tp_cfg,
@@ -9623,7 +9647,12 @@ def compile_config_to_figure_spec(
                             else:
                                 lo_base = d_min
                                 d_min_eff = d_min
-                            span = max(d_max - d_min_eff, abs(d_max) * 0.1, 1e-9)
+                            raw_sp_inv = d_max - d_min_eff
+                            if raw_sp_inv > 0.0:
+                                span = raw_sp_inv
+                            else:
+                                mag_inv = max(abs(d_max), abs(d_min_eff))
+                                span = (mag_inv * 0.1) if mag_inv > 0.0 else 1.0
                             if anchor_zero_ax and d_max <= 0.0:
                                 hi_base = 0.0
                                 d_max_eff = 0.0
@@ -9637,7 +9666,12 @@ def compile_config_to_figure_spec(
                                 lo_base = 0.0
                                 d_min_eff = 0.0
                             else:
-                                span_tmp = max(d_max - d_min, abs(d_max) * 0.1, 1e-9)
+                                raw_sp_tmp = d_max - d_min
+                                if raw_sp_tmp > 0.0:
+                                    span_tmp = raw_sp_tmp
+                                else:
+                                    mag_tmp = max(abs(d_max), abs(d_min))
+                                    span_tmp = (mag_tmp * 0.1) if mag_tmp > 0.0 else 1.0
                                 lo_base = d_min - 0.04 * span_tmp
                                 d_min_eff = d_min
                             if anchor_zero_ax and d_max <= 0.0:

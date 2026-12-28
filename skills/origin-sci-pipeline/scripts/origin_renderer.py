@@ -8917,13 +8917,27 @@ def _render_multi_panel_composite_page(
                 y1_chk_b, y2_b = ls.align_dual_y_zero_bounds(y_b, y2_b)
                 if (
                     (y1_plan_eff is None or y1_plan_eff.share_group is None)
-                    and (abs(y1_chk_b[0] - min(y_b)) > 1e-12 or abs(y1_chk_b[1] - max(y_b)) > 1e-12)
+                    and not ls.axis_limits_match(y1_chk_b, y_b, scale=panel.y1_axis.scale)
                 ):
                     y_b = y1_chk_b
                     ob.activate_layer(op, gp, cur_lay_num)
                     yf_y1_fix, yt_y1_fix = (y_b[1], y_b[0]) if panel.y1_axis.invert else (y_b[0], y_b[1])
-                    gl_p.set_ylim(yf_y1_fix, yt_y1_fix)
-                    gl_p.lt_exec(f"layer.y.from={yf_y1_fix}; layer.y.to={yt_y1_fix};")
+                    step_y1_fix = (
+                        abs(float(panel.y1_axis.major_step))
+                        if (panel.y1_axis.major_step is not None and abs(float(panel.y1_axis.major_step)) > 0)
+                        else abs(float(ob.compute_nice_linear_step(y_b[0], y_b[1], max_ticks=5) or 0.0))
+                    )
+                    inc_y1_cmd = (
+                        f" layer.y.inc={(-step_y1_fix if panel.y1_axis.invert else step_y1_fix)};"
+                        if step_y1_fix > 0.0
+                        else ""
+                    )
+                    if panel.y1_axis.invert:
+                        gl_p.lt_exec(f"layer.y.from={yf_y1_fix}; layer.y.to={yt_y1_fix};{inc_y1_cmd}")
+                        gl_p.set_ylim(yf_y1_fix, yt_y1_fix)
+                    else:
+                        gl_p.set_ylim(yf_y1_fix, yt_y1_fix)
+                        gl_p.lt_exec(f"layer.y.from={yf_y1_fix}; layer.y.to={yt_y1_fix};{inc_y1_cmd}")
                     ob.activate_layer(op, gp, y2_lay_num)
             y2_b_rendered = y2_b
             yf_y2, yt_y2 = (y2_b[1], y2_b[0]) if y2_inv else (y2_b[0], y2_b[1])

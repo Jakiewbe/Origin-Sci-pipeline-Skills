@@ -2561,7 +2561,7 @@ def compute_nice_axis_range(
 
     lo = float(min(data_min, data_max))
     hi = float(max(data_min, data_max))
-    if math.isclose(lo, hi, rel_tol=1e-9, abs_tol=1e-12):
+    if math.isclose(lo, hi, rel_tol=1e-9, abs_tol=0.0):
         pad = max(abs(lo) * 0.1, 1.0)
         lo -= pad
         hi += pad
@@ -2591,7 +2591,12 @@ def compute_nice_axis_range(
         work_lo = max(0.0, lo - 0.18 * span_raw)
         work_hi = hi + (0.28 * span_raw if top_legend_headroom else 0.15 * span_raw)
 
-    work_span = max(work_hi - work_lo, 1e-9)
+    raw_work_span = work_hi - work_lo
+    if raw_work_span > 0.0:
+        work_span = raw_work_span
+    else:
+        mag_w = max(abs(work_hi), abs(work_lo))
+        work_span = (mag_w * 0.1) if mag_w > 0.0 else 1.0
     min_ticks, max_ticks = max(int(target_ticks[0]), 2), max(int(target_ticks[1]), 4)
     mid_ticks = 0.5 * (min_ticks + max_ticks)
 
@@ -2620,7 +2625,7 @@ def compute_nice_axis_range(
         if zero_anchor and lo >= 0.0 and lo <= 0.05 * work_span and zero_breath_frac > 0.0:
             breath = max(zero_breath_frac * (cand_to - 0.0), half_inc * 0.25)
             # Round breathing margin to a clean 0.1*inc or 0.5*inc grid
-            grid = min(half_inc, 10.0 ** math.floor(math.log10(max(breath, 1e-9))))
+            grid = min(half_inc, 10.0 ** math.floor(math.log10(max(breath, 1e-300))))
             cand_from = -math.ceil(breath / grid - 1e-9) * grid
 
         n_steps = (cand_to - cand_from) / inc
@@ -2640,12 +2645,17 @@ def compute_nice_axis_range(
     dp_to = _snap_dec_places(best_to)
     dec_places = min(max(dp, dp_from if best_from != 0.0 else 0, dp_to if best_to != 0.0 else 0), 3)
 
-    # Preserve full scientific precision for sub-micro scales (e.g. 1e-7 A) instead of rounding bounds to 0.0!
+    # Preserve full scientific precision across sub-micro, sub-nano, and femto scales without collapsing bounds to 0.0!
     step_mag_dp = (-math.floor(math.log10(max(abs(best_inc), 1e-300))) + 4) if best_inc != 0.0 else 4
-    sig_dp = min(15, max(dec_places + 2, step_mag_dp))
-    best_from_r = round(best_from, sig_dp)
-    best_to_r = round(best_to, sig_dp)
-    best_inc_r = round(best_inc, min(15, max(dp + 2, step_mag_dp)))
+    if step_mag_dp <= 15:
+        sig_dp = max(dec_places + 2, step_mag_dp)
+        best_from_r = round(best_from, sig_dp)
+        best_to_r = round(best_to, sig_dp)
+        best_inc_r = round(best_inc, max(dp + 2, step_mag_dp))
+    else:
+        best_from_r = float(f"{best_from:.10g}")
+        best_to_r = float(f"{best_to:.10g}")
+        best_inc_r = float(f"{best_inc:.10g}")
 
     if reversed_axis:
         return {

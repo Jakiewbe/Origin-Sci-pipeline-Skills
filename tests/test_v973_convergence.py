@@ -2089,6 +2089,116 @@ class TestV973ConvergenceUnit(unittest.TestCase):
         sn_errs = [e for e in (aud_sn.get("blocking_errors") or []) if e.get("code") == "ERR_RENDER_AXIS_LIMITS" and e.get("layer_num") == 2]
         self.assertTrue(sn_errs, f"Sub-nanoscale tampered y2=0 bypassed validator audit! {aud_sn}")
 
+    def test_13_full_review_submicro_span_and_chart_grammar_desc_limits(self):
+        import origin_theme as ot
+
+        # Blocker #1a: expand_visual_top_headroom_bounds on sub-micro (1e-7) & sub-nano (1e-10) MUST preserve +25% (never +250% via 1e-6 floor)!
+        lo_n, hi_n = ls.expand_visual_top_headroom_bounds(0.0, 1e-7, headroom_frac=0.25)
+        self.assertAlmostEqual(lo_n, 0.0, places=15)
+        self.assertAlmostEqual(hi_n, 1.25e-7, places=15)
+
+        lo_i, hi_i = ls.expand_visual_top_headroom_bounds(0.0, 1e-7, headroom_frac=0.25, invert=True)
+        self.assertAlmostEqual(lo_i, -2.5e-8, places=15)
+        self.assertAlmostEqual(hi_i, 1e-7, places=15)
+
+        lo_m, hi_m = ls.expand_visual_top_headroom_bounds(1e-7, 0.0, headroom_frac=0.25)
+        self.assertAlmostEqual(lo_m, 1e-7, places=15)
+        self.assertAlmostEqual(hi_m, -2.5e-8, places=15)
+
+        # Blocker #1b: compute_quantitative_y_nice_bounds on negative sub-micro bar [-1e-7, 0.5e-7] MUST NOT blow up via 1e-6 floor!
+        fig_nb = cg.compile_config_to_figure_spec(
+            {
+                "mode": "chart_grammar",
+                "title": "SubMicroNegBar",
+                "x_axis": {"label": "Cat", "axis_kind": "categorical", "categories": ["A", "B"]},
+                "y_axis": {"label": "Val"},
+                "layers": [{"mark": "bar_grouped_gradient", "series": [{"name": "S1", "x": [1, 2], "y": [-1e-7, 0.5e-7]}]}],
+            }
+        )
+        ylo_nb, yhi_nb = ls.compute_quantitative_y_nice_bounds(fig_nb.panels[0], "y1", -1e-7, 0.5e-7)
+        self.assertGreater(ylo_nb, -1.8e-7, f"Negative sub-micro bar blew up lower bound: {(ylo_nb, yhi_nb)}")
+        self.assertLessEqual(ylo_nb, -1e-7)
+        self.assertGreaterEqual(yhi_nb, 0.5e-7)
+
+        # Blocker #1c: sig_bracket on 1e-7 scale MUST NOT blow up via 1e-6 floor!
+        fig_sb = cg.compile_config_to_figure_spec(
+            {
+                "mode": "chart_grammar",
+                "title": "SubMicroSigBracket",
+                "x_axis": {"label": "Cat", "axis_kind": "categorical", "categories": ["A", "B"]},
+                "y_axis": {"label": "Val"},
+                "guides": [{"kind": "sig_bracket", "axis": "y1", "x": 1.0, "x2": 2.0, "value": 1e-7, "label": "*"}],
+                "layers": [{"mark": "bar_grouped_gradient", "series": [{"name": "S1", "x": [1, 2], "y": [0.4e-7, 0.8e-7]}]}],
+            }
+        )
+        _, (_, sb_ymax) = ls.compute_panel_data_bounds(fig_sb.panels[0], "y1")
+        self.assertLess(sb_ymax, 1.5e-7, f"sig_bracket blew up 1e-7 data bound: {sb_ymax}")
+
+        # Blocker #1d: chart_grammar y_headroom_pct=25 on sub-nano [0, 1e-10] (normal & inverted) MUST NOT blow up 10x via 1e-9 floor!
+        for inv_flag in (False, True):
+            fig_hr10 = cg.compile_config_to_figure_spec(
+                {
+                    "mode": "chart_grammar",
+                    "title": f"SubNanoHR_{inv_flag}",
+                    "y_headroom_pct": 25.0,
+                    "x_axis": {"label": "X"},
+                    "y_axis": {"label": "I", "invert": inv_flag},
+                    "layers": [{"mark": "line", "series": [{"name": "S", "x": [1, 2], "y": [0.0, 1e-10]}]}],
+                }
+            )
+            l0, l1 = fig_hr10.panels[0].y1_axis.limits
+            self.assertLess(l1 - l0, 2.0e-10, f"Sub-nano y_headroom_pct blew up (invert={inv_flag}): {(l0, l1)}")
+
+        # Stock observation + Suggestion #5: origin_theme.compute_nice_axis_range preserves 1e-10 AND 1e-17 scales cleanly!
+        r_1e10 = ot.compute_nice_axis_range(0.0, 1e-10)
+        self.assertLess(r_1e10["to"] - r_1e10["from"], 2.0e-10, r_1e10)
+        r_1e17 = ot.compute_nice_axis_range(-1e-17, 3e-17)
+        self.assertLess(r_1e17["from"], 0.0, r_1e17)
+        self.assertGreater(r_1e17["to"], 2.9e-17, r_1e17)
+
+        # Blocker #2: General mode="chart_grammar" MUST derive invert=True from descending limits BEFORE single-side align_zero check!
+        cfg_cg_single_desc = {
+            "mode": "chart_grammar",
+            "title": "CGDescSingleSide",
+            "align_zero": True,
+            "x_axis": {"label": "X"},
+            "y1_axis": {"label": "L", "limits": [100.0, 0.0]},
+            "y2_axis": {"label": "R", "limits": [0.0, 50.0]},
+            "layers": [
+                {"mark": "line", "y_axis": "y1", "series": [{"name": "L", "x": [1, 2], "y": [10, 90]}]},
+                {"mark": "line", "y_axis": "y2", "series": [{"name": "R", "x": [1, 2], "y": [5, 45]}]},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "align_zero"):
+            cg.compile_config_to_figure_spec(cfg_cg_single_desc)
+
+        # Default (no explicit align_zero) with single-side descending limits derives y1.invert=True & disables align_zero!
+        cfg_cg_desc_default = {k: v for k, v in cfg_cg_single_desc.items() if k != "align_zero"}
+        fig_cg_def = cg.compile_config_to_figure_spec(cfg_cg_desc_default)
+        self.assertTrue(fig_cg_def.panels[0].y1_axis.invert)
+        self.assertFalse(fig_cg_def.panels[0].y2_axis.invert)
+        self.assertFalse(fig_cg_def.panels[0].align_zero)
+
+        # Both sides descending in general mode="chart_grammar" with align_zero=True derives invert=True on BOTH & aligns zero!
+        cfg_cg_both_desc = {
+            "mode": "chart_grammar",
+            "title": "CGDescBoth",
+            "align_zero": True,
+            "x_axis": {"label": "X"},
+            "y1_axis": {"label": "L", "limits": [100.0, 10.0]},
+            "y2_axis": {"label": "R", "limits": [50.0, 5.0]},
+            "layers": [
+                {"mark": "line", "y_axis": "y1", "series": [{"name": "L", "x": [1, 2], "y": [20, 80]}]},
+                {"mark": "line", "y_axis": "y2", "series": [{"name": "R", "x": [1, 2], "y": [10, 40]}]},
+            ],
+        }
+        fig_cg_both = cg.compile_config_to_figure_spec(cfg_cg_both_desc)
+        self.assertTrue(fig_cg_both.panels[0].y1_axis.invert)
+        self.assertTrue(fig_cg_both.panels[0].y2_axis.invert)
+        self.assertTrue(fig_cg_both.panels[0].align_zero)
+        self.assertEqual(fig_cg_both.panels[0].y1_axis.limits, (100.0, 0.0))
+        self.assertEqual(fig_cg_both.panels[0].y2_axis.limits, (50.0, 0.0))
+
 
 class TestV973LiveOriginConvergence(unittest.TestCase):
     """Host live OriginPro 2024 gate validating inverted-Y headroom, sync-layout --panel-map, and UFF telemetry."""

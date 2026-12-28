@@ -4037,7 +4037,7 @@ def _pin_verified_directory_chain(
     import ctypes
     from ctypes import wintypes
 
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32, _BY_HANDLE_FILE_INFORMATION = _get_win32_kernel32_and_info_cls()
     FILE_LIST_DIRECTORY = 0x0001
     FILE_READ_ATTRIBUTES = 0x0080
     FILE_SHARE_READ = 0x00000001
@@ -4049,37 +4049,6 @@ def _pin_verified_directory_chain(
     FILE_ATTRIBUTE_DIRECTORY = 0x00000010
     FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
     INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
-
-    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", wintypes.FILETIME),
-            ("ftLastAccessTime", wintypes.FILETIME),
-            ("ftLastWriteTime", wintypes.FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        ]
-
-    k32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    k32.CreateFileW.restype = wintypes.HANDLE
-    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
-    k32.GetFileInformationByHandle.restype = wintypes.BOOL
-    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
-    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
 
     def _get_final_path(handle: Any) -> str:
         buf_len = 512
@@ -4182,6 +4151,54 @@ def _pin_verified_directory_chain(
                 pass
 
 
+_WIN32_K32_CACHE: Optional[Tuple[Any, Any]] = None
+
+
+def _get_win32_kernel32_and_info_cls() -> Tuple[Any, Any]:
+    """Initialize Win32 kernel32 directory/move prototypes once per process."""
+    global _WIN32_K32_CACHE
+    if _WIN32_K32_CACHE is not None:
+        return _WIN32_K32_CACHE
+    import ctypes
+    from ctypes import wintypes
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    k32.MoveFileExW.restype = wintypes.BOOL
+    _WIN32_K32_CACHE = (k32, _BY_HANDLE_FILE_INFORMATION)
+    return _WIN32_K32_CACHE
+
+
 def _atomic_move_no_overwrite(
     staged_src: Path,
     dst_path: Path,
@@ -4191,11 +4208,8 @@ def _atomic_move_no_overwrite(
     """Atomically move `staged_src` to `dst_path`, failing with `FileExistsError` if `dst_path` already exists."""
     if os.name == "nt":
         import ctypes
-        from ctypes import wintypes
 
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
-        k32.MoveFileExW.restype = wintypes.BOOL
+        k32, _ = _get_win32_kernel32_and_info_cls()
         ok = bool(k32.MoveFileExW(str(staged_src), str(dst_path), 0))
         if not ok:
             err = ctypes.get_last_error()
@@ -4297,6 +4311,12 @@ def _atomic_copy_verified_derived_file(
             else:
                 _atomic_move_no_overwrite(staged_d, dst_final, dir_fd=posix_fd)
             staged_created = False
+            if posix_fd is not None:
+                try:
+                    os.fsync(posix_fd)
+                except OSError as dir_fsync_exc:
+                    if getattr(dir_fsync_exc, "errno", None) not in _UNSUPPORTED_FSYNC_ERRNOS:
+                        raise
         finally:
             if staged_created:
                 try:
