@@ -79,8 +79,7 @@ def _run_doctor_command(
             if report:
                 rep_p = Path(report).resolve()
                 rep_p.parent.mkdir(parents=True, exist_ok=True)
-                anon_fn = getattr(oc_mod, "anonymize_uff_audit_report", None)
-                anon_uff = anon_fn(out_uff) if callable(anon_fn) else dict(audit_fn(uff_dir=uff_root, include_details=False))
+                anon_uff = oc_mod.anonymize_uff_audit_report(out_uff)
                 rep_p.write_text(json.dumps(anon_uff, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 out_uff["report_file"] = str(rep_p)
             return out_uff
@@ -206,6 +205,7 @@ if __name__ == "__main__":
         _urb_parser.add_argument("cmd", choices=["uff-rollback"])
         _urb_parser.add_argument("--backup-id", dest="backup_id", default=None)
         _urb_parser.add_argument("--backup-dir", dest="backup_dir", default=None)
+        _urb_parser.add_argument("--uff-root", dest="uff_root", default=None)
         _urb_parser.add_argument("--dry-run", dest="dry_run", action="store_true", default=False)
         _urb_parser.add_argument("--apply", dest="apply", action="store_true", default=False)
         _urb_parser.add_argument("--vault-dir", dest="vault_dir", default=None)
@@ -216,6 +216,7 @@ if __name__ == "__main__":
             _urb_out = _oc_rb.rollback_origin_uff(
                 backup_id=_urb_args.backup_id,
                 backup_dir=_urb_args.backup_dir,
+                uff_dir=_urb_args.uff_root,
                 apply=bool(_urb_args.apply),
                 vault_dir=_urb_args.vault_dir,
             )
@@ -5291,6 +5292,7 @@ def main() -> None:
     )
     p_urb.add_argument("--backup-id", dest="backup_id", default=None, help="Backup ID inside the UFF backup vault")
     p_urb.add_argument("--backup-dir", dest="backup_dir", default=None, help="Explicit backup directory containing manifest.json")
+    p_urb.add_argument("--uff-root", dest="uff_root", default=None, help="Authorized Origin User Files Folder override (defaults to discovered UFF)")
     p_urb.add_argument("--dry-run", dest="dry_run", action="store_true", default=False, help="Preview rollback actions without writing (default unless --apply is set)")
     p_urb.add_argument("--apply", dest="apply", action="store_true", default=False, help="Restore original files, quarantined exports, and registry values (refuses on post-clean conflict)")
     p_urb.add_argument("--vault-dir", dest="vault_dir", default=None, help="Backup vault directory override")
@@ -5538,6 +5540,7 @@ def main() -> None:
             out = origin_compat.rollback_origin_uff(
                 backup_id=getattr(args, "backup_id", None),
                 backup_dir=getattr(args, "backup_dir", None),
+                uff_dir=getattr(args, "uff_root", None),
                 apply=bool(getattr(args, "apply", False)),
                 vault_dir=getattr(args, "vault_dir", None),
             )

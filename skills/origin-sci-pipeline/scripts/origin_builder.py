@@ -459,6 +459,7 @@ def _open_fresh_origin_handle(
     *,
     operation: str = "origin_session",
     uff_guard: Optional[Any] = None,
+    out_creation_times: Optional[Dict[int, int]] = None,
 ) -> Set[int]:
     last_err: Optional[BaseException] = None
     owned_pids: Set[int] = set()
@@ -495,6 +496,11 @@ def _open_fresh_origin_handle(
                         owned_pids = set()
                     else:
                         owned_pids = cand_pids
+                        if out_creation_times is not None:
+                            out_creation_times.clear()
+                            for proc in inv_after.processes:
+                                if int(proc.pid) in owned_pids and proc.creation_time_100ns is not None:
+                                    out_creation_times[int(proc.pid)] = int(proc.creation_time_100ns)
             break
         except Exception as exc:
             last_err = exc
@@ -523,20 +529,6 @@ def _stop_session_watchdog(wd: Optional[Any]) -> None:
             wd.stop()
         except Exception:
             pass
-
-
-def _collect_owned_creation_times(owned_pids: Set[int]) -> Dict[int, int]:
-    if not owned_pids or os.name != "nt":
-        return {}
-    out: Dict[int, int] = {}
-    for pid in owned_pids:
-        try:
-            ct, _exe = oc._query_win32_process_creation_time_and_exe(int(pid))
-            if ct is not None:
-                out[int(pid)] = int(ct)
-        except Exception:
-            continue
-    return out
 
 
 @contextmanager
@@ -576,12 +568,14 @@ def shared_origin_session(*, strict_isolation: bool = False) -> Iterator[Any]:
                 "foreign_origin_seen": False,
             }
         )
+        owned_cts: Dict[int, int] = {}
         try:
-            owned_pids = _open_fresh_origin_handle(op, operation="shared_origin_session", uff_guard=uff_guard)
+            owned_pids = _open_fresh_origin_handle(
+                op, operation="shared_origin_session", uff_guard=uff_guard, out_creation_times=owned_cts
+            )
         except BaseException:
             uff_guard.restore_after()
             raise
-        owned_cts = _collect_owned_creation_times(owned_pids)
         wd = oc.OriginModalWatchdog(owned_pids, owned_creation_times=owned_cts).start() if owned_pids else None
         _SHARED_ORIGIN_STATE["active"] = True
         _SHARED_ORIGIN_STATE["op"] = op
@@ -663,10 +657,12 @@ def origin_session() -> Iterator[Any]:
             _safe_origin_exit(op, owned_pids=old_owned)
             _reset_session_overlay_state()
             outer_uff_guard = _SHARED_ORIGIN_STATE.get("uff_guard")
-            new_pids = _open_fresh_origin_handle(op, operation="shared_origin_recover", uff_guard=outer_uff_guard)
+            new_cts: Dict[int, int] = {}
+            new_pids = _open_fresh_origin_handle(
+                op, operation="shared_origin_recover", uff_guard=outer_uff_guard, out_creation_times=new_cts
+            )
             if outer_uff_guard is not None and getattr(outer_uff_guard, "_foreign_seen", False):
                 _SHARED_ORIGIN_STATE["foreign_origin_seen"] = True
-            new_cts = _collect_owned_creation_times(new_pids)
             _SHARED_ORIGIN_STATE["owned_pids"] = set(new_pids)
             _SHARED_ORIGIN_STATE["watchdog"] = (
                 oc.OriginModalWatchdog(new_pids, owned_creation_times=new_cts).start() if new_pids else None
@@ -712,12 +708,14 @@ def origin_session() -> Iterator[Any]:
             )
             raise
 
+        owned_cts: Dict[int, int] = {}
         try:
-            owned_pids = _open_fresh_origin_handle(op, operation="origin_session", uff_guard=uff_guard)
+            owned_pids = _open_fresh_origin_handle(
+                op, operation="origin_session", uff_guard=uff_guard, out_creation_times=owned_cts
+            )
         except BaseException:
             uff_guard.restore_after()
             raise
-        owned_cts = _collect_owned_creation_times(owned_pids)
         wd = oc.OriginModalWatchdog(owned_pids, owned_creation_times=owned_cts).start() if owned_pids else None
 
         try:

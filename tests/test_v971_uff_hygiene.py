@@ -439,7 +439,7 @@ class TestV971UffHygiene(unittest.TestCase):
             self.assertTrue(fx["real_tif"].is_file())
 
             # 5. Rollback restores EVERYTHING byte-for-byte
-            rb = oc.rollback_origin_uff(backup_id=backup_id, vault_dir=vault, apply=True, inventory_fn=empty_inv)
+            rb = oc.rollback_origin_uff(backup_id=backup_id, uff_dir=uff, vault_dir=vault, apply=True, inventory_fn=empty_inv)
             self.assertEqual(rb["status"], "restored")
             self.assertEqual(fx["xml_path"].read_bytes(), orig_xml)
             self.assertEqual(fx["mr_path"].read_bytes(), orig_mr)
@@ -447,7 +447,7 @@ class TestV971UffHygiene(unittest.TestCase):
             self.assertEqual(fx["stray_pdf"].read_bytes(), orig_stray)
 
             # 6. Second rollback is idempotent
-            rb2 = oc.rollback_origin_uff(backup_id=backup_id, vault_dir=vault, apply=True, inventory_fn=empty_inv)
+            rb2 = oc.rollback_origin_uff(backup_id=backup_id, uff_dir=uff, vault_dir=vault, apply=True, inventory_fn=empty_inv)
             self.assertEqual(rb2["status"], "restored")
             self.assertEqual(len(rb2["files_to_restore"]), 0)
             self.assertEqual(len(rb2["files_already_restored"]), 3)
@@ -467,7 +467,7 @@ class TestV971UffHygiene(unittest.TestCase):
             )
             fx["xml_path"].write_text(post_edit_xml, encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "ERR_UFF_ROLLBACK_CONFLICT"):
-                oc.rollback_origin_uff(backup_id=res2["backup_id"], vault_dir=vault, apply=True, inventory_fn=empty_inv)
+                oc.rollback_origin_uff(backup_id=res2["backup_id"], uff_dir=uff, vault_dir=vault, apply=True, inventory_fn=empty_inv)
             self.assertIn("UserAddedAfterClean.otpu", fx["xml_path"].read_text(encoding="utf-8"))
 
     def test_09_xml_xxe_and_corrupt_uff_fail_closed_in_clean_but_never_crash_doctor(self):
@@ -639,7 +639,7 @@ class TestV971UffHygiene(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "ERR_UFF_BACKUP_PATH_ESCAPE"):
-                oc.rollback_origin_uff(backup_id="bad_backup", vault_dir=vault, apply=False)
+                oc.rollback_origin_uff(backup_id="bad_backup", uff_dir=uff, vault_dir=vault, apply=False)
 
             # 3. MRFiles.ini comment/non-File line ordering must remain intact
             mr_with_comment = (
@@ -769,7 +769,7 @@ class TestV971UffHygiene(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
-                oc.rollback_origin_uff(backup_id="evil_targets", vault_dir=vault, apply=False)
+                oc.rollback_origin_uff(backup_id="evil_targets", uff_dir=uff, vault_dir=vault, apply=False)
 
             # 3b. quarantined original_path outside UFF
             outside_quar = base / "CUsersdemoDesktopevil.pdf"
@@ -781,7 +781,7 @@ class TestV971UffHygiene(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
-                oc.rollback_origin_uff(backup_id="evil_targets", vault_dir=vault, apply=False)
+                oc.rollback_origin_uff(backup_id="evil_targets", uff_dir=uff, vault_dir=vault, apply=False)
 
             # 3c. disallowed registry subkey
             (evil_dir / "manifest.json").write_text(
@@ -792,7 +792,7 @@ class TestV971UffHygiene(unittest.TestCase):
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
-                oc.rollback_origin_uff(backup_id="evil_targets", vault_dir=vault, apply=False)
+                oc.rollback_origin_uff(backup_id="evil_targets", uff_dir=uff, vault_dir=vault, apply=False)
 
         # 4. Blocker #7: Cross-platform POSIX _path_under_root containment
         self.assertTrue(oc._path_under_root("/vault/backup_1", "/vault", _is_windows=False))
@@ -947,6 +947,216 @@ class TestV971UffHygiene(unittest.TestCase):
                         inventory_fn=empty_inv,
                     )
             self.assertIn("<!-- user concurrent edit -->", fx["xml_path"].read_text(encoding="utf-8"))
+
+    def test_17_round3_blockers_all_7_astra_counterexamples(self):
+        # 1. Blocker #1: Creation time bound directly from inv_after.processes (ZERO re-query PID-reuse gap!)
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r3_pid_") as td:
+            uff = Path(td) / "UFF"
+            uff.mkdir()
+            empty_inv = oc.OriginProcessInventory(status="complete", processes=(), errors=())
+            after_inv = oc.OriginProcessInventory(
+                status="complete",
+                processes=(oc.OriginProcessInfo(pid=200, creation_time_100ns=100),),
+                errors=(),
+            )
+            inv_iter = iter([empty_inv, after_inv])
+
+            class _TinyOp:
+                def set_show(self, _v: bool) -> None:
+                    pass
+
+                def new(self) -> None:
+                    pass
+
+            ct_out: dict[int, int] = {}
+            with (
+                mock.patch.object(oc, "inspect_origin_process_inventory", side_effect=lambda: next(inv_iter)),
+                mock.patch.object(oc, "_query_win32_process_creation_time_and_exe", return_value=(999, "C:\\Origin64.exe")),
+                mock.patch.object(oc, "detect_live_session_capabilities", return_value=None),
+            ):
+                claimed = ob._open_fresh_origin_handle(_TinyOp(), operation="origin_session", out_creation_times=ct_out)
+            self.assertEqual(claimed, {200})
+            self.assertEqual(ct_out, {200: 100})  # MUST be 100 from inv_after, NOT 999 from a second query!
+
+        # 2. Blocker #2: Watchdog stop() timeout conservatively sets foreign_origin_seen=True
+        import threading
+
+        release_evt = threading.Event()
+        entered_evt = threading.Event()
+
+        def _stuck_finder(_pids):
+            entered_evt.set()
+            release_evt.wait(timeout=2.0)
+            return []
+
+        wd = oc.OriginModalWatchdog(
+            [200],
+            poll_interval_s=0.02,
+            confirm_s=1.0,
+            enabled=True,
+            dialog_finder=_stuck_finder,
+            process_lister=lambda: {200},
+            track_foreign_pids=True,
+        )
+        wd.start()
+        try:
+            self.assertTrue(entered_evt.wait(timeout=1.0))
+            orig_th = wd._thread
+            with mock.patch.object(orig_th, "join", lambda timeout=None: None):
+                wd.stop()
+            self.assertTrue(wd.foreign_origin_seen)
+        finally:
+            release_evt.set()
+            if orig_th is not None:
+                orig_th.join(timeout=2.0)
+
+        # 3. Blocker #3: Rollback rejects unauthorized manifest uff_dir AND filename/label mismatch (e.g. symlink target bypass)
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r3_rb_") as td:
+            base = Path(td)
+            real_uff = base / "RealUFF"
+            other_dir = base / "ArbitraryDir"
+            real_uff.mkdir()
+            other_dir.mkdir()
+            vault = base / "Vault"
+            bdir = vault / "tampered_rb"
+            (bdir / "before").mkdir(parents=True)
+            b_data = b"BEFORE_BYTES"
+            (bdir / "before" / "0001.blob").write_bytes(b_data)
+            b_sha = hashlib.sha256(b_data).hexdigest()
+
+            # 3a. Manifest pointing uff_dir to ArbitraryDir while authorized UFF is RealUFF -> REJECTED!
+            (other_dir / "MRFiles.ini").write_bytes(b_data)
+            (bdir / "manifest.json").write_text(
+                json.dumps({
+                    "schema_version": 1, "backup_id": "tampered_rb", "uff_dir": str(other_dir),
+                    "files": [{"label": "MRFiles.ini", "target_path": str(other_dir / "MRFiles.ini"), "backup_blob": "before/0001.blob", "before_sha256": b_sha, "after_sha256": b_sha}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
+                oc.rollback_origin_uff(backup_id="tampered_rb", uff_dir=real_uff, vault_dir=vault, apply=False)
+
+            # 3b. Manifest with label="MRFiles.ini" but target_path pointing to private.opju inside RealUFF -> REJECTED!
+            priv = real_uff / "private.opju"
+            priv.write_bytes(b_data)
+            (bdir / "manifest.json").write_text(
+                json.dumps({
+                    "schema_version": 1, "backup_id": "tampered_rb", "uff_dir": str(real_uff),
+                    "files": [{"label": "MRFiles.ini", "target_path": str(priv), "backup_blob": "before/0001.blob", "before_sha256": b_sha, "after_sha256": b_sha}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
+                oc.rollback_origin_uff(backup_id="tampered_rb", uff_dir=real_uff, vault_dir=vault, apply=False)
+
+        # 4. Blocker #4: _atomic_write_bytes re-verifies SHA-256 on every retry AND must_not_exist uses O_CREAT|O_EXCL
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r3_atom_") as td:
+            t_file = Path(td) / "target.ini"
+            t_file.write_bytes(b"INITIAL_V1")
+            init_sha = _sha(t_file)
+            orig_replace = os.replace
+            calls = {"n": 0}
+
+            def _fail_once_and_mutate(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    t_file.write_bytes(b"CONCURRENT_USER_EDIT")
+                    raise PermissionError("sharing violation")
+                return orig_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=_fail_once_and_mutate):
+                with self.assertRaisesRegex(RuntimeError, "ERR_UFF_TOCTOU_MODIFIED"):
+                    oc._atomic_write_bytes(t_file, b"STALE_CLEAN", retries=3, expected_existing_sha256=init_sha)
+            self.assertEqual(t_file.read_bytes(), b"CONCURRENT_USER_EDIT")
+
+            # must_not_exist=True refuses overwriting existing file atomically
+            with self.assertRaisesRegex(RuntimeError, "ERR_UFF_TOCTOU_MODIFIED"):
+                oc._atomic_write_bytes(t_file, b"RESTORE_QUAR", must_not_exist=True)
+            self.assertEqual(t_file.read_bytes(), b"CONCURRENT_USER_EDIT")
+            new_file = Path(td) / "fresh.pdf"
+            oc._atomic_write_bytes(new_file, b"FRESH_RESTORED", must_not_exist=True)
+            self.assertEqual(new_file.read_bytes(), b"FRESH_RESTORED")
+
+        # 5. Blocker #5: Lone CR (\r) inside line is preserved verbatim (never dropped before \r!)
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r3_cr_") as td:
+            uff = Path(td) / "UFF"
+            uff.mkdir()
+            hist_raw = (
+                "2026-12-20 D:\\Work\\real.opju\rnote_after_cr\n"
+                "2026-12-28 C:\\Users\\demo\\AppData\\Local\\Temp\\sciorigin_cr\\tmp.opju\r\n"
+            )
+            (uff / "OriginProjHistory.txt").write_bytes(b"\xef\xbb\xbf" + hist_raw.encode("utf-8"))
+            hp = oc._analyze_and_patch_proj_history(uff / "OriginProjHistory.txt", include_external_roots=[])
+            self.assertEqual(hp["total_lines"], 2)
+            self.assertEqual(hp["polluted_count"], 1)
+            patched_hist = hp["patched_bytes"][3:].decode("utf-8")
+            self.assertEqual(patched_hist, "2026-12-20 D:\\Work\\real.opju\rnote_after_cr\n")
+
+            mr_raw = (
+                "[Recent File List]\r\n"
+                "File1=D:\\Work\\real.opju\rtag\n"
+                "File2=C:\\Users\\demo\\AppData\\Local\\Temp\\sciorigin_cr\\tmp.opju\r\n"
+            )
+            (uff / "MRFiles.ini").write_bytes(b"\xff\xfe" + mr_raw.encode("utf-16-le"))
+            with mock.patch.object(Path, "exists", return_value=True):
+                mp = oc._analyze_and_patch_mrfiles_ini(
+                    uff / "MRFiles.ini", uff_root=uff, include_external_roots=[], remove_all_external=False
+                )
+            self.assertEqual(mp["polluted_count"], 1)
+            patched_mr = mp["patched_bytes"][2:].decode("utf-16-le")
+            self.assertIn("File1=D:\\Work\\real.opju\rtag\n", patched_mr)
+
+        # 6. Blocker #6: Anonymized audit strips spaced/UNC/repr-escaped OS paths (verified on parsed JSON values!)
+        def _collect_strings(obj):
+            if isinstance(obj, str):
+                yield obj
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    yield from _collect_strings(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    yield from _collect_strings(v)
+
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r3_anon_") as td:
+            uff = Path(td) / "Private Lab" / "OriginUFF"
+            uff.mkdir(parents=True)
+            (uff / "user_templates.xml").write_text("<OriginStorage><Graph/></OriginStorage>", encoding="utf-8")
+            spaced_err = PermissionError(13, "Permission denied", str(uff / "user_templates.xml"))
+            unc_err = PermissionError(13, "Permission denied", r"\\fileserver\Private Lab\OriginUFF\MRFiles.ini")
+            with (
+                mock.patch.object(oc, "_analyze_and_patch_user_templates_xml", side_effect=spaced_err),
+                mock.patch.object(oc, "_analyze_and_patch_mrfiles_ini", side_effect=unc_err),
+            ):
+                anon_direct = json.loads(json.dumps(oc.audit_origin_uff_hygiene(uff_dir=uff, include_details=False)))
+                det_report = oc.audit_origin_uff_hygiene(uff_dir=uff, include_details=True)
+                anon_derived = json.loads(json.dumps(oc.anonymize_uff_audit_report(det_report)))
+            for payload in (anon_direct, anon_derived):
+                all_strs = list(_collect_strings(payload))
+                for s in all_strs:
+                    for forbidden in ("Private Lab", "OriginUFF", "fileserver", "\\\\", str(uff)):
+                        self.assertNotIn(forbidden, s, f"Leaked path token {forbidden!r} in anonymized string {s!r}")
+
+        # 7. Blocker #7: Lexical `..` collapse prevents `/batch/../real/work.opju` from matching `/batch`
+        self.assertFalse(oc._path_under_root("/batch/../real/work.opju", "/batch", _is_windows=False))
+        self.assertTrue(oc._path_under_root("/batch/sub/../inside/work.opju", "/batch", _is_windows=False))
+        self.assertFalse(oc._path_under_root(r"C:\batch\..\real\work.opju", r"C:\batch", _is_windows=True))
+        self.assertTrue(oc._path_under_root(r"C:\batch\sub\..\inside\work.opju", r"C:\batch", _is_windows=True))
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r3_dotdot_") as td:
+            base = Path(td)
+            uff = base / "UFF"
+            uff.mkdir()
+            batch_root = base / "batch"
+            batch_root.mkdir()
+            esc_path = f"{batch_root}\\..\\real\\work.opju"
+            in_path = f"{batch_root}\\sub\\gen.opju"
+            (uff / "OriginProjHistory.txt").write_bytes(
+                b"\xef\xbb\xbf" + f"2026-12-27 {esc_path}\r\n2026-12-28 {in_path}\r\n".encode("utf-8")
+            )
+            hp = oc._analyze_and_patch_proj_history(uff / "OriginProjHistory.txt", include_external_roots=[batch_root])
+            self.assertEqual(hp["polluted_count"], 1)
+            patched = hp["patched_bytes"][3:].decode("utf-8")
+            self.assertIn(esc_path, patched)
+            self.assertNotIn(in_path, patched)
 
     def test_10_cli_fast_path_uff_commands_zero_numpy(self):
         with tempfile.TemporaryDirectory(prefix="uff_hyg_cli_") as td:

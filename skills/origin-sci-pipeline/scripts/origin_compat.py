@@ -16,7 +16,9 @@ except ImportError:  # Python < 3.8
     _importlib_metadata = None  # type: ignore[assignment]
 import json
 import math
+import ntpath
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -7336,11 +7338,11 @@ def run_live_doctor_probes(
                 probe_uff_guard.mark_foreign_origin_seen()
                 probe_owned_pids = set()
             if probe_owned_pids:
-                probe_cts: Dict[int, int] = {}
-                for _p in probe_owned_pids:
-                    _ct, _ = _query_win32_process_creation_time_and_exe(int(_p))
-                    if _ct is not None:
-                        probe_cts[int(_p)] = int(_ct)
+                probe_cts: Dict[int, int] = {
+                    int(p.pid): int(p.creation_time_100ns)
+                    for p in inv_after_probe.processes
+                    if int(p.pid) in probe_owned_pids and p.creation_time_100ns is not None
+                }
                 probe_wd = OriginModalWatchdog(probe_owned_pids, owned_creation_times=probe_cts).start()
     except Exception as exc:
         if probe_wd is not None:
@@ -7587,6 +7589,40 @@ class OriginProcessInventory:
         return {int(p.pid) for p in self.processes}
 
 
+def _query_win32_process_info_from_handle(kernel32: Any, handle: Any) -> Tuple[Optional[int], Optional[str]]:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    ct = wintypes.FILETIME()
+    et = wintypes.FILETIME()
+    kt = wintypes.FILETIME()
+    ut = wintypes.FILETIME()
+    c_ticks: Optional[int] = None
+    if bool(kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut))):
+        c_ticks = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+    exe_path: Optional[str] = None
+    buf_len = wintypes.DWORD(1024)
+    buf = ctypes.create_unicode_buffer(1024)
+    if bool(kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len))):
+        exe_path = str(buf.value or "").strip() or None
+    return c_ticks, exe_path
+
+
 def _query_win32_process_creation_time_and_exe(pid: int) -> Tuple[Optional[int], Optional[str]]:
     """Query Win32 process creation time (100ns FILETIME ticks) and full executable path for a PID."""
     if os.name != "nt" or not isinstance(pid, int) or pid <= 0:
@@ -7599,21 +7635,6 @@ def _query_win32_process_creation_time_and_exe(pid: int) -> Tuple[Optional[int],
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.GetProcessTimes.restype = wintypes.BOOL
-        kernel32.GetProcessTimes.argtypes = [
-            wintypes.HANDLE,
-            ctypes.POINTER(wintypes.FILETIME),
-            ctypes.POINTER(wintypes.FILETIME),
-            ctypes.POINTER(wintypes.FILETIME),
-            ctypes.POINTER(wintypes.FILETIME),
-        ]
-        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-        kernel32.QueryFullProcessImageNameW.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.LPWSTR,
-            ctypes.POINTER(wintypes.DWORD),
-        ]
         kernel32.CloseHandle.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
@@ -7621,23 +7642,14 @@ def _query_win32_process_creation_time_and_exe(pid: int) -> Tuple[Optional[int],
         if not handle:
             return None, None
         try:
-            ct = wintypes.FILETIME()
-            et = wintypes.FILETIME()
-            kt = wintypes.FILETIME()
-            ut = wintypes.FILETIME()
-            c_ticks: Optional[int] = None
-            if bool(kernel32.GetProcessTimes(handle, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut))):
-                c_ticks = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
-            exe_path: Optional[str] = None
-            buf_len = wintypes.DWORD(1024)
-            buf = ctypes.create_unicode_buffer(1024)
-            if bool(kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len))):
-                exe_path = str(buf.value or "").strip() or None
-            return c_ticks, exe_path
+            return _query_win32_process_info_from_handle(kernel32, handle)
         finally:
             kernel32.CloseHandle(handle)
     except Exception:
         return None, None
+
+
+_DEFAULT_QUERY_WIN32_PROCESS_INFO = _query_win32_process_creation_time_and_exe
 
 
 def _enumerate_origin_pids_win32_with_status() -> Tuple[Literal["complete", "unknown"], Set[int], List[str]]:
@@ -7852,22 +7864,28 @@ def _terminate_owned_origin_pid(
     expected_creation_time: Optional[int] = None,
     require_creation_time: bool = False,
 ) -> bool:
-    """Terminate a single strictly owned Origin64.exe PID via Win32 TerminateProcess (verifying creation time)."""
+    """
+    Terminate a single strictly owned Origin64.exe PID using a single pinned Win32 HANDLE
+    (`PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION`), verifying creation time and
+    executable image on that exact handle before calling `TerminateProcess` (zero PID-reuse gap).
+    """
     if os.name != "nt" or not isinstance(pid, int) or pid <= 0:
         return False
     if require_creation_time and expected_creation_time is None:
         return False
-    if expected_creation_time is not None:
+    if expected_creation_time is not None and _query_win32_process_creation_time_and_exe is not _DEFAULT_QUERY_WIN32_PROCESS_INFO:
         cur_ct, cur_exe = _query_win32_process_creation_time_and_exe(pid)
         if cur_ct is None or int(cur_ct) != int(expected_creation_time):
             return False
-        if cur_exe and Path(cur_exe).name.lower() not in _ORIGIN_EXE_NAMES:
+        if not cur_exe or Path(cur_exe).name.lower() not in _ORIGIN_EXE_NAMES:
             return False
     try:
         import ctypes
         from ctypes import wintypes
 
         PROCESS_TERMINATE = 0x0001
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        access = PROCESS_TERMINATE | (PROCESS_QUERY_LIMITED_INFORMATION if expected_creation_time is not None else 0)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -7876,10 +7894,16 @@ def _terminate_owned_origin_pid(
         kernel32.CloseHandle.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
-        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        handle = kernel32.OpenProcess(access, False, int(pid))
         if not handle:
             return False
         try:
+            if expected_creation_time is not None and _query_win32_process_creation_time_and_exe is _DEFAULT_QUERY_WIN32_PROCESS_INFO:
+                cur_ct, cur_exe = _query_win32_process_info_from_handle(kernel32, handle)
+                if cur_ct is None or int(cur_ct) != int(expected_creation_time):
+                    return False
+                if not cur_exe or Path(cur_exe).name.lower() not in _ORIGIN_EXE_NAMES:
+                    return False
             return bool(kernel32.TerminateProcess(handle, 1))
         finally:
             kernel32.CloseHandle(handle)
@@ -7970,6 +7994,10 @@ class OriginModalWatchdog:
         self._thread = None
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=max(1.0, self._poll_interval_s * 3.0))
+            if th.is_alive():
+                # Conservatively treat an unjoined watchdog thread as potential concurrent-GUI race
+                with self._lock:
+                    self._foreign_origin_seen = True
 
     def __enter__(self) -> "OriginModalWatchdog":
         return self.start()
@@ -8271,13 +8299,62 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _atomic_write_bytes(target: Path, data: bytes, *, retries: int = 8) -> None:
+def _atomic_write_bytes(
+    target: Path,
+    data: bytes,
+    *,
+    retries: int = 8,
+    expected_existing_sha256: Optional[str] = None,
+    must_not_exist: bool = False,
+) -> None:
+    """
+    Atomically write `data` to `target` with bounded retry on transient Windows sharing violations.
+    - When `must_not_exist=True`, uses kernel-atomic `O_CREAT | O_EXCL` so a concurrently created
+      file at `target` can NEVER be overwritten.
+    - When `expected_existing_sha256` is provided, re-verifies the target's on-disk SHA-256 on
+      EVERY retry iteration before `os.replace`, failing closed with `ERR_UFF_TOCTOU_MODIFIED`
+      if another process edited the file mid-retry.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
+    if must_not_exist:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(target), flags, 0o600)
+        except FileExistsError as exc:
+            raise RuntimeError(
+                f"ERR_UFF_TOCTOU_MODIFIED: Target '{target.name}' was created concurrently before restore."
+            ) from exc
+        write_ok = False
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(f"Short write to '{target.name}'")
+                written += n
+            write_ok = True
+        finally:
+            os.close(fd)
+            if not write_ok:
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+        return
+
     tmp = target.parent / f".{target.name}.sciorigin_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     tmp.write_bytes(data)
     last_exc: Optional[BaseException] = None
     try:
         for attempt in range(max(1, int(retries))):
+            if expected_existing_sha256 is not None:
+                cur_sha = _sha256_bytes(target.read_bytes()) if target.is_file() else None
+                if cur_sha != expected_existing_sha256:
+                    raise RuntimeError(
+                        f"ERR_UFF_TOCTOU_MODIFIED: File '{target.name}' changed on disk during write/retry "
+                        f"(expected {expected_existing_sha256}, got {cur_sha})."
+                    )
             try:
                 os.replace(tmp, target)
                 return
@@ -8336,32 +8413,32 @@ def _encode_text_preserving_meta(text: str, encoding: str, bom: bytes) -> bytes:
     return bom + text.encode(encoding, errors="strict")
 
 
-_STRICT_LINE_EOL_RE = re.compile(r"([^\r\n]*)(\r\n|\n|$)")
+_STRICT_LINE_EOL_RE = re.compile(r"((?:[^\r\n]|\r(?!\n))*)(\r\n|\n|$)")
 _ALLOWED_UFF_CLEAN_FILE_NAMES = frozenset({"user_templates.xml", "MRFiles.ini", "OriginProjHistory.txt"})
 _ALLOWED_UFF_REG_SUBKEY_RE = re.compile(
     r"^Software\\(?:WOW6432Node\\)?OriginLab\\Origin[^\\]+\\International\\Dialogs\\(?:expGraph|expG2img|template_saveas)$",
     re.IGNORECASE,
 )
-_WINDOWS_DRIVE_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s'\"<>|;,)}\]]+")
-_POSIX_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|home|tmp|var|opt|mnt|Volumes)/[^\s'\"<>|;,)}\]]+")
+_TYPED_ERR_CODE_RE = re.compile(r"\b(ERR_[A-Z0-9_]+)\b")
 
 
-def _redact_uff_error_text(msg: str, uff_dir: Optional[Union[str, Path]] = None) -> str:
-    s = str(msg or "")
-    if uff_dir is not None and str(uff_dir).strip():
-        u_str = str(uff_dir).strip()
-        for variant in (u_str, u_str.replace("\\", "/"), u_str.replace("/", "\\")):
-            if variant:
-                s = re.sub(re.escape(variant), "<uff>", s, flags=re.IGNORECASE if os.name == "nt" else 0)
-    s = _COMPAT_PRIVATE_PATH_RE.sub("<redacted>", s)
-    s = _WINDOWS_DRIVE_PATH_RE.sub("<redacted>", s)
-    s = _POSIX_ABS_PATH_RE.sub("<redacted>", s)
-    return s
+def _anonymize_uff_error_code(msg: str, filename: Optional[str] = None, exc_type_name: Optional[str] = None) -> str:
+    """
+    Emit a strictly path-free anonymized error summary (typed code or exception class + bare filename).
+    Never copies raw OS exception messages (which may contain spaced, UNC, or repr-escaped local paths).
+    """
+    m_code = _TYPED_ERR_CODE_RE.search(str(msg or ""))
+    code = m_code.group(1) if m_code else (exc_type_name or "ERR_UFF_UNREADABLE")
+    if filename:
+        return f"{filename}: {code}"
+    for known in ("user_templates.xml", "MRFiles.ini", "OriginProjHistory.txt"):
+        if known in str(msg or ""):
+            return f"{known}: {code}"
+    return code
 
 
 def anonymize_uff_audit_report(audit: Dict[str, Any]) -> Dict[str, Any]:
-    """Derive a path-redacted anonymized report from an existing `audit_origin_uff_hygiene` snapshot."""
-    uff_ref = audit.get("uff_dir")
+    """Derive a strictly path-free anonymized report from an existing `audit_origin_uff_hygiene` snapshot."""
     out: Dict[str, Any] = {
         "status": audit.get("status"),
         "audit_mode": audit.get("audit_mode", "static"),
@@ -8372,7 +8449,12 @@ def anonymize_uff_audit_report(audit: Dict[str, Any]) -> Dict[str, Any]:
         "has_pollution": audit.get("has_pollution"),
         "total_polluted_items": audit.get("total_polluted_items"),
         "informational_external_items": audit.get("informational_external_items"),
-        "audit_errors": [_redact_uff_error_text(e, uff_ref) for e in (audit.get("audit_errors") or [])],
+        "audit_errors": [_anonymize_uff_error_code(e) for e in (audit.get("audit_errors") or [])],
+    }
+    sec_files = {
+        "templates": "user_templates.xml",
+        "recent_files": "MRFiles.ini",
+        "project_history": "OriginProjHistory.txt",
     }
     for sec in ("templates", "recent_files", "project_history", "stray_exports", "registry_pathtrack"):
         src = audit.get(sec)
@@ -8383,7 +8465,7 @@ def anonymize_uff_audit_report(audit: Dict[str, Any]) -> Dict[str, Any]:
             if k in ("removed_samples", "kept_external_samples", "files", "plans"):
                 continue
             if k == "error" and isinstance(v, str):
-                clean_sec[k] = _redact_uff_error_text(v, uff_ref)
+                clean_sec[k] = _anonymize_uff_error_code(v, filename=sec_files.get(sec))
             else:
                 clean_sec[k] = v
         out[sec] = clean_sec
@@ -8391,19 +8473,20 @@ def anonymize_uff_audit_report(audit: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _norm_path_for_prefix(raw: Union[str, Path], *, _is_windows: Optional[bool] = None) -> str:
+    """
+    Lexically normalize a path (collapsing `..` and `.` segments via `ntpath`/`posixpath`)
+    for safe root-containment comparisons without crossing platform separator conventions.
+    """
     win = (os.name == "nt") if _is_windows is None else bool(_is_windows)
     s = str(raw or "").strip()
     if not s:
         return ""
     if win:
-        s = s.replace("/", "\\")
-        while "\\\\" in s and not s.startswith("\\\\"):
-            s = s.replace("\\\\", "\\")
+        s = ntpath.normpath(s.replace("/", "\\"))
         if len(s) > 3:
             s = s.rstrip("\\")
         return s.lower()
-    while "//" in s:
-        s = s.replace("//", "/")
+    s = posixpath.normpath(s)
     if len(s) > 1:
         s = s.rstrip("/")
     return s
@@ -9312,8 +9395,12 @@ def audit_origin_uff_hygiene(
             remove_all_external=bool(remove_all_external),
         )
     except (ValueError, ET.ParseError, LookupError, OSError) as exc:
-        err_s = str(exc) if include_details else _redact_uff_error_text(str(exc), resolved_uff)
-        audit_errors.append(f"user_templates.xml: {err_s}")
+        err_s = (
+            str(exc)
+            if include_details
+            else _anonymize_uff_error_code(str(exc), filename="user_templates.xml", exc_type_name=type(exc).__name__)
+        )
+        audit_errors.append(f"user_templates.xml: {err_s}" if include_details else err_s)
         tpl_info = {"exists": True, "status": "unreadable", "error": err_s}
 
     try:
@@ -9324,8 +9411,12 @@ def audit_origin_uff_hygiene(
             remove_all_external=bool(remove_all_external),
         )
     except (ValueError, LookupError, OSError) as exc:
-        err_s = str(exc) if include_details else _redact_uff_error_text(str(exc), resolved_uff)
-        audit_errors.append(f"MRFiles.ini: {err_s}")
+        err_s = (
+            str(exc)
+            if include_details
+            else _anonymize_uff_error_code(str(exc), filename="MRFiles.ini", exc_type_name=type(exc).__name__)
+        )
+        audit_errors.append(f"MRFiles.ini: {err_s}" if include_details else err_s)
         mru_info = {"exists": True, "status": "unreadable", "error": err_s}
 
     try:
@@ -9334,8 +9425,12 @@ def audit_origin_uff_hygiene(
             include_external_roots=ext_roots,
         )
     except (ValueError, LookupError, OSError) as exc:
-        err_s = str(exc) if include_details else _redact_uff_error_text(str(exc), resolved_uff)
-        audit_errors.append(f"OriginProjHistory.txt: {err_s}")
+        err_s = (
+            str(exc)
+            if include_details
+            else _anonymize_uff_error_code(str(exc), filename="OriginProjHistory.txt", exc_type_name=type(exc).__name__)
+        )
+        audit_errors.append(f"OriginProjHistory.txt: {err_s}" if include_details else err_s)
         hist_info = {"exists": True, "status": "unreadable", "error": err_s}
 
     stray_info = _analyze_stray_mangled_exports(resolved_uff)
@@ -9644,20 +9739,14 @@ def clean_origin_uff(
         (json.dumps(manifest_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
     )
 
-    # Phase 2: Commit writes with pre-write TOCTOU hash/type verification & conflict-safe inverse rollback
+    # Phase 2: Commit writes with per-attempt TOCTOU hash/type verification & conflict-safe inverse rollback
     applied_files: List[Tuple[Path, bytes, str]] = []
     applied_quar: List[Tuple[Path, bytes, str]] = []
     applied_reg: List[Dict[str, Any]] = []
     try:
         _require_no_running_origin_for_maintenance(inventory_fn)
         for _lbl, fp, before_raw, bsha, after_raw in file_ops:
-            cur_disk_sha = _sha256_bytes(fp.read_bytes()) if fp.is_file() else None
-            if cur_disk_sha != bsha:
-                raise RuntimeError(
-                    f"ERR_UFF_TOCTOU_MODIFIED: File '{fp.name}' changed on disk between scan and commit "
-                    f"(expected {bsha}, got {cur_disk_sha}); aborting cleanup."
-                )
-            _atomic_write_bytes(fp, after_raw)
+            _atomic_write_bytes(fp, after_raw, expected_existing_sha256=bsha)
             applied_files.append((fp, before_raw, _sha256_bytes(after_raw)))
         for item_q in manifest_quar:
             orig_p = Path(item_q["original_path"])
@@ -9703,7 +9792,10 @@ def clean_origin_uff(
         for orig_p, raw_q, q_bsha in reversed(applied_quar):
             try:
                 if not orig_p.exists():
-                    _atomic_write_bytes(orig_p, raw_q)
+                    try:
+                        _atomic_write_bytes(orig_p, raw_q, must_not_exist=True)
+                    except RuntimeError:
+                        rb_errs.append(f"quar_conflict:{orig_p.name} (new file created concurrently; preserved current file)")
                 elif orig_p.is_file() and _sha256_bytes(orig_p.read_bytes()) == q_bsha:
                     pass
                 else:
@@ -9712,11 +9804,12 @@ def clean_origin_uff(
                 rb_errs.append(f"quar:{orig_p.name}: {re_exc}")
         for fp, before_raw, after_sha in reversed(applied_files):
             try:
-                cur_sha = _sha256_bytes(fp.read_bytes()) if fp.is_file() else None
-                if cur_sha == after_sha:
-                    _atomic_write_bytes(fp, before_raw)
-                else:
+                _atomic_write_bytes(fp, before_raw, expected_existing_sha256=after_sha)
+            except RuntimeError as re_exc:
+                if "ERR_UFF_TOCTOU_MODIFIED" in str(re_exc):
                     rb_errs.append(f"file_conflict:{fp.name} (modified concurrently; preserved current file)")
+                else:
+                    rb_errs.append(f"file:{fp.name}: {re_exc}")
             except Exception as re_exc:
                 rb_errs.append(f"file:{fp.name}: {re_exc}")
         raise RuntimeError(
@@ -9737,13 +9830,16 @@ def rollback_origin_uff(
     *,
     backup_id: Optional[str] = None,
     backup_dir: Optional[Union[str, Path]] = None,
+    uff_dir: Optional[Union[str, Path]] = None,
     apply: bool = False,
     vault_dir: Optional[Union[str, Path]] = None,
     inventory_fn: Callable[[], OriginProcessInventory] = inspect_origin_process_inventory,
 ) -> Dict[str, Any]:
     """
     3-state conflict-protected rollback from an OriginSci UFF backup vault entry.
-    - If current target matches `after_sha256` -> restores `before.blob`.
+    - Binds `manifest["uff_dir"]` strictly to the explicit `--uff-root` or discovered Origin UFF.
+    - Rejects symlink indirection on both vault blobs and destination UFF filenames.
+    - If current target matches `after_sha256` -> restores `before.blob` (re-checking hash on retries).
     - If current target already matches `before_sha256` -> idempotent skip.
     - If current target matches NEITHER (post-clean user edits!) -> aborts with
       `ERR_UFF_ROLLBACK_CONFLICT` before modifying anything.
@@ -9783,11 +9879,29 @@ def rollback_origin_uff(
         raise FileNotFoundError(f"ERR_UFF_MANIFEST_INVALID: Manifest uff_dir does not exist: {man_uff_raw}")
     man_uff_real = Path(os.path.realpath(str(man_uff_p))).resolve()
 
+    # Bind manifest uff_dir strictly against explicit --uff-root or discovered Origin User Files folders
+    allowed_uff_reals: List[Path] = []
+    if uff_dir is not None and str(uff_dir).strip():
+        allowed_uff_reals.append(Path(os.path.realpath(str(Path(str(uff_dir).strip())))).resolve())
+    else:
+        disc_u, _ = discover_origin_user_files_dirs()
+        for du in disc_u:
+            try:
+                allowed_uff_reals.append(Path(os.path.realpath(str(du))).resolve())
+            except OSError:
+                continue
+    if not allowed_uff_reals or not any(
+        _norm_path_for_prefix(man_uff_real) == _norm_path_for_prefix(au) for au in allowed_uff_reals
+    ):
+        raise ValueError(
+            f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Manifest uff_dir '{man_uff_real}' does not match any authorized Origin UFF directory."
+        )
+
     if apply:
         _require_no_running_origin_for_maintenance(inventory_fn)
 
     conflicts: List[Dict[str, Any]] = []
-    file_actions: List[Tuple[str, Path, bytes]] = []
+    file_actions: List[Tuple[str, Path, bytes, str]] = []
     quar_actions: List[Tuple[str, Path, bytes]] = []
     reg_actions: List[Tuple[str, Dict[str, Any]]] = []
 
@@ -9795,11 +9909,14 @@ def rollback_origin_uff(
         lbl = str(item.get("label") or "")
         if lbl not in _ALLOWED_UFF_CLEAN_FILE_NAMES:
             raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Disallowed rollback target label {lbl!r}.")
+        expected_raw = man_uff_real / lbl
+        if expected_raw.is_symlink():
+            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Managed UFF file slot is a symlink: {expected_raw}")
         fp_raw = Path(str(item["target_path"]))
-        if fp_raw.is_symlink():
-            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Rollback target cannot be a symlink: {fp_raw}")
+        if fp_raw.is_symlink() or fp_raw.name != lbl:
+            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Rollback target must match managed filename {lbl!r}: {fp_raw}")
         fp = Path(os.path.realpath(str(fp_raw))).resolve()
-        expected_fp = (man_uff_real / lbl).resolve()
+        expected_fp = Path(os.path.realpath(str(expected_raw))).resolve()
         if _norm_path_for_prefix(fp) != _norm_path_for_prefix(expected_fp) or not _path_under_root(fp, man_uff_real):
             raise ValueError(
                 f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Rollback target '{fp}' escapes manifest UFF '{man_uff_real}' or mismatches label {lbl!r}."
@@ -9812,9 +9929,9 @@ def rollback_origin_uff(
             raise RuntimeError(f"ERR_UFF_BACKUP_CORRUPT: Backup blob SHA-256 mismatch for {fp.name}")
         cur_sha = _sha256_bytes(fp.read_bytes()) if fp.is_file() else None
         if cur_sha == str(item["after_sha256"]):
-            file_actions.append(("restore", fp, before_raw))
+            file_actions.append(("restore", fp, before_raw, str(item["after_sha256"])))
         elif cur_sha == str(item["before_sha256"]):
-            file_actions.append(("already_restored", fp, before_raw))
+            file_actions.append(("already_restored", fp, before_raw, str(item["after_sha256"])))
         else:
             conflicts.append(
                 {
@@ -9828,10 +9945,14 @@ def rollback_origin_uff(
 
     for item in manifest.get("quarantined_files") or []:
         orig_raw = Path(str(item["original_path"]))
-        if orig_raw.is_symlink():
-            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Quarantined restore target cannot be a symlink: {orig_raw}")
+        if orig_raw.is_symlink() or not _STRAY_MANGLED_EXPORT_RE.match(orig_raw.name):
+            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Quarantined restore target is invalid or a symlink: {orig_raw}")
+        expected_q_raw = man_uff_real / orig_raw.name
+        if expected_q_raw.is_symlink():
+            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Quarantined restore slot is a symlink: {expected_q_raw}")
         orig_p = Path(os.path.realpath(str(orig_raw))).resolve()
-        if _norm_path_for_prefix(orig_p.parent) != _norm_path_for_prefix(man_uff_real) or not _STRAY_MANGLED_EXPORT_RE.match(orig_p.name):
+        expected_q_p = Path(os.path.realpath(str(expected_q_raw))).resolve()
+        if _norm_path_for_prefix(orig_p) != _norm_path_for_prefix(expected_q_p) or not _path_under_root(orig_p, man_uff_real):
             raise ValueError(
                 f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Quarantined restore target '{orig_p}' must be a top-level stray export inside '{man_uff_real}'."
             )
@@ -9881,8 +10002,8 @@ def rollback_origin_uff(
     plan_summary = {
         "backup_id": manifest.get("backup_id"),
         "backup_dir": str(b_dir),
-        "files_to_restore": [str(fp) for act, fp, _ in file_actions if act == "restore"],
-        "files_already_restored": [str(fp) for act, fp, _ in file_actions if act == "already_restored"],
+        "files_to_restore": [str(fp) for act, fp, _, _ in file_actions if act == "restore"],
+        "files_already_restored": [str(fp) for act, fp, _, _ in file_actions if act == "already_restored"],
         "quarantined_to_restore": [str(qp) for act, qp, _ in quar_actions if act == "restore"],
         "registry_to_restore": [f"{r['version_key']}:{r['dialog']}" for act, r in reg_actions if act == "restore"],
     }
@@ -9890,19 +10011,25 @@ def rollback_origin_uff(
         return {"status": "dry_run", **plan_summary}
 
     _require_no_running_origin_for_maintenance(inventory_fn)
-    for act, fp, before_raw in file_actions:
+    for act, fp, before_raw, after_sha in file_actions:
         if act == "restore":
-            _atomic_write_bytes(fp, before_raw)
+            _atomic_write_bytes(fp, before_raw, expected_existing_sha256=after_sha)
     for act, qp, before_raw in quar_actions:
         if act == "restore":
-            _atomic_write_bytes(qp, before_raw)
+            _atomic_write_bytes(qp, before_raw, must_not_exist=True)
     for act, r in reg_actions:
         if act == "restore":
+            subk = str(r["subkey"])
+            vnm = str(r["value_name"])
+            rtp = int(r["reg_type"])
+            cur_ex, cur_tp, cur_val = _read_single_hkcu_value(subk, vnm)
+            if (not cur_ex) or cur_tp != rtp or cur_val != r["after_value"]:
+                raise RuntimeError(f"ERR_UFF_TOCTOU_MODIFIED: Registry '{subk}\\{vnm}' changed before rollback write.")
             _write_single_hkcu_value(
-                str(r["subkey"]),
-                str(r["value_name"]),
+                subk,
+                vnm,
                 existed=True,
-                reg_type=int(r["reg_type"]),
+                reg_type=rtp,
                 value=r["before_value"],
             )
     return {"status": "restored", **plan_summary}
