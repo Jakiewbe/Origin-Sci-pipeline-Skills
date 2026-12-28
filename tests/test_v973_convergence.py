@@ -1026,7 +1026,12 @@ class TestV973ConvergenceUnit(unittest.TestCase):
         fig_dy2 = cg.compile_config_to_figure_spec(cfg_dy_both_inv)
         self.assertTrue(fig_dy2.panels[0].align_zero)
         self.assertEqual(fig_dy2.panels[0].y1_axis.limits, (-20.0, 100.0))
-        self.assertLess(fig_dy2.panels[0].y2_axis.limits[0], 10.0)
+        y2_lo, y2_hi = fig_dy2.panels[0].y2_axis.limits
+        self.assertLess(y2_lo, 0.0, f"Right inverted axis lost zero anchor: {(y2_lo, y2_hi)}")
+        self.assertGreater(y2_hi, 50.0)
+        frac_y1 = -(-20.0) / (100.0 - (-20.0))
+        frac_y2 = -y2_lo / (y2_hi - y2_lo)
+        self.assertAlmostEqual(frac_y1, frac_y2, places=5)
 
         # Round-3 Suggestion #2: Shared session exit diagnostics (even with uff_after_shared=None) merged into origin_compat["diagnostics"]!
         @contextlib.contextmanager
@@ -1065,6 +1070,265 @@ class TestV973ConvergenceUnit(unittest.TestCase):
         diag_ops = [d.get("operation") for d in ah_diag_res["origin_compat"]["diagnostics"]]
         self.assertIn("plot", diag_ops)
         self.assertIn("op.exit", diag_ops)
+
+    def test_11_round4_astra_kernel_atomic_pin_autotag_and_dualy_counterexamples(self):
+        # Round-4 Blocker #1: Concurrent file creation DURING staging copy with overwrite=False MUST fail atomically!
+        class _FakeOp4:
+            def new(self):
+                pass
+
+            def lt_exec(self, _cmd):
+                pass
+
+            def pages(self, _t):
+                return []
+
+        @contextlib.contextmanager
+        def _fake_sess4(s_state):
+            s_state["entered"] = True
+            yield _FakeOp4()
+
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r4_b1_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            ref_p.write_bytes(b"REF")
+            tgt_p.write_bytes(b"TGT")
+            out_sync = base / "sync_race.opju"
+            fake_snap = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [{"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]}],
+            }
+            orig_copyfileobj = ono.shutil.copyfileobj
+
+            def _copy_with_race_target(target_path: Path, payload: bytes):
+                fired = {"done": False}
+
+                def _hook(fsrc, fdst, length=0):
+                    if not fired["done"]:
+                        fired["done"] = True
+                        target_path.write_bytes(payload)
+                    return orig_copyfileobj(fsrc, fdst, length)
+
+                return _hook
+
+            # 1a. sync_compose_layout overwrite=False race during staging copy -> ERR_TARGET_EXISTS_PROTECTED, external file untouched!
+            with (
+                mock.patch.object(ono.shutil, "copyfileobj", side_effect=_copy_with_race_target(out_sync, b"EXT_OPJU")),
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess4),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value=fake_snap),
+                mock.patch.object(ono.oc, "compose_layout_set_obj_rect", return_value=None),
+                mock.patch.object(ono.ob, "save_working_project", side_effect=lambda _op, dst, **_k: Path(dst).write_bytes(b"SYNCED_NEW")),
+            ):
+                res_s = ono.sync_compose_layout(ref_p, tgt_p, output_opju=out_sync, overwrite=False)
+            self.assertEqual(res_s["error_code"], "ERR_TARGET_EXISTS_PROTECTED")
+            self.assertFalse(res_s["opju_committed"])
+            self.assertEqual(out_sync.read_bytes(), b"EXT_OPJU")
+            self.assertFalse(any(p.name.startswith(".") and ".tmp" in p.name for p in base.iterdir()))
+
+            # 1b. export_compose_opju overwrite=False race during staging copy -> ERR_TARGET_EXISTS_PROTECTED, external tif untouched!
+            out_tif = base / "exp_race.tif"
+            fake_tif = base / "prod.tif"
+            fake_tif.write_bytes(b"NEW_TIF")
+            with (
+                mock.patch.object(ono.shutil, "copyfileobj", side_effect=_copy_with_race_target(out_tif, b"EXT_TIF")),
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess4),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value={"width_lu": 7205, "height_lu": 4800, "objects": []}),
+                mock.patch.object(
+                    ono,
+                    "_evaluate_and_run_compose_emf_free_backend",
+                    return_value={
+                        "supported": True,
+                        "backend_used": "emf_free_direct",
+                        "backend_reason": "auto_emf_free_supported",
+                        "figures": {"tif": str(fake_tif)},
+                        "size_px": [10, 10],
+                    },
+                ),
+            ):
+                res_e = ono.export_compose_opju(ref_p, out_tif, overwrite=False)
+            self.assertEqual(res_e["error_code"], "ERR_TARGET_EXISTS_PROTECTED")
+            self.assertEqual(out_tif.read_bytes(), b"EXT_TIF")
+
+            # 1c. export_opju_to_ppt_ole overwrite=False race during staging copy -> ERR_TARGET_EXISTS_PROTECTED, external pptx untouched!
+            if os.name == "nt":
+                from PIL import Image as _PILIm4
+
+                out_ppt = base / "deck_race.pptx"
+                fake_png = base / "slide4.png"
+                _PILIm4.new("RGB", (32, 32), (255, 255, 255)).save(fake_png)
+                with (
+                    mock.patch.object(ono.shutil, "copyfileobj", side_effect=_copy_with_race_target(out_ppt, b"EXT_PPTX")),
+                    mock.patch.object(ono, "_tracked_origin_session", _fake_sess4),
+                    mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                    mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                    mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                    mock.patch.object(ono.ob, "dump_layout_page_state", return_value={"width_lu": 7205, "height_lu": 4800, "objects": []}),
+                    mock.patch.object(
+                        ono,
+                        "_evaluate_and_run_compose_emf_free_backend",
+                        return_value={
+                            "supported": True,
+                            "backend_used": "emf_free_direct",
+                            "backend_reason": "auto_emf_free_supported",
+                            "figures": {"png": str(fake_png)},
+                            "size_px": [32, 32],
+                        },
+                    ),
+                ):
+                    res_p = ono.export_opju_to_ppt_ole(ref_p, out_ppt, prefer_layout=True, ppt_mode="image_300dpi", overwrite=False)
+                self.assertEqual(res_p["error_code"], "ERR_TARGET_EXISTS_PROTECTED")
+                self.assertEqual(out_ppt.read_bytes(), b"EXT_PPTX")
+
+        # Round-4 Blocker #2: Kernel NTFS directory pinning MUST block rename/junction swap of _backups & subdirs DURING staging & cleanup!
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r4_b2_") as td:
+                base = Path(td)
+                src_f = base / "src.bin"
+                src_f.write_bytes(b"PAYLOAD_12345")
+                bk_sub = base / "_backups" / "sync_pin_test"
+                dst_bk = bk_sub / "out.opju"
+                rename_blocked = {"parent": False, "leaf": False}
+
+                def _try_swap_during_copy(fsrc, fdst, length=0):
+                    try:
+                        (base / "_backups").rename(base / "_backups_hijacked")
+                    except PermissionError:
+                        rename_blocked["parent"] = True
+                    try:
+                        bk_sub.rename(base / "_backups" / "sync_hijacked")
+                    except PermissionError:
+                        rename_blocked["leaf"] = True
+                    return orig_copyfileobj(fsrc, fdst, length)
+
+                with mock.patch.object(ono.shutil, "copyfileobj", side_effect=_try_swap_during_copy):
+                    ono._atomic_copy_verified_derived_file(
+                        src_f, dst_bk, label="backup_opju", overwrite=False, anchor_dir=base
+                    )
+                self.assertTrue(rename_blocked["parent"], "_backups was NOT pinned against rename/junction swap!")
+                self.assertTrue(rename_blocked["leaf"], "backup subdir was NOT pinned against rename/junction swap!")
+                self.assertEqual(dst_bk.read_bytes(), b"PAYLOAD_12345")
+
+                # Verify failed copy cleans up temp file BEFORE unpinning!
+                dst_fail = bk_sub / "fail.opju"
+                with mock.patch.object(ono.shutil, "copyfileobj", side_effect=OSError("injected write fail")):
+                    with self.assertRaises(OSError):
+                        ono._atomic_copy_verified_derived_file(
+                            src_f, dst_fail, label="backup_opju", overwrite=False, anchor_dir=base
+                        )
+                self.assertFalse(dst_fail.exists())
+                self.assertFalse(any(p.name.startswith(".") and ".tmp" in p.name for p in bk_sub.iterdir()))
+
+        # Round-4 Blocker #3: Auto `by_name` panel mapping MUST NOT move Tag_B onto Panel_A when panel_map is omitted!
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r4_b3_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            ref_p.write_bytes(b"REF")
+            tgt_p.write_bytes(b"TGT")
+
+            ref_snap_auto = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_B", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Tag_A", "rect_lu": [120, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+            tgt_snap_auto = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_B", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Tag_B", "rect_lu": [3220, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+            snaps_b3 = iter([ref_snap_auto, tgt_snap_auto])
+            with (
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess4),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", side_effect=lambda *_a, **_k: next(snaps_b3)),
+            ):
+                res_auto_bad = ono.sync_compose_layout(
+                    ref_p, tgt_p, output_opju=base / "out_auto_bad.opju", panel_map=None, sync_tags=True
+                )
+            self.assertEqual(res_auto_bad["error_code"], "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING")
+            self.assertFalse(res_auto_bad["opju_committed"])
+
+            # Custom non-panel tag mismatch under by_name MUST ALSO fail closed!
+            ref_custom = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_B", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Note_Alpha", "rect_lu": [120, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+            tgt_custom = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_B", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Note_Beta", "rect_lu": [3220, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+            snaps_cust = iter([ref_custom, tgt_custom])
+            with (
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess4),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", side_effect=lambda *_a, **_k: next(snaps_cust)),
+            ):
+                res_cust_bad = ono.sync_compose_layout(
+                    ref_p, tgt_p, output_opju=base / "out_cust_bad.opju", panel_map=None, sync_tags=True
+                )
+            self.assertEqual(res_cust_bad["error_code"], "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING")
+            self.assertFalse(res_cust_bad["opju_committed"])
+
+        # Round-4 Blocker #4: Descending limits in dual_y_combo derive invert=True BEFORE single-side check & preserve direction!
+        cfg_desc_both = {
+            "mode": "dual_y_combo",
+            "title": "DualYDescBoth",
+            "categories": ["C1", "C2"],
+            "align_zero": True,
+            "left_y": {"geom": "line_scatter", "limits": [0, -100], "label": "LeftNeg", "series": [{"name": "L", "y": [-10, -80]}]},
+            "right_y": {"geom": "line_scatter", "limits": [-50, 0], "invert": True, "label": "RightNeg", "series": [{"name": "R", "y": [-5, -40]}]},
+        }
+        fig_desc = cg.compile_config_to_figure_spec(cfg_desc_both)
+        self.assertTrue(fig_desc.panels[0].y1_axis.invert)
+        self.assertTrue(fig_desc.panels[0].y2_axis.invert)
+        self.assertTrue(fig_desc.panels[0].align_zero)
+        self.assertEqual(fig_desc.panels[0].y1_axis.limits, (0.0, -100.0))
+        self.assertEqual(fig_desc.panels[0].y2_axis.limits, (-50.0, 0.0))
+
+        # Descending positive limits [100, 10] & [50, 5] with align_zero=True MUST anchor 0.0 while staying descending!
+        cfg_desc_pos = {
+            "mode": "dual_y_combo",
+            "title": "DualYDescPos",
+            "categories": ["C1", "C2"],
+            "align_zero": True,
+            "left_y": {"geom": "line_scatter", "limits": [100, 10], "label": "LPos", "series": [{"name": "L", "y": [20, 80]}]},
+            "right_y": {"geom": "line_scatter", "limits": [50, 5], "label": "RPos", "series": [{"name": "R", "y": [10, 40]}]},
+        }
+        fig_dpos = cg.compile_config_to_figure_spec(cfg_desc_pos)
+        self.assertTrue(fig_dpos.panels[0].y1_axis.invert)
+        self.assertTrue(fig_dpos.panels[0].y2_axis.invert)
+        self.assertEqual(fig_dpos.panels[0].y1_axis.limits, (100.0, 0.0))
+        self.assertEqual(fig_dpos.panels[0].y2_axis.limits, (50.0, 0.0))
 
 
 class TestV973LiveOriginConvergence(unittest.TestCase):

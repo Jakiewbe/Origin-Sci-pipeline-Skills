@@ -2196,8 +2196,19 @@ def _compile_dual_y_combo(
     else:
         right_color = right_layer.series[0].color or "#D84B5C"
 
-    left_invert = bool(left_cfg.get("invert", False))
-    right_invert = bool(right_cfg.get("invert", False))
+    def _side_cfg_is_inverted(side_c: Dict[str, Any]) -> bool:
+        if bool(side_c.get("invert", False)):
+            return True
+        lims_c = side_c.get("limits")
+        if isinstance(lims_c, (list, tuple)) and len(lims_c) == 2:
+            try:
+                return float(lims_c[0]) > float(lims_c[1])
+            except (TypeError, ValueError):
+                return False
+        return False
+
+    left_invert = _side_cfg_is_inverted(left_cfg)
+    right_invert = _side_cfg_is_inverted(right_cfg)
     if left_invert != right_invert:
         if "align_zero" in cfg and bool(cfg.get("align_zero")):
             raise ValueError(
@@ -2229,10 +2240,19 @@ def _compile_dual_y_combo(
         )
     )
     if align_zero:
-        if y1_lims is not None and y1_lims[0] > 0:
-            y1_lims = (0.0, y1_lims[1])
-        if y2_lims is not None and y2_lims[0] > 0:
-            y2_lims = (0.0, y2_lims[1])
+        def _include_zero_preserve_order(lims_in: Optional[Tuple[Any, ...]]) -> Optional[Tuple[float, float]]:
+            if lims_in is None or len(lims_in) != 2:
+                return None
+            v0, v1 = float(lims_in[0]), float(lims_in[1])
+            lo_v, hi_v = min(v0, v1), max(v0, v1)
+            if lo_v > 0.0:
+                lo_v = 0.0
+            elif hi_v < 0.0:
+                hi_v = 0.0
+            return (hi_v, lo_v) if v0 > v1 else (lo_v, hi_v)
+
+        y1_lims = _include_zero_preserve_order(y1_lims)
+        y2_lims = _include_zero_preserve_order(y2_lims)
 
     y1_ax = AxisSpec(
         which="y1",
@@ -9580,25 +9600,44 @@ def compile_config_to_figure_spec(
                             if hi_lim > lo_lim > 0.0:
                                 ax_obj.limits = (lo_lim, hi_lim)
                     else:
+                        anchor_zero_ax = bool(
+                            is_bar_ax or pnl_sp.align_zero or getattr(ax_obj, "align_zero", False)
+                        )
                         if is_inv_ax:
-                            if is_bar_ax and d_min >= 0.0:
+                            if anchor_zero_ax and d_min >= 0.0:
                                 lo_base = 0.0
                                 d_min_eff = 0.0
                             else:
                                 lo_base = d_min
                                 d_min_eff = d_min
                             span = max(d_max - d_min_eff, abs(d_max) * 0.1, 1e-9)
-                            hi_base = d_max if is_100pct_ax else (d_max + 0.04 * span)
+                            if anchor_zero_ax and d_max <= 0.0:
+                                hi_base = 0.0
+                                d_max_eff = 0.0
+                            else:
+                                hi_base = d_max if is_100pct_ax else (d_max + 0.04 * span)
+                                # When align_zero anchors 0 on an inverted positive axis, scale visual-top
+                                # headroom off `hi_base` so both dual-Y zero lines land at identical fraction h/(1+h).
+                                d_max_eff = hi_base if (anchor_zero_ax and d_min >= 0.0) else d_max
                         else:
-                            span = max(d_max - d_min, abs(d_max) * 0.1, 1e-9)
-                            lo_base = 0.0 if (is_bar_ax and d_min >= 0.0) else (d_min - 0.04 * span)
-                            d_min_eff = lo_base if (is_bar_ax and d_min >= 0.0) else d_min
-                            hi_base = d_max
+                            if anchor_zero_ax and d_min >= 0.0:
+                                lo_base = 0.0
+                                d_min_eff = 0.0
+                            else:
+                                span_tmp = max(d_max - d_min, abs(d_max) * 0.1, 1e-9)
+                                lo_base = d_min - 0.04 * span_tmp
+                                d_min_eff = d_min
+                            if anchor_zero_ax and d_max <= 0.0:
+                                hi_base = 0.0
+                                d_max_eff = 0.0
+                            else:
+                                hi_base = d_max
+                                d_max_eff = d_max
                         lo_lim, hi_lim = expand_visual_top_headroom_bounds(
                             lo_base,
                             hi_base,
                             data_min=d_min_eff,
-                            data_max=d_max,
+                            data_max=d_max_eff,
                             headroom_frac=(eff_hr / 100.0),
                             invert=is_inv_ax,
                             is_log=False,

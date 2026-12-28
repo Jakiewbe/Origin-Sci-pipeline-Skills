@@ -30,7 +30,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -3980,33 +3980,315 @@ def compose_figure_origin(
         }
 
 
+@contextlib.contextmanager
+def _pin_verified_directory_chain(
+    target_dir: Path,
+    *,
+    label: str,
+    anchor_dir: Optional[Path] = None,
+) -> Iterator[Tuple[Path, Optional[int]]]:
+    """
+    Create missing segments of `target_dir` safely and pin every directory from `anchor_dir`
+    down to `target_dir` at the OS level so no external process can delete, rename, or swap any
+    pinned segment to a symlink/junction during staging, commit, or temp-file cleanup.
+    Yields `(pinned_dir_path, posix_dir_fd)` (`posix_dir_fd` is `None` on Windows).
+    """
+    abs_dir = pio.assert_no_symlink_lineage(target_dir, label=label)
+    anchor_norm = (
+        os.path.normcase(str(pio.assert_no_symlink_lineage(anchor_dir, label=label)))
+        if anchor_dir is not None
+        else os.path.normcase(str(abs_dir))
+    )
+    if os.name != "nt":
+        # POSIX: step segment-by-segment using dir_fd + O_NOFOLLOW + O_DIRECTORY and yield leaf dir_fd.
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        o_nof = getattr(os, "O_NOFOLLOW", 0)
+        parts = abs_dir.parts
+        cur_p = Path(parts[0])
+        dir_fd = os.open(str(cur_p), os.O_RDONLY | o_dir)
+        fds: List[int] = [dir_fd]
+        try:
+            for seg_name in parts[1:]:
+                cur_p = cur_p / seg_name
+                if pio.is_symlink_or_junction(cur_p):
+                    raise ValueError(f"ERR_TARGET_SYMLINK_FORBIDDEN: Symlink or junction in {label} is forbidden: {cur_p}")
+                try:
+                    os.mkdir(seg_name, dir_fd=dir_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(seg_name, os.O_RDONLY | o_dir | o_nof, dir_fd=dir_fd)
+                except OSError as exc:
+                    raise ValueError(
+                        f"ERR_TARGET_SYMLINK_FORBIDDEN: Symlink or invalid directory in {label}: {cur_p}"
+                    ) from exc
+                fds.append(next_fd)
+                dir_fd = next_fd
+            yield abs_dir, dir_fd
+        finally:
+            for fd_i in reversed(fds):
+                try:
+                    os.close(fd_i)
+                except OSError:
+                    pass
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    FILE_LIST_DIRECTORY = 0x0001
+    FILE_READ_ATTRIBUTES = 0x0080
+    FILE_SHARE_READ = 0x00000001
+    FILE_SHARE_WRITE = 0x00000002
+    FILE_SHARE_DELETE = 0x00000004
+    OPEN_EXISTING = 3
+    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    k32.GetFileInformationByHandle.restype = wintypes.BOOL
+    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    def _get_final_path(handle: Any) -> str:
+        buf_len = 512
+        for _ in range(4):
+            buf = ctypes.create_unicode_buffer(buf_len)
+            n = int(k32.GetFinalPathNameByHandleW(handle, buf, buf_len, 0))
+            if n == 0:
+                raise OSError(ctypes.get_last_error(), f"GetFinalPathNameByHandleW failed for {label}")
+            if n < buf_len:
+                return buf.value[:n]
+            buf_len = n + 16
+        raise OSError(f"GetFinalPathNameByHandleW exceeded buffer for {label}")
+
+    chain: List[Path] = []
+    cur = abs_dir
+    while True:
+        chain.append(cur)
+        par = cur.parent
+        if par == cur:
+            break
+        cur = par
+    chain.reverse()
+
+    handles: List[Any] = []
+    prev_final: Optional[str] = None
+    reached_anchor = False
+    try:
+        for idx, seg in enumerate(chain):
+            seg_norm = os.path.normcase(str(seg))
+            if seg_norm == anchor_norm:
+                reached_anchor = True
+            if idx == 0:
+                # Drive/UNC root: record canonical final path if possible, no rename possible on drive root.
+                continue
+            if pio.is_symlink_or_junction(seg):
+                raise ValueError(f"ERR_TARGET_SYMLINK_FORBIDDEN: Symlink or junction in {label} is forbidden: {seg}")
+            if not seg.exists():
+                try:
+                    os.mkdir(str(seg))
+                except FileExistsError:
+                    pass
+            # Strictly omit FILE_SHARE_DELETE on anchor_dir and all derived subdirectories so NTFS blocks
+            # any concurrent rename/delete/junction-swap for the entire lifetime of the handle.
+            strict_pin = reached_anchor or (idx == len(chain) - 1)
+            access = (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES) if strict_pin else FILE_READ_ATTRIBUTES
+            share_no_del = FILE_SHARE_READ | FILE_SHARE_WRITE
+            h = k32.CreateFileW(
+                str(seg),
+                access,
+                share_no_del,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            if h == INVALID_HANDLE_VALUE and not strict_pin:
+                err_open = ctypes.get_last_error()
+                if err_open in (5, 32):  # ACCESS_DENIED / SHARING_VIOLATION on OS ancestor above anchor_dir
+                    h = k32.CreateFileW(
+                        str(seg),
+                        FILE_READ_ATTRIBUTES,
+                        share_no_del | FILE_SHARE_DELETE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        None,
+                    )
+            if h == INVALID_HANDLE_VALUE:
+                err_c = ctypes.get_last_error()
+                raise OSError(err_c, f"Failed to pin verified directory {seg} ({label})")
+            handles.append(h)
+
+            info = _BY_HANDLE_FILE_INFORMATION()
+            if not k32.GetFileInformationByHandle(h, ctypes.byref(info)):
+                raise OSError(ctypes.get_last_error(), f"GetFileInformationByHandle failed for {seg}")
+            attrs = int(info.dwFileAttributes)
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) or not (attrs & FILE_ATTRIBUTE_DIRECTORY):
+                raise ValueError(
+                    f"ERR_TARGET_SYMLINK_FORBIDDEN: Directory {seg} ({label}) is a reparse point/junction or non-directory."
+                )
+            if pio.is_symlink_or_junction(seg):
+                raise ValueError(f"ERR_TARGET_SYMLINK_FORBIDDEN: Symlink or junction in {label} is forbidden: {seg}")
+
+            cur_final = _get_final_path(h).rstrip("\\")
+            if prev_final is not None:
+                cur_parent_final = os.path.dirname(cur_final).rstrip("\\")
+                if os.path.normcase(cur_parent_final) != os.path.normcase(prev_final):
+                    raise ValueError(
+                        f"ERR_TARGET_SYMLINK_FORBIDDEN: Directory {seg} ({label}) resolved outside pinned parent "
+                        f"({cur_parent_final!r} != {prev_final!r})."
+                    )
+            prev_final = cur_final
+
+        yield abs_dir, None
+    finally:
+        for h in reversed(handles):
+            try:
+                k32.CloseHandle(h)
+            except Exception:
+                pass
+
+
+def _atomic_move_no_overwrite(
+    staged_src: Path,
+    dst_path: Path,
+    *,
+    dir_fd: Optional[int] = None,
+) -> None:
+    """Atomically move `staged_src` to `dst_path`, failing with `FileExistsError` if `dst_path` already exists."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.MoveFileExW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+        k32.MoveFileExW.restype = wintypes.BOOL
+        ok = bool(k32.MoveFileExW(str(staged_src), str(dst_path), 0))
+        if not ok:
+            err = ctypes.get_last_error()
+            if err in (80, 183):  # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+                raise FileExistsError(
+                    f"ERR_TARGET_EXISTS_PROTECTED: Destination already exists ({dst_path.name}); refusing overwrite."
+                )
+            raise OSError(err, f"MoveFileExW failed for {dst_path.name}")
+        return
+    if dir_fd is not None:
+        os.link(staged_src.name, dst_path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        try:
+            os.unlink(staged_src.name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        return
+    os.link(str(staged_src), str(dst_path))
+    try:
+        os.unlink(str(staged_src))
+    except OSError:
+        pass
+
+
 def _atomic_copy_verified_derived_file(
     src_file: Path,
     dst_file: Path,
     *,
     label: str,
+    overwrite: bool = True,
+    anchor_dir: Optional[Path] = None,
 ) -> Path:
     """
-    Verify that `dst_file` and all existing ancestors have zero symlinks/junctions,
-    safely create missing parent directories, and commit via a sibling staged temp file
-    + `os.replace` so neither parent junctions nor leaf symlinks can ever be followed.
+    Pin the full verified directory chain (blocking concurrent junction swaps in kernel),
+    stage bytes via `O_CREAT | O_EXCL` (never following symlinks), and commit atomically:
+    - `overwrite=False`: OS-atomic no-overwrite move (`MoveFileExW(..., 0)` / `os.link`) raising `FileExistsError`.
+    - `overwrite=True`: rejects leaf reparse point/symlink, then atomically `os.replace`s inside the pinned dir.
+    Temp cleanup executes while the directory handles remain pinned.
     """
     dst_checked = pio.assert_no_symlink_lineage(dst_file, label=label)
-    dst_checked.parent.mkdir(parents=True, exist_ok=True)
-    dst_checked = pio.assert_no_symlink_lineage(dst_checked, label=label)
-    staged_d = dst_checked.with_name(
-        f".{dst_checked.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{dst_checked.suffix}"
-    )
-    try:
-        shutil.copy2(src_file, staged_d)
-        pio.assert_no_symlink_lineage(dst_checked, label=label)
-        os.replace(staged_d, dst_checked)
-    finally:
-        if staged_d.exists():
+    eff_anchor = anchor_dir if anchor_dir is not None else dst_checked.parent
+    with _pin_verified_directory_chain(dst_checked.parent, label=label, anchor_dir=eff_anchor) as (
+        pinned_dir,
+        posix_fd,
+    ):
+        dst_final = pinned_dir / dst_checked.name
+        if pio.is_symlink_or_junction(dst_final):
+            raise ValueError(f"ERR_TARGET_SYMLINK_FORBIDDEN: Symlink or junction in {label} is forbidden: {dst_final}")
+        staged_name = f".{dst_checked.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{dst_checked.suffix}"
+        staged_d = pinned_dir / staged_name
+        staged_created = False
+        try:
+            open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            if posix_fd is not None:
+                fd_out = os.open(staged_name, open_flags, 0o600, dir_fd=posix_fd)
+            else:
+                fd_out = os.open(str(staged_d), open_flags, 0o600)
+            staged_created = True
+            with os.fdopen(fd_out, "wb") as f_out, open(src_file, "rb") as f_in:
+                shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+                f_out.flush()
+                try:
+                    os.fsync(f_out.fileno())
+                except OSError:
+                    pass
             try:
-                staged_d.unlink()
+                st_src = os.stat(src_file)
+                if posix_fd is not None:
+                    os.utime(staged_name, ns=(st_src.st_atime_ns, st_src.st_mtime_ns), dir_fd=posix_fd)
+                else:
+                    os.utime(staged_d, ns=(st_src.st_atime_ns, st_src.st_mtime_ns))
             except OSError:
                 pass
+
+            if pio.is_symlink_or_junction(dst_final):
+                raise ValueError(
+                    f"ERR_TARGET_SYMLINK_FORBIDDEN: Symlink or junction in {label} is forbidden: {dst_final}"
+                )
+            if overwrite:
+                if posix_fd is not None:
+                    os.replace(staged_name, dst_checked.name, src_dir_fd=posix_fd, dst_dir_fd=posix_fd)
+                else:
+                    os.replace(str(staged_d), str(dst_final))
+            else:
+                _atomic_move_no_overwrite(staged_d, dst_final, dir_fd=posix_fd)
+            staged_created = False
+        finally:
+            if staged_created:
+                try:
+                    if posix_fd is not None:
+                        os.unlink(staged_name, dir_fd=posix_fd)
+                    else:
+                        os.unlink(str(staged_d))
+                except OSError:
+                    pass
     return dst_checked
 
 
@@ -4265,11 +4547,29 @@ def export_compose_opju(
                         / f"export_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
                         / out_p.name
                     )
-                    backup_img = str(_atomic_copy_verified_derived_file(out_p, b_dst_i, label="backup_output"))
-                _atomic_copy_verified_derived_file(produced, out_p, label="output_path")
+                    backup_img = str(
+                        _atomic_copy_verified_derived_file(
+                            out_p, b_dst_i, label="backup_output", overwrite=False, anchor_dir=out_p.parent
+                        )
+                    )
+                _atomic_copy_verified_derived_file(
+                    produced, out_p, label="output_path", overwrite=overwrite, anchor_dir=out_p.parent
+                )
                 if qa_src_p is not None:
                     qa_target = out_p.parent / "_qa_previews" / f"{out_p.stem}_preview.jpg"
-                    qa_dst = str(_atomic_copy_verified_derived_file(qa_src_p, qa_target, label="qa_preview_jpg"))
+                    qa_dst = str(
+                        _atomic_copy_verified_derived_file(
+                            qa_src_p, qa_target, label="qa_preview_jpg", overwrite=True, anchor_dir=out_p.parent
+                        )
+                    )
+            except FileExistsError as exc:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+                    "detail": str(exc),
+                    "uff_hygiene_guard": oc.get_last_uff_guard_report(),
+                }
             except ValueError as exc:
                 return {
                     "status": "error",
@@ -4676,77 +4976,90 @@ def sync_compose_layout(
                         f"({len(ref_tags)} tags) and target ({len(tgt_tags)} tags) while sync_tags=True. "
                         "Pass --no-sync-tags to sync panels only."
                     )
+
+                def _bind_panels_to_tags_strict(
+                    panel_names: Sequence[str], tag_objs: Sequence[Mapping[str, Any]]
+                ) -> Dict[str, str]:
+                    tag_map_ci = {str(o["name"]).casefold(): str(o["name"]) for o in tag_objs}
+                    if len(tag_map_ci) != len(tag_objs):
+                        raise ValueError(
+                            "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Duplicate tag names prevent unambiguous 1:1 panel-tag binding."
+                        )
+                    panel_to_tag: Dict[str, str] = {}
+                    claimed_ci: set[str] = set()
+                    unbound: List[str] = []
+                    # Pass 1: exact `Tag_<stem>` bindings claim their tags first so shorter panels can never steal them.
+                    for p_nm in panel_names:
+                        p_stem = (p_nm[6:] if p_nm.casefold().startswith("panel_") else p_nm).casefold()
+                        exact_k = f"tag_{p_stem}"
+                        if exact_k in tag_map_ci and exact_k not in claimed_ci:
+                            panel_to_tag[p_nm] = tag_map_ci[exact_k]
+                            claimed_ci.add(exact_k)
+                        else:
+                            unbound.append(p_nm)
+                    # Pass 2: Origin truncates object names at exactly 24 chars (`Panel_` len 6 vs `Tag_` len 4 -> delta 1..2).
+                    trunc_cands: Dict[str, List[str]] = {}
+                    tag_claimers: Dict[str, List[str]] = {}
+                    for p_nm in unbound:
+                        if not (p_nm.casefold().startswith("panel_") and len(p_nm) == 24):
+                            continue
+                        exact_k = f"tag_{p_nm[6:].casefold()}"
+                        hits = [
+                            k_ci
+                            for k_ci in tag_map_ci
+                            if k_ci not in claimed_ci
+                            and k_ci.startswith(exact_k)
+                            and 1 <= (len(k_ci) - len(exact_k)) <= 2
+                        ]
+                        if hits:
+                            trunc_cands[p_nm] = hits
+                            for hk in hits:
+                                tag_claimers.setdefault(hk, []).append(p_nm)
+                    for p_nm, hits in trunc_cands.items():
+                        if len(hits) == 1 and len(tag_claimers.get(hits[0], [])) == 1:
+                            hk = hits[0]
+                            panel_to_tag[p_nm] = tag_map_ci[hk]
+                            claimed_ci.add(hk)
+                    return panel_to_tag
+
+                tgt_p2t = _bind_panels_to_tags_strict([str(o["name"]) for o in tgt_panels], tgt_tags)
+                ref_p2t = _bind_panels_to_tags_strict([str(o["name"]) for o in ref_panels], ref_tags)
                 derived_tag_map: Optional[Dict[str, str]] = None
-                if panel_map is not None:
-
-                    def _bind_panels_to_tags_strict(
-                        panel_names: Sequence[str], tag_objs: Sequence[Mapping[str, Any]]
-                    ) -> Dict[str, str]:
-                        tag_map_ci = {str(o["name"]).casefold(): str(o["name"]) for o in tag_objs}
-                        if len(tag_map_ci) != len(tag_objs):
-                            raise ValueError(
-                                "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Duplicate tag names prevent deriving 1:1 tag mapping from --panel-map."
-                            )
-                        panel_to_tag: Dict[str, str] = {}
-                        claimed_ci: set[str] = set()
-                        unbound: List[str] = []
-                        # Pass 1: exact `Tag_<stem>` bindings claim their tags first so shorter panels can never steal them.
-                        for p_nm in panel_names:
-                            p_stem = (p_nm[6:] if p_nm.casefold().startswith("panel_") else p_nm).casefold()
-                            exact_k = f"tag_{p_stem}"
-                            if exact_k in tag_map_ci and exact_k not in claimed_ci:
-                                panel_to_tag[p_nm] = tag_map_ci[exact_k]
-                                claimed_ci.add(exact_k)
-                            else:
-                                unbound.append(p_nm)
-                        # Pass 2: Origin truncates object names at exactly 24 chars (`Panel_` len 6 vs `Tag_` len 4 -> delta 1..2).
-                        trunc_cands: Dict[str, List[str]] = {}
-                        tag_claimers: Dict[str, List[str]] = {}
-                        for p_nm in unbound:
-                            if not (p_nm.casefold().startswith("panel_") and len(p_nm) == 24):
-                                continue
-                            exact_k = f"tag_{p_nm[6:].casefold()}"
-                            hits = [
-                                k_ci
-                                for k_ci in tag_map_ci
-                                if k_ci not in claimed_ci
-                                and k_ci.startswith(exact_k)
-                                and 1 <= (len(k_ci) - len(exact_k)) <= 2
-                            ]
-                            if hits:
-                                trunc_cands[p_nm] = hits
-                                for hk in hits:
-                                    tag_claimers.setdefault(hk, []).append(p_nm)
-                        for p_nm, hits in trunc_cands.items():
-                            if len(hits) == 1 and len(tag_claimers.get(hits[0], [])) == 1:
-                                hk = hits[0]
-                                panel_to_tag[p_nm] = tag_map_ci[hk]
-                                claimed_ci.add(hk)
-                        return panel_to_tag
-
-                    tgt_p2t = _bind_panels_to_tags_strict([str(o["name"]) for o in tgt_panels], tgt_tags)
-                    ref_p2t = _bind_panels_to_tags_strict([str(o["name"]) for o in ref_panels], ref_tags)
+                if panel_map is not None or bool(tgt_p2t) or bool(ref_p2t):
                     cand_tag_map: Dict[str, str] = {}
                     for tp_o, rp_o in panel_pairs:
                         t_hit = tgt_p2t.get(str(tp_o["name"]))
                         r_hit = ref_p2t.get(str(rp_o["name"]))
                         if (t_hit is None) != (r_hit is None):
                             raise ValueError(
-                                "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Explicit --panel-map paired a tagged panel "
+                                "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Panel mapping paired a tagged panel "
                                 f"with an untagged panel ({tp_o['name']} -> {rp_o['name']}). Pass --no-sync-tags to sync panels only."
                             )
                         if t_hit is not None and r_hit is not None:
                             cand_tag_map[t_hit] = r_hit
                     if len(cand_tag_map) != len(tgt_tags):
                         raise ValueError(
-                            "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Explicit --panel-map could not unambiguously pair all "
-                            f"LayoutPage tags ({len(cand_tag_map)}/{len(tgt_tags)} matched; long truncated panel IDs or "
-                            "custom tag names cannot safely fall back to name matching). Pass --no-sync-tags to sync panels only."
+                            "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Could not unambiguously bind all LayoutPage tags to "
+                            f"their mapped panels ({len(cand_tag_map)}/{len(tgt_tags)} matched; truncated panel IDs or "
+                            "custom tag names cannot safely fall back to independent positional matching). "
+                            "Pass --no-sync-tags to sync panels only."
                         )
                     derived_tag_map = cand_tag_map
+                elif panel_mapping_mode == "by_name":
+                    ref_tag_ci_set = {str(o["name"]).casefold() for o in ref_tags}
+                    tgt_tag_ci_set = {str(o["name"]).casefold() for o in tgt_tags}
+                    if ref_tag_ci_set != tgt_tag_ci_set:
+                        raise ValueError(
+                            "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Panels matched by name, but custom tag names differ "
+                            "between reference and target; refusing independent positional tag sync. "
+                            "Pass --no-sync-tags to sync panels only."
+                        )
+
                 tag_mapping_mode, tag_pairs = resolve_sync_layout_object_mapping(
                     ref_tags, tgt_tags, kind="tag", explicit_map=derived_tag_map
                 )
+                if panel_map is None and derived_tag_map is not None:
+                    tag_mapping_mode = panel_mapping_mode
 
             op.lt_exec(
                 f'pe_cd /; win -a "{tgt_lay_nm}"; '
@@ -4872,9 +5185,24 @@ def sync_compose_layout(
                         / f"sync_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
                         / out_p.name
                     )
-                    backup_path = str(_atomic_copy_verified_derived_file(out_p, b_dst, label="backup_opju"))
-                _atomic_copy_verified_derived_file(saved_tmp, out_p, label="output_opju")
+                    backup_path = str(
+                        _atomic_copy_verified_derived_file(
+                            out_p, b_dst, label="backup_opju", overwrite=False, anchor_dir=out_p.parent
+                        )
+                    )
+                _atomic_copy_verified_derived_file(
+                    saved_tmp, out_p, label="output_opju", overwrite=overwrite, anchor_dir=out_p.parent
+                )
                 opju_committed = True
+            except FileExistsError as exc:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+                    "detail": str(exc),
+                    "opju_committed": False,
+                    "uff_hygiene_guard": uff_guard_sync,
+                }
             except ValueError as exc:
                 return {
                     "status": "error",
@@ -5654,8 +5982,23 @@ def export_opju_to_ppt_ole(
                         / f"ppt_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
                         / out_p.name
                     )
-                    backup_pptx = str(_atomic_copy_verified_derived_file(out_p, b_dst_p, label="backup_pptx"))
-                _atomic_copy_verified_derived_file(tmp_pptx, out_p, label="output_pptx")
+                    backup_pptx = str(
+                        _atomic_copy_verified_derived_file(
+                            out_p, b_dst_p, label="backup_pptx", overwrite=False, anchor_dir=out_p.parent
+                        )
+                    )
+                _atomic_copy_verified_derived_file(
+                    tmp_pptx, out_p, label="output_pptx", overwrite=overwrite, anchor_dir=out_p.parent
+                )
+            except FileExistsError as exc:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+                    "detail": str(exc),
+                    "session_entered": session_entered,
+                    "uff_hygiene_guard": oc.get_last_uff_guard_report(),
+                }
             except ValueError as exc:
                 return {
                     "status": "error",
