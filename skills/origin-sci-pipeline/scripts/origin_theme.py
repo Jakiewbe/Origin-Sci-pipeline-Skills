@@ -2499,11 +2499,11 @@ def _snap_dec_places(inc: float) -> int:
     a = abs(float(inc))
     if a <= 0.0:
         return 1
-    if abs(a - round(a)) <= 1e-6:
+    if a >= 0.5 and abs(a - round(a)) <= 1e-6:
         return 0
     for dp in (1, 2, 3, 4):
         scaled = a * (10 ** dp)
-        if abs(scaled - round(scaled)) <= 1e-4:
+        if scaled >= 0.5 and abs(scaled - round(scaled)) <= 1e-4:
             return dp
     return 2
 
@@ -2626,8 +2626,8 @@ def compute_nice_axis_range(
         n_steps = (cand_to - cand_from) / inc
         if not (min_ticks - 0.5 <= n_steps <= max_ticks + 1.5):
             continue
-        fill_ratio = span_raw / max(cand_to - cand_from, 1e-9)
-        pen = abs(n_steps - mid_ticks) + (2.0 if fill_ratio < 0.35 else 0.0) + (0.2 if abs(cand_to - cand_to_full) > 1e-6 else 0.0)
+        fill_ratio = span_raw / max(cand_to - cand_from, 1e-300)
+        pen = abs(n_steps - mid_ticks) + (2.0 if fill_ratio < 0.35 else 0.0) + (0.2 if abs(cand_to - cand_to_full) > 1e-6 * inc else 0.0)
         if pen < best_score:
             best_score = pen
             best_inc = inc
@@ -2640,9 +2640,12 @@ def compute_nice_axis_range(
     dp_to = _snap_dec_places(best_to)
     dec_places = min(max(dp, dp_from if best_from != 0.0 else 0, dp_to if best_to != 0.0 else 0), 3)
 
-    best_from_r = round(best_from, dec_places + 2)
-    best_to_r = round(best_to, dec_places + 2)
-    best_inc_r = round(best_inc, dp + 2)
+    # Preserve full scientific precision for sub-micro scales (e.g. 1e-7 A) instead of rounding bounds to 0.0!
+    step_mag_dp = (-math.floor(math.log10(max(abs(best_inc), 1e-300))) + 4) if best_inc != 0.0 else 4
+    sig_dp = min(15, max(dec_places + 2, step_mag_dp))
+    best_from_r = round(best_from, sig_dp)
+    best_to_r = round(best_to, sig_dp)
+    best_inc_r = round(best_inc, min(15, max(dp + 2, step_mag_dp)))
 
     if reversed_axis:
         return {

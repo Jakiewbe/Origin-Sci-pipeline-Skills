@@ -9696,27 +9696,56 @@ def compile_config_to_figure_spec(
 
         for grp_idxs in y_grp_members.values():
             grp_pnls = [fig_spec.panels[i_p] for i_p in grp_idxs]
+            # Handle shared-Y auto y_headroom_pct across BOTH linear and log10 groups so re-solving layout_plan
+            # never clips panels without headroom and never conflicts with a peer's explicit y1_axis.limits!
+            if len(grp_pnls) >= 2:
+                has_explicit_y1 = any(y1_user_explicit.get(i_p, False) for i_p in grp_idxs)
+                if has_explicit_y1:
+                    for i_p, p_g in zip(grp_idxs, grp_pnls):
+                        if not y1_user_explicit.get(i_p, False):
+                            p_g.y1_axis.limits = None
+                else:
+                    auto_y1s = [p_g.y1_axis.limits for p_g in grp_pnls if p_g.y1_axis.limits is not None]
+                    if auto_y1s:
+                        is_log_grp = any(p_g.y1_axis.scale == "log10" for p_g in grp_pnls)
+                        all_los: List[float] = []
+                        all_his: List[float] = []
+                        for p_g in grp_pnls:
+                            if p_g.y1_axis.limits is not None:
+                                l0 = min(float(p_g.y1_axis.limits[0]), float(p_g.y1_axis.limits[1]))
+                                l1 = max(float(p_g.y1_axis.limits[0]), float(p_g.y1_axis.limits[1]))
+                                if (not is_log_grp) or (l0 > 0.0 and l1 > 0.0):
+                                    all_los.append(l0)
+                                    all_his.append(l1)
+                            else:
+                                _, (d_lo_g, d_hi_g) = compute_panel_data_bounds(p_g, "y1")
+                                if math.isfinite(d_lo_g) and math.isfinite(d_hi_g):
+                                    if (not is_log_grp) or (d_lo_g > 0.0 and d_hi_g > 0.0):
+                                        all_los.append(float(d_lo_g))
+                                        all_his.append(float(d_hi_g))
+                        if all_los and all_his:
+                            u_lo, u_hi = min(all_los), max(all_his)
+                            for p_g in grp_pnls:
+                                p_g.y1_axis.limits = (u_lo, u_hi)
+
             if any(p_g.y1_axis.scale == "log10" for p_g in grp_pnls):
                 continue
             y1_invs = {bool(p_g.y1_axis.invert) for p_g in grp_pnls}
             if len(y1_invs) > 1:
                 continue
             y1_inv_g = next(iter(y1_invs))
-            # If y_headroom_pct auto-computed per-panel y1 limits on a shared-Y group without user-explicit y1 limits,
-            # unify them to a single group envelope so solve_figure_layout_inches never hits ERR_SHARED_AXIS_CONFLICT.
-            if len(grp_pnls) >= 2 and not any(y1_user_explicit.get(i_p, False) for i_p in grp_idxs):
-                auto_y1s = [p_g.y1_axis.limits for p_g in grp_pnls if p_g.y1_axis.limits is not None]
-                if auto_y1s:
-                    u_lo = min(min(float(l[0]), float(l[1])) for l in auto_y1s)
-                    u_hi = max(max(float(l[0]), float(l[1])) for l in auto_y1s)
-                    for p_g in grp_pnls:
-                        p_g.y1_axis.limits = (u_lo, u_hi)
             y1_resolved_lims = [p_g.y1_axis.limits for p_g in grp_pnls if p_g.y1_axis.limits is not None]
             if not y1_resolved_lims:
                 continue
-            # Ensure existing explicit y1 limits in a shared-Y group are compatible before unifying
+            # Ensure existing explicit y1 limits in a shared-Y group are scale-aware compatible before unifying
             y1_asc_set = [(min(float(l[0]), float(l[1])), max(float(l[0]), float(l[1]))) for l in y1_resolved_lims]
-            if any(abs(a[0] - y1_asc_set[0][0]) > 1e-6 or abs(a[1] - y1_asc_set[0][1]) > 1e-6 for a in y1_asc_set[1:]):
+            if any(
+                not (
+                    math.isclose(a[0], y1_asc_set[0][0], rel_tol=1e-6, abs_tol=1e-12)
+                    and math.isclose(a[1], y1_asc_set[0][1], rel_tol=1e-6, abs_tol=1e-12)
+                )
+                for a in y1_asc_set[1:]
+            ):
                 continue
             y2_targets_g: List[Tuple[int, Tuple[float, float], bool]] = []
             for p_g_idx, p_g in enumerate(grp_pnls):

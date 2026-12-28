@@ -5818,6 +5818,15 @@ def _render_dual_y_panel_page(
 
     y1_lay_meta = 1 if bot_side == "y1" else 2
     y2_lay_meta = 2 if bot_side == "y1" else 1
+    _dy_align_active = bool(
+        panel.align_zero
+        and panel.y2_axis is not None
+        and panel.y1_axis.scale != "log10"
+        and panel.y2_axis.scale != "log10"
+        and bool(panel.y1_axis.invert) == bool(panel.y2_axis.invert)
+    )
+    _dy_y1_meta_lim = y1_bounds if (_dy_align_active and panel.y1_axis.limits is not None) else panel.y1_axis.limits
+    _dy_y2_meta_lim = y2_bounds if (_dy_align_active and panel.y2_axis.limits is not None) else panel.y2_axis.limits
     _dy_targets: List[Dict[str, Any]] = [
         _norm_axis_target(
             y1_lay_meta,
@@ -5831,7 +5840,7 @@ def _render_dual_y_panel_page(
             "y",
             invert=bool(panel.y1_axis.invert),
             scale=("log10" if panel.y1_axis.scale == "log10" else "linear"),
-            limits=panel.y1_axis.limits,
+            limits=_dy_y1_meta_lim,
             auto_padded=bool(has_leg_any),
         ),
         _norm_axis_target(
@@ -5839,7 +5848,7 @@ def _render_dual_y_panel_page(
             "y",
             invert=bool(panel.y2_axis.invert),
             scale=("log10" if panel.y2_axis.scale == "log10" else "linear"),
-            limits=panel.y2_axis.limits,
+            limits=_dy_y2_meta_lim,
             auto_padded=bool(has_leg_any),
         ),
     ]
@@ -8555,6 +8564,63 @@ def _render_multi_panel_composite_page(
     comp_panel_layers: Dict[str, Dict[str, Any]] = {}
     comp_axis_targets: List[Dict[str, Any]] = []
 
+    # Pre-solve shared-Y dual-Y zero alignment across ALL panels using exact renderer `_infer_panel_xy_bounds`
+    # (so below-labels, negative bars, error bars, and shared-Y groups stay 100% consistent with zero divergence!).
+    pre_aligned_y1: Dict[int, Tuple[float, float]] = {}
+    pre_aligned_y2: Dict[int, Tuple[float, float]] = {}
+    _mp_y_groups: Dict[str, List[int]] = {}
+    for _pi, _pobj in enumerate(fig_spec.panels):
+        _pl_i = layout_plan.placement_by_id(_pobj.panel_id) if layout_plan is not None else None
+        _gk = (
+            str(_pl_i.y1_plan.share_group)
+            if (_pl_i is not None and _pl_i.y1_plan.share_group is not None)
+            else f"__solo_{_pi}"
+        )
+        _mp_y_groups.setdefault(_gk, []).append(_pi)
+    for _grp_pis in _mp_y_groups.values():
+        _grp_panels_r = [fig_spec.panels[_pi] for _pi in _grp_pis]
+        if any(_pg.y1_axis.scale == "log10" for _pg in _grp_panels_r):
+            continue
+        _y1_invs_r = {bool(_pg.y1_axis.invert) for _pg in _grp_panels_r}
+        if len(_y1_invs_r) > 1:
+            continue
+        _y1_inv_r = next(iter(_y1_invs_r))
+        _y2_pairs_r: List[Tuple[int, Tuple[float, float]]] = []
+        for _pi in _grp_pis:
+            _pg = fig_spec.panels[_pi]
+            if (
+                _pg.align_zero
+                and _pg.y2_axis is not None
+                and _pg.y2_axis.scale != "log10"
+                and bool(_pg.y2_axis.invert) == _y1_inv_r
+                and any(ly.y_axis == "y2" for ly in _pg.layers)
+            ):
+                if _pg.y2_axis.limits is not None:
+                    _y2_bi = (float(min(_pg.y2_axis.limits)), float(max(_pg.y2_axis.limits)))
+                else:
+                    _, _y2_bi = _infer_panel_xy_bounds(_pg, y_axis_filter="y2", reserve_top_legend_space=False)
+                _y2_pairs_r.append((_pi, _y2_bi))
+        if not _y2_pairs_r:
+            continue
+        _pl0 = layout_plan.placement_by_id(_grp_panels_r[0].panel_id) if layout_plan is not None else None
+        if _pl0 is not None and _pl0.y1_plan.limits is not None:
+            _y1_start_r = (float(min(_pl0.y1_plan.limits)), float(max(_pl0.y1_plan.limits)))
+        elif _grp_panels_r[0].y1_axis.limits is not None:
+            _y1_start_r = (
+                float(min(_grp_panels_r[0].y1_axis.limits)),
+                float(max(_grp_panels_r[0].y1_axis.limits)),
+            )
+        else:
+            _y1_infs = [_infer_panel_xy_bounds(_pg, y_axis_filter="y1", reserve_top_legend_space=False)[1] for _pg in _grp_panels_r]
+            _y1_start_r = (min(b[0] for b in _y1_infs), max(b[1] for b in _y1_infs))
+        _y1_fin_r, _y2_fins_r = ls.align_shared_y1_with_y2_zero_bounds(
+            _y1_start_r, [b for _, b in _y2_pairs_r]
+        )
+        for _pi in _grp_pis:
+            pre_aligned_y1[_pi] = _y1_fin_r
+        for (_pi, _), _y2_fi in zip(_y2_pairs_r, _y2_fins_r):
+            pre_aligned_y2[_pi] = _y2_fi
+
     for p_idx, panel in enumerate(fig_spec.panels):
         pl = layout_plan.placement_by_id(panel.panel_id) if layout_plan is not None else None
         if pl is not None:
@@ -8671,41 +8737,38 @@ def _render_multi_panel_composite_page(
                 show_title=y1_plan_eff.show_title,
             )
 
-        y2_aligned_pre: Optional[Tuple[float, float]] = None
-        if (
-            panel.align_zero
-            and y2_layers
-            and panel.y2_axis is not None
-            and panel.y1_axis.scale != "log10"
-            and panel.y2_axis.scale != "log10"
-            and bool(panel.y1_axis.invert) == bool(panel.y2_axis.invert)
-        ):
-            _, y2_b_pre = _infer_panel_xy_bounds(panel, y_axis_filter="y2", reserve_top_legend_space=False)
-            if panel.y2_axis.limits is not None:
-                y2_b_pre = (float(min(panel.y2_axis.limits)), float(max(panel.y2_axis.limits)))
-            if y1_plan_eff is not None and y1_plan_eff.limits is not None:
-                y1_b_pre = (float(min(y1_plan_eff.limits)), float(max(y1_plan_eff.limits)))
-            elif panel.y1_axis.limits is not None:
-                y1_b_pre = (float(min(panel.y1_axis.limits)), float(max(panel.y1_axis.limits)))
-            else:
-                _, y1_b_pre = _infer_panel_xy_bounds(
-                    panel, y_axis_filter="y1", reserve_top_legend_space=auto_itop_mp
-                )
-            y1_al_mp, y2_al_mp = ls.align_dual_y_zero_bounds(y1_b_pre, y2_b_pre)
-            y2_aligned_pre = y2_al_mp
-            if y1_plan_eff is not None and y1_plan_eff.share_group is None:
+        y2_aligned_pre: Optional[Tuple[float, float]] = pre_aligned_y2.get(p_idx)
+        if p_idx in pre_aligned_y1:
+            _y1_pa = pre_aligned_y1[p_idx]
+            if y1_plan_eff is not None:
+                if auto_itop_mp and y1_plan_eff.share_group is None and y1_plan_eff.limits is not None and y2_aligned_pre is not None:
+                    _y1_pa, y2_aligned_pre = ls.align_dual_y_zero_bounds(y1_plan_eff.limits, y2_aligned_pre)
                 y1_plan_eff = ls.AxisPlan(
                     share_group=y1_plan_eff.share_group,
-                    limits=y1_al_mp,
+                    limits=_y1_pa,
                     major_step=(
                         float(panel.y1_axis.major_step)
                         if panel.y1_axis.major_step is not None
-                        else ob.compute_nice_linear_step(y1_al_mp[0], y1_al_mp[1], max_ticks=5)
+                        else ob.compute_nice_linear_step(_y1_pa[0], _y1_pa[1], max_ticks=5)
                     ),
                     invert=y1_plan_eff.invert,
                     scale=y1_plan_eff.scale,
                     label_mode=y1_plan_eff.label_mode,
                     show_title=y1_plan_eff.show_title,
+                )
+            elif panel.y1_axis.limits is None or y2_aligned_pre is not None:
+                y1_plan_eff = ls.AxisPlan(
+                    share_group=None,
+                    limits=_y1_pa,
+                    major_step=(
+                        float(panel.y1_axis.major_step)
+                        if panel.y1_axis.major_step is not None
+                        else ob.compute_nice_linear_step(_y1_pa[0], _y1_pa[1], max_ticks=5)
+                    ),
+                    invert=bool(panel.y1_axis.invert),
+                    scale=str(panel.y1_axis.scale or "linear"),
+                    label_mode="show",
+                    show_title=True,
                 )
 
         x_b, y_b = _apply_single_axis_layer_style(
@@ -8814,6 +8877,7 @@ def _render_multi_panel_composite_page(
         # Dual-Y twin layer inside a LayoutPlan cell at identical physical `rect_in` (`layer.unit=2`)
         y2_lay_num_opt: Optional[int] = None
         y2_inv_opt = False
+        y2_b_rendered: Optional[Tuple[float, float]] = None
         if has_dual_y and rect_in is not None and panel.y2_axis is not None:
             ob.activate_layer(op, gp, cur_lay_num)
             gl_p.lt_exec("layer.y.showAxes=1; layer.y2.ticks=0;")
@@ -8888,6 +8952,7 @@ def _render_multi_panel_composite_page(
                     gl_p.set_ylim(yf_y1_fix, yt_y1_fix)
                     gl_p.lt_exec(f"layer.y.from={yf_y1_fix}; layer.y.to={yt_y1_fix};")
                     ob.activate_layer(op, gp, y2_lay_num)
+            y2_b_rendered = y2_b
             yf_y2, yt_y2 = (y2_b[1], y2_b[0]) if y2_inv else (y2_b[0], y2_b[1])
             if y2_inv:
                 step_y2_pre = (
@@ -8975,9 +9040,13 @@ def _render_multi_panel_composite_page(
             else (None if panel.equal_aspect else panel.x_axis.limits)
         )
         _cy_lim = (
-            y1_plan_eff.limits
-            if (y1_plan_eff is not None and y1_plan_eff.limits is not None)
-            else (None if panel.equal_aspect else panel.y1_axis.limits)
+            y_b
+            if (p_idx in pre_aligned_y1 and (y1_plan_eff is None or y1_plan_eff.share_group is None))
+            else (
+                y1_plan_eff.limits
+                if (y1_plan_eff is not None and y1_plan_eff.limits is not None)
+                else (None if panel.equal_aspect else panel.y1_axis.limits)
+            )
         )
         comp_axis_targets.extend(
             [
@@ -8986,13 +9055,25 @@ def _render_multi_panel_composite_page(
             ]
         )
         if y2_lay_num_opt is not None and panel.y2_axis is not None:
+            _cy2_lim = (
+                y2_b_rendered
+                if (
+                    y2_b_rendered is not None
+                    and panel.align_zero
+                    and panel.y2_axis.limits is not None
+                    and panel.y2_axis.scale != "log10"
+                    and panel.y1_axis.scale != "log10"
+                    and bool(panel.y1_axis.invert) == bool(panel.y2_axis.invert)
+                )
+                else panel.y2_axis.limits
+            )
             comp_axis_targets.append(
                 _norm_axis_target(
                     y2_lay_num_opt,
                     "y",
                     invert=bool(panel.y2_axis.invert),
                     scale=("log10" if panel.y2_axis.scale == "log10" else "linear"),
-                    limits=panel.y2_axis.limits,
+                    limits=_cy2_lim,
                 )
             )
 

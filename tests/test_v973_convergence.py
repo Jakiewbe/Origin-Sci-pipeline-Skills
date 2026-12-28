@@ -1629,6 +1629,225 @@ class TestV973ConvergenceUnit(unittest.TestCase):
         self.assertEqual(fig_sy_hr.panels[0].y1_axis.limits, fig_sy_hr.panels[1].y1_axis.limits)
         self.assertGreaterEqual(fig_sy_hr.panels[0].y1_axis.limits[1], 120.0)
 
+        # Round-7 Blocker #1: Sub-micro auto y2 [-1e-7, 3e-7] MUST NOT collapse to (-0.0, 0.0); [0, 3e-7] vs [0, 6e-7] MUST conflict!
+        cfg_g11_nano = {
+            "mode": "chart_grammar",
+            "title": "Grid1x1NanoY2",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 1},
+            "panels": [
+                {
+                    "panel_id": "P1",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "Nano"},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L", "x": [1, 2], "y": [10, 90]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "R", "x": [1, 2], "y": [-1e-7, 3e-7]}]},
+                    ],
+                }
+            ],
+        }
+        fig_g11_n = cg.compile_config_to_figure_spec(cfg_g11_nano)
+        plan_g11_n = ls.solve_figure_layout_inches(fig_g11_n, ob.get_active_spec())
+        _, y2_inf_n = ornd._infer_panel_xy_bounds(fig_g11_n.panels[0], y_axis_filter="y2", reserve_top_legend_space=False)
+        self.assertLessEqual(y2_inf_n[0], -1e-7)
+        self.assertGreaterEqual(y2_inf_n[1], 3e-7)
+        self.assertAlmostEqual(_zero_frac(plan_g11_n.placements[0].y1_plan.limits), _zero_frac(y2_inf_n), places=5)
+
+        cfg_nano_conflict = {
+            "mode": "chart_grammar",
+            "title": "NanoConflict",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {"panel_id": "A", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "limits": [0.0, 3e-7]}, "layers": [{"mark": "line", "series": [{"name": "S1", "x": [1, 2], "y": [0, 2.8e-7]}]}]},
+                {"panel_id": "B", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "limits": [0.0, 6e-7]}, "layers": [{"mark": "line", "series": [{"name": "S2", "x": [1, 2], "y": [0, 5.8e-7]}]}]},
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "ERR_SHARED_AXIS_CONFLICT"):
+            cg.compile_config_to_figure_spec(cfg_nano_conflict)
+
+        # Round-7 Blocker #2: Partial headroom on B only MUST NOT clip A [0,100]; explicit A + global headroom & log10 shared-Y MUST NOT conflict!
+        cfg_partial_hr = {
+            "mode": "chart_grammar",
+            "title": "PartialHR",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {"panel_id": "A", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y"}, "layers": [{"mark": "line", "series": [{"name": "S1", "x": [1, 2], "y": [0, 100]}]}]},
+                {"panel_id": "B", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "y_headroom_pct": 20.0}, "layers": [{"mark": "line", "series": [{"name": "S2", "x": [1, 2], "y": [0, 50]}]}]},
+            ],
+        }
+        fig_phr = cg.compile_config_to_figure_spec(cfg_partial_hr)
+        self.assertGreaterEqual(fig_phr.panels[0].y1_axis.limits[1], 100.0)
+        self.assertEqual(fig_phr.panels[0].y1_axis.limits, fig_phr.panels[1].y1_axis.limits)
+
+        cfg_exp_hr = {
+            "mode": "chart_grammar",
+            "title": "ExplicitPlusGlobalHR",
+            "y_headroom_pct": 20.0,
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {"panel_id": "A", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "limits": [0.0, 150.0]}, "layers": [{"mark": "line", "series": [{"name": "S1", "x": [1, 2], "y": [0, 100]}]}]},
+                {"panel_id": "B", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y"}, "layers": [{"mark": "line", "series": [{"name": "S2", "x": [1, 2], "y": [0, 50]}]}]},
+            ],
+        }
+        fig_ehr = cg.compile_config_to_figure_spec(cfg_exp_hr)
+        self.assertEqual(fig_ehr.meta["layout_plan"]["placements"][0]["y1_plan"]["limits"], [0.0, 150.0])
+        self.assertEqual(fig_ehr.meta["layout_plan"]["placements"][1]["y1_plan"]["limits"], [0.0, 150.0])
+
+        cfg_log_hr = {
+            "mode": "chart_grammar",
+            "title": "LogSharedHR",
+            "y_headroom_pct": 20.0,
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {"panel_id": "A", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "scale": "log10"}, "layers": [{"mark": "line", "series": [{"name": "S1", "x": [1, 2], "y": [1, 100]}]}]},
+                {"panel_id": "B", "x_axis": {"label": "X"}, "y1_axis": {"label": "Y", "scale": "log10"}, "layers": [{"mark": "line", "series": [{"name": "S2", "x": [1, 2], "y": [1, 50]}]}]},
+            ],
+        }
+        fig_lhr = cg.compile_config_to_figure_spec(cfg_log_hr)
+        self.assertEqual(fig_lhr.panels[0].y1_axis.limits, fig_lhr.panels[1].y1_axis.limits)
+
+        # Round-7 Blockers #3 & #4 + Suggestion #2: Composite _render_multi_panel_page pre-aligns shared-Y with below-label y2
+        # AND records aligned y2 audit targets so validator.audit_rendered_deliverables returns ZERO ERR_RENDER_AXIS_LIMITS!
+        cfg_comp_audit = {
+            "mode": "chart_grammar",
+            "title": "CompDualYAudit",
+            "layout": {"type": "grid", "nrows": 1, "ncols": 2, "share_y": "all"},
+            "panels": [
+                {
+                    "panel_id": "P1",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "Right1"},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L1", "x": [1, 2], "y": [10, 90]}]},
+                        {"mark": "line", "y_axis": "y2", "show_value_labels": True, "label_placement": "below", "series": [{"name": "R1", "x": [1, 2], "y": [-10.0, 50.0]}]},
+                    ],
+                },
+                {
+                    "panel_id": "P2",
+                    "align_zero": True,
+                    "x_axis": {"label": "X"},
+                    "y1_axis": {"label": "Left", "limits": [0.0, 100.0]},
+                    "y2_axis": {"label": "Right2", "limits": [0.0, 100.0]},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "L2", "x": [1, 2], "y": [20, 80]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "R2", "x": [1, 2], "y": [5.0, 90.0]}]},
+                    ],
+                },
+            ],
+        }
+        fig_ca = cg.compile_config_to_figure_spec(cfg_comp_audit)
+        plan_ca = ls.solve_figure_layout_inches(fig_ca, ob.get_active_spec())
+
+        class _MockGLComp:
+            def __init__(self, idx):
+                self.idx = idx
+                self.xlim = (0.0, 1.0)
+                self.ylim = (0.0, 1.0)
+
+            def set_xlim(self, a, b):
+                self.xlim = (float(a), float(b))
+
+            def set_ylim(self, a, b):
+                self.ylim = (float(a), float(b))
+
+            def lt_exec(self, _cmd):
+                pass
+
+            def rescale(self):
+                pass
+
+        class _MockGPComp:
+            name = "GCompAudit"
+
+            def __init__(self):
+                self.layers = [_MockGLComp(1)]
+
+            def __getitem__(self, i):
+                return self.layers[i]
+
+            def add_layer(self, *_a, **_k):
+                gl_n = _MockGLComp(len(self.layers) + 1)
+                self.layers.append(gl_n)
+                return gl_n
+
+        mock_gp_c = _MockGPComp()
+
+        class _MockOpComp:
+            def new_graph(self, **_k):
+                return mock_gp_c
+
+            def new_book(self, *_a, **_k):
+                return mock.MagicMock()
+
+            def lt_exec(self, _cmd):
+                pass
+
+        def _fake_apply_style(_op, _gp, gl_t, _ln, _pnl, **kw):
+            xp = kw.get("x_plan")
+            yp = kw.get("y1_plan")
+            xb_r = xp.limits if (xp is not None and xp.limits is not None) else (0.0, 3.0)
+            yb_r = yp.limits if (yp is not None and yp.limits is not None) else (0.0, 100.0)
+            gl_t.set_xlim(xb_r[0], xb_r[1])
+            gl_t.set_ylim(yb_r[0], yb_r[1])
+            return xb_r, yb_r
+
+        captured_meta: dict = {}
+
+        def _cap_meta(gn, pls, targets):
+            captured_meta["panel_layers"] = pls
+            captured_meta["axis_targets"] = targets
+
+        with (
+            mock.patch.object(ornd.ob, "set_graph_page_inches", return_value=None),
+            mock.patch.object(ornd.ob, "activate_layer", return_value=None),
+            mock.patch.object(ornd.ob, "get_font_id", return_value=0),
+            mock.patch.object(ornd.ob, "style_origin_native_axis_title", return_value=None),
+            mock.patch.object(ornd.ob, "sanitize_layer_frames_and_grids", return_value=None),
+            mock.patch.object(ornd.ob, "configure_custom_legend", return_value=None),
+            mock.patch.object(ornd.ob, "add_page_text_label", return_value=None),
+            mock.patch.object(ornd, "_plot_layer_into_glayer", return_value=[]),
+            mock.patch.object(ornd, "_apply_single_axis_layer_style", side_effect=_fake_apply_style),
+            mock.patch.object(ornd, "_record_graph_render_meta", side_effect=_cap_meta),
+        ):
+            ornd._render_multi_panel_composite_page(
+                _MockOpComp(), fig_ca, "GCompAudit", Path(tempfile.gettempdir()), layout_plan=plan_ca
+            )
+
+        # Verify ALL 4 layers: shared y1 (layers 1 & 3) identical AND match their y2 (layers 2 & 4) zero fraction!
+        self.assertEqual(len(mock_gp_c.layers), 4)
+        self.assertEqual(mock_gp_c.layers[0].ylim, mock_gp_c.layers[2].ylim)
+        self.assertAlmostEqual(_zero_frac(mock_gp_c.layers[0].ylim), _zero_frac(mock_gp_c.layers[1].ylim), places=5)
+        self.assertAlmostEqual(_zero_frac(mock_gp_c.layers[2].ylim), _zero_frac(mock_gp_c.layers[3].ylim), places=5)
+        # Verify synthetic readback passes REAL validator.audit_rendered_deliverables with ZERO ERR_RENDER_AXIS_LIMITS!
+        synth_snap = {
+            "graphs": [
+                {
+                    "graph_name": "GCompAudit",
+                    "axis_targets": captured_meta["axis_targets"],
+                    "layers": [
+                        {
+                            "layer_num": idx_l + 1,
+                            "axes": {
+                                "x": {"from": gl_i.xlim[0], "to": gl_i.xlim[1], "scale": "linear"},
+                                "y": {"from": gl_i.ylim[0], "to": gl_i.ylim[1], "scale": "linear"},
+                            },
+                            "visual_objects": [],
+                        }
+                        for idx_l, gl_i in enumerate(mock_gp_c.layers)
+                    ],
+                }
+            ]
+        }
+        aud_comp = val_mod.audit_rendered_deliverables(
+            [], fig_spec=fig_ca, opju_snapshot=synth_snap, layout_plan=plan_ca, offline_mode=True
+        )
+        axis_errs = [e for e in (aud_comp.get("blocking_errors") or []) if e.get("code") == "ERR_RENDER_AXIS_LIMITS"]
+        self.assertEqual(axis_errs, [], f"Composite dual-Y alignment triggered audit error: {axis_errs}")
+
 
 class TestV973LiveOriginConvergence(unittest.TestCase):
     """Host live OriginPro 2024 gate validating inverted-Y headroom, sync-layout --panel-map, and UFF telemetry."""

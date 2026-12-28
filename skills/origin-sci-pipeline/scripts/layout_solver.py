@@ -1007,7 +1007,10 @@ def solve_figure_layout_inches(
         if len(explicit_lims) >= 2:
             ref_lo, ref_hi = explicit_lims[0]
             for lo_e, hi_e in explicit_lims[1:]:
-                if abs(lo_e - ref_lo) > 1e-6 or abs(hi_e - ref_hi) > 1e-6:
+                if not (
+                    math.isclose(lo_e, ref_lo, rel_tol=1e-6, abs_tol=1e-12)
+                    and math.isclose(hi_e, ref_hi, rel_tol=1e-6, abs_tol=1e-12)
+                ):
                     raise ValueError(
                         f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has conflicting explicit limits {explicit_lims}."
                     )
