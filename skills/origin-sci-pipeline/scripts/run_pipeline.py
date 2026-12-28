@@ -79,7 +79,8 @@ def _run_doctor_command(
             if report:
                 rep_p = Path(report).resolve()
                 rep_p.parent.mkdir(parents=True, exist_ok=True)
-                rep_p.write_text(json.dumps(out_uff, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                anon_uff = dict(audit_fn(uff_dir=uff_root, include_details=False))
+                rep_p.write_text(json.dumps(anon_uff, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 out_uff["report_file"] = str(rep_p)
             return out_uff
     if live:
@@ -180,9 +181,11 @@ if __name__ == "__main__":
         _uc_parser.add_argument("--vault-dir", dest="vault_dir", default=None)
         _uc_args = _uc_parser.parse_args(_raw_argv)
         try:
+            if _uc_args.apply and _uc_args.dry_run:
+                raise ValueError("ERR_INVALID_ARGUMENT: Cannot pass both --apply and --dry-run.")
             _uc_out = _oc_uff.clean_origin_uff(
                 uff_dir=_uc_args.uff_root,
-                apply=bool(_uc_args.apply and not _uc_args.dry_run),
+                apply=bool(_uc_args.apply),
                 include_external_roots=_uc_args.include_external_roots,
                 remove_all_external=bool(_uc_args.remove_all_external),
                 prune_stray_exports=bool(_uc_args.prune_stray_exports),
@@ -207,10 +210,12 @@ if __name__ == "__main__":
         _urb_parser.add_argument("--vault-dir", dest="vault_dir", default=None)
         _urb_args = _urb_parser.parse_args(_raw_argv)
         try:
+            if _urb_args.apply and _urb_args.dry_run:
+                raise ValueError("ERR_INVALID_ARGUMENT: Cannot pass both --apply and --dry-run.")
             _urb_out = _oc_rb.rollback_origin_uff(
                 backup_id=_urb_args.backup_id,
                 backup_dir=_urb_args.backup_dir,
-                apply=bool(_urb_args.apply and not _urb_args.dry_run),
+                apply=bool(_urb_args.apply),
                 vault_dir=_urb_args.vault_dir,
             )
             print(json.dumps(_urb_out, ensure_ascii=False, indent=2))
@@ -5515,9 +5520,11 @@ def main() -> None:
                 uff_root=getattr(args, "uff_root", None),
             )
         elif args.cmd == "uff-clean":
+            if bool(getattr(args, "apply", False)) and bool(getattr(args, "dry_run", False)):
+                raise ValueError("ERR_INVALID_ARGUMENT: Cannot pass both --apply and --dry-run.")
             out = origin_compat.clean_origin_uff(
                 uff_dir=getattr(args, "uff_root", None),
-                apply=bool(getattr(args, "apply", False) and not getattr(args, "dry_run", False)),
+                apply=bool(getattr(args, "apply", False)),
                 include_external_roots=getattr(args, "include_external_roots", ()) or (),
                 remove_all_external=bool(getattr(args, "remove_all_external", False)),
                 prune_stray_exports=bool(getattr(args, "prune_stray_exports", False)),
@@ -5525,10 +5532,12 @@ def main() -> None:
                 vault_dir=getattr(args, "vault_dir", None),
             )
         elif args.cmd == "uff-rollback":
+            if bool(getattr(args, "apply", False)) and bool(getattr(args, "dry_run", False)):
+                raise ValueError("ERR_INVALID_ARGUMENT: Cannot pass both --apply and --dry-run.")
             out = origin_compat.rollback_origin_uff(
                 backup_id=getattr(args, "backup_id", None),
                 backup_dir=getattr(args, "backup_dir", None),
-                apply=bool(getattr(args, "apply", False) and not getattr(args, "dry_run", False)),
+                apply=bool(getattr(args, "apply", False)),
                 vault_dir=getattr(args, "vault_dir", None),
             )
         elif args.cmd == "list-modes":

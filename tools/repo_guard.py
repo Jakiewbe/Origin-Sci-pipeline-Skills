@@ -160,7 +160,7 @@ COM_STRING_RULES: List[Tuple[str, re.Pattern[str], str]] = [
     ),
     (
         "COM-16",
-        re.compile(r'\bexpGraph\b[^;\n]*\bpath:="(?!%\(__so_exp_dir\$\)")[^"]*"', re.IGNORECASE),
+        re.compile(r'\bexpGraph\b[^;\n]*\bpath:=\s*(?:"(?!%\(__so_exp_dir\$\)")[^"]*"|\'(?!%\(__so_exp_dir\$\)\')[^\']*\'|(?!["\']?%\(__so_exp_dir\$\))\S+)', re.IGNORECASE),
         'LabTalk `expGraph` `path:=` must use `bound_origin_export_dir()` (`"%(__so_exp_dir$)"`), never raw interpolated paths (LabTalk eats Windows backslashes and drops mangled files into UFF).',
     ),
 ]

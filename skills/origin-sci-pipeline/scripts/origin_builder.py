@@ -462,13 +462,16 @@ def _open_fresh_origin_handle(
 ) -> Set[int]:
     last_err: Optional[BaseException] = None
     owned_pids: Set[int] = set()
-    guard_captured = False
+    guard_captured = bool(uff_guard is not None and getattr(uff_guard, "captured", False))
     for attempt in range(3):
         inv_before = oc.inspect_origin_process_inventory()
         pids_before = set(inv_before.pids)
-        if uff_guard is not None and not guard_captured:
-            uff_guard.capture_before(pre_inventory=inv_before)
-            guard_captured = True
+        if uff_guard is not None:
+            if not guard_captured:
+                uff_guard.capture_before(pre_inventory=inv_before)
+                guard_captured = True
+            elif inv_before.status != "complete" or inv_before.pids:
+                uff_guard.mark_foreign_origin_seen()
         try:
             op.set_show(False)
             op.new()
@@ -641,7 +644,10 @@ def origin_session() -> Iterator[Any]:
             _SHARED_ORIGIN_STATE["owned_pids"] = set()
             _safe_origin_exit(op, owned_pids=old_owned)
             _reset_session_overlay_state()
-            new_pids = _open_fresh_origin_handle(op, operation="shared_origin_recover")
+            outer_uff_guard = _SHARED_ORIGIN_STATE.get("uff_guard")
+            new_pids = _open_fresh_origin_handle(op, operation="shared_origin_recover", uff_guard=outer_uff_guard)
+            if outer_uff_guard is not None and getattr(outer_uff_guard, "_foreign_seen", False):
+                _SHARED_ORIGIN_STATE["foreign_origin_seen"] = True
             new_cts = _collect_owned_creation_times(new_pids)
             _SHARED_ORIGIN_STATE["owned_pids"] = set(new_pids)
             _SHARED_ORIGIN_STATE["watchdog"] = (

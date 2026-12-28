@@ -467,15 +467,222 @@ class TestV971UffHygiene(unittest.TestCase):
                 oc.rollback_origin_uff(backup_id=res2["backup_id"], vault_dir=vault, apply=True, inventory_fn=empty_inv)
             self.assertIn("UserAddedAfterClean.otpu", fx["xml_path"].read_text(encoding="utf-8"))
 
-    def test_09_xml_rejects_doctype_xxe(self):
-        with tempfile.TemporaryDirectory(prefix="sciorigin_test_xxe_") as td:
-            uff = Path(td)
+    def test_09_xml_xxe_and_corrupt_uff_fail_closed_in_clean_but_never_crash_doctor(self):
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_xxe_") as td:
+            uff = Path(td) / "UFF"
+            uff.mkdir()
+            vault = Path(td) / "Vault"
             (uff / "user_templates.xml").write_text(
                 '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "bad">]><OriginStorage><Graph/></OriginStorage>',
                 encoding="utf-8",
             )
+            (uff / "MRFiles.ini").write_bytes(b"\xff\xfe\x00")  # truncated invalid UTF-16
+            # clean_origin_uff MUST stay strictly fail-closed
             with self.assertRaisesRegex(ValueError, "ERR_UFF_XML_UNSAFE"):
-                oc.audit_origin_uff_hygiene(uff_dir=uff)
+                oc.clean_origin_uff(uff_dir=uff, vault_dir=vault, apply=False, clean_registry=False)
+            # audit_origin_uff_hygiene & doctor MUST degrade cleanly without crashing
+            aud = oc.audit_origin_uff_hygiene(uff_dir=uff)
+            self.assertEqual(aud["status"], "partial_unreadable")
+            self.assertEqual(aud["templates"]["status"], "unreadable")
+            self.assertEqual(aud["recent_files"]["status"], "unreadable")
+            self.assertTrue(any("ERR_UFF_XML_UNSAFE" in e for e in aud["audit_errors"]))
+            with mock.patch.object(oc, "discover_origin_user_files_dirs", return_value=([uff], [])):
+                doc = oc.detect_installed_origins()
+                codes = [d["code"] for d in doc["diagnostics"]]
+                self.assertIn("WARN_ORIGIN_UFF_AUDIT_FAILED", codes)
+
+    def test_12_relative_parent_path_resolved_against_uff_root_not_cwd(self):
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_relparent_") as td:
+            base = Path(td)
+            uff = base / "OriginUFF"
+            shared = base / "SharedLabTemplates"
+            uff.mkdir()
+            shared.mkdir()
+            (shared / "LabShared.otpu").write_bytes(b"OTPU_SHARED_VALID")
+            (uff / "Own.otpu").write_bytes(b"OTPU_OWN")
+            xml_text = (
+                '<?xml version="1.0"?>\n'
+                '<OriginStorage><Graph DataID="3" Init="1">'
+                '<T Label="Own.otpu"><Category>UserDefined</Category><ShowInMenu>1</ShowInMenu></T>'
+                '<T Label="LabShared.otpu"><Path>..\\SharedLabTemplates\\</Path><Category>UserDefined</Category><ShowInMenu>1</ShowInMenu></T>'
+                '</Graph></OriginStorage>'
+            )
+            (uff / "user_templates.xml").write_text(xml_text, encoding="utf-8")
+            empty_inv = lambda: oc.OriginProcessInventory(status="complete", processes=(), errors=())
+            dry = oc.clean_origin_uff(
+                uff_dir=uff,
+                vault_dir=base / "Vault",
+                apply=False,
+                clean_registry=False,
+                inventory_fn=empty_inv,
+            )
+            # Must classify ..\SharedLabTemplates\LabShared.otpu as existing external_other (KEPT!), never external_missing!
+            self.assertEqual(dry["templates"]["uff_native_protected"], 1)
+            self.assertEqual(dry["templates"]["removing"], 0)
+            self.assertEqual(dry["templates"]["kept_external"], 1)
+
+    def test_13_watchdog_unknown_inventory_creation_time_and_shared_recovery_foreign_seen(self):
+        # 1. Watchdog conservatively flags foreign_origin_seen when process inventory is unknown
+        unk = oc.OriginProcessInventory(status="unknown", processes=(), errors=("denied",))
+        with mock.patch.object(oc, "inspect_origin_process_inventory", return_value=unk):
+            wd = oc.OriginModalWatchdog(
+                [200],
+                poll_interval_s=0.02,
+                confirm_s=1.0,
+                enabled=True,
+                dialog_finder=lambda _pids: [],
+                track_foreign_pids=True,
+            )
+            wd.start()
+            try:
+                import time
+
+                deadline = time.monotonic() + 1.0
+                while not wd.foreign_origin_seen and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(wd.foreign_origin_seen)
+            finally:
+                wd.stop()
+
+        # 2. Watchdog forwards owned_creation_times to _terminate_owned_origin_pid on confirmed modal block
+        term_calls: list[tuple[int, int | None]] = []
+
+        def _spy_term(pid: int, *, expected_creation_time: int | None = None) -> bool:
+            term_calls.append((pid, expected_creation_time))
+            return True
+
+        with mock.patch.object(oc, "_terminate_owned_origin_pid", side_effect=_spy_term):
+            wd2 = oc.OriginModalWatchdog(
+                [200],
+                poll_interval_s=0.01,
+                confirm_s=0.0,
+                enabled=True,
+                dialog_finder=lambda _pids: [{"pid": 200, "title": "Alert", "body_text": "Blocked"}],
+                terminator=oc._terminate_owned_origin_pid,
+                owned_creation_times={200: 123456789},
+                track_foreign_pids=False,
+            )
+            wd2.start()
+            try:
+                import time
+
+                deadline = time.monotonic() + 1.0
+                while wd2.blocked_error is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            finally:
+                wd2.stop()
+        self.assertEqual(term_calls, [(200, 123456789)])
+
+        # 3. _open_fresh_origin_handle during shared recovery marks foreign_origin_seen if pre-existing PID appears
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_rec_") as td:
+            uff = Path(td)
+            empty_inv = oc.OriginProcessInventory(status="complete", processes=(), errors=())
+            busy_inv = oc.OriginProcessInventory(
+                status="complete", processes=(oc.OriginProcessInfo(pid=999),), errors=()
+            )
+            guard = oc.OriginUffHygieneGuard(uff_dir=uff, enabled=True, guard_registry=False, inventory_fn=lambda: empty_inv)
+            self.assertEqual(guard.capture_before(pre_inventory=empty_inv)["status"], "captured")
+            self.assertTrue(guard.captured)
+
+            class _TinyOp:
+                def set_show(self, _v: bool) -> None:
+                    pass
+
+                def new(self) -> None:
+                    pass
+
+            with (
+                mock.patch.object(oc, "inspect_origin_process_inventory", return_value=busy_inv),
+                mock.patch.object(oc, "list_origin_process_pids", return_value={999, 1001}),
+                mock.patch.object(oc, "detect_live_session_capabilities", return_value=None),
+            ):
+                ob._open_fresh_origin_handle(_TinyOp(), operation="shared_origin_recover", uff_guard=guard)
+            rep = guard.restore_after()
+            self.assertEqual(rep["status"], "skipped_concurrent_gui")
+
+    def test_14_rollback_path_containment_toctou_and_mrfiles_comment_order(self):
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_sec_") as td:
+            base = Path(td)
+            fx = _make_sample_uff(base)
+            uff = fx["uff"]
+            vault = base / "Vault"
+            empty_inv = lambda: oc.OriginProcessInventory(status="complete", processes=(), errors=())
+
+            # 1. Path traversal in backup_id must be rejected
+            with self.assertRaisesRegex(ValueError, "ERR_INVALID_BACKUP_ID"):
+                oc.rollback_origin_uff(backup_id="../escape", vault_dir=vault, apply=False)
+
+            # 2. Tampered manifest blob escape must be rejected
+            bad_bdir = vault / "bad_backup"
+            bad_bdir.mkdir(parents=True)
+            (vault / "outside.blob").write_bytes(b"SECRET")
+            (bad_bdir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "backup_id": "bad_backup",
+                        "files": [
+                            {
+                                "label": "user_templates.xml",
+                                "target_path": str(fx["xml_path"]),
+                                "backup_blob": "../outside.blob",
+                                "before_sha256": _sha(vault / "outside.blob"),
+                                "after_sha256": _sha(fx["xml_path"]),
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "ERR_UFF_BACKUP_PATH_ESCAPE"):
+                oc.rollback_origin_uff(backup_id="bad_backup", vault_dir=vault, apply=False)
+
+            # 3. MRFiles.ini comment/non-File line ordering must remain intact
+            mr_with_comment = (
+                "[Recent File List]\r\n"
+                "; keep this comment above user file\r\n"
+                "File1=C:\\Users\\demo\\AppData\\Local\\Temp\\sciorigin_tmp\\a.opju\r\n"
+                f"File2={fx['user_opju']}\r\n"
+                "; trailing comment stays at bottom\r\n"
+            )
+            fx["mr_path"].write_bytes(b"\xff\xfe" + mr_with_comment.encode("utf-16-le"))
+            mr_plan = oc._analyze_and_patch_mrfiles_ini(
+                fx["mr_path"],
+                uff_root=uff,
+                include_external_roots=[],
+                remove_all_external=False,
+            )
+            patched_mr = mr_plan["patched_bytes"][2:].decode("utf-16-le")
+            self.assertLess(
+                patched_mr.index("; keep this comment"),
+                patched_mr.index(f"File1={fx['user_opju']}"),
+            )
+            self.assertLess(
+                patched_mr.index(f"File1={fx['user_opju']}"),
+                patched_mr.index("; trailing comment stays at bottom"),
+            )
+
+            # 4. TOCTOU disk modification between backup and commit must abort & protect new content
+            orig_write = oc._atomic_write_bytes
+            mutated_once = {"done": False}
+
+            def _tamper_on_manifest(target: Path, data: bytes, **kw) -> None:
+                orig_write(target, data, **kw)
+                if target.name == "manifest.json" and not mutated_once["done"]:
+                    mutated_once["done"] = True
+                    fx["xml_path"].write_bytes(fx["xml_path"].read_bytes() + b"<!-- concurrent edit -->")
+
+            with mock.patch.object(oc, "_atomic_write_bytes", side_effect=_tamper_on_manifest):
+                with self.assertRaisesRegex(RuntimeError, "ERR_UFF_TOCTOU_MODIFIED"):
+                    oc.clean_origin_uff(
+                        uff_dir=uff,
+                        vault_dir=vault,
+                        apply=True,
+                        include_external_roots=[fx["ext_batch"]],
+                        clean_registry=False,
+                        inventory_fn=empty_inv,
+                    )
+            self.assertIn("<!-- concurrent edit -->", fx["xml_path"].read_text(encoding="utf-8"))
 
     def test_10_cli_fast_path_uff_commands_zero_numpy(self):
         with tempfile.TemporaryDirectory(prefix="uff_hyg_cli_") as td:
@@ -556,8 +763,17 @@ class TestV971LiveOriginUffHygiene(unittest.TestCase):
                     export_tif=False,
                     export_png=True,
                 )
+                out_pdf = oc.safe_expgraph_pdf(
+                    op,
+                    gp,
+                    td_p,
+                    "uff_live_pdf",
+                    width_in=3.5,
+                    margin_mode=2,
+                )
                 self.assertTrue(Path(out_res["tif"]).is_file())
                 self.assertTrue(Path(out_png["png"]).is_file())
+                self.assertTrue(Path(out_pdf).is_file())
                 self.assertTrue(op.save(str(td_p / "uff_live_check.opju")))
 
         guard_rep = oc.get_last_uff_guard_report()
