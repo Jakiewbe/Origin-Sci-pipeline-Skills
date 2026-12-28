@@ -40,6 +40,7 @@ from layout_solver import (
     _normalize_inner_label_mode,
     _normalize_positive_ratios,
     _normalize_share_axis_mode,
+    expand_visual_top_headroom_bounds,
     _quantize_rect_mm_to_lu,
     _to_jsonable,
     axis_data_to_frac,
@@ -9529,17 +9530,35 @@ def compile_config_to_figure_spec(
                 if y_vals_lo and y_vals_hi:
                     d_min = min(y_vals_lo)
                     d_max = max(y_vals_hi)
+                    is_inv_ax = bool(getattr(ax_obj, "invert", False))
                     if ax_obj.scale == "log10":
                         pos_lo = [v for v in y_vals_lo if v > 0.0]
                         if pos_lo and d_max > 0.0:
-                            lo_lim = min(pos_lo) * 0.9
-                            hi_lim = d_max * (10.0 ** (0.35 * eff_hr / 20.0))
+                            if is_inv_ax:
+                                lo_lim = min(pos_lo) / (10.0 ** (0.35 * eff_hr / 20.0))
+                                hi_lim = d_max * 1.1
+                            else:
+                                lo_lim = min(pos_lo) * 0.9
+                                hi_lim = d_max * (10.0 ** (0.35 * eff_hr / 20.0))
                             if hi_lim > lo_lim > 0.0:
                                 ax_obj.limits = (lo_lim, hi_lim)
                     else:
                         span = max(d_max - d_min, abs(d_max) * 0.1, 1e-9)
-                        lo_lim = 0.0 if (is_bar_ax and d_min >= 0.0) else (d_min - 0.04 * span)
-                        hi_lim = d_max + span * (eff_hr / 100.0)
+                        if is_inv_ax:
+                            lo_base = d_min
+                            hi_base = d_max + 0.04 * span
+                        else:
+                            lo_base = 0.0 if (is_bar_ax and d_min >= 0.0) else (d_min - 0.04 * span)
+                            hi_base = d_max
+                        lo_lim, hi_lim = expand_visual_top_headroom_bounds(
+                            lo_base,
+                            hi_base,
+                            data_min=d_min,
+                            data_max=d_max,
+                            headroom_frac=(eff_hr / 100.0),
+                            invert=is_inv_ax,
+                            is_log=False,
+                        )
                         if hi_lim > lo_lim:
                             ax_obj.limits = (round(lo_lim, 6), round(hi_lim, 6))
 

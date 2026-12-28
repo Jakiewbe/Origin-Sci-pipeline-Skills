@@ -9171,6 +9171,8 @@ class OriginUffHygieneGuard:
         self._foreign_seen = True
 
     def capture_before(self, *, pre_inventory: Optional[OriginProcessInventory] = None) -> Dict[str, Any]:
+        global _LAST_UFF_GUARD_REPORT
+        _LAST_UFF_GUARD_REPORT = None
         if not self._enabled:
             self._skip_reason = "disabled_by_env"
             return {"status": "disabled", "exclusive_eligible": False}

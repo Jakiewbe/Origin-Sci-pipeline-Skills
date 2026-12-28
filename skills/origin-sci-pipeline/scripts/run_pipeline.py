@@ -3086,98 +3086,10 @@ _ALLOWED_LEGEND_STYLES = (
 
 
 def _apply_visual_patch(cfg, hint):
-    """Construct a fresh patch from permitted leaves. Never merge arbitrary nested objects."""
+    """Single-source delegator to `validator.apply_extended_visual_patch` (no duplicate fallback copy)."""
     if not isinstance(hint, dict):
         return cfg, {}
-    ext_patch_fn = getattr(validator, "apply_extended_visual_patch", None)
-    if callable(ext_patch_fn):
-        return ext_patch_fn(cfg, hint)
-
-    patch: Dict[str, Any] = {}
-    leg_val = hint.get("legend_style")
-    if leg_val in _ALLOWED_LEGEND_STYLES and cfg.get("legend_style") != "none":
-        patch["legend_style"] = leg_val
-    if "y_headroom_pct" in hint:
-        yh = hint.get("y_headroom_pct")
-        if type(yh) in (int, float) and 0 < yh <= 60:
-            patch["y_headroom_pct"] = float(yh)
-    if "marker_every" in hint:
-        me = hint.get("marker_every")
-        if type(me) is int and 1 <= me <= 500:
-            patch["marker_every"] = me
-    if hint.get("line_only") is True:
-        patch["line_only"] = True
-    x_ax_hint = hint.get("x_axis")
-    x_rot_val: Optional[float] = None
-    if isinstance(x_ax_hint, dict):
-        if type(x_ax_hint.get("rotation")) in (int, float) and 0 <= float(x_ax_hint["rotation"]) <= 90:
-            x_rot_val = float(x_ax_hint["rotation"])
-        elif isinstance(x_ax_hint.get("tick_policy"), dict):
-            tp_rot = x_ax_hint["tick_policy"].get("rotation")
-            if type(tp_rot) in (int, float) and 0 <= float(tp_rot) <= 90:
-                x_rot_val = float(tp_rot)
-    if x_rot_val is not None:
-        patch["x_axis"] = {"tick_policy": {"rotation": x_rot_val}}
-    style = hint.get("style_overrides") or {}
-    if isinstance(style, dict):
-        typo = style.get("typography")
-        if isinstance(typo, dict):
-            for k in ("tick_label_pt", "legend_pt", "callout_pt"):
-                v = typo.get(k)
-                if type(v) in (float, int) and 5 <= v <= 32:
-                    patch.setdefault("style_overrides", {}).setdefault("typography", {})[k] = v
-        colors = style.get("series_palette")
-        if (not cfg.get("paper_style") and isinstance(colors, list) and colors
-                and all(isinstance(c, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", c) for c in colors)):
-            patch.setdefault("style_overrides", {})["series_palette"] = list(colors)
-    layout = hint.get("layout")
-    if isinstance(layout, dict) and cfg.get("layout"):
-        for k in ("gap_mm", "margins_mm"):
-            v = layout.get(k)
-            if k == "gap_mm" and type(v) in (int, float) and 0 <= v <= 20:
-                patch.setdefault("layout", {})[k] = v
-            elif k == "margins_mm" and isinstance(v, dict):
-                for edge in ("top", "bottom", "left", "right"):
-                    if type(v.get(edge)) in (int, float) and 0 <= v[edge] <= 30:
-                        patch.setdefault("layout", {}).setdefault(k, {})[edge] = v[edge]
-    export = hint.get("export")
-    export_key = "export_spec" if isinstance(cfg.get("export_spec"), dict) else "export"
-    if isinstance(export, dict) and export.get("crop") in ("page", "tight_in_page"):
-        current = cfg.get(export_key) or {}
-        if (export["crop"] == "page" and current.get("trim_pad_px", cfg.get("trim_pad_px")) is None
-                or export["crop"] == "tight_in_page" and not (current.get("crop") or cfg.get("journal_spec"))):
-            patch[export_key] = {"crop": export["crop"]}
-
-    def merge(dst, src):
-        for key, val in src.items():
-            if isinstance(val, dict) and isinstance(dst.get(key), dict):
-                merge(dst[key], val)
-            else:
-                dst[key] = copy.deepcopy(val)
-
-    if not patch:
-        return cfg, {}
-    trial = copy.deepcopy(cfg)
-    merge(trial, {k: v for k, v in patch.items() if k != "x_axis"})
-    if "x_axis" in patch:
-        rot_v = patch["x_axis"]["tick_policy"]["rotation"]
-        panels_t = trial.get("panels")
-        if isinstance(panels_t, list) and panels_t:
-            for pnl_t in panels_t:
-                if isinstance(pnl_t, dict):
-                    pnl_t.setdefault("x_axis", {}).setdefault("tick_policy", {})["rotation"] = rot_v
-        else:
-            trial.setdefault("x_axis", {}).setdefault("tick_policy", {})["rotation"] = rot_v
-    if "legend_style" in patch:
-        for panel in trial.get("panels") or []:
-            if panel.get("legend_style") and panel["legend_style"] != "none":
-                panel["legend_style"] = patch["legend_style"]
-    palette = patch.get("style_overrides", {}).get("series_palette")
-    if palette:
-        for index, (_, item) in enumerate(chart_grammar._iter_cfg_series_dicts(trial)):
-            if item.get("color"):
-                item["color"] = palette[index % len(palette)]
-    return trial, patch
+    return validator.apply_extended_visual_patch(cfg, hint)
 
 
 _VISUAL_PATCH_KEYS = (
@@ -3857,6 +3769,10 @@ def _render_grammar_pass(
             payload["layout_plan"] = fig_spec.meta["layout_plan"]
     if origin_compat_info is not None:
         payload["origin_compat"] = origin_compat_info
+        if origin_compat_info.get("uff_hygiene_guard") is not None:
+            payload["uff_hygiene_guard"] = origin_compat_info["uff_hygiene_guard"]
+    if skip_origin:
+        payload["preview_fidelity"] = "approximate_offline"
     return _finalize_audit(
         out_dir,
         payload,
@@ -4298,6 +4214,8 @@ def cmd_run_batch(
         "elapsed_s": round(time.perf_counter() - started, 3),
         "manifest": str(manifest_path) if manifest_path else None,
         "origin_session_stats": stats,
+        "uff_hygiene_guard": (origin_compat.get_last_uff_guard_report() if not skip_origin else None),
+        **({"preview_fidelity": "approximate_offline"} if skip_origin else {}),
     }
 
 
@@ -4577,6 +4495,10 @@ def cmd_run_config(
                             target_out_dir=target_out_dir,
                             run_payload=run_res,
                         )
+            if isinstance(run_res, dict) and "uff_hygiene_guard" not in run_res:
+                oc_d = run_res.get("origin_compat")
+                if isinstance(oc_d, dict) and oc_d.get("uff_hygiene_guard") is not None:
+                    run_res["uff_hygiene_guard"] = oc_d["uff_hygiene_guard"]
             return run_res
         finally:
             preserve_sentinel = getattr(
@@ -5151,6 +5073,60 @@ def cmd_validate_config(
         return _format_cli_exception(exc, cmd="validate", config_path=cfg_p, execution_mode="validate_only")
 
 
+def _parse_sync_panel_map_arg(raw_pm: Optional[str]) -> Optional[Dict[str, str]]:
+    """Parse CLI `--panel-map` strictly (JSON object with no duplicate keys, or `Target=Ref,...` pairs)."""
+    if raw_pm is None or not str(raw_pm).strip():
+        return None
+    pm_txt = str(raw_pm).strip()
+    if pm_txt.startswith("{"):
+        def _strict_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, str]:
+            out_d: Dict[str, str] = {}
+            seen_ci: set[str] = set()
+            for k, v in pairs:
+                if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+                    raise ValueError(
+                        f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: --panel-map JSON entries must be non-empty strings (got {k!r}: {v!r})."
+                    )
+                k_clean, v_clean = k.strip(), v.strip()
+                if k_clean.casefold() in seen_ci:
+                    raise ValueError(f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Duplicate target key {k_clean!r} in --panel-map.")
+                seen_ci.add(k_clean.casefold())
+                out_d[k_clean] = v_clean
+            return out_d
+
+        try:
+            pm_obj = json.loads(pm_txt, object_pairs_hook=_strict_pairs)
+        except ValueError as exc:
+            if "ERR_SYNC_LAYOUT_PANEL_MAP_INVALID" in str(exc):
+                raise
+            raise ValueError(f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Invalid JSON in --panel-map: {exc}") from exc
+        if not isinstance(pm_obj, dict) or not pm_obj:
+            raise ValueError("ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: --panel-map JSON must be a non-empty object.")
+        return pm_obj
+
+    parsed: Dict[str, str] = {}
+    seen_ci_kv: set[str] = set()
+    for seg in pm_txt.split(","):
+        seg = seg.strip()
+        if not seg:
+            continue
+        if "=" not in seg:
+            raise ValueError(
+                f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Expected 'Target=Ref' in --panel-map segment {seg!r}."
+            )
+        tk, rk = seg.split("=", 1)
+        tk, rk = tk.strip(), rk.strip()
+        if not tk or not rk:
+            raise ValueError(f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Empty key/value in --panel-map segment {seg!r}.")
+        if tk.casefold() in seen_ci_kv:
+            raise ValueError(f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Duplicate target key {tk!r} in --panel-map.")
+        seen_ci_kv.add(tk.casefold())
+        parsed[tk] = rk
+    if not parsed:
+        raise ValueError("ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: --panel-map contained no valid Target=Ref entries.")
+    return parsed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SciOrigin Cross-Discipline Scientific Workflow Execution Engine")
     parser.add_argument(
@@ -5239,6 +5215,7 @@ def main() -> None:
     p_sync.add_argument("--layout-name", dest="layout_name", default=None, help="Optional LayoutPage name (default: primary LayoutPage)")
     p_sync.add_argument("--no-sync-tags", dest="sync_tags", action="store_false", default=True, help="Sync only Panel_* rects without updating Tag_* positions/sizes")
     p_sync.add_argument("--tag-size-pt", dest="tag_size_pt", type=float, default=None, help="Optional uniform tag font size (pt) applied to synced tags")
+    p_sync.add_argument("--panel-map", dest="panel_map", default=None, help="Explicit 1:1 target->reference panel mapping (JSON dict or 'TgtA=RefA,TgtB=RefB')")
     p_sync.add_argument("--export-tif", dest="export_tif", default=None, help="Optional output .tif path (or 'auto' for <output>.tif) to re-export via EMF-free compositor")
     p_sync.add_argument("--dpi", dest="dpi", type=int, default=300, help="Export DPI when --export-tif is set (default: 300)")
     p_sync.add_argument("--crop", dest="crop", choices=["tight_in_page", "page", "tight"], default="tight_in_page", help="Crop mode when --export-tif is set")
@@ -5487,6 +5464,7 @@ def main() -> None:
                 overwrite=bool(getattr(args, "overwrite", False)),
             )
         elif args.cmd == "sync-layout":
+            parsed_panel_map = _parse_sync_panel_map_arg(getattr(args, "panel_map", None))
             out = origin_renderer.sync_compose_layout(
                 args.reference_opju,
                 args.target_opju,
@@ -5494,6 +5472,7 @@ def main() -> None:
                 layout_name=getattr(args, "layout_name", None),
                 sync_tags=bool(getattr(args, "sync_tags", True)),
                 tag_size_pt=getattr(args, "tag_size_pt", None),
+                panel_map=parsed_panel_map,
                 export_output=getattr(args, "export_tif", None),
                 dpi=int(getattr(args, "dpi", 300) or 300),
                 crop=str(getattr(args, "crop", "tight_in_page") or "tight_in_page"),

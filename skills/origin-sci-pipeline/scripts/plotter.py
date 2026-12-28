@@ -19,7 +19,11 @@ if _SCRIPTS_DIR not in sys.path:
 
 import origin_theme as ot
 import tabular_core as tc
-from layout_solver import _format_compose_panel_tag, compose_axis_title_unit
+from layout_solver import (
+    _format_compose_panel_tag,
+    compose_axis_title_unit,
+    expand_visual_top_headroom_bounds,
+)
 
 
 DEFAULT_STYLE_PATH = ot.PRESET_DIR / f"{ot.DEFAULT_STYLE_PRESET}.json"
@@ -2852,11 +2856,14 @@ def render_figure_spec_offline_preview(
 
                     if panel.legend_style == "interior_top" and not panel.y1_axis.limits and ax.get_yscale() == "linear":
                         low, high = ax.get_ylim()
-                        # `high + (high - low) * 0.25` expands visual top for BOTH normal (`low < high`) and inverted (`low > high`) Y axes.
-                        ax.set_ylim(low, high + (high - low) * 0.25)
+                        # Single-source visual-top headroom expansion shared with Origin native renderer.
+                        new_lo, new_hi = expand_visual_top_headroom_bounds(low, high, headroom_frac=0.25)
+                        ax.set_ylim(new_lo, new_hi)
 
         if draft:
             preview_dpi = 120
+        if qa_snapshot is not None:
+            qa_snapshot["preview_fidelity"] = "approximate_offline"
         if qa_snapshot is not None and qa_axes:
             fig.set_dpi(preview_dpi)
             fig.canvas.draw()

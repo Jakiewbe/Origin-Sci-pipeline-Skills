@@ -738,7 +738,7 @@ def _infer_panel_xy_bounds(
                 axis_kind="quantitative",
                 zero_anchor=bool(((zero_anchor_y or touches_zero) and not has_below_lbl) or zero_anchor_below),
                 zero_breath_frac=(0.05 if touches_zero else 0.0),
-                top_legend_headroom=bool(reserve_top_legend_space or (has_bar_mark and has_lbl and y_hi > 0.0)),
+                top_legend_headroom=bool((not target_ax.invert) and (reserve_top_legend_space or (has_bar_mark and has_lbl and y_hi > 0.0))),
             )
             y_bounds = (float(ry["from"]), float(ry["to"]))
             if reserve_top_legend_space and y_axis_filter == "y1" and target_ax.limits is None and target_ax.scale != "log10":
@@ -754,17 +754,36 @@ def _infer_panel_xy_bounds(
                 leg_h_frac = float(est_top_blk.get("box_h_frac") or 0.0)
                 if leg_h_frac > 0.0:
                     req_clear_frac = min(0.46, max(0.22, leg_h_frac + (0.11 if has_above_lbl else 0.05)))
-                    req_top_leg = y_bounds[0] + max(y_hi - y_bounds[0], 1e-6) / max(0.48, 1.0 - req_clear_frac)
-                    if y_bounds[1] < req_top_leg:
+                    req_headroom_ratio = req_clear_frac / max(0.48, 1.0 - req_clear_frac)
+                    new_lo_tl, new_hi_tl = ls.expand_visual_top_headroom_bounds(
+                        y_bounds[0],
+                        y_bounds[1],
+                        data_min=y_lo,
+                        data_max=y_hi,
+                        headroom_frac=req_headroom_ratio,
+                        invert=bool(target_ax.invert),
+                        is_log=False,
+                    )
+                    if target_ax.invert and new_lo_tl < y_bounds[0]:
+                        ry_tl = ot.compute_nice_axis_range(
+                            new_lo_tl,
+                            y_bounds[1],
+                            axis_kind="quantitative",
+                            zero_anchor=False,
+                            zero_breath_frac=0.0,
+                            top_legend_headroom=False,
+                        )
+                        y_bounds = (min(float(ry_tl["from"]), new_lo_tl), y_bounds[1])
+                    elif (not target_ax.invert) and new_hi_tl > y_bounds[1]:
                         ry_tl = ot.compute_nice_axis_range(
                             y_bounds[0],
-                            req_top_leg,
+                            new_hi_tl,
                             axis_kind="quantitative",
                             zero_anchor=(y_bounds[0] == 0.0),
                             zero_breath_frac=0.0,
                             top_legend_headroom=False,
                         )
-                        y_bounds = (y_bounds[0], max(float(ry_tl["to"]), req_top_leg))
+                        y_bounds = (y_bounds[0], max(float(ry_tl["to"]), new_hi_tl))
             if reserve_top_legend_space and has_bar_mark and target_ax.limits is None and target_ax.scale != "log10":
                 tot_bar_s = sum(len(ly.series) for ly in panel.layers if ly.y_axis == y_axis_filter and "bar" in ly.mark)
                 has_other_y_curve = (
@@ -790,43 +809,70 @@ def _infer_panel_xy_bounds(
     else:
         y_bounds = (0.0, 1.0)
 
+    # Single-source visual-top headroom helper: snaps expanded bound cleanly via `ot.compute_nice_axis_range`
+    # for BOTH normal (`invert=False`) and inverted (`invert=True`) linear Y axes.
+    def _apply_visual_top_headroom(
+        cur_bounds: Tuple[float, float],
+        *,
+        frac: float,
+        d_min: Optional[float] = None,
+        d_max: Optional[float] = None,
+    ) -> Tuple[float, float]:
+        is_inv = bool(getattr(target_ax, "invert", False))
+        new_lo, new_hi = ls.expand_visual_top_headroom_bounds(
+            cur_bounds[0],
+            cur_bounds[1],
+            data_min=d_min,
+            data_max=d_max,
+            headroom_frac=frac,
+            invert=is_inv,
+            is_log=(target_ax.scale == "log10"),
+        )
+        if is_inv:
+            if new_lo < cur_bounds[0]:
+                ry_inv = ot.compute_nice_axis_range(
+                    new_lo,
+                    cur_bounds[1],
+                    axis_kind="quantitative",
+                    zero_anchor=False,
+                    zero_breath_frac=0.0,
+                    top_legend_headroom=False,
+                )
+                return (min(float(ry_inv["from"]), new_lo), cur_bounds[1])
+            return cur_bounds
+        if new_hi > cur_bounds[1]:
+            ry_n = ot.compute_nice_axis_range(
+                cur_bounds[0],
+                new_hi,
+                axis_kind="quantitative",
+                zero_anchor=(cur_bounds[0] == 0.0),
+                zero_breath_frac=0.0,
+                top_legend_headroom=False,
+            )
+            return (cur_bounds[0], max(float(ry_n["to"]), new_hi))
+        return cur_bounds
+
     # Hard post-guard for XPS / spectral `peak_callout` bent arrows + legend headroom
     has_peak_callouts_y = y_axis_filter == "y1" and any(g.kind == "peak_callout" for g in panel.guides)
     if has_peak_callouts_y and target_ax.limits is None and target_ax.scale != "log10" and ys:
-        pk_max_y = max(
-            [max(ys)]
-            + [float(g.y) for g in panel.guides if g.kind == "peak_callout" and g.y is not None]
-        )
-        cur_pk_span = max(pk_max_y - y_bounds[0], y_bounds[1] - y_bounds[0], 1e-6)
+        pk_ys = [float(g.y) for g in panel.guides if g.kind == "peak_callout" and g.y is not None]
         n_pk_g = sum(1 for g in panel.guides if g.kind == "peak_callout")
         pk_pad = (0.58 if n_pk_g >= 3 else 0.44) if reserve_top_legend_space else 0.32
-        req_pk_top = pk_max_y + pk_pad * cur_pk_span
-        if y_bounds[1] < req_pk_top:
-            ry_pk = ot.compute_nice_axis_range(
-                y_bounds[0],
-                req_pk_top,
-                axis_kind="quantitative",
-                zero_anchor=(y_bounds[0] == 0.0),
-                zero_breath_frac=0.0,
-                top_legend_headroom=False,
-            )
-            y_bounds = (y_bounds[0], max(float(ry_pk["to"]), req_pk_top))
+        y_bounds = _apply_visual_top_headroom(
+            y_bounds,
+            frac=pk_pad,
+            d_min=min([min(ys)] + pk_ys),
+            d_max=max([max(ys)] + pk_ys),
+        )
 
     # Hard post-guard: ensure highest sig_bracket + star always has >=15% headroom (or >=26% with interior top legend)
     if sig_bracket_ys and target_ax.limits is None and target_ax.scale != "log10":
-        max_sig_y = max(sig_bracket_ys)
-        cur_span = max(max_sig_y - y_bounds[0], y_bounds[1] - y_bounds[0], 1e-6)
-        req_top = max_sig_y + (0.26 if reserve_top_legend_space else 0.15) * cur_span
-        if y_bounds[1] < req_top:
-            ry_sig = ot.compute_nice_axis_range(
-                y_bounds[0],
-                req_top,
-                axis_kind="quantitative",
-                zero_anchor=(y_bounds[0] == 0.0),
-                zero_breath_frac=0.0,
-                top_legend_headroom=False,
-            )
-            y_bounds = (y_bounds[0], max(float(ry_sig["to"]), req_top))
+        y_bounds = _apply_visual_top_headroom(
+            y_bounds,
+            frac=(0.26 if reserve_top_legend_space else 0.15),
+            d_min=min(sig_bracket_ys),
+            d_max=max(sig_bracket_ys),
+        )
 
     # Explicit non-data-altering visual headroom (e.g., user config or auto-heal `y_headroom_pct`)
     req_hr_pct = getattr(target_ax, "y_headroom_pct", None)
@@ -837,19 +883,12 @@ def _infer_panel_xy_bounds(
         and target_ax.scale != "log10"
         and ys
     ):
-        data_top = max(ys)
-        data_span = max(data_top - y_bounds[0], y_bounds[1] - y_bounds[0], 1e-6)
-        req_hr_top = data_top + (float(req_hr_pct) / 100.0) * data_span
-        if y_bounds[1] < req_hr_top:
-            ry_hr = ot.compute_nice_axis_range(
-                y_bounds[0],
-                req_hr_top,
-                axis_kind="quantitative",
-                zero_anchor=(y_bounds[0] == 0.0),
-                zero_breath_frac=0.0,
-                top_legend_headroom=False,
-            )
-            y_bounds = (y_bounds[0], max(float(ry_hr["to"]), req_hr_top))
+        y_bounds = _apply_visual_top_headroom(
+            y_bounds,
+            frac=(float(req_hr_pct) / 100.0),
+            d_min=min(ys),
+            d_max=max(ys),
+        )
 
     return x_bounds, y_bounds
 
@@ -10530,8 +10569,10 @@ def render_figure_spec_origin(
                     opju_snapshot = _capture_live_snapshot(saved_opju)
 
             caps_final = oc.get_session_capabilities()
-            compat_warns = oc.get_session_compat_warnings()
-            session_diags = oc.get_session_diagnostics()
+
+    compat_warns = oc.get_session_compat_warnings()
+    session_diags = oc.get_session_diagnostics()
+    uff_guard_rep = oc.get_last_uff_guard_report()
 
     result_out: Dict[str, Any] = {
         "opju": saved_opju,
@@ -10546,6 +10587,7 @@ def render_figure_spec_origin(
             **caps_final.to_dict(),
             "warnings": compat_warns,
             "diagnostics": session_diags,
+            "uff_hygiene_guard": uff_guard_rep,
         },
     }
     if draft_gate is not None:

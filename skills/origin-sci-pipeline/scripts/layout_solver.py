@@ -2636,6 +2636,52 @@ def axis_data_to_frac(
     return (v - a) / (b - a)
 
 
+def expand_visual_top_headroom_bounds(
+    lo: float,
+    hi: float,
+    *,
+    data_min: Optional[float] = None,
+    data_max: Optional[float] = None,
+    headroom_frac: float = 0.0,
+    invert: bool = False,
+    is_log: bool = False,
+) -> Tuple[float, float]:
+    """
+    Single-source visual-top headroom expansion for linear Y axes (shared by Origin native renderer
+    and offline preview).
+
+    Supports BOTH conventions cleanly without sign drift:
+    - Data-ordered bounds `(lo <= hi)` with `invert=False` -> expands `hi` upward (`hi + frac * span`).
+    - Data-ordered bounds `(lo <= hi)` with `invert=True` -> visual top is `lo`; expands `lo` downward (`lo - frac * span`).
+    - Already-inverted axis limits `(lo > hi)` (e.g., Matplotlib inverted `ylim`) -> visual top is `hi`; expands `hi` downward (`hi - frac * span`).
+    """
+    a = float(lo)
+    b = float(hi)
+    frac = float(headroom_frac or 0.0)
+    if is_log or frac <= 0.0 or not (math.isfinite(a) and math.isfinite(b) and math.isfinite(frac)):
+        return a, b
+
+    if a > b:
+        # Already inverted limits: `a` = visual bottom, `b` = visual top (smaller value)
+        anchor_top = b if data_min is None else min(float(data_min), a)
+        span = max(a - anchor_top, a - b, 1e-6)
+        req_top = anchor_top - frac * span
+        return a, min(b, req_top)
+
+    if invert:
+        # Data-ordered bounds on an inverted Y axis: `a` = visual top (smaller value), `b` = visual bottom
+        anchor_top = a if data_min is None else min(float(data_min), b)
+        span = max(b - anchor_top, b - a, 1e-6)
+        req_top = anchor_top - frac * span
+        return min(a, req_top), b
+
+    # Normal ascending Y axis: `a` = visual bottom, `b` = visual top (larger value)
+    anchor_top = b if data_max is None else max(float(data_max), a)
+    span = max(anchor_top - a, b - a, 1e-6)
+    req_top = anchor_top + frac * span
+    return a, max(b, req_top)
+
+
 def compute_colorbar_title_x_pct(
     spec_x_pct: float,
     bar_w_pct: float,

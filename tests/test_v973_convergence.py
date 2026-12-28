@@ -1,0 +1,512 @@
+"""
+v9.7.3 Convergence Regression Suite (Data/Session Boundaries, Single-Source Layout & Export, Safe Subtraction).
+
+Covers:
+1. `resolve_sync_layout_object_mapping`: strict 1-to-1 bijection closing Astra's partial-overlap collision bug
+   (`[Panel_A, Panel_B]` -> `[Panel_B, Panel_C]`), duplicate-name refusal, zero-overlap positional match,
+   explicit `--panel-map` validation & collision rejection, and tag partial-overlap rejection.
+2. `sync_compose_layout`: delivery-dir lock + target SHA-256 fingerprint TOCTOU guard (`ERR_SYNC_LAYOUT_TARGET_MODIFIED`),
+   and explicit post-commit export failure distinction (`opju_committed=True`, `export_failed=True`, `ERR_SYNC_LAYOUT_EXPORT_FAILED`).
+3. `_parse_sync_panel_map_arg`: JSON & `Tgt=Ref` CLI parsing, rejecting exact/case-insensitive duplicate keys & non-string values.
+4. `expand_visual_top_headroom_bounds` SSOT in `layout_solver` consumed identically by `origin_renderer` & `plotter`:
+   normal Y, data-ordered inverted Y (`invert=True`), already-inverted Matplotlib `ylim`, log10 no-op,
+   and `origin_renderer._resolve_panel_axis_bounds` inverted-Y `y_headroom_pct` + `interior_top` legend headroom!
+5. `_evaluate_and_run_compose_emf_free_backend`: single-source backend policy & `layout_backend_reason` across
+   first-compose, post-GUI `export_compose_opju`, and PPT LayoutPage export.
+6. `_apply_visual_patch` single-source delegation to `validator.apply_extended_visual_patch` (no dead fallback).
+7. Post-session `uff_hygiene_guard` telemetry (reset on new `capture_before`, surfaced on `origin_compat` & delivery report)
+   + `preview_fidelity: "approximate_offline"` on offline preview runs.
+8. Live OriginPro 2024 golden gate: inverted-Y + dual-Y + compose + `sync-layout --panel-map` + zero UFF drift.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import chart_grammar as cg
+import layout_solver as ls
+import origin_builder as ob
+import origin_compat as oc
+import origin_native_ops as ono
+import origin_renderer as ornd
+import plotter as plt_off
+import run_pipeline as rp
+import validator as val_mod
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+class TestV973ConvergenceUnit(unittest.TestCase):
+    def test_01_sync_layout_strict_1to1_blocks_partial_name_collision(self):
+        ref = [
+            {"name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]},
+            {"name": "Panel_B", "rect_lu": [3200, 100, 3000, 2000]},
+        ]
+        # 1a. Exact Astra counterexample: [Panel_A, Panel_B] -> [Panel_B, Panel_C] MUST NOT map both to Panel_B!
+        tgt_partial = [
+            {"name": "Panel_B", "rect_lu": [0, 0, 100, 100]},
+            {"name": "Panel_C", "rect_lu": [0, 0, 100, 100]},
+        ]
+        with self.assertRaisesRegex(ValueError, "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING"):
+            ono.resolve_sync_layout_object_mapping(ref, tgt_partial, kind="panel")
+
+        # 1b. Explicit 1-to-1 panel_map resolves partial overlap cleanly
+        mode, pairs = ono.resolve_sync_layout_object_mapping(
+            ref, tgt_partial, kind="panel", explicit_map={"Panel_B": "Panel_B", "Panel_C": "Panel_A"}
+        )
+        self.assertEqual(mode, "explicit")
+        self.assertEqual([(t["name"], r["name"]) for t, r in pairs], [("Panel_B", "Panel_B"), ("Panel_C", "Panel_A")])
+
+        # 1c. Explicit map collision (two targets -> same ref) MUST be rejected
+        with self.assertRaisesRegex(ValueError, "ERR_SYNC_LAYOUT_PANEL_MAP_INVALID"):
+            ono.resolve_sync_layout_object_mapping(
+                ref, tgt_partial, kind="panel", explicit_map={"Panel_B": "Panel_B", "Panel_C": "Panel_B"}
+            )
+
+        # 1d. Explicit map missing a target panel MUST be rejected
+        with self.assertRaisesRegex(ValueError, "ERR_SYNC_LAYOUT_PANEL_MAP_INVALID"):
+            ono.resolve_sync_layout_object_mapping(ref, tgt_partial, kind="panel", explicit_map={"Panel_B": "Panel_B"})
+
+        # 1e. Full name match -> by_name (case-insensitive)
+        tgt_same = [{"name": "panel_b", "rect_lu": [0, 0, 1, 1]}, {"name": "panel_a", "rect_lu": [0, 0, 1, 1]}]
+        mode_n, pairs_n = ono.resolve_sync_layout_object_mapping(ref, tgt_same, kind="panel")
+        self.assertEqual(mode_n, "by_name")
+        self.assertEqual([(t["name"], r["name"]) for t, r in pairs_n], [("panel_b", "Panel_B"), ("panel_a", "Panel_A")])
+
+        # 1f. Zero name overlap + equal counts -> by_position
+        tgt_diff = [{"name": "Fig2_Left", "rect_lu": [0, 0, 1, 1]}, {"name": "Fig2_Right", "rect_lu": [0, 0, 1, 1]}]
+        mode_p, pairs_p = ono.resolve_sync_layout_object_mapping(ref, tgt_diff, kind="panel")
+        self.assertEqual(mode_p, "by_position")
+        self.assertEqual([(t["name"], r["name"]) for t, r in pairs_p], [("Fig2_Left", "Panel_A"), ("Fig2_Right", "Panel_B")])
+
+        # 1g. Duplicate names on either side -> refused
+        ref_dup = [{"name": "Panel_A"}, {"name": "panel_a"}]
+        with self.assertRaisesRegex(ValueError, "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING"):
+            ono.resolve_sync_layout_object_mapping(ref_dup, tgt_diff, kind="panel")
+
+        # 1h. Partial tag overlap also refused (never stack two tags onto same slot)
+        ref_tags = [{"name": "Tag_a"}, {"name": "Tag_b"}]
+        tgt_tags = [{"name": "Tag_b"}, {"name": "Tag_c"}]
+        with self.assertRaisesRegex(ValueError, "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING"):
+            ono.resolve_sync_layout_object_mapping(ref_tags, tgt_tags, kind="tag")
+
+    def test_02_parse_sync_panel_map_cli_arg_strict(self):
+        self.assertIsNone(rp._parse_sync_panel_map_arg(None))
+        self.assertIsNone(rp._parse_sync_panel_map_arg("   "))
+        self.assertEqual(
+            rp._parse_sync_panel_map_arg('{"Panel_B": "Panel_B", "Panel_C": "Panel_A"}'),
+            {"Panel_B": "Panel_B", "Panel_C": "Panel_A"},
+        )
+        self.assertEqual(
+            rp._parse_sync_panel_map_arg("Panel_B=Panel_B, Panel_C=Panel_A"),
+            {"Panel_B": "Panel_B", "Panel_C": "Panel_A"},
+        )
+        for bad in (
+            '{"Panel_B": "Panel_B", "Panel_B": "Panel_A"}',  # exact duplicate JSON key
+            '{"Panel_B": "Panel_B", "panel_b": "Panel_A"}',  # case-insensitive dup JSON key
+            '{"Panel_B": 123}',  # non-string value
+            '{"Panel_B": null}',  # null value
+            "{}",  # empty object
+            "Panel_B=Panel_B,panel_b=Panel_A",  # dup kv
+            "Panel_B",  # missing '='
+            "Panel_B=",  # empty rhs
+        ):
+            with self.assertRaisesRegex(ValueError, "ERR_SYNC_LAYOUT_PANEL_MAP_INVALID", msg=f"Must reject {bad!r}"):
+                rp._parse_sync_panel_map_arg(bad)
+
+    def test_03_sync_compose_layout_toctou_lock_and_post_commit_export_failure(self):
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_sync_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            ref_p.write_bytes(b"REF_OPJU_V1")
+            tgt_p.write_bytes(b"TGT_OPJU_V1")
+
+            fake_snap = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Tag_a", "rect_lu": [120, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+
+            class _FakeOp:
+                def new(self):
+                    pass
+
+                def lt_exec(self, _cmd):
+                    pass
+
+            @contextlib.contextmanager
+            def _fake_sess(s_state):
+                s_state["entered"] = True
+                yield _FakeOp()
+
+            # 3a. Concurrent modification of target during COM session MUST abort with ERR_SYNC_LAYOUT_TARGET_MODIFIED & opju_committed=False
+            def _save_and_tamper(_op, dst_path, **_kw):
+                Path(dst_path).write_bytes(b"SYNCED_NEW")
+                tgt_p.write_bytes(b"CONCURRENT_USER_EDIT")
+
+            lock_entered = {"count": 0}
+            orig_lock = ono.pio.delivery_dir_lock
+
+            @contextlib.contextmanager
+            def _spy_lock(d, **kw):
+                lock_entered["count"] += 1
+                with orig_lock(d, **kw) as lk:
+                    yield lk
+
+            with (
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value=fake_snap),
+                mock.patch.object(ono.oc, "compose_layout_set_obj_rect", return_value=None),
+                mock.patch.object(ono.ob, "save_working_project", side_effect=_save_and_tamper),
+                mock.patch.object(ono.pio, "delivery_dir_lock", _spy_lock),
+            ):
+                res_toctou = ono.sync_compose_layout(ref_p, tgt_p, overwrite=True)
+
+            self.assertEqual(res_toctou["status"], "error")
+            self.assertEqual(res_toctou["error_code"], "ERR_SYNC_LAYOUT_TARGET_MODIFIED")
+            self.assertFalse(res_toctou["opju_committed"])
+            self.assertEqual(lock_entered["count"], 1)
+            self.assertEqual(tgt_p.read_bytes(), b"CONCURRENT_USER_EDIT")
+
+            # 3b. Target committed cleanly, then follow-up export fails -> opju_committed=True, export_failed=True, ERR_SYNC_LAYOUT_EXPORT_FAILED!
+            tgt_p.write_bytes(b"TGT_OPJU_V2")
+
+            def _save_clean(_op, dst_path, **_kw):
+                Path(dst_path).write_bytes(b"SYNCED_COMMITTED_V2")
+
+            with (
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value=fake_snap),
+                mock.patch.object(ono.oc, "compose_layout_set_obj_rect", return_value=None),
+                mock.patch.object(ono.ob, "save_working_project", side_effect=_save_clean),
+                mock.patch.object(
+                    ono,
+                    "export_compose_opju",
+                    return_value={"status": "error", "error_code": "ERR_COMPOSE_EXPORT", "detail": "disk full"},
+                ),
+            ):
+                res_exp_fail = ono.sync_compose_layout(
+                    ref_p, tgt_p, export_output=base / "out.tif", overwrite=True
+                )
+
+            self.assertEqual(res_exp_fail["status"], "error")
+            self.assertEqual(res_exp_fail["error_code"], "ERR_SYNC_LAYOUT_EXPORT_FAILED")
+            self.assertEqual(res_exp_fail["export_error_code"], "ERR_COMPOSE_EXPORT")
+            self.assertTrue(res_exp_fail["opju_committed"])
+            self.assertTrue(res_exp_fail["export_failed"])
+            self.assertEqual(tgt_p.read_bytes(), b"SYNCED_COMMITTED_V2")
+            self.assertEqual(res_exp_fail["output_sha256"], _sha(tgt_p))
+            self.assertTrue(Path(res_exp_fail["backup_opju"]).is_file())
+
+    def test_04_single_source_visual_top_headroom_normal_and_inverted_y(self):
+        # 4a. Normal ascending Y (0..100, +25%) -> (0, 125)
+        self.assertEqual(ls.expand_visual_top_headroom_bounds(0.0, 100.0, headroom_frac=0.25), (0.0, 125.0))
+        # 4b. Data-ordered inverted Y (0..100, invert=True, +25%) -> visual top is 0 -> (-25, 100)!
+        self.assertEqual(
+            ls.expand_visual_top_headroom_bounds(0.0, 100.0, data_min=0.0, data_max=100.0, headroom_frac=0.25, invert=True),
+            (-25.0, 100.0),
+        )
+        # 4c. Already-inverted Matplotlib ylim (100..0, +25%) -> (100, -25)!
+        self.assertEqual(ls.expand_visual_top_headroom_bounds(100.0, 0.0, headroom_frac=0.25), (100.0, -25.0))
+        # 4d. Log scale -> unchanged no-op
+        self.assertEqual(ls.expand_visual_top_headroom_bounds(1.0, 100.0, headroom_frac=0.25, is_log=True), (1.0, 100.0))
+
+        # 4e. Verify `origin_renderer._resolve_panel_axis_bounds` expands visual TOP (`y_bounds[0] < 0`)
+        #     on an inverted Y axis with `y_headroom_pct=25` + `interior_top` legend!
+        cfg_inv = {
+            "mode": "chart_grammar",
+            "title": "InvY_Headroom_SSOT",
+            "legend_style": "interior_top",
+            "y_headroom_pct": 25.0,
+            "x_axis": {"label": "Temp"},
+            "y_axis": {"label": "Depth", "invert": True},
+            "layers": [
+                {
+                    "mark": "line_scatter",
+                    "series": [
+                        {"name": "S1", "x": [1.0, 2.0, 3.0], "y": [0.0, 50.0, 100.0]},
+                        {"name": "S2", "x": [1.0, 2.0, 3.0], "y": [10.0, 60.0, 90.0]},
+                    ],
+                }
+            ],
+        }
+        fig = cg.compile_config_to_figure_spec(cfg_inv)
+        pnl = fig.panels[0]
+        # 4e-1: chart_grammar compiled limits MUST expand visual TOP (`lo < -15`) on inverted Y!
+        self.assertIsNotNone(pnl.y1_axis.limits)
+        self.assertLess(pnl.y1_axis.limits[0], -15.0, f"chart_grammar inverted Y top headroom missing: {pnl.y1_axis.limits}")
+        self.assertGreaterEqual(pnl.y1_axis.limits[1], 100.0)
+        # 4e-2: origin_renderer._infer_panel_xy_bounds with limits=None MUST ALSO expand visual TOP!
+        pnl.y1_axis.limits = None
+        _xb, yb = ornd._infer_panel_xy_bounds(
+            pnl,
+            y_axis_filter="y1",
+            reserve_top_legend_space=True,
+        )
+        self.assertLess(yb[0], -15.0, f"origin_renderer inverted Y visual top headroom missing: y_bounds={yb}")
+        self.assertGreaterEqual(yb[1], 100.0, f"origin_renderer inverted Y bottom clipped data: y_bounds={yb}")
+
+    def test_05_unified_compose_export_backend_policy_and_reasons(self):
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_be_") as td:
+            out_d = Path(td)
+            # 1. Explicit native_expgraph -> skips runner, reports requested_native_expgraph
+            called = {"n": 0}
+
+            def _stub_ok(*_a, **_kw):
+                called["n"] += 1
+                return {"supported": True, "figures": {"tif": str(out_d / "a.tif")}, "size_px": [100, 80]}
+
+            r_nat = ono._evaluate_and_run_compose_emf_free_backend(
+                None, "L", out_d, "f", out_d,
+                layout_backend_req="native_expgraph", prefer_emf_free_on_auto=True,
+                has_raster_request=True, target_w_mm=89.0, tif_dpi=300, margin_mode=3, trim_pad_px=24,
+                export_tif=True, emf_free_runner=_stub_ok,
+            )
+            self.assertEqual(called["n"], 0)
+            self.assertEqual(r_nat["backend_used"], "native_expgraph")
+            self.assertEqual(r_nat["backend_reason"], "requested_native_expgraph")
+
+            # 2. auto + real_overlap -> falls back to native_expgraph with explicit reason
+            r_ovl = ono._evaluate_and_run_compose_emf_free_backend(
+                None, "L", out_d, "f", out_d,
+                layout_backend_req="auto", prefer_emf_free_on_auto=True,
+                has_raster_request=True, has_real_overlap=True, target_w_mm=89.0, tif_dpi=300, margin_mode=3, trim_pad_px=24,
+                export_tif=True, emf_free_runner=_stub_ok,
+            )
+            self.assertEqual(called["n"], 0)
+            self.assertEqual(r_ovl["backend_used"], "native_expgraph")
+            self.assertEqual(r_ovl["backend_reason"], "auto_fallback_real_overlap")
+
+            # 3. auto + supported -> uses emf_free_direct with auto_emf_free_supported
+            r_auto = ono._evaluate_and_run_compose_emf_free_backend(
+                None, "L", out_d, "f", out_d,
+                layout_backend_req="auto", prefer_emf_free_on_auto=True,
+                has_raster_request=True, target_w_mm=89.0, tif_dpi=300, margin_mode=3, trim_pad_px=24,
+                export_tif=True, emf_free_runner=_stub_ok,
+            )
+            self.assertEqual(called["n"], 1)
+            self.assertEqual(r_auto["backend_used"], "emf_free_direct")
+            self.assertEqual(r_auto["backend_reason"], "auto_emf_free_supported")
+            self.assertTrue(r_auto["supported"])
+
+            # 4. auto + extra annotations rejected -> graceful fallback with explicit reason
+            r_fb = ono._evaluate_and_run_compose_emf_free_backend(
+                None, "L", out_d, "f", out_d,
+                layout_backend_req="auto", prefer_emf_free_on_auto=True,
+                has_raster_request=True, target_w_mm=89.0, tif_dpi=300, margin_mode=3, trim_pad_px=24,
+                export_tif=True, emf_free_runner=lambda *_a, **_kw: {"supported": False, "reason": "extra_annotations"},
+            )
+            self.assertEqual(r_fb["backend_used"], "native_expgraph")
+            self.assertEqual(r_fb["backend_reason"], "auto_fallback:extra_annotations")
+            self.assertIsNone(r_fb["error_detail"])
+
+            # 5. explicit emf_free_direct + unsupported -> hard error_detail
+            r_err = ono._evaluate_and_run_compose_emf_free_backend(
+                None, "L", out_d, "f", out_d,
+                layout_backend_req="emf_free_direct", prefer_emf_free_on_auto=False,
+                has_raster_request=True, target_w_mm=89.0, tif_dpi=300, margin_mode=3, trim_pad_px=24,
+                export_tif=True, emf_free_runner=lambda *_a, **_kw: {"supported": False, "reason": "no_panels"},
+            )
+            self.assertEqual(r_err["error_detail"], "no_panels")
+            self.assertEqual(r_err["backend_reason"], "emf_free_rejected:no_panels")
+
+    def test_06_single_source_visual_patch_delegation_and_offline_fidelity_marker(self):
+        cfg = {"mode": "chart_grammar", "title": "PatchDelegation", "output_dir": "./out"}
+        hint = {"legend_style": "interior_top", "y_headroom_pct": 20}
+        with mock.patch.object(val_mod, "apply_extended_visual_patch", wraps=val_mod.apply_extended_visual_patch) as spy:
+            trial, applied = rp._apply_visual_patch(cfg, hint)
+        spy.assert_called_once_with(cfg, hint)
+        self.assertEqual(applied.get("legend_style"), "interior_top")
+        self.assertEqual(trial.get("y_headroom_pct"), 20.0)
+
+        # Offline preview sets `preview_fidelity == "approximate_offline"`
+        fig = cg.compile_config_to_figure_spec(
+            {
+                "mode": "chart_grammar",
+                "title": "OfflineMarker",
+                "x_axis": {"label": "X"},
+                "y_axis": {"label": "Y"},
+                "layers": [{"mark": "line", "series": [{"name": "S1", "x": [1, 2, 3], "y": [2, 4, 6]}]}],
+            }
+        )
+        snap: dict = {}
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_off_") as td:
+            plt_off.render_figure_spec_offline_preview(fig, td, qa_snapshot=snap, draft=True)
+        self.assertEqual(snap.get("preview_fidelity"), "approximate_offline")
+
+    def test_07_uff_guard_capture_resets_stale_report(self):
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_uff_") as td:
+            uff = Path(td) / "UFF"
+            uff.mkdir()
+            empty_inv = lambda: oc.OriginProcessInventory(status="complete", processes=(), errors=())
+            g1 = oc.OriginUffHygieneGuard(uff_dir=uff, enabled=True, guard_registry=False, inventory_fn=empty_inv)
+            g1.capture_before()
+            g1.restore_after()
+            self.assertEqual(oc.get_last_uff_guard_report()["status"], "restored")
+
+            # Starting a new guard's capture_before MUST clear the stale previous report
+            g2 = oc.OriginUffHygieneGuard(uff_dir=uff, enabled=True, guard_registry=False, inventory_fn=empty_inv)
+            g2.capture_before()
+            self.assertIsNone(oc.get_last_uff_guard_report())
+            g2.restore_after(foreign_origin_seen=True)
+            self.assertEqual(oc.get_last_uff_guard_report()["status"], "skipped_concurrent_gui")
+
+
+class TestV973LiveOriginConvergence(unittest.TestCase):
+    """Host live OriginPro 2024 gate validating inverted-Y headroom, sync-layout --panel-map, and UFF telemetry."""
+
+    def test_08_live_compose_sync_panel_map_and_uff_guard_telemetry(self):
+        if os.name != "nt":
+            self.skipTest("Windows-only live OriginPro test")
+        if not oc.detect_installed_origins().get("ready_for_native_run"):
+            self.skipTest("OriginPro not available on host")
+        inv_pre = oc.inspect_origin_process_inventory()
+        if inv_pre.status != "complete" or inv_pre.processes:
+            self.skipTest(f"OriginPro currently running (pids={sorted(inv_pre.pids)}); skipping exclusive live gate.")
+
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_live_") as td:
+            base = Path(td)
+            # 1. Build 2 single-panel source .opju files (one with inverted Y + y_headroom_pct + interior_top!)
+            fig_a = cg.compile_config_to_figure_spec(
+                {
+                    "mode": "chart_grammar",
+                    "title": "V973_InvY_Depth",
+                    "output_dir": str(base / "src_a"),
+                    "journal_spec": "nature_single_89mm",
+                    "legend_style": "interior_top",
+                    "y_headroom_pct": 20.0,
+                    "x_axis": {"label": "Conc", "unit": "mmol/L"},
+                    "y_axis": {"label": "Depth", "unit": "m", "invert": True},
+                    "layers": [
+                        {
+                            "mark": "line_scatter",
+                            "series": [
+                                {"name": "Site A", "x": [1.0, 2.0, 3.0, 4.0], "y": [0.0, 25.0, 60.0, 100.0]},
+                                {"name": "Site B", "x": [1.0, 2.0, 3.0, 4.0], "y": [5.0, 30.0, 55.0, 95.0]},
+                            ],
+                        }
+                    ],
+                }
+            )
+            res_a = ornd.render_figure_spec_origin(fig_a, base / "src_a")
+            self.assertTrue(Path(res_a["opju"]).is_file())
+            self.assertEqual(res_a["origin_compat"]["uff_hygiene_guard"]["status"], "restored")
+
+            fig_b = cg.compile_config_to_figure_spec(
+                {
+                    "mode": "chart_grammar",
+                    "title": "V973_NormalY",
+                    "output_dir": str(base / "src_b"),
+                    "journal_spec": "nature_single_89mm",
+                    "x_axis": {"label": "Time", "unit": "h"},
+                    "y_axis": {"label": "Signal", "unit": "a.u."},
+                    "layers": [
+                        {"mark": "line", "series": [{"name": "Run 1", "x": [0, 1, 2, 3], "y": [1.0, 3.2, 5.1, 4.8]}]}
+                    ],
+                }
+            )
+            res_b = ornd.render_figure_spec_origin(fig_b, base / "src_b")
+            self.assertTrue(Path(res_b["opju"]).is_file())
+
+            # 2. Compose reference plate (Panel_A, Panel_B) & target plate with partial overlap (Panel_B, Panel_C)!
+            comp_ref = ono.compose_figure_origin(
+                {
+                    "mode": "compose_figure",
+                    "title": "V973_RefPlate",
+                    "output_dir": str(base / "comp_ref"),
+                    "journal_spec": "nature_double_183mm",
+                    "canvas": {"width_mm": 183.0, "height_mm": 75.0, "margin_mm": 2.0, "gap_x_mm": 3.0, "gap_y_mm": 3.0},
+                    "layout": {"type": "grid", "rows": 1, "cols": 2},
+                    "panel_tags": {"enabled": True, "auto": True, "style": "paren_lower"},
+                    "panels": [
+                        {"panel_id": "Panel_A", "kind": "opju_graph", "source_opju": res_a["opju"], "graph_index": 0, "row": 0, "col": 0},
+                        {"panel_id": "Panel_B", "kind": "opju_graph", "source_opju": res_b["opju"], "graph_index": 0, "row": 0, "col": 1},
+                    ],
+                },
+                base / "comp_ref",
+            )
+            self.assertEqual(comp_ref["status"], "ok", comp_ref)
+            self.assertEqual(comp_ref["compose_receipt"]["layout_backend_used"], "emf_free_direct")
+            self.assertEqual(comp_ref["compose_receipt"]["layout_backend_reason"], "auto_emf_free_supported")
+            self.assertEqual(comp_ref["origin_compat"]["uff_hygiene_guard"]["status"], "restored")
+
+            comp_tgt = ono.compose_figure_origin(
+                {
+                    "mode": "compose_figure",
+                    "title": "V973_TgtPlate",
+                    "output_dir": str(base / "comp_tgt"),
+                    "journal_spec": "nature_double_183mm",
+                    "canvas": {"width_mm": 183.0, "height_mm": 75.0, "margin_mm": 2.0, "gap_x_mm": 3.0, "gap_y_mm": 3.0},
+                    "layout": {"type": "grid", "rows": 1, "cols": 2},
+                    "panel_tags": {"enabled": True, "auto": True, "style": "paren_lower"},
+                    "panels": [
+                        {"panel_id": "Panel_B", "kind": "opju_graph", "source_opju": res_b["opju"], "graph_index": 0, "row": 0, "col": 0},
+                        {"panel_id": "Panel_C", "kind": "opju_graph", "source_opju": res_a["opju"], "graph_index": 0, "row": 0, "col": 1},
+                    ],
+                },
+                base / "comp_tgt",
+            )
+            self.assertEqual(comp_tgt["status"], "ok", comp_tgt)
+
+            # 3. Sync without --panel-map on partial overlap (Panel_A, Panel_B -> Panel_B, Panel_C) MUST fail closed!
+            bad_sync = ono.sync_compose_layout(comp_ref["opju"], comp_tgt["opju"], output_opju=base / "synced_bad.opju")
+            self.assertEqual(bad_sync["status"], "error")
+            self.assertEqual(bad_sync["error_code"], "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING")
+            self.assertFalse(bad_sync["opju_committed"])
+            self.assertFalse((base / "synced_bad.opju").exists())
+
+            # 4. Sync WITH explicit 1:1 panel_map succeeds cleanly & re-exports via unified backend!
+            # Note: compose_figure names layout objects `Panel_<panel_id>` -> inspect exact names from snapshot
+            ref_objs = [o["name"] for o in comp_ref["opju_snapshot"]["layouts"][0]["objects"] if o.get("kind") == "graph"]
+            tgt_objs = [o["name"] for o in comp_tgt["opju_snapshot"]["layouts"][0]["objects"] if o.get("kind") == "graph"]
+            t_b = next(n for n in tgt_objs if "panel_b" in n.lower())
+            t_c = next(n for n in tgt_objs if "panel_c" in n.lower())
+            r_a = next(n for n in ref_objs if "panel_a" in n.lower())
+            r_b = next(n for n in ref_objs if "panel_b" in n.lower())
+
+            good_sync = ono.sync_compose_layout(
+                comp_ref["opju"],
+                comp_tgt["opju"],
+                output_opju=base / "synced_ok.opju",
+                panel_map={t_b: r_b, t_c: r_a},
+                export_output=base / "synced_ok.tif",
+                dpi=300,
+            )
+            self.assertEqual(good_sync["status"], "success", good_sync)
+            self.assertTrue(good_sync["opju_committed"])
+            self.assertFalse(good_sync["export_failed"])
+            self.assertEqual(good_sync["mapping_mode"], "explicit")
+            self.assertEqual(good_sync["export"]["layout_backend_used"], "emf_free_direct")
+            self.assertEqual(good_sync["export"]["layout_backend_reason"], "auto_emf_free_supported")
+            self.assertEqual(good_sync["uff_hygiene_guard"]["status"], "restored")
+            self.assertTrue((base / "synced_ok.opju").is_file())
+            self.assertTrue((base / "synced_ok.tif").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

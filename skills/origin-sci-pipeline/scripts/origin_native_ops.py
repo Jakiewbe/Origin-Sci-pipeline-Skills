@@ -30,7 +30,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -1045,11 +1045,13 @@ def render_template_origin(
             )
 
             caps_final = oc.get_session_capabilities()
-            compat_warns = oc.get_session_compat_warnings()
-            session_diags = oc.get_session_diagnostics()
     except Exception as exc:
         code = _extract_error_code(exc, "ERR_TEMPLATE_LOAD_FAILED")
         return _fail(code, str(exc))
+
+    compat_warns = oc.get_session_compat_warnings()
+    session_diags = oc.get_session_diagnostics()
+    uff_guard_rep = oc.get_last_uff_guard_report()
 
     out_ok: Dict[str, Any] = {
         "status": "ok",
@@ -1078,6 +1080,7 @@ def render_template_origin(
             **caps_final.to_dict(),
             "warnings": compat_warns,
             "diagnostics": session_diags,
+            "uff_hygiene_guard": uff_guard_rep,
         },
     }
     if ext_receipt is not None:
@@ -1666,7 +1669,12 @@ def update_existing_origin(
     except OSError:
         source_unchanged = False
 
-    caps_payload = {**caps_final.to_dict(), "warnings": compat_warns, "diagnostics": session_diags}
+    caps_payload = {
+        **caps_final.to_dict(),
+        "warnings": oc.get_session_compat_warnings(),
+        "diagnostics": oc.get_session_diagnostics(),
+        "uff_hygiene_guard": oc.get_last_uff_guard_report(),
+    }
 
     if wb_enabled:
         effective_audit = dict(audit_res or {"passed": False, "blocking_errors": []})
@@ -2557,6 +2565,141 @@ def _export_compose_layout_emf_free(
         "dpi": dpi_eff,
         "panels_exported": len(panels_all),
         "tags_drawn": len(tags_all),
+    }
+
+
+def _evaluate_and_run_compose_emf_free_backend(
+    op: Any,
+    layout_name: str,
+    out_dir: Path,
+    file_stem: str,
+    oc_dir: Path,
+    *,
+    layout_backend_req: str,
+    prefer_emf_free_on_auto: bool,
+    has_raster_request: bool,
+    has_real_overlap: bool = False,
+    target_w_mm: float,
+    tif_dpi: int,
+    margin_mode: int,
+    trim_pad_px: Optional[int],
+    export_tif: bool,
+    tif_compression: str = "lzw",
+    export_png: bool = False,
+    make_qa_preview: bool = False,
+    qa_jpeg_quality: int = 82,
+    image_panel_paths: Optional[Mapping[str, Path]] = None,
+    tag_font_default: str = "Times New Roman",
+    tag_bold_default: bool = True,
+    tag_size_pt_override: Optional[float] = None,
+    record_receipt: bool = True,
+    allowed_margin_pairs: Optional[Sequence[Sequence[str]]] = None,
+    emf_free_runner: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Single-source backend decision & runner for LayoutPage raster export shared across:
+    1) `compose_figure_origin` (first compose),
+    2) `export_compose_opju` (post-GUI hand-edit re-export),
+    3) `export_opju_to_ppt_ole` (`image_300dpi` LayoutPage slide export).
+
+    Returns `{backend_used, backend_reason, supported, figures, size_px, error_detail}`.
+    """
+    req = str(layout_backend_req or "auto").strip().lower()
+    if req not in ("auto", "emf_free_direct", "native_expgraph"):
+        req = "auto"
+
+    if not has_raster_request:
+        return {
+            "backend_used": "native_expgraph",
+            "backend_reason": "no_raster_requested",
+            "supported": False,
+            "figures": {},
+            "size_px": None,
+            "error_detail": None,
+        }
+
+    if req == "native_expgraph":
+        return {
+            "backend_used": "native_expgraph",
+            "backend_reason": "requested_native_expgraph",
+            "supported": False,
+            "figures": {},
+            "size_px": None,
+            "error_detail": None,
+        }
+
+    if req == "auto":
+        if has_real_overlap:
+            return {
+                "backend_used": "native_expgraph",
+                "backend_reason": "auto_fallback_real_overlap",
+                "supported": False,
+                "figures": {},
+                "size_px": None,
+                "error_detail": None,
+            }
+        if not prefer_emf_free_on_auto:
+            return {
+                "backend_used": "native_expgraph",
+                "backend_reason": "auto_native_preferred",
+                "supported": False,
+                "figures": {},
+                "size_px": None,
+                "error_detail": None,
+            }
+
+    runner = emf_free_runner or _export_compose_layout_emf_free
+    ef_res = runner(
+        op,
+        layout_name,
+        out_dir,
+        file_stem,
+        oc_dir,
+        target_w_mm=target_w_mm,
+        tif_dpi=tif_dpi,
+        margin_mode=margin_mode,
+        trim_pad_px=trim_pad_px,
+        export_tif=export_tif,
+        tif_compression=tif_compression,
+        export_png=export_png,
+        make_qa_preview=make_qa_preview,
+        qa_jpeg_quality=qa_jpeg_quality,
+        image_panel_paths=image_panel_paths,
+        tag_font_default=tag_font_default,
+        tag_bold_default=tag_bold_default,
+        tag_size_pt_override=tag_size_pt_override,
+        record_receipt=record_receipt,
+        reject_real_overlap=(req == "auto"),
+        reject_extra_annotations=(req == "auto"),
+        allowed_margin_pairs=allowed_margin_pairs,
+    )
+    if ef_res.get("supported"):
+        return {
+            "backend_used": "emf_free_direct",
+            "backend_reason": "requested_emf_free_direct" if req == "emf_free_direct" else "auto_emf_free_supported",
+            "supported": True,
+            "figures": dict(ef_res.get("figures") or {}),
+            "size_px": ef_res.get("size_px"),
+            "error_detail": None,
+        }
+
+    fb_reason = str(ef_res.get("reason") or "unsupported")
+    if req == "emf_free_direct":
+        return {
+            "backend_used": "emf_free_direct",
+            "backend_reason": f"emf_free_rejected:{fb_reason}",
+            "supported": False,
+            "figures": {},
+            "size_px": None,
+            "error_detail": fb_reason,
+        }
+    return {
+        "backend_used": "native_expgraph",
+        "backend_reason": f"auto_fallback:{fb_reason}",
+        "supported": False,
+        "figures": {},
+        "size_px": None,
+        "error_detail": None,
     }
 
 
@@ -3555,52 +3698,40 @@ def compose_figure_origin(
                     if isinstance(p, (list, tuple)) and len(p) == 2
                 ]
 
-                want_emf_free_raster = (
-                    (export_tif or export_png)
-                    and bool(imported_graph_records)
-                    and (
-                        layout_backend_req == "emf_free_direct"
-                        or (
-                            layout_backend_req == "auto"
-                            and ob._needs_com_text_shield()
-                            and (not real_overlap_pairs)
-                        )
-                    )
-                )
-                layout_backend_used = "native_expgraph"
                 exp_figs: Dict[str, str] = {}
-                need_native_raster = bool(export_tif or export_png)
-                if want_emf_free_raster:
-                    ef_res = _export_compose_layout_emf_free(
-                        op,
-                        actual_layout_name,
-                        out_p,
-                        file_stem,
-                        oc_dir,
-                        target_w_mm=target_w_mm,
-                        tif_dpi=tif_dpi,
-                        margin_mode=margin_mode,
-                        trim_pad_px=exp_spec.get("trim_pad_px"),
-                        export_tif=export_tif,
-                        tif_compression=tif_compression,
-                        export_png=export_png,
-                        make_qa_preview=make_qa_preview,
-                        qa_jpeg_quality=82,
-                        image_panel_paths=image_panel_paths_by_obj,
-                        tag_font_default=tag_font,
-                        tag_bold_default=tag_bold,
-                        reject_real_overlap=(layout_backend_req == "auto"),
-                        reject_extra_annotations=(layout_backend_req == "auto"),
-                        allowed_margin_pairs=allowed_margin_obj_pairs,
+                be_res = _evaluate_and_run_compose_emf_free_backend(
+                    op,
+                    actual_layout_name,
+                    out_p,
+                    file_stem,
+                    oc_dir,
+                    layout_backend_req=layout_backend_req,
+                    prefer_emf_free_on_auto=(bool(imported_graph_records) and ob._needs_com_text_shield()),
+                    has_raster_request=bool(export_tif or export_png),
+                    has_real_overlap=bool(real_overlap_pairs),
+                    target_w_mm=target_w_mm,
+                    tif_dpi=tif_dpi,
+                    margin_mode=margin_mode,
+                    trim_pad_px=exp_spec.get("trim_pad_px"),
+                    export_tif=export_tif,
+                    tif_compression=tif_compression,
+                    export_png=export_png,
+                    make_qa_preview=make_qa_preview,
+                    qa_jpeg_quality=82,
+                    image_panel_paths=image_panel_paths_by_obj,
+                    tag_font_default=tag_font,
+                    tag_bold_default=tag_bold,
+                    allowed_margin_pairs=allowed_margin_obj_pairs,
+                )
+                if be_res.get("error_detail") is not None:
+                    raise RuntimeError(
+                        f"ERR_COMPOSE_EXPORT: layout_backend='emf_free_direct' unavailable ({be_res['error_detail']})."
                     )
-                    if ef_res.get("supported"):
-                        exp_figs.update(ef_res.get("figures") or {})
-                        layout_backend_used = "emf_free_direct"
-                        need_native_raster = False
-                    elif layout_backend_req == "emf_free_direct":
-                        raise RuntimeError(
-                            f"ERR_COMPOSE_EXPORT: layout_backend='emf_free_direct' unavailable ({ef_res.get('reason')})."
-                        )
+                layout_backend_used = str(be_res["backend_used"])
+                layout_backend_reason = str(be_res["backend_reason"])
+                need_native_raster = bool((export_tif or export_png) and (not be_res["supported"]))
+                if be_res["supported"]:
+                    exp_figs.update(be_res.get("figures") or {})
 
                 if need_native_raster or export_pdf:
                     with _shield_layout_native_tags_for_com_export(
@@ -3707,8 +3838,6 @@ def compose_figure_origin(
                     )
 
                 caps_final = oc.get_session_capabilities()
-                compat_warns = oc.get_session_compat_warnings()
-                session_diags = oc.get_session_diagnostics()
                 export_receipts = oc.get_session_export_receipts()
 
         except Exception as exc:
@@ -3717,8 +3846,13 @@ def compose_figure_origin(
                 **oc.get_session_capabilities().to_dict(),
                 "warnings": oc.get_session_compat_warnings(),
                 "diagnostics": oc.get_session_diagnostics(),
+                "uff_hygiene_guard": oc.get_last_uff_guard_report(),
             }
             return _fail(err_c, str(exc), caps_dict=caps_err)
+
+        compat_warns = oc.get_session_compat_warnings()
+        session_diags = oc.get_session_diagnostics()
+        uff_guard_rep = oc.get_last_uff_guard_report()
 
         # --- 4. Post-Session Source Immutability Verification (SHA-256 on ALL external .opju AND source_image) ---
         source_receipts.extend(image_source_records)
@@ -3766,6 +3900,7 @@ def compose_figure_origin(
             "layout_name": prim_layout_entry["name"],
             "align_mode": str(final_plan.get("align_mode") or "slot_outer"),
             "layout_backend_used": layout_backend_used,
+            "layout_backend_reason": layout_backend_reason,
             "canvas_mm": dict(final_plan["canvas_mm"]),
             "canvas_lu": dict(final_plan["canvas_lu"]),
             "journal_spec": cfg.get("journal_spec"),
@@ -3781,6 +3916,7 @@ def compose_figure_origin(
             **(caps_final.to_dict() if caps_final is not None else oc.get_session_capabilities().to_dict()),
             "warnings": compat_warns,
             "diagnostics": session_diags,
+            "uff_hygiene_guard": uff_guard_rep,
         }
 
         if blocking_errors:
@@ -3922,41 +4058,38 @@ def export_compose_opju(
             eff_w_mm = float(target_width_mm) if (target_width_mm and float(target_width_mm) > 0.0) else (
                 float(snap.get("width_lu") or 7205) / 1000.0 * 25.4
             )
-            backend_used = "native_expgraph"
-            figs_out: Dict[str, str] = {}
-            size_px: Optional[List[int]] = None
-
-            if lb_norm in ("auto", "emf_free_direct"):
-                ef = _export_compose_layout_emf_free(
-                    op,
-                    lay_nm,
-                    out_stage,
-                    stem,
-                    oc_dir,
-                    target_w_mm=eff_w_mm,
-                    tif_dpi=dpi_eff,
-                    margin_mode=margin_mode,
-                    trim_pad_px=(None if margin_mode == 2 else trim_pad_px),
-                    export_tif=is_tif,
-                    tif_compression="lzw",
-                    export_png=(not is_tif),
-                    make_qa_preview=bool(make_qa_preview),
-                    tag_size_pt_override=tag_size_pt,
-                    record_receipt=False,
-                    reject_real_overlap=(lb_norm == "auto"),
-                    reject_extra_annotations=(lb_norm == "auto"),
-                )
-                if ef.get("supported"):
-                    figs_out = dict(ef.get("figures") or {})
-                    backend_used = "emf_free_direct"
-                    size_px = ef.get("size_px")
-                elif lb_norm == "emf_free_direct":
-                    return {
-                        "status": "error",
-                        "execution_mode": "origin_native",
-                        "error_code": "ERR_COMPOSE_EXPORT",
-                        "detail": f"EMF-free export unsupported for {src_p.name}: {ef.get('reason')}",
-                    }
+            be_re = _evaluate_and_run_compose_emf_free_backend(
+                op,
+                lay_nm,
+                out_stage,
+                stem,
+                oc_dir,
+                layout_backend_req=lb_norm,
+                prefer_emf_free_on_auto=True,
+                has_raster_request=True,
+                has_real_overlap=False,
+                target_w_mm=eff_w_mm,
+                tif_dpi=dpi_eff,
+                margin_mode=margin_mode,
+                trim_pad_px=(None if margin_mode == 2 else trim_pad_px),
+                export_tif=is_tif,
+                tif_compression="lzw",
+                export_png=(not is_tif),
+                make_qa_preview=bool(make_qa_preview),
+                tag_size_pt_override=tag_size_pt,
+                record_receipt=False,
+            )
+            if be_re.get("error_detail") is not None:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_COMPOSE_EXPORT",
+                    "detail": f"EMF-free export unsupported for {src_p.name}: {be_re['error_detail']}",
+                }
+            backend_used = str(be_re["backend_used"])
+            backend_reason = str(be_re["backend_reason"])
+            figs_out: Dict[str, str] = dict(be_re.get("figures") or {}) if be_re["supported"] else {}
+            size_px: Optional[List[int]] = be_re.get("size_px") if be_re["supported"] else None
 
             if not figs_out:
                 bfs = ob.list_project_pages_bfs(op, oc_dir)
@@ -4057,6 +4190,7 @@ def export_compose_opju(
             "execution_mode": "origin_native",
             "layout_name": lay_nm,
             "layout_backend_used": backend_used,
+            "layout_backend_reason": backend_reason,
             "source_opju": str(src_p),
             "source_unchanged": bool(src_sha_after == src_sha_before),
             "output": str(out_p),
@@ -4067,6 +4201,7 @@ def export_compose_opju(
             "size_px": size_px,
             "qa_preview_jpg": qa_dst,
             "session_entered": bool(s_state["entered"]),
+            "uff_hygiene_guard": oc.get_last_uff_guard_report(),
         }
     except Exception as exc:
         return {
@@ -4075,9 +4210,137 @@ def export_compose_opju(
             "error_code": _extract_error_code(exc, "ERR_COMPOSE_EXPORT"),
             "detail": str(exc),
             "session_entered": bool(s_state["entered"]),
+            "uff_hygiene_guard": oc.get_last_uff_guard_report(),
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def resolve_sync_layout_object_mapping(
+    ref_objs: Sequence[Mapping[str, Any]],
+    tgt_objs: Sequence[Mapping[str, Any]],
+    *,
+    kind: str = "panel",
+    explicit_map: Optional[Mapping[str, str]] = None,
+) -> Tuple[str, List[Tuple[Dict[str, Any], Dict[str, Any]]]]:
+    """
+    Strict 1-to-1 bijection / injection resolver for `sync_compose_layout` (zero collision).
+
+    Rules:
+    - Duplicate case-insensitive object names on either side are rejected (`ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING`)
+      unless resolved cleanly without collisions.
+    - When `explicit_map` (`{target_name: ref_name}`) is supplied, every target & ref name must exist
+      uniquely, no two targets may map to the same reference object, and `kind == 'panel'` must cover
+      all target panels (`ERR_SYNC_LAYOUT_PANEL_MAP_INVALID` on violation).
+    - In automatic mode (`explicit_map is None`):
+      1) All target names exist uniquely in ref -> exact 1-to-1 `by_name`;
+      2) Zero target names match ref AND counts match -> exact 1-to-1 `by_position`;
+      3) Partial name overlap (e.g., ref `[Panel_A, Panel_B]` vs target `[Panel_B, Panel_C]`) or
+         mismatched unmatched counts -> REFUSE with `ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING` (never fall back
+         to positional indexing that would map two targets onto the same reference object!).
+    """
+    ref_list = [dict(o) for o in ref_objs]
+    tgt_list = [dict(o) for o in tgt_objs]
+    if not tgt_list:
+        return "empty", []
+
+    ref_by_ci: Dict[str, Dict[str, Any]] = {}
+    ref_dups: List[str] = []
+    for o in ref_list:
+        nm = str(o.get("name") or "")
+        k = nm.casefold()
+        if k in ref_by_ci:
+            ref_dups.append(nm)
+        else:
+            ref_by_ci[k] = o
+
+    tgt_by_ci: Dict[str, Dict[str, Any]] = {}
+    tgt_dups: List[str] = []
+    for o in tgt_list:
+        nm = str(o.get("name") or "")
+        k = nm.casefold()
+        if k in tgt_by_ci:
+            tgt_dups.append(nm)
+        else:
+            tgt_by_ci[k] = o
+
+    if ref_dups or tgt_dups:
+        raise ValueError(
+            f"ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Duplicate {kind} name(s) prevent unambiguous 1:1 mapping "
+            f"(ref_dups={ref_dups}, target_dups={tgt_dups})."
+        )
+
+    if explicit_map is not None:
+        if not isinstance(explicit_map, Mapping) or not explicit_map:
+            raise ValueError(
+                f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Explicit {kind} mapping must be a non-empty target->reference dict."
+            )
+        norm_map: Dict[str, str] = {}
+        for raw_t, raw_r in explicit_map.items():
+            t_s = str(raw_t or "").strip()
+            r_s = str(raw_r or "").strip()
+            if not t_s or not r_s:
+                raise ValueError(
+                    f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Empty {kind} name in explicit mapping ({raw_t!r} -> {raw_r!r})."
+                )
+            t_ci = t_s.casefold()
+            if t_ci in norm_map:
+                raise ValueError(
+                    f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Duplicate target {kind} key in explicit mapping: {t_s!r}."
+                )
+            if t_ci not in tgt_by_ci:
+                raise ValueError(
+                    f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Unknown target {kind} {t_s!r}; available: {[str(o['name']) for o in tgt_list]}."
+                )
+            r_ci = r_s.casefold()
+            if r_ci not in ref_by_ci:
+                raise ValueError(
+                    f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Unknown reference {kind} {r_s!r}; available: {[str(o['name']) for o in ref_list]}."
+                )
+            norm_map[t_ci] = r_ci
+
+        used_refs: Dict[str, str] = {}
+        pairs_exp: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        for t_obj in tgt_list:
+            t_nm = str(t_obj["name"])
+            t_ci = t_nm.casefold()
+            if t_ci not in norm_map:
+                if kind == "panel":
+                    raise ValueError(
+                        f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Explicit panel mapping missing target panel {t_nm!r}."
+                    )
+                continue
+            r_ci = norm_map[t_ci]
+            if r_ci in used_refs:
+                raise ValueError(
+                    f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Collision — both {used_refs[r_ci]!r} and {t_nm!r} map to reference {kind} {ref_by_ci[r_ci]['name']!r}."
+                )
+            used_refs[r_ci] = t_nm
+            pairs_exp.append((t_obj, ref_by_ci[r_ci]))
+        return "explicit", pairs_exp
+
+    matched_tgt = [t for t in tgt_list if str(t.get("name") or "").casefold() in ref_by_ci]
+    if len(matched_tgt) == len(tgt_list):
+        return "by_name", [(t, ref_by_ci[str(t["name"]).casefold()]) for t in tgt_list]
+
+    if len(matched_tgt) == 0:
+        if len(ref_list) != len(tgt_list):
+            raise ValueError(
+                f"ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Cannot map {len(tgt_list)} target {kind}(s) to "
+                f"{len(ref_list)} reference {kind}(s) by position when counts differ."
+            )
+        return "by_position", list(zip(tgt_list, ref_list))
+
+    # Partial name overlap -> refuse ambiguous fallback (prevents duplicate-target collision!)
+    matched_ci = {str(t["name"]).casefold() for t in matched_tgt}
+    unmatched_tgt = [str(t["name"]) for t in tgt_list if str(t["name"]).casefold() not in matched_ci]
+    unmatched_ref = [str(r["name"]) for r in ref_list if str(r["name"]).casefold() not in matched_ci]
+    raise ValueError(
+        f"ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Partial {kind} name overlap detected "
+        f"(matched={[str(t['name']) for t in matched_tgt]}, unmatched_target={unmatched_tgt}, "
+        f"unmatched_ref={unmatched_ref}); refusing positional fallback to prevent panel collision. "
+        f"Pass explicit --panel-map (e.g. JSON target->reference dict) to disambiguate."
+    )
 
 
 def sync_compose_layout(
@@ -4088,6 +4351,7 @@ def sync_compose_layout(
     layout_name: Optional[str] = None,
     sync_tags: bool = True,
     tag_size_pt: Optional[float] = None,
+    panel_map: Optional[Mapping[str, str]] = None,
     export_output: Optional[str | Path] = None,
     dpi: int = 300,
     crop: str = "tight_in_page",
@@ -4095,12 +4359,13 @@ def sync_compose_layout(
     overwrite: bool = False,
 ) -> Dict[str, Any]:
     """
-    1:1 copy-first layout synchronizer between two live-linked OriginPro `compose_figure` `.opju`s.
+    Strict 1:1 copy-first layout synchronizer between two live-linked OriginPro `compose_figure` `.opju`s.
 
-    Extracts exact canvas dimensions, `Panel_*` rects, and `Tag_*` rects/font sizes from a user's
-    hand-tuned reference `.opju` and applies them cleanly to a matching-topology target `.opju`
-    (never modifying `reference_opju`; refusing in-place overwrite of `target_opju` unless
-    `overwrite=True`, with automatic pre-overwrite backup under `_backups/`).
+    Guarantees:
+    - Enforces strict 1-to-1 bijection on panels and tags (`ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING` on partial overlap).
+    - Never modifies `reference_opju`; verifies reference & target SHA-256 fingerprints inside `delivery_dir_lock`.
+    - Distinguishes pre-commit errors (`opju_committed=False`) from post-commit export failures
+      (`opju_committed=True`, `export_failed=True`, `ERR_SYNC_LAYOUT_EXPORT_FAILED`).
     """
     ref_p = Path(reference_opju).resolve()
     tgt_p = Path(target_opju).resolve()
@@ -4110,6 +4375,7 @@ def sync_compose_layout(
             "execution_mode": "error",
             "error_code": "ERR_SOURCE_NOT_FOUND",
             "detail": f"Reference Origin project not found: {ref_p}",
+            "opju_committed": False,
         }
     if not tgt_p.is_file() or tgt_p.suffix.lower() not in (".opju", ".opj"):
         return {
@@ -4117,9 +4383,22 @@ def sync_compose_layout(
             "execution_mode": "error",
             "error_code": "ERR_SOURCE_NOT_FOUND",
             "detail": f"Target Origin project not found: {tgt_p}",
+            "opju_committed": False,
         }
-    out_p = Path(output_opju).resolve() if (output_opju and str(output_opju).strip()) else tgt_p
-    in_place = os.path.normcase(str(out_p)) == os.path.normcase(str(tgt_p))
+    out_raw = Path(output_opju) if (output_opju and str(output_opju).strip()) else Path(target_opju)
+    if out_raw.is_symlink():
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+            "detail": f"Refusing to write synced layout through symlink target: {out_raw}",
+            "opju_committed": False,
+        }
+    out_p = out_raw.resolve()
+    in_place = (
+        os.path.normcase(str(out_p)) == os.path.normcase(str(tgt_p))
+        or (out_p.exists() and os.path.samefile(out_p, tgt_p))
+    )
     if out_p.exists() and not overwrite:
         return {
             "status": "error",
@@ -4129,17 +4408,25 @@ def sync_compose_layout(
                 f"Output .opju already exists ({out_p.name}); pass --overwrite (auto-backs up to _backups/) "
                 "or specify a fresh -o <output.opju>."
             ),
+            "opju_committed": False,
         }
-    if os.path.normcase(str(out_p)) == os.path.normcase(str(ref_p)):
+    if (
+        os.path.normcase(str(out_p)) == os.path.normcase(str(ref_p))
+        or (out_p.exists() and os.path.samefile(out_p, ref_p))
+    ):
         return {
             "status": "error",
             "execution_mode": "error",
             "error_code": "ERR_COMPOSE_SOURCE_ALIAS",
             "detail": "Output .opju cannot overwrite reference_opju.",
+            "opju_committed": False,
         }
 
     ref_sha_before = tc.sha256_file(ref_p)
+    tgt_sha_before = tc.sha256_file(tgt_p)
+    out_sha_before: Optional[str] = tc.sha256_file(out_p) if out_p.is_file() else None
     s_state: Dict[str, bool] = {"entered": False}
+    opju_committed = False
     tmp_dir = Path(tempfile.mkdtemp(prefix="sciorigin_sync_layout_"))
     try:
         work_ref = tmp_dir / f"ref_{ref_p.name}"
@@ -4151,6 +4438,8 @@ def sync_compose_layout(
 
         applied_panels: List[Dict[str, Any]] = []
         applied_tags: List[Dict[str, Any]] = []
+        panel_mapping_mode = "unknown"
+        tag_mapping_mode = "skipped"
         ref_lay_nm = ""
         tgt_lay_nm = ""
 
@@ -4165,6 +4454,7 @@ def sync_compose_layout(
                     "execution_mode": "origin_native",
                     "error_code": "ERR_LAYOUT_NOT_FOUND",
                     "detail": f"No LayoutPage found in reference project {ref_p.name}.",
+                    "opju_committed": False,
                 }
             ref_lay_nm = (
                 next((n for n in ref_layouts if n.casefold() == str(layout_name).strip().casefold()), None)
@@ -4177,6 +4467,7 @@ def sync_compose_layout(
                     "execution_mode": "origin_native",
                     "error_code": "ERR_LAYOUT_NOT_FOUND",
                     "detail": f"LayoutPage {layout_name!r} not found in reference {ref_p.name}; available: {ref_layouts}",
+                    "opju_committed": False,
                 }
             ref_snap = ob.dump_layout_page_state(op, ref_lay_nm, oc_dir)
             ref_w_lu = int(ref_snap.get("width_lu") or 0)
@@ -4192,7 +4483,7 @@ def sync_compose_layout(
             )
             op.new()
 
-            # 2. Open target working copy, verify topology parity, apply exact rects & tag sizes
+            # 2. Open target working copy, verify topology parity & strict 1-to-1 bijection
             ob.open_working_project(op, work_tgt, readonly=False)
             oc.ensure_compose_oc_loaded(op, oc_dir)
             tgt_layouts = ob.list_layout_pages_in_project(op, oc_dir)
@@ -4202,6 +4493,7 @@ def sync_compose_layout(
                     "execution_mode": "origin_native",
                     "error_code": "ERR_LAYOUT_NOT_FOUND",
                     "detail": f"No LayoutPage found in target project {tgt_p.name}.",
+                    "opju_committed": False,
                 }
             tgt_lay_nm = (
                 next((n for n in tgt_layouts if n.casefold() == str(layout_name).strip().casefold()), None)
@@ -4214,6 +4506,7 @@ def sync_compose_layout(
                     "execution_mode": "origin_native",
                     "error_code": "ERR_LAYOUT_NOT_FOUND",
                     "detail": f"LayoutPage {layout_name!r} not found in target {tgt_p.name}; available: {tgt_layouts}",
+                    "opju_committed": False,
                 }
             tgt_snap = ob.dump_layout_page_state(op, tgt_lay_nm, oc_dir)
             tgt_objs = list(tgt_snap.get("objects") or [])
@@ -4234,59 +4527,132 @@ def sync_compose_layout(
                         f"Panel count mismatch between reference '{ref_p.name}' ({len(ref_panels)} panels) "
                         f"and target '{tgt_p.name}' ({len(tgt_panels)} panels)."
                     ),
+                    "opju_committed": False,
                 }
+
+            panel_mapping_mode, panel_pairs = resolve_sync_layout_object_mapping(
+                ref_panels, tgt_panels, kind="panel", explicit_map=panel_map
+            )
+            tag_pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+            if sync_tags and ref_tags and tgt_tags:
+                derived_tag_map: Optional[Dict[str, str]] = None
+                if panel_map is not None:
+                    tgt_tag_ci = {str(o["name"]).casefold(): str(o["name"]) for o in tgt_tags}
+                    ref_tag_ci = {str(o["name"]).casefold(): str(o["name"]) for o in ref_tags}
+                    cand_tag_map: Dict[str, str] = {}
+                    for tp_o, rp_o in panel_pairs:
+                        t_pn = str(tp_o["name"])
+                        r_pn = str(rp_o["name"])
+                        t_stem = t_pn[6:] if t_pn.casefold().startswith("panel_") else t_pn
+                        r_stem = r_pn[6:] if r_pn.casefold().startswith("panel_") else r_pn
+                        t_tk = f"tag_{t_stem}".casefold()
+                        r_tk = f"tag_{r_stem}".casefold()
+                        if t_tk in tgt_tag_ci and r_tk in ref_tag_ci:
+                            cand_tag_map[tgt_tag_ci[t_tk]] = ref_tag_ci[r_tk]
+                    if len(cand_tag_map) == len(tgt_tags):
+                        derived_tag_map = cand_tag_map
+                tag_mapping_mode, tag_pairs = resolve_sync_layout_object_mapping(
+                    ref_tags, tgt_tags, kind="tag", explicit_map=derived_tag_map
+                )
 
             op.lt_exec(
                 f'pe_cd /; win -a "{tgt_lay_nm}"; '
                 f"page.unit = 1; page.width = {ref_w_lu}; page.height = {ref_h_lu};"
             )
-            ref_panel_by_ci = {str(o["name"]).casefold(): o for o in ref_panels}
-            for idx_p, tp_obj in enumerate(tgt_panels):
+            for tp_obj, rp_obj in panel_pairs:
                 t_nm = str(tp_obj["name"])
-                rp_obj = ref_panel_by_ci.get(t_nm.casefold(), ref_panels[idx_p])
                 rect_lu = [int(v) for v in rp_obj["rect_lu"]]
                 oc.compose_layout_set_obj_rect(op, tgt_lay_nm, t_nm, rect_lu, oc_dir)
                 applied_panels.append({"target": t_nm, "from": str(rp_obj["name"]), "rect_lu": rect_lu})
 
-            if sync_tags and ref_tags and tgt_tags:
-                ref_tag_by_ci = {str(o["name"]).casefold(): o for o in ref_tags}
-                for idx_t, tt_obj in enumerate(tgt_tags):
-                    if idx_t >= len(ref_tags) and str(tt_obj["name"]).casefold() not in ref_tag_by_ci:
-                        continue
-                    t_nm = str(tt_obj["name"])
-                    rt_obj = ref_tag_by_ci.get(t_nm.casefold(), ref_tags[idx_t])
-                    rect_lu = [int(v) for v in rt_obj["rect_lu"]]
-                    eff_pt = (
-                        float(tag_size_pt)
-                        if tag_size_pt is not None
-                        else (float(rt_obj["size_pt"]) if rt_obj.get("size_pt") else None)
-                    )
-                    if eff_pt is not None and eff_pt > 0.0 and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t_nm):
-                        try:
-                            op.lt_exec(f'win -a "{tgt_lay_nm}"; {t_nm}.fsize = {eff_pt:.3f};')
-                        except Exception:
-                            pass
-                    oc.compose_layout_set_obj_rect(op, tgt_lay_nm, t_nm, rect_lu, oc_dir)
-                    applied_tags.append(
-                        {"target": t_nm, "from": str(rt_obj["name"]), "rect_lu": rect_lu, "size_pt": eff_pt}
-                    )
+            for tt_obj, rt_obj in tag_pairs:
+                t_nm = str(tt_obj["name"])
+                rect_lu = [int(v) for v in rt_obj["rect_lu"]]
+                eff_pt = (
+                    float(tag_size_pt)
+                    if tag_size_pt is not None
+                    else (float(rt_obj["size_pt"]) if rt_obj.get("size_pt") else None)
+                )
+                if eff_pt is not None and eff_pt > 0.0 and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", t_nm):
+                    try:
+                        op.lt_exec(f'win -a "{tgt_lay_nm}"; {t_nm}.fsize = {eff_pt:.3f};')
+                    except Exception:
+                        pass
+                oc.compose_layout_set_obj_rect(op, tgt_lay_nm, t_nm, rect_lu, oc_dir)
+                applied_tags.append(
+                    {"target": t_nm, "from": str(rt_obj["name"]), "rect_lu": rect_lu, "size_pt": eff_pt}
+                )
 
             saved_tmp = tmp_dir / f"synced_{out_p.name}"
             ob.save_working_project(op, saved_tmp, forbidden_paths=[str(ref_p)])
 
-        # Backup existing target if overwriting in-place
-        backup_path: Optional[str] = None
-        if out_p.exists() and overwrite:
-            b_dir = out_p.parent / "_backups" / f"sync_{time.strftime('%Y%m%d_%H%M%S')}"
-            b_dir.mkdir(parents=True, exist_ok=True)
-            b_dst = b_dir / out_p.name
-            shutil.copy2(out_p, b_dst)
-            backup_path = str(b_dst)
+        uff_guard_sync = oc.get_last_uff_guard_report()
 
+        # Commit inside shared delivery directory lock with strict pre-commit SHA-256 verification
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        staged_opju = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{out_p.suffix}")
-        shutil.copy2(saved_tmp, staged_opju)
-        os.replace(staged_opju, out_p)
+        backup_path: Optional[str] = None
+        with pio.delivery_dir_lock(out_p.parent):
+            if not ref_p.is_file() or tc.sha256_file(ref_p) != ref_sha_before:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_COMPOSE_SOURCE_MUTATED",
+                    "detail": f"Reference project '{ref_p.name}' changed during sync; aborting commit.",
+                    "opju_committed": False,
+                    "uff_hygiene_guard": uff_guard_sync,
+                }
+            if in_place:
+                if not tgt_p.is_file() or tc.sha256_file(tgt_p) != tgt_sha_before:
+                    return {
+                        "status": "error",
+                        "execution_mode": "origin_native",
+                        "error_code": "ERR_SYNC_LAYOUT_TARGET_MODIFIED",
+                        "detail": (
+                            f"Target project '{tgt_p.name}' changed on disk during sync; "
+                            "refusing to overwrite concurrent edits."
+                        ),
+                        "opju_committed": False,
+                        "uff_hygiene_guard": uff_guard_sync,
+                    }
+            elif out_p.exists():
+                if not overwrite:
+                    return {
+                        "status": "error",
+                        "execution_mode": "origin_native",
+                        "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+                        "detail": f"Output '{out_p.name}' appeared concurrently; refusing overwrite.",
+                        "opju_committed": False,
+                        "uff_hygiene_guard": uff_guard_sync,
+                    }
+                if out_sha_before is None or tc.sha256_file(out_p) != out_sha_before:
+                    return {
+                        "status": "error",
+                        "execution_mode": "origin_native",
+                        "error_code": "ERR_SYNC_LAYOUT_TARGET_MODIFIED",
+                        "detail": f"Output '{out_p.name}' changed on disk during sync; refusing overwrite.",
+                        "opju_committed": False,
+                        "uff_hygiene_guard": uff_guard_sync,
+                    }
+
+            if out_p.exists() and overwrite:
+                b_dir = out_p.parent / "_backups" / f"sync_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                b_dir.mkdir(parents=True, exist_ok=True)
+                b_dst = b_dir / out_p.name
+                shutil.copy2(out_p, b_dst)
+                backup_path = str(b_dst)
+
+            staged_opju = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{out_p.suffix}")
+            try:
+                shutil.copy2(saved_tmp, staged_opju)
+                os.replace(staged_opju, out_p)
+                opju_committed = True
+            finally:
+                if staged_opju.exists():
+                    try:
+                        staged_opju.unlink()
+                    except OSError:
+                        pass
+            output_sha256 = tc.sha256_file(out_p)
 
         export_res: Optional[Dict[str, Any]] = None
         if export_output is not None and str(export_output).strip():
@@ -4307,10 +4673,21 @@ def sync_compose_layout(
                 return {
                     "status": "error",
                     "execution_mode": "origin_native",
-                    "error_code": str(export_res.get("error_code") or "ERR_COMPOSE_EXPORT"),
-                    "detail": f"Layout synced to {out_p.name}, but export failed: {export_res.get('detail')}",
+                    "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED",
+                    "export_error_code": str(export_res.get("error_code") or "ERR_COMPOSE_EXPORT"),
+                    "detail": (
+                        f"Layout synced and committed to {out_p.name}, but post-commit export failed: "
+                        f"{export_res.get('detail')}"
+                    ),
+                    "opju_committed": True,
+                    "export_failed": True,
                     "output_opju": str(out_p),
+                    "output_sha256": output_sha256,
                     "backup_opju": backup_path,
+                    "mapping_mode": panel_mapping_mode,
+                    "panel_mappings": applied_panels,
+                    "export": export_res,
+                    "uff_hygiene_guard": oc.get_last_uff_guard_report() or uff_guard_sync,
                 }
 
         return {
@@ -4320,14 +4697,21 @@ def sync_compose_layout(
             "reference_unchanged": bool(tc.sha256_file(ref_p) == ref_sha_before),
             "target_opju": str(tgt_p),
             "output_opju": str(out_p),
+            "output_sha256": output_sha256,
+            "opju_committed": True,
+            "export_failed": False,
             "in_place": in_place,
             "backup_opju": backup_path,
             "layout_name": tgt_lay_nm,
             "canvas_lu": [ref_w_lu, ref_h_lu],
+            "mapping_mode": panel_mapping_mode,
+            "tag_mapping_mode": tag_mapping_mode,
             "panels_synced": len(applied_panels),
             "tags_synced": len(applied_tags),
+            "panel_mappings": applied_panels,
             "export": export_res,
             "session_entered": bool(s_state["entered"]),
+            "uff_hygiene_guard": oc.get_last_uff_guard_report() or uff_guard_sync,
         }
     except Exception as exc:
         return {
@@ -4335,7 +4719,9 @@ def sync_compose_layout(
             "execution_mode": "origin_native" if s_state["entered"] else "error",
             "error_code": _extract_error_code(exc, "ERR_SYNC_LAYOUT"),
             "detail": str(exc),
+            "opju_committed": bool(opju_committed),
             "session_entered": bool(s_state["entered"]),
+            "uff_hygiene_guard": oc.get_last_uff_guard_report(),
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -4555,12 +4941,16 @@ def export_opju_to_ppt_ole(
                     if p_nm_img.casefold() in layout_ci_set:
                         snap_l = ob.dump_layout_page_state(op, p_nm_img, oc_dir_ppt)
                         w_mm_l = float(snap_l.get("width_lu") or 7205) / 1000.0 * 25.4
-                        ef_l = _export_compose_layout_emf_free(
+                        be_l = _evaluate_and_run_compose_emf_free_backend(
                             op,
                             p_nm_img,
                             img_stage,
                             f"slide_{_sanitize_file_stem(p_nm_img, default='Layout')}",
                             oc_dir_ppt,
+                            layout_backend_req="auto",
+                            prefer_emf_free_on_auto=True,
+                            has_raster_request=True,
+                            has_real_overlap=False,
                             target_w_mm=w_mm_l,
                             tif_dpi=300,
                             margin_mode=3,
@@ -4569,11 +4959,9 @@ def export_opju_to_ppt_ole(
                             export_png=True,
                             make_qa_preview=False,
                             record_receipt=False,
-                            reject_real_overlap=True,
-                            reject_extra_annotations=True,
                         )
-                        if ef_l.get("supported") and ef_l.get("figures", {}).get("png"):
-                            pre_exported_imgs[p_nm_img] = Path(ef_l["figures"]["png"])
+                        if be_l.get("supported") and be_l.get("figures", {}).get("png"):
+                            pre_exported_imgs[p_nm_img] = Path(be_l["figures"]["png"])
                         else:
                             # Fallback to native LayoutPage export with tag shield & linked_graphs parity
                             bfs_ppt = ob.list_project_pages_bfs(op, oc_dir_ppt)
@@ -4994,6 +5382,7 @@ def export_opju_to_ppt_ole(
             "embedded_ole_count": len(ole_bins),
             "slides": slides_receipt,
             "session_entered": session_entered,
+            "uff_hygiene_guard": oc.get_last_uff_guard_report(),
         }
     except Exception as exc:
         return {
@@ -5002,6 +5391,7 @@ def export_opju_to_ppt_ole(
             "error_code": "ERR_PPT_OLE_EXPORT",
             "detail": str(exc),
             "session_entered": session_entered,
+            "uff_hygiene_guard": oc.get_last_uff_guard_report(),
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
