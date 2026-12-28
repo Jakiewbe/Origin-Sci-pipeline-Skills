@@ -3075,16 +3075,6 @@ def _heal_budget(value):
     return value
 
 
-_ALLOWED_LEGEND_STYLES = (
-    "interior_top",
-    "corner_upper_right",
-    "corner_upper_left",
-    "corner_lower_right",
-    "corner_lower_left",
-    "shared_band",
-)
-
-
 def _apply_visual_patch(cfg, hint):
     """Single-source delegator to `validator.apply_extended_visual_patch` (no duplicate fallback copy)."""
     if not isinstance(hint, dict):
@@ -3495,6 +3485,16 @@ def _run_grammar_mode(cfg, out_dir, raw_out_dir, skip_origin, findings, *, origi
         )
     if budget and not skip_origin:
         result["origin_session_stats"] = origin_builder.get_shared_origin_session_stats()
+        uff_after_shared = origin_compat.get_last_uff_guard_report()
+        if uff_after_shared is not None:
+            result["uff_hygiene_guard"] = uff_after_shared
+            if isinstance(result.get("origin_compat"), dict):
+                result["origin_compat"]["uff_hygiene_guard"] = uff_after_shared
+                oc_warns = list(result["origin_compat"].get("warnings") or [])
+                for _pw in origin_compat.get_session_compat_warnings():
+                    if _pw not in oc_warns:
+                        oc_warns.append(_pw)
+                result["origin_compat"]["warnings"] = oc_warns
     return result
 
 
@@ -4495,10 +4495,15 @@ def cmd_run_config(
                             target_out_dir=target_out_dir,
                             run_payload=run_res,
                         )
-            if isinstance(run_res, dict) and "uff_hygiene_guard" not in run_res:
-                oc_d = run_res.get("origin_compat")
-                if isinstance(oc_d, dict) and oc_d.get("uff_hygiene_guard") is not None:
-                    run_res["uff_hygiene_guard"] = oc_d["uff_hygiene_guard"]
+            if isinstance(run_res, dict):
+                if "uff_hygiene_guard" not in run_res:
+                    oc_d = run_res.get("origin_compat")
+                    if isinstance(oc_d, dict) and oc_d.get("uff_hygiene_guard") is not None:
+                        run_res["uff_hygiene_guard"] = oc_d["uff_hygiene_guard"]
+                if skip_origin and (
+                    run_res.get("execution_mode") == "offline_preview" or run_res.get("status") == "success"
+                ):
+                    run_res.setdefault("preview_fidelity", "approximate_offline")
             return run_res
         finally:
             preserve_sentinel = getattr(

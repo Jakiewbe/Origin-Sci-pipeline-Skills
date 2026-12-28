@@ -1045,12 +1045,18 @@ def render_template_origin(
             )
 
             caps_final = oc.get_session_capabilities()
+            compat_warns = list(oc.get_session_compat_warnings())
+            session_diags = list(oc.get_session_diagnostics())
     except Exception as exc:
         code = _extract_error_code(exc, "ERR_TEMPLATE_LOAD_FAILED")
         return _fail(code, str(exc))
 
-    compat_warns = oc.get_session_compat_warnings()
-    session_diags = oc.get_session_diagnostics()
+    for _pw in oc.get_session_compat_warnings():
+        if _pw not in compat_warns:
+            compat_warns.append(_pw)
+    for _pd in oc.get_session_diagnostics():
+        if _pd not in session_diags:
+            session_diags.append(_pd)
     uff_guard_rep = oc.get_last_uff_guard_report()
 
     out_ok: Dict[str, Any] = {
@@ -1669,10 +1675,18 @@ def update_existing_origin(
     except OSError:
         source_unchanged = False
 
+    merged_warns = list(compat_warns)
+    for _pw in oc.get_session_compat_warnings():
+        if _pw not in merged_warns:
+            merged_warns.append(_pw)
+    merged_diags = list(session_diags)
+    for _pd in oc.get_session_diagnostics():
+        if _pd not in merged_diags:
+            merged_diags.append(_pd)
     caps_payload = {
         **caps_final.to_dict(),
-        "warnings": oc.get_session_compat_warnings(),
-        "diagnostics": oc.get_session_diagnostics(),
+        "warnings": merged_warns,
+        "diagnostics": merged_diags,
         "uff_hygiene_guard": oc.get_last_uff_guard_report(),
     }
 
@@ -3838,6 +3852,8 @@ def compose_figure_origin(
                     )
 
                 caps_final = oc.get_session_capabilities()
+                compat_warns = list(oc.get_session_compat_warnings())
+                session_diags = list(oc.get_session_diagnostics())
                 export_receipts = oc.get_session_export_receipts()
 
         except Exception as exc:
@@ -3850,8 +3866,12 @@ def compose_figure_origin(
             }
             return _fail(err_c, str(exc), caps_dict=caps_err)
 
-        compat_warns = oc.get_session_compat_warnings()
-        session_diags = oc.get_session_diagnostics()
+        for _pw in oc.get_session_compat_warnings():
+            if _pw not in compat_warns:
+                compat_warns.append(_pw)
+        for _pd in oc.get_session_diagnostics():
+            if _pd not in session_diags:
+                session_diags.append(_pd)
         uff_guard_rep = oc.get_last_uff_guard_report()
 
         # --- 4. Post-Session Source Immutability Verification (SHA-256 on ALL external .opju AND source_image) ---
@@ -3989,7 +4009,15 @@ def export_compose_opju(
             "error_code": "ERR_SOURCE_NOT_FOUND",
             "detail": f"Source Origin project not found or unsupported extension: {src_p}",
         }
-    out_p = Path(output_path).resolve()
+    try:
+        out_p = pio.assert_no_symlink_lineage(output_path, label="output_path")
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+            "detail": str(exc),
+        }
     ext_l = out_p.suffix.lower()
     if ext_l not in (".tif", ".tiff", ".png"):
         return {
@@ -4154,16 +4182,49 @@ def export_compose_opju(
                 "detail": f"Export did not produce expected image file from {src_p.name}.",
             }
         backup_img: Optional[str] = None
-        if out_p.exists() and overwrite:
-            b_dir_i = out_p.parent / "_backups" / f"export_{time.strftime('%Y%m%d_%H%M%S')}"
-            b_dir_i.mkdir(parents=True, exist_ok=True)
-            b_dst_i = b_dir_i / out_p.name
-            shutil.copy2(out_p, b_dst_i)
-            backup_img = str(b_dst_i)
+        try:
+            pio.assert_no_symlink_lineage(out_p, label="output_path")
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "execution_mode": "origin_native",
+                "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+                "detail": str(exc),
+            }
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        staged_dst = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{out_p.suffix}")
-        shutil.copy2(produced, staged_dst)
-        os.replace(staged_dst, out_p)
+        with pio.delivery_dir_lock(out_p.parent):
+            try:
+                pio.assert_no_symlink_lineage(out_p, label="output_path")
+            except ValueError as exc:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+                    "detail": str(exc),
+                }
+            if out_p.exists() and not overwrite:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+                    "detail": f"Target output appeared concurrently ({out_p.name}); pass --overwrite or choose a fresh path.",
+                }
+            if out_p.exists() and overwrite:
+                b_dir_i = out_p.parent / "_backups" / f"export_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                b_dir_i.mkdir(parents=True, exist_ok=True)
+                b_dst_i = b_dir_i / out_p.name
+                shutil.copy2(out_p, b_dst_i)
+                backup_img = str(b_dst_i)
+            staged_dst = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{out_p.suffix}")
+            try:
+                shutil.copy2(produced, staged_dst)
+                os.replace(staged_dst, out_p)
+            finally:
+                if staged_dst.exists():
+                    try:
+                        staged_dst.unlink()
+                    except OSError:
+                        pass
 
         qa_dst: Optional[str] = None
         if make_qa_preview and figs_out.get("qa_preview_jpg"):
@@ -4242,6 +4303,10 @@ def resolve_sync_layout_object_mapping(
     ref_list = [dict(o) for o in ref_objs]
     tgt_list = [dict(o) for o in tgt_objs]
     if not tgt_list:
+        if explicit_map is not None:
+            raise ValueError(
+                f"ERR_SYNC_LAYOUT_PANEL_MAP_INVALID: Explicit {kind} mapping cannot be applied when target has 0 {kind}(s)."
+            )
         return "empty", []
 
     ref_by_ci: Dict[str, Dict[str, Any]] = {}
@@ -4386,15 +4451,16 @@ def sync_compose_layout(
             "opju_committed": False,
         }
     out_raw = Path(output_opju) if (output_opju and str(output_opju).strip()) else Path(target_opju)
-    if out_raw.is_symlink():
+    try:
+        out_p = pio.assert_no_symlink_lineage(out_raw, label="output_opju")
+    except ValueError as exc:
         return {
             "status": "error",
             "execution_mode": "error",
             "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
-            "detail": f"Refusing to write synced layout through symlink target: {out_raw}",
+            "detail": str(exc),
             "opju_committed": False,
         }
-    out_p = out_raw.resolve()
     in_place = (
         os.path.normcase(str(out_p)) == os.path.normcase(str(tgt_p))
         or (out_p.exists() and os.path.samefile(out_p, tgt_p))
@@ -4539,18 +4605,41 @@ def sync_compose_layout(
                 if panel_map is not None:
                     tgt_tag_ci = {str(o["name"]).casefold(): str(o["name"]) for o in tgt_tags}
                     ref_tag_ci = {str(o["name"]).casefold(): str(o["name"]) for o in ref_tags}
+                    if len(tgt_tag_ci) != len(tgt_tags) or len(ref_tag_ci) != len(ref_tags):
+                        raise ValueError(
+                            "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Duplicate tag names prevent deriving 1:1 tag mapping from --panel-map."
+                        )
+
+                    def _find_unique_tag_for_panel(p_name: str, tag_map_ci: Dict[str, str]) -> Optional[str]:
+                        p_stem = (p_name[6:] if p_name.casefold().startswith("panel_") else p_name).casefold()
+                        exact_k = f"tag_{p_stem}"
+                        if exact_k in tag_map_ci:
+                            return tag_map_ci[exact_k]
+                        # Origin truncates object names at 24 chars: `Panel_<id>` (len 6 prefix) loses up to
+                        # 2 more trailing chars than `Tag_<id>` (len 4 prefix), so `tag_stem` starts with `p_stem`.
+                        if len(p_name) >= 20 and p_stem:
+                            prefix_hits = [
+                                orig_nm
+                                for k_ci, orig_nm in tag_map_ci.items()
+                                if k_ci.startswith(exact_k)
+                            ]
+                            if len(prefix_hits) == 1:
+                                return prefix_hits[0]
+                        return None
+
                     cand_tag_map: Dict[str, str] = {}
                     for tp_o, rp_o in panel_pairs:
-                        t_pn = str(tp_o["name"])
-                        r_pn = str(rp_o["name"])
-                        t_stem = t_pn[6:] if t_pn.casefold().startswith("panel_") else t_pn
-                        r_stem = r_pn[6:] if r_pn.casefold().startswith("panel_") else r_pn
-                        t_tk = f"tag_{t_stem}".casefold()
-                        r_tk = f"tag_{r_stem}".casefold()
-                        if t_tk in tgt_tag_ci and r_tk in ref_tag_ci:
-                            cand_tag_map[tgt_tag_ci[t_tk]] = ref_tag_ci[r_tk]
-                    if len(cand_tag_map) == len(tgt_tags):
-                        derived_tag_map = cand_tag_map
+                        t_hit = _find_unique_tag_for_panel(str(tp_o["name"]), tgt_tag_ci)
+                        r_hit = _find_unique_tag_for_panel(str(rp_o["name"]), ref_tag_ci)
+                        if t_hit is not None and r_hit is not None:
+                            cand_tag_map[t_hit] = r_hit
+                    if len(cand_tag_map) != len(tgt_tags):
+                        raise ValueError(
+                            "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Explicit --panel-map could not unambiguously pair all "
+                            f"LayoutPage tags ({len(cand_tag_map)}/{len(tgt_tags)} matched; long truncated panel IDs or "
+                            "custom tag names cannot safely fall back to name matching). Pass --no-sync-tags to sync panels only."
+                        )
+                    derived_tag_map = cand_tag_map
                 tag_mapping_mode, tag_pairs = resolve_sync_layout_object_mapping(
                     ref_tags, tgt_tags, kind="tag", explicit_map=derived_tag_map
                 )
@@ -4588,10 +4677,33 @@ def sync_compose_layout(
 
         uff_guard_sync = oc.get_last_uff_guard_report()
 
-        # Commit inside shared delivery directory lock with strict pre-commit SHA-256 verification
+        # Commit inside shared delivery directory lock with strict independent SHA-256 verification
+        # of reference, target, AND output (catching save-as stale target, deleted output, and split hardlinks).
+        try:
+            pio.assert_no_symlink_lineage(out_p, label="output_opju")
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "execution_mode": "origin_native",
+                "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+                "detail": str(exc),
+                "opju_committed": False,
+                "uff_hygiene_guard": uff_guard_sync,
+            }
         out_p.parent.mkdir(parents=True, exist_ok=True)
         backup_path: Optional[str] = None
         with pio.delivery_dir_lock(out_p.parent):
+            try:
+                pio.assert_no_symlink_lineage(out_p, label="output_opju")
+            except ValueError as exc:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+                    "detail": str(exc),
+                    "opju_committed": False,
+                    "uff_hygiene_guard": uff_guard_sync,
+                }
             if not ref_p.is_file() or tc.sha256_file(ref_p) != ref_sha_before:
                 return {
                     "status": "error",
@@ -4601,38 +4713,40 @@ def sync_compose_layout(
                     "opju_committed": False,
                     "uff_hygiene_guard": uff_guard_sync,
                 }
-            if in_place:
-                if not tgt_p.is_file() or tc.sha256_file(tgt_p) != tgt_sha_before:
+            if not tgt_p.is_file() or tc.sha256_file(tgt_p) != tgt_sha_before:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_SYNC_LAYOUT_TARGET_MODIFIED",
+                    "detail": (
+                        f"Target project '{tgt_p.name}' changed on disk during sync; "
+                        "refusing to commit against stale target state."
+                    ),
+                    "opju_committed": False,
+                    "uff_hygiene_guard": uff_guard_sync,
+                }
+            if out_sha_before is not None:
+                if not out_p.is_file() or tc.sha256_file(out_p) != out_sha_before:
                     return {
                         "status": "error",
                         "execution_mode": "origin_native",
                         "error_code": "ERR_SYNC_LAYOUT_TARGET_MODIFIED",
                         "detail": (
-                            f"Target project '{tgt_p.name}' changed on disk during sync; "
-                            "refusing to overwrite concurrent edits."
+                            f"Output '{out_p.name}' changed or was removed concurrently during sync; "
+                            "refusing to overwrite concurrent changes."
                         ),
                         "opju_committed": False,
                         "uff_hygiene_guard": uff_guard_sync,
                     }
             elif out_p.exists():
-                if not overwrite:
-                    return {
-                        "status": "error",
-                        "execution_mode": "origin_native",
-                        "error_code": "ERR_TARGET_EXISTS_PROTECTED",
-                        "detail": f"Output '{out_p.name}' appeared concurrently; refusing overwrite.",
-                        "opju_committed": False,
-                        "uff_hygiene_guard": uff_guard_sync,
-                    }
-                if out_sha_before is None or tc.sha256_file(out_p) != out_sha_before:
-                    return {
-                        "status": "error",
-                        "execution_mode": "origin_native",
-                        "error_code": "ERR_SYNC_LAYOUT_TARGET_MODIFIED",
-                        "detail": f"Output '{out_p.name}' changed on disk during sync; refusing overwrite.",
-                        "opju_committed": False,
-                        "uff_hygiene_guard": uff_guard_sync,
-                    }
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": ("ERR_SYNC_LAYOUT_TARGET_MODIFIED" if overwrite else "ERR_TARGET_EXISTS_PROTECTED"),
+                    "detail": f"Output '{out_p.name}' appeared concurrently during sync; refusing overwrite.",
+                    "opju_committed": False,
+                    "uff_hygiene_guard": uff_guard_sync,
+                }
 
             if out_p.exists() and overwrite:
                 b_dir = out_p.parent / "_backups" / f"sync_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -4657,27 +4771,36 @@ def sync_compose_layout(
         export_res: Optional[Dict[str, Any]] = None
         if export_output is not None and str(export_output).strip():
             exp_tok = str(export_output).strip()
-            exp_dst = out_p.with_suffix(".tif") if exp_tok.lower() == "auto" else Path(exp_tok).resolve()
-            export_res = export_compose_opju(
-                out_p,
-                exp_dst,
-                layout_name=tgt_lay_nm,
-                dpi=dpi,
-                crop=crop,
-                trim_pad_px=trim_pad_px,
-                tag_size_pt=tag_size_pt,
-                layout_backend="auto",
-                overwrite=overwrite,
-            )
-            if export_res.get("status") != "success":
+            exp_dst_raw = out_p.with_suffix(".tif") if exp_tok.lower() == "auto" else Path(exp_tok)
+            try:
+                export_res = export_compose_opju(
+                    out_p,
+                    exp_dst_raw,
+                    layout_name=tgt_lay_nm,
+                    dpi=dpi,
+                    crop=crop,
+                    trim_pad_px=trim_pad_px,
+                    tag_size_pt=tag_size_pt,
+                    layout_backend="auto",
+                    overwrite=overwrite,
+                )
+            except Exception as exp_exc:
+                export_res = {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": _extract_error_code(exp_exc, "ERR_COMPOSE_EXPORT"),
+                    "detail": str(exp_exc),
+                }
+            if not isinstance(export_res, dict) or export_res.get("status") != "success":
+                exp_err_code = str((export_res or {}).get("error_code") or "ERR_COMPOSE_EXPORT")
+                exp_detail = str((export_res or {}).get("detail") or "unknown export failure")
                 return {
                     "status": "error",
                     "execution_mode": "origin_native",
                     "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED",
-                    "export_error_code": str(export_res.get("error_code") or "ERR_COMPOSE_EXPORT"),
+                    "export_error_code": exp_err_code,
                     "detail": (
-                        f"Layout synced and committed to {out_p.name}, but post-commit export failed: "
-                        f"{export_res.get('detail')}"
+                        f"Layout synced and committed to {out_p.name}, but post-commit export failed: {exp_detail}"
                     ),
                     "opju_committed": True,
                     "export_failed": True,
@@ -4709,6 +4832,7 @@ def sync_compose_layout(
             "panels_synced": len(applied_panels),
             "tags_synced": len(applied_tags),
             "panel_mappings": applied_panels,
+            "tag_mappings": applied_tags,
             "export": export_res,
             "session_entered": bool(s_state["entered"]),
             "uff_hygiene_guard": oc.get_last_uff_guard_report() or uff_guard_sync,
@@ -4933,6 +5057,7 @@ def export_opju_to_ppt_ole(
 
             # Pre-export 300 dpi EMF-free images when `ppt_mode == "image_300dpi"`
             pre_exported_imgs: Dict[str, Path] = {}
+            pre_exported_meta: Dict[str, Dict[str, str]] = {}
             if eff_ppt_mode == "image_300dpi":
                 img_stage = tmp_dir / "ppt_imgs"
                 img_stage.mkdir(parents=True, exist_ok=True)
@@ -4960,6 +5085,10 @@ def export_opju_to_ppt_ole(
                             make_qa_preview=False,
                             record_receipt=False,
                         )
+                        pre_exported_meta[p_nm_img] = {
+                            "layout_backend_used": str(be_l["backend_used"]),
+                            "layout_backend_reason": str(be_l["backend_reason"]),
+                        }
                         if be_l.get("supported") and be_l.get("figures", {}).get("png"):
                             pre_exported_imgs[p_nm_img] = Path(be_l["figures"]["png"])
                         else:
@@ -5113,17 +5242,18 @@ def export_opju_to_ppt_ole(
                         width=_PptxPt(pic_w),
                         height=_PptxPt(pic_h),
                     )
-                    slides_receipt.append(
-                        {
-                            "slide_index": s_idx_1b,
-                            "page_name": page_name,
-                            "shape_type": 13,
-                            "ole_progid": None,
-                            "width_pt": round(pic_w, 2),
-                            "height_pt": round(pic_h, 2),
-                            "updated_existing_slide": upd_existing,
-                        }
-                    )
+                    slide_entry_py: Dict[str, Any] = {
+                        "slide_index": s_idx_1b,
+                        "page_name": page_name,
+                        "shape_type": 13,
+                        "ole_progid": None,
+                        "width_pt": round(pic_w, 2),
+                        "height_pt": round(pic_h, 2),
+                        "updated_existing_slide": upd_existing,
+                    }
+                    if page_name in pre_exported_meta:
+                        slide_entry_py.update(pre_exported_meta[page_name])
+                    slides_receipt.append(slide_entry_py)
                 prs_py.save(str(tmp_pptx))
             else:
                 try:
@@ -5226,17 +5356,18 @@ def export_opju_to_ppt_ole(
                                 Top=box_t,
                             )
                             new_w, new_h = _fit_shape_into_box(shp, box_l, box_t, box_w, box_h)
-                            slides_receipt.append(
-                                {
-                                    "slide_index": slide_idx,
-                                    "page_name": page_name,
-                                    "shape_type": int(shp.Type),
-                                    "ole_progid": None,
-                                    "width_pt": round(new_w, 2),
-                                    "height_pt": round(new_h, 2),
-                                    "updated_existing_slide": target_existing_slide is not None,
-                                }
-                            )
+                            slide_entry_com: Dict[str, Any] = {
+                                "slide_index": slide_idx,
+                                "page_name": page_name,
+                                "shape_type": int(shp.Type),
+                                "ole_progid": None,
+                                "width_pt": round(new_w, 2),
+                                "height_pt": round(new_h, 2),
+                                "updated_existing_slide": target_existing_slide is not None,
+                            }
+                            if page_name in pre_exported_meta:
+                                slide_entry_com.update(pre_exported_meta[page_name])
+                            slides_receipt.append(slide_entry_com)
                             continue
 
                         last_paste_err: Optional[Exception] = None

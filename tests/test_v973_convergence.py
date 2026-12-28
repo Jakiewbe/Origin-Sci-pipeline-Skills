@@ -376,6 +376,311 @@ class TestV973ConvergenceUnit(unittest.TestCase):
             g2.restore_after(foreign_origin_seen=True)
             self.assertEqual(oc.get_last_uff_guard_report()["status"], "skipped_concurrent_gui")
 
+    def test_09_round2_astra_blockers_1_to_7_counterexamples(self):
+        # Blocker #1: Save-as stale target, deleted output, AND hardlink-split concurrent replace MUST all abort!
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r2_b1_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            ref_p.write_bytes(b"REF_V1")
+            tgt_p.write_bytes(b"TGT_V1")
+            fake_snap = {
+                "width_lu": 7205, "height_lu": 4800,
+                "objects": [{"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]}],
+            }
+
+            class _FakeOp:
+                def new(self):
+                    pass
+                def lt_exec(self, _cmd):
+                    pass
+
+            @contextlib.contextmanager
+            def _fake_sess(s_state):
+                s_state["entered"] = True
+                yield _FakeOp()
+
+            def _run_sync_with_tamper(out_path: Path, tamper_fn, **kw):
+                def _save(_op, dst_p, **_k):
+                    Path(dst_p).write_bytes(b"SYNCED_BYTES")
+                    tamper_fn()
+
+                with (
+                    mock.patch.object(ono, "_tracked_origin_session", _fake_sess),
+                    mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                    mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                    mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                    mock.patch.object(ono.ob, "dump_layout_page_state", return_value=fake_snap),
+                    mock.patch.object(ono.oc, "compose_layout_set_obj_rect", return_value=None),
+                    mock.patch.object(ono.ob, "save_working_project", side_effect=_save),
+                ):
+                    return ono.sync_compose_layout(ref_p, tgt_p, output_opju=out_path, **kw)
+
+            # 1a. Save-as new file while tgt_p is modified concurrently -> MUST abort
+            out_new = base / "new_out.opju"
+            res_1a = _run_sync_with_tamper(out_new, lambda: tgt_p.write_bytes(b"TGT_MODIFIED"))
+            self.assertEqual(res_1a["error_code"], "ERR_SYNC_LAYOUT_TARGET_MODIFIED")
+            self.assertFalse(res_1a["opju_committed"])
+            self.assertFalse(out_new.exists())
+
+            # 1b. Existing output deleted concurrently during sync -> MUST abort
+            tgt_p.write_bytes(b"TGT_V2")
+            out_del = base / "existing_out.opju"
+            out_del.write_bytes(b"OUT_OLD")
+            res_1b = _run_sync_with_tamper(out_del, lambda: out_del.unlink(), overwrite=True)
+            self.assertEqual(res_1b["error_code"], "ERR_SYNC_LAYOUT_TARGET_MODIFIED")
+            self.assertFalse(res_1b["opju_committed"])
+            self.assertFalse(out_del.exists())
+
+            # 1c. Hardlinked output split & replaced independently while tgt_p unchanged -> MUST abort!
+            out_hl = base / "hardlink_out.opju"
+            os.link(str(tgt_p), str(out_hl))
+
+            def _split_hardlink():
+                tmp_r = base / "other_edit.tmp"
+                tmp_r.write_bytes(b"CONCURRENT_SPLIT_EDIT")
+                os.replace(tmp_r, out_hl)
+
+            res_1c = _run_sync_with_tamper(out_hl, _split_hardlink, overwrite=True)
+            self.assertEqual(res_1c["error_code"], "ERR_SYNC_LAYOUT_TARGET_MODIFIED")
+            self.assertFalse(res_1c["opju_committed"])
+            self.assertEqual(out_hl.read_bytes(), b"CONCURRENT_SPLIT_EDIT")
+
+            # Blocker #6: Uncaught OSError from export_compose_opju -> unified ERR_SYNC_LAYOUT_EXPORT_FAILED + opju_committed=True!
+            out_exp_exc = base / "exp_exc_out.opju"
+            with (
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value=fake_snap),
+                mock.patch.object(ono.oc, "compose_layout_set_obj_rect", return_value=None),
+                mock.patch.object(ono.ob, "save_working_project", side_effect=lambda _op, dst_p, **_k: Path(dst_p).write_bytes(b"COMMITTED_OK")),
+                mock.patch.object(ono, "export_compose_opju", side_effect=OSError("tempdir disk full")),
+            ):
+                res_b6 = ono.sync_compose_layout(ref_p, tgt_p, output_opju=out_exp_exc, export_output=base / "x.tif")
+            self.assertEqual(res_b6["error_code"], "ERR_SYNC_LAYOUT_EXPORT_FAILED")
+            self.assertTrue(res_b6["opju_committed"])
+            self.assertTrue(res_b6["export_failed"])
+            self.assertEqual(res_b6["output_opju"], str(out_exp_exc))
+            self.assertEqual(out_exp_exc.read_bytes(), b"COMMITTED_OK")
+
+        # Blocker #2: Symlink / junction ancestor in output_opju or export output_path MUST be rejected BEFORE resolve()!
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r2_b2_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            ref_p.write_bytes(b"REF")
+            tgt_p.write_bytes(b"TGT")
+            real_dir = base / "real_dir"
+            real_dir.mkdir()
+            link_dir = base / "link_dir"
+            with mock.patch.object(ono.pio, "is_symlink_or_junction", side_effect=lambda p: Path(p).name == "link_dir"):
+                res_s1 = ono.sync_compose_layout(ref_p, tgt_p, output_opju=link_dir / "out.opju", overwrite=True)
+                res_s2 = ono.export_compose_opju(ref_p, link_dir / "out.tif", overwrite=True)
+            self.assertEqual(res_s1["error_code"], "ERR_TARGET_SYMLINK_FORBIDDEN")
+            self.assertFalse(res_s1["opju_committed"])
+            self.assertEqual(res_s2["error_code"], "ERR_TARGET_SYMLINK_FORBIDDEN")
+
+        # Blocker #3: Empty panels + invalid explicit_map rejected; long-ID truncated panels cannot silently leave tags unswapped!
+        with self.assertRaisesRegex(ValueError, "ERR_SYNC_LAYOUT_PANEL_MAP_INVALID"):
+            ono.resolve_sync_layout_object_mapping([], [], kind="panel", explicit_map={"Ghost": "Ghost"})
+
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r2_b3_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            ref_p.write_bytes(b"REF")
+            tgt_p.write_bytes(b"TGT")
+            # Ambiguous long truncated panel names sharing same prefix -> MUST fail closed (never keep unswapped tags!)
+            long_snap = {
+                "width_lu": 7205, "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_VeryLongSampleNam1", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_VeryLongSampleNam2", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Tag_CustomAlpha", "rect_lu": [120, 120, 200, 150], "size_pt": 10.0},
+                    {"kind": "tag", "name": "Tag_CustomBeta", "rect_lu": [3220, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+
+            class _FakeOp2:
+                def new(self):
+                    pass
+                def lt_exec(self, _cmd):
+                    pass
+
+            @contextlib.contextmanager
+            def _fake_sess2(s_state):
+                s_state["entered"] = True
+                yield _FakeOp2()
+
+            with (
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess2),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value=long_snap),
+            ):
+                res_b3 = ono.sync_compose_layout(
+                    ref_p,
+                    tgt_p,
+                    output_opju=base / "out.opju",
+                    panel_map={
+                        "Panel_VeryLongSampleNam1": "Panel_VeryLongSampleNam2",
+                        "Panel_VeryLongSampleNam2": "Panel_VeryLongSampleNam1",
+                    },
+                    sync_tags=True,
+                )
+            self.assertEqual(res_b3["error_code"], "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING")
+            self.assertFalse(res_b3["opju_committed"])
+
+        # Blocker #4: Inverted positive bar zero baseline, inverted Y2 bar, and inverted 100% stacked bar!
+        cfg_inv_bar = {
+            "mode": "chart_grammar",
+            "title": "InvBarZeroBaseline",
+            "y_headroom_pct": 20.0,
+            "x_axis": {"label": "Sample", "axis_kind": "categorical", "categories": ["A", "B"]},
+            "y_axis": {"label": "Val", "invert": True},
+            "layers": [{"mark": "bar_grouped_gradient", "series": [{"name": "S1", "x": [1, 2], "y": [90.0, 100.0]}]}],
+        }
+        fig_ib = cg.compile_config_to_figure_spec(cfg_inv_bar)
+        lo_ib, hi_ib = fig_ib.panels[0].y1_axis.limits
+        self.assertLess(lo_ib, -10.0, f"Inverted positive bar lost visual top headroom above 0: {(lo_ib, hi_ib)}")
+        self.assertGreaterEqual(hi_ib, 100.0)
+
+        # Inverted Y2 bar + inverted 100% stacked bar MUST expand visual TOP (`lo < 0`), NEVER bottom (`hi > 110 / 100`)!
+        cfg_dual_inv = {
+            "mode": "chart_grammar",
+            "title": "DualInvY2Bar",
+            "legend_style": "interior_top",
+            "x_axis": {"label": "Cat", "axis_kind": "categorical", "categories": ["A", "B"]},
+            "y1_axis": {"label": "Pct", "invert": True},
+            "y2_axis": {"label": "RightBar", "invert": True},
+            "layers": [
+                {"mark": "bar_stacked_100pct", "y_axis": "y1", "series": [{"name": "P1", "x": [1, 2], "y": [40, 60]}, {"name": "P2", "x": [1, 2], "y": [60, 40]}]},
+                {"mark": "bar_grouped_gradient", "y_axis": "y2", "series": [{"name": "R1", "x": [1, 2], "y": [50, 110]}]},
+            ],
+        }
+        fig_di = cg.compile_config_to_figure_spec(cfg_dual_inv)
+        pnl_di = fig_di.panels[0]
+        _x1, yb1 = ornd._infer_panel_xy_bounds(pnl_di, y_axis_filter="y1", reserve_top_legend_space=True)
+        _x2, yb2 = ornd._infer_panel_xy_bounds(pnl_di, y_axis_filter="y2", reserve_top_legend_space=True)
+        self.assertLess(yb1[0], 0.0, f"Inverted 100% stacked expanded wrong end: {yb1}")
+        self.assertEqual(yb1[1], 100.0, f"Inverted 100% stacked bloated bottom: {yb1}")
+        self.assertLess(yb2[0], 0.0, f"Inverted Y2 bar expanded wrong end: {yb2}")
+        self.assertLessEqual(yb2[1], 120.0, f"Inverted Y2 bar bloated visual bottom: {yb2}")
+
+        # Blocker #5: Shared session (default auto_heal=2) attaches post-exit UFF guard report + preserves in-session warnings!
+        fake_guard_rep = {"status": "restored", "restored_files": ["MRFiles.ini"]}
+
+        @contextlib.contextmanager
+        def _fake_shared_sess():
+            yield None
+            oc._LAST_UFF_GUARD_REPORT = dict(fake_guard_rep)
+            oc.record_compat_warning("post_exit_uff_warn")
+
+        with (
+            mock.patch.object(rp.origin_builder, "shared_origin_session", _fake_shared_sess),
+            mock.patch.object(rp.origin_builder, "get_shared_origin_session_stats", return_value={"reuses": 1}),
+            mock.patch.object(
+                rp,
+                "_preload_grammar_config_data",
+                return_value=({"mode": "chart_grammar", "title": "AH"}, {}, {}, []),
+            ),
+            mock.patch.object(
+                rp,
+                "_choose_visual_config",
+                return_value=({"mode": "chart_grammar", "title": "AH"}, []),
+            ),
+            mock.patch.object(
+                rp,
+                "_render_grammar_pass",
+                return_value={
+                    "status": "success",
+                    "visual_report": {"score": 95, "issues": []},
+                    "origin_compat": {"warnings": ["in_session_warn"], "uff_hygiene_guard": None},
+                },
+            ),
+        ):
+            oc._LAST_UFF_GUARD_REPORT = None
+            oc.reset_session_compat_state()
+            ah_res = rp._run_grammar_mode(
+                {"mode": "chart_grammar", "title": "AH", "auto_heal": 2},
+                Path(tempfile.gettempdir()),
+                Path(tempfile.gettempdir()),
+                skip_origin=False,
+                findings=[],
+                auto_heal=2,
+            )
+        self.assertEqual(ah_res["uff_hygiene_guard"]["status"], "restored")
+        self.assertEqual(ah_res["origin_compat"]["uff_hygiene_guard"]["status"], "restored")
+        self.assertIn("in_session_warn", ah_res["origin_compat"]["warnings"])
+        self.assertIn("post_exit_uff_warn", ah_res["origin_compat"]["warnings"])
+
+        # Blocker #7a: PPT image_300dpi LayoutPage slide receipt MUST record layout_backend_used & layout_backend_reason!
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r2_b7a_") as td:
+                from PIL import Image as _PILIm7a
+
+                base = Path(td)
+                src_p = base / "deck_src.opju"
+                src_p.write_bytes(b"OPJU_SRC")
+                out_pptx = base / "deck_out.pptx"
+                fake_png = base / "slide_layout.png"
+                _PILIm7a.new("RGB", (64, 48), (255, 255, 255)).save(fake_png)
+
+                class _FakeOpPpt:
+                    def pages(self, _t):
+                        return []
+
+                @contextlib.contextmanager
+                def _fake_sess_ppt(s_state):
+                    s_state["entered"] = True
+                    yield _FakeOpPpt()
+
+                with (
+                    mock.patch.object(ono, "_tracked_origin_session", _fake_sess_ppt),
+                    mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                    mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                    mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                    mock.patch.object(ono.ob, "dump_layout_page_state", return_value={"width_lu": 7205, "height_lu": 4800, "objects": []}),
+                    mock.patch.object(
+                        ono,
+                        "_evaluate_and_run_compose_emf_free_backend",
+                        return_value={
+                            "supported": True,
+                            "backend_used": "emf_free_direct",
+                            "backend_reason": "auto_emf_free_supported",
+                            "figures": {"png": str(fake_png)},
+                            "size_px": [64, 48],
+                        },
+                    ),
+                ):
+                    ppt_res = ono.export_opju_to_ppt_ole(
+                        src_p, out_pptx, prefer_layout=True, ppt_mode="image_300dpi"
+                    )
+                self.assertEqual(ppt_res["status"], "success", ppt_res)
+                self.assertEqual(len(ppt_res["slides"]), 1)
+                self.assertEqual(ppt_res["slides"][0].get("layout_backend_used"), "emf_free_direct")
+                self.assertEqual(ppt_res["slides"][0].get("layout_backend_reason"), "auto_emf_free_supported")
+
+        # Blocker #7b: Domain mode (raw_preview --skip-origin) gets `preview_fidelity: "approximate_offline"`!
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r2_b7_") as td:
+            base = Path(td)
+            csv_p = base / "raw.csv"
+            csv_p.write_text(
+                "X,Y\n" + "\n".join(f"{i},{i * 2.5 + 1.0}" for i in range(1, 15)) + "\n",
+                encoding="utf-8",
+            )
+            cfg_p = base / "raw_cfg.json"
+            cfg_p.write_text(
+                json.dumps({"mode": "raw_preview", "title": "RawOff", "input_file": str(csv_p), "output_dir": str(base / "out")}),
+                encoding="utf-8",
+            )
+            rp_res = rp.cmd_run_config(cfg_p, skip_origin=True)
+            self.assertEqual(rp_res["status"], "success", rp_res)
+            self.assertEqual(rp_res.get("preview_fidelity"), "approximate_offline")
+
 
 class TestV973LiveOriginConvergence(unittest.TestCase):
     """Host live OriginPro 2024 gate validating inverted-Y headroom, sync-layout --panel-map, and UFF telemetry."""
@@ -506,6 +811,42 @@ class TestV973LiveOriginConvergence(unittest.TestCase):
             self.assertEqual(good_sync["uff_hygiene_guard"]["status"], "restored")
             self.assertTrue((base / "synced_ok.opju").is_file())
             self.assertTrue((base / "synced_ok.tif").is_file())
+
+            # Suggestion: Verify inverted-Y readback limits on src_a AND swapped Panel/Tag rects on synced_ok.opju!
+            src_a_ax_y = res_a["opju_snapshot"]["graphs"][0]["layers"][0]["axes"]["y"]
+            self.assertGreater(src_a_ax_y["from"], src_a_ax_y["to"], f"Live src_a Y axis not inverted: {src_a_ax_y}")
+            self.assertLess(src_a_ax_y["to"], -5.0, f"Live src_a inverted Y missing visual-top headroom: {src_a_ax_y}")
+            self.assertEqual(good_sync["tag_mapping_mode"], "explicit")
+            self.assertEqual(good_sync["tags_synced"], 2)
+            p_map_applied = {m["target"]: m["from"] for m in good_sync["panel_mappings"]}
+            self.assertEqual(p_map_applied, {t_b: r_b, t_c: r_a})
+            tag_rects = [tuple(m["rect_lu"]) for m in good_sync["tag_mappings"]]
+            self.assertEqual(len(set(tag_rects)), 2, f"Swapped tags collapsed to same rect: {good_sync['tag_mappings']}")
+
+            # Verify live dual-Y inverted plot renders cleanly with zero UFF drift
+            fig_dual = cg.compile_config_to_figure_spec(
+                {
+                    "mode": "chart_grammar",
+                    "title": "V973_DualY_Inv",
+                    "output_dir": str(base / "src_dual"),
+                    "journal_spec": "nature_single_89mm",
+                    "legend_style": "interior_top",
+                    "x_axis": {"label": "Step"},
+                    "y1_axis": {"label": "Depth", "invert": True},
+                    "y2_axis": {"label": "Temp", "invert": True},
+                    "layers": [
+                        {"mark": "line", "y_axis": "y1", "series": [{"name": "D1", "x": [1, 2, 3], "y": [0, 40, 100]}]},
+                        {"mark": "line", "y_axis": "y2", "series": [{"name": "T1", "x": [1, 2, 3], "y": [10, 25, 50]}]},
+                    ],
+                }
+            )
+            res_dual = ornd.render_figure_spec_origin(fig_dual, base / "src_dual")
+            self.assertTrue(Path(res_dual["opju"]).is_file())
+            self.assertEqual(res_dual["origin_compat"]["uff_hygiene_guard"]["status"], "restored")
+            dual_layers = res_dual["opju_snapshot"]["graphs"][0]["layers"]
+            self.assertGreaterEqual(len(dual_layers), 2)
+            self.assertGreater(dual_layers[0]["axes"]["y"]["from"], dual_layers[0]["axes"]["y"]["to"])
+            self.assertGreater(dual_layers[1]["axes"]["y"]["from"], dual_layers[1]["axes"]["y"]["to"])
 
 
 if __name__ == "__main__":

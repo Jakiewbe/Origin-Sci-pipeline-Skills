@@ -2219,6 +2219,7 @@ def _compile_dual_y_combo(
         axis_kind="dual_y_left",
         scale=left_cfg.get("scale", "linear"),
         limits=y1_lims,
+        invert=bool(left_cfg.get("invert", False)),
         color=left_color,
         align_zero=align_zero,
         tick_policy=ot.resolve_axis_tick_policy(
@@ -2235,6 +2236,7 @@ def _compile_dual_y_combo(
         axis_kind="dual_y_right",
         scale=right_cfg.get("scale", "linear"),
         limits=y2_lims,
+        invert=bool(right_cfg.get("invert", False)),
         color=right_color,
         align_zero=align_zero,
         tick_policy=ot.resolve_axis_tick_policy(
@@ -3791,6 +3793,7 @@ def _compile_universal_chart_grammar(
                 axis_kind="dual_y_right",
                 scale=y2_d.get("scale", "linear"),
                 limits=tuple(y2_d["limits"]) if y2_d.get("limits") is not None else None,
+                invert=bool(y2_d.get("invert", False)),
                 color=right_col,
                 major_step=float(y2_d["major_step"]) if y2_d.get("major_step") is not None else None,
                 tick_policy=y2_tp_cfg,
@@ -9543,17 +9546,24 @@ def compile_config_to_figure_spec(
                             if hi_lim > lo_lim > 0.0:
                                 ax_obj.limits = (lo_lim, hi_lim)
                     else:
-                        span = max(d_max - d_min, abs(d_max) * 0.1, 1e-9)
                         if is_inv_ax:
-                            lo_base = d_min
+                            if is_bar_ax and d_min >= 0.0:
+                                lo_base = 0.0
+                                d_min_eff = 0.0
+                            else:
+                                lo_base = d_min
+                                d_min_eff = d_min
+                            span = max(d_max - d_min_eff, abs(d_max) * 0.1, 1e-9)
                             hi_base = d_max + 0.04 * span
                         else:
+                            span = max(d_max - d_min, abs(d_max) * 0.1, 1e-9)
                             lo_base = 0.0 if (is_bar_ax and d_min >= 0.0) else (d_min - 0.04 * span)
+                            d_min_eff = lo_base if (is_bar_ax and d_min >= 0.0) else d_min
                             hi_base = d_max
                         lo_lim, hi_lim = expand_visual_top_headroom_bounds(
                             lo_base,
                             hi_base,
-                            data_min=d_min,
+                            data_min=d_min_eff,
                             data_max=d_max,
                             headroom_frac=(eff_hr / 100.0),
                             invert=is_inv_ax,

@@ -634,7 +634,7 @@ def _infer_panel_xy_bounds(
             0.0,
             100.0,
             is_100pct_stacked=True,
-            top_legend_headroom=reserve_top_legend_space,
+            top_legend_headroom=bool(reserve_top_legend_space and not target_ax.invert),
         )
         y_bounds = (float(ry_100["from"]), float(ry_100["to"]))
         if reserve_top_legend_space:
@@ -648,7 +648,14 @@ def _infer_panel_xy_bounds(
                 all_leg=all_leg,
             )
             leg_h_100 = float(est_100_blk.get("box_h_frac") or 0.0)
-            if leg_h_100 > 0.0:
+            if target_ax.invert:
+                req_clear_100 = min(0.46, max(0.22, (leg_h_100 + 0.07) if leg_h_100 > 0.0 else 0.23))
+                req_hr_100 = req_clear_100 / max(0.48, 1.0 - req_clear_100)
+                lo_100, hi_100 = ls.expand_visual_top_headroom_bounds(
+                    0.0, 100.0, data_min=0.0, data_max=100.0, headroom_frac=req_hr_100, invert=True
+                )
+                y_bounds = (float(-math.ceil(abs(lo_100) / 5.0) * 5.0), hi_100)
+            elif leg_h_100 > 0.0:
                 req_clear_100 = min(0.46, max(0.22, leg_h_100 + 0.07))
                 req_top_100 = 100.0 / max(0.48, 1.0 - req_clear_100)
                 if y_bounds[1] < req_top_100:
@@ -673,9 +680,18 @@ def _infer_panel_xy_bounds(
                 axis_kind="quantitative",
                 zero_anchor=False,
                 zero_breath_frac=0.0,
-                top_legend_headroom=reserve_top_legend_space,
+                top_legend_headroom=bool(reserve_top_legend_space and not target_ax.invert),
             )
             y_bounds = (float(ry_st["from"]), float(ry_st["to"]))
+            if reserve_top_legend_space and target_ax.invert:
+                lo_st, _hi_st = ls.expand_visual_top_headroom_bounds(
+                    y_bounds[0], y_bounds[1], data_min=y_lo, data_max=y_hi, headroom_frac=0.25, invert=True
+                )
+                if lo_st < y_bounds[0]:
+                    ry_st_inv = ot.compute_nice_axis_range(
+                        lo_st, y_bounds[1], axis_kind="quantitative", zero_anchor=False, zero_breath_frac=0.0, top_legend_headroom=False
+                    )
+                    y_bounds = (min(float(ry_st_inv["from"]), lo_st), y_bounds[1])
         else:
             has_bar_mark = any("bar" in ly.mark for ly in panel.layers if ly.y_axis == y_axis_filter)
             has_yerr_nonbar = (not has_bar_mark) and any(
@@ -741,7 +757,7 @@ def _infer_panel_xy_bounds(
                 top_legend_headroom=bool((not target_ax.invert) and (reserve_top_legend_space or (has_bar_mark and has_lbl and y_hi > 0.0))),
             )
             y_bounds = (float(ry["from"]), float(ry["to"]))
-            if reserve_top_legend_space and y_axis_filter == "y1" and target_ax.limits is None and target_ax.scale != "log10":
+            if reserve_top_legend_space and (y_axis_filter == "y1" or target_ax.invert) and target_ax.limits is None and target_ax.scale != "log10":
                 est_top_blk = _estimate_panel_legend_block(
                     panel,
                     rect_pct=rect_pct,
@@ -755,10 +771,11 @@ def _infer_panel_xy_bounds(
                 if leg_h_frac > 0.0:
                     req_clear_frac = min(0.46, max(0.22, leg_h_frac + (0.11 if has_above_lbl else 0.05)))
                     req_headroom_ratio = req_clear_frac / max(0.48, 1.0 - req_clear_frac)
+                    d_min_tl = 0.0 if (has_bar_mark and y_lo >= 0.0 and target_ax.invert) else y_lo
                     new_lo_tl, new_hi_tl = ls.expand_visual_top_headroom_bounds(
                         y_bounds[0],
                         y_bounds[1],
-                        data_min=y_lo,
+                        data_min=d_min_tl,
                         data_max=y_hi,
                         headroom_frac=req_headroom_ratio,
                         invert=bool(target_ax.invert),
@@ -795,17 +812,36 @@ def _infer_panel_xy_bounds(
                     if has_lbl
                     else (0.38 if has_other_y_curve else 0.24)
                 )
-                req_bl_top = y_hi + pad_f * max(y_hi - y_bounds[0], 1e-6)
-                if y_bounds[1] < req_bl_top:
+                d_min_bl = 0.0 if (y_lo >= 0.0 and target_ax.invert) else y_lo
+                new_lo_bl, new_hi_bl = ls.expand_visual_top_headroom_bounds(
+                    y_bounds[0],
+                    y_bounds[1],
+                    data_min=d_min_bl,
+                    data_max=y_hi,
+                    headroom_frac=pad_f,
+                    invert=bool(target_ax.invert),
+                    is_log=False,
+                )
+                if target_ax.invert and new_lo_bl < y_bounds[0]:
+                    ry_bl = ot.compute_nice_axis_range(
+                        new_lo_bl,
+                        y_bounds[1],
+                        axis_kind="quantitative",
+                        zero_anchor=False,
+                        zero_breath_frac=0.0,
+                        top_legend_headroom=False,
+                    )
+                    y_bounds = (min(float(ry_bl["from"]), new_lo_bl), y_bounds[1])
+                elif (not target_ax.invert) and new_hi_bl > y_bounds[1]:
                     ry_bl = ot.compute_nice_axis_range(
                         y_bounds[0],
-                        req_bl_top,
+                        new_hi_bl,
                         axis_kind="quantitative",
                         zero_anchor=(y_bounds[0] == 0.0),
                         zero_breath_frac=0.0,
                         top_legend_headroom=False,
                     )
-                    y_bounds = (y_bounds[0], max(float(ry_bl["to"]), req_bl_top))
+                    y_bounds = (y_bounds[0], max(float(ry_bl["to"]), new_hi_bl))
     else:
         y_bounds = (0.0, 1.0)
 
@@ -5547,7 +5583,7 @@ def _render_dual_y_panel_page(
         if is_cat_x and n_cats > 0:
             gl_target.lt_exec("layer.x.inc=1;")
 
-        if any(ly.mark == "bar_stacked_100pct" for ly in side_layers):
+        if any(ly.mark == "bar_stacked_100pct" for ly in side_layers) and not ax_spec.invert:
             eff_t100 = ob.apply_clamped_0_100_y_ticks(
                 op,
                 gp,
@@ -5568,7 +5604,7 @@ def _render_dual_y_panel_page(
                 y1_bounds = (0.0, eff_t100)
             else:
                 y2_bounds = (0.0, eff_t100)
-        elif has_100_any_panel and has_leg_any and not y_log and float(y_lim_use[0]) >= 0.0:
+        elif has_100_any_panel and has_leg_any and not y_log and not ax_spec.invert and float(y_lim_use[0]) >= 0.0:
             raw_data_ys = [float(v) for ly in side_layers for s in ly.series for v in (s.y or [])]
             raw_max_v = max(raw_data_ys) if raw_data_ys else float(y_lim_use[1])
             step_c2 = ob.compute_nice_linear_step(0.0, max(raw_max_v * 1.06, 1.0), max_ticks=6) or 10.0
@@ -5615,6 +5651,7 @@ def _render_dual_y_panel_page(
             is_pct_axis = any(tok in ax_lbl_unit for tok in ("%", "percent", "pct"))
             if (
                 not y_log
+                and not ax_spec.invert
                 and not has_bar_side
                 and is_pct_axis
                 and ax_spec.limits is None
@@ -5646,10 +5683,17 @@ def _render_dual_y_panel_page(
                 else:
                     y2_bounds = (0.0, eff_tpct)
             else:
-                gl_target.set_ylim(float(y_lim_use[0]), float(y_lim_use[1]))
+                if ax_spec.invert:
+                    gl_target.set_ylim(float(y_lim_use[1]), float(y_lim_use[0]))
+                else:
+                    gl_target.set_ylim(float(y_lim_use[0]), float(y_lim_use[1]))
                 if not y_log:
                     inc_dy = ob.compute_nice_linear_step(float(y_lim_use[0]), float(y_lim_use[1]), max_ticks=5)
-                    inc_cmd = f" layer.y.inc={inc_dy}; layer.y2.inc={inc_dy};" if inc_dy else ""
+                    if inc_dy:
+                        eff_inc = -abs(float(inc_dy)) if ax_spec.invert else abs(float(inc_dy))
+                        inc_cmd = f" layer.y.inc={eff_inc}; layer.y2.inc={eff_inc};"
+                    else:
+                        inc_cmd = ""
                     gl_target.lt_exec(f"layer.y.maxTicks=6; layer.y2.maxTicks=6;{inc_cmd}")
 
         if is_bottom_layer:
@@ -10569,9 +10613,15 @@ def render_figure_spec_origin(
                     opju_snapshot = _capture_live_snapshot(saved_opju)
 
             caps_final = oc.get_session_capabilities()
+            compat_warns = list(oc.get_session_compat_warnings())
+            session_diags = list(oc.get_session_diagnostics())
 
-    compat_warns = oc.get_session_compat_warnings()
-    session_diags = oc.get_session_diagnostics()
+    for _pw in oc.get_session_compat_warnings():
+        if _pw not in compat_warns:
+            compat_warns.append(_pw)
+    for _pd in oc.get_session_diagnostics():
+        if _pd not in session_diags:
+            session_diags.append(_pd)
     uff_guard_rep = oc.get_last_uff_guard_report()
 
     result_out: Dict[str, Any] = {

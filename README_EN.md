@@ -128,7 +128,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 # 8. Post-GUI hand-edit round-trip re-export, strict 1:1 layout sync (with --panel-map) & LayoutPage PPT export (v9.7.0 / v9.7.3)
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 export-compose .\Figure1_Composite.opju -o .\Figure1_Composite.tif --dpi 300
-powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 sync-layout --from .\FigA_Tuned.opju --to .\FigB_Composite.opju --panel-map "Panel_B=Panel_B,Panel_C=Panel_A" --export-tif .\FigB_Composite.tif
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 sync-layout --from .\FigA_Tuned.opju --to .\FigB_Composite.opju -o .\FigB_Synced.opju --panel-map "Panel_B=Panel_B,Panel_C=Panel_A" --export-tif .\FigB_Synced.tif
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 export-ppt .\Figure1_Composite.opju -o .\Talk.pptx --prefer-layout --insert-into .\Deck.pptx --slide 3 --ppt-mode image_300dpi
 
 # 9. Origin Template Library / UFF hygiene audit, backup-vault cleanup & 3-state rollback (v9.7.1, zero-COM read-only preview)

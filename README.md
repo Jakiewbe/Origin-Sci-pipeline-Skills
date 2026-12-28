@@ -128,7 +128,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 # 8. 组图手调后的无损再导出、跨工程严格 1:1 布局同步（支持 --panel-map）与 LayoutPage PPT 导出（v9.7.0 / v9.7.3）
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 export-compose .\Figure1_Composite.opju -o .\Figure1_Composite.tif --dpi 300
-powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 sync-layout --from .\FigA_Tuned.opju --to .\FigB_Composite.opju --panel-map "Panel_B=Panel_B,Panel_C=Panel_A" --export-tif .\FigB_Composite.tif
+powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 sync-layout --from .\FigA_Tuned.opju --to .\FigB_Composite.opju -o .\FigB_Synced.opju --panel-map "Panel_B=Panel_B,Panel_C=Panel_A" --export-tif .\FigB_Synced.tif
 powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\invoke_sciorigin.ps1 export-ppt .\Figure1_Composite.opju -o .\Talk.pptx --prefer-layout --insert-into .\Deck.pptx --slide 3 --ppt-mode image_300dpi
 
 # 9. Origin 模板库 / UFF 卫生审计、防污染一键清理与三态回滚（v9.7.1，零 COM 只读预览，默认保护个人原生模板）
