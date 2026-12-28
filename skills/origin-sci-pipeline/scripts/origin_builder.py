@@ -501,6 +501,15 @@ def _open_fresh_origin_handle(
                             for proc in inv_after.processes:
                                 if int(proc.pid) in owned_pids and proc.creation_time_100ns is not None:
                                     out_creation_times[int(proc.pid)] = int(proc.creation_time_100ns)
+                        if uff_guard is not None and (
+                            not owned_pids
+                            or (
+                                os.name == "nt"
+                                and out_creation_times is not None
+                                and any(int(p) not in out_creation_times for p in owned_pids)
+                            )
+                        ):
+                            uff_guard.mark_foreign_origin_seen()
             break
         except Exception as exc:
             last_err = exc

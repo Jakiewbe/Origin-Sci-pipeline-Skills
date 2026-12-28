@@ -7343,16 +7343,20 @@ def run_live_doctor_probes(
                     for p in inv_after_probe.processes
                     if int(p.pid) in probe_owned_pids and p.creation_time_100ns is not None
                 }
+                if os.name == "nt" and any(int(p) not in probe_cts for p in probe_owned_pids):
+                    probe_uff_guard.mark_foreign_origin_seen()
                 probe_wd = OriginModalWatchdog(probe_owned_pids, owned_creation_times=probe_cts).start()
+            else:
+                probe_uff_guard.mark_foreign_origin_seen()
     except Exception as exc:
+        if owned_com_session:
+            _safe_teardown_probe_op(op, owned_pids=probe_owned_pids)
         if probe_wd is not None:
             try:
                 probe_wd.stop()
             except Exception:
                 pass
         probe_foreign_err = bool(getattr(probe_wd, "foreign_origin_seen", False))
-        if owned_com_session:
-            _safe_teardown_probe_op(op, owned_pids=probe_owned_pids)
         if probe_uff_guard is not None:
             probe_uff_guard.restore_after(foreign_origin_seen=probe_foreign_err)
         diag = format_origin_failure_report(exc, stage="doctor_live", operation="open_origin_session")
@@ -7649,9 +7653,6 @@ def _query_win32_process_creation_time_and_exe(pid: int) -> Tuple[Optional[int],
         return None, None
 
 
-_DEFAULT_QUERY_WIN32_PROCESS_INFO = _query_win32_process_creation_time_and_exe
-
-
 def _enumerate_origin_pids_win32_with_status() -> Tuple[Literal["complete", "unknown"], Set[int], List[str]]:
     """Enumerate running Origin64.exe / Origin.exe PIDs with explicit completeness status."""
     if os.name != "nt":
@@ -7873,12 +7874,6 @@ def _terminate_owned_origin_pid(
         return False
     if require_creation_time and expected_creation_time is None:
         return False
-    if expected_creation_time is not None and _query_win32_process_creation_time_and_exe is not _DEFAULT_QUERY_WIN32_PROCESS_INFO:
-        cur_ct, cur_exe = _query_win32_process_creation_time_and_exe(pid)
-        if cur_ct is None or int(cur_ct) != int(expected_creation_time):
-            return False
-        if not cur_exe or Path(cur_exe).name.lower() not in _ORIGIN_EXE_NAMES:
-            return False
     try:
         import ctypes
         from ctypes import wintypes
@@ -7898,7 +7893,7 @@ def _terminate_owned_origin_pid(
         if not handle:
             return False
         try:
-            if expected_creation_time is not None and _query_win32_process_creation_time_and_exe is _DEFAULT_QUERY_WIN32_PROCESS_INFO:
+            if expected_creation_time is not None:
                 cur_ct, cur_exe = _query_win32_process_info_from_handle(kernel32, handle)
                 if cur_ct is None or int(cur_ct) != int(expected_creation_time):
                     return False
@@ -8019,9 +8014,26 @@ class OriginModalWatchdog:
                                 self._foreign_origin_seen = True
                     else:
                         inv_poll = inspect_origin_process_inventory()
-                        if inv_poll.status != "complete" or (inv_poll.pids - target_set):
+                        if inv_poll.status != "complete":
                             with self._lock:
                                 self._foreign_origin_seen = True
+                        else:
+                            for proc in inv_poll.processes:
+                                p_id = int(proc.pid)
+                                if p_id not in target_set:
+                                    with self._lock:
+                                        self._foreign_origin_seen = True
+                                    break
+                                if os.name == "nt" or self._owned_creation_times:
+                                    exp_ct = self._owned_creation_times.get(p_id)
+                                    if (
+                                        exp_ct is None
+                                        or proc.creation_time_100ns is None
+                                        or int(proc.creation_time_100ns) != int(exp_ct)
+                                    ):
+                                        with self._lock:
+                                            self._foreign_origin_seen = True
+                                        break
                 except Exception:
                     with self._lock:
                         self._foreign_origin_seen = True
@@ -8276,8 +8288,8 @@ _STRAY_MANGLED_EXPORT_RE = re.compile(
 
 _XML_SECTION_RE_TEMPLATE = r"(<{tag}\b[^>]*>)(.*?)(</{tag}>)"
 _XML_T_NODE_RE = re.compile(r"<T\b[^>]*?(?:/>|>.*?</T>)", re.DOTALL)
-_INI_FILE_ENTRY_RE = re.compile(r"^(File\d+)\s*=\s*(.*)$", re.IGNORECASE)
-_HISTORY_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}\s+)(.+)$")
+_INI_FILE_ENTRY_RE = re.compile(r"^(File\d+)([ \t]*=[ \t]*)(.*)$", re.IGNORECASE)
+_HISTORY_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ \t]+)(.+)$")
 
 _LAST_UFF_GUARD_REPORT: Optional[Dict[str, Any]] = None
 
@@ -8299,6 +8311,249 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _win32_long_path(target: Path) -> str:
+    s = str(target)
+    if os.name == "nt" and len(s) >= 248 and not s.startswith("\\\\?\\"):
+        if s.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + s[2:]
+        return "\\\\?\\" + s
+    return s
+
+
+def _win32_create_new_exclusive_write(target: Path, data: bytes) -> None:
+    """
+    Fallback for filesystems without hardlink support (e.g., FAT32/exFAT):
+    opens `target` with `CREATE_NEW` and `dwShareMode=0` (exclusive kernel lock).
+    If writing fails, marks the open handle `FileDispositionInfo(DeleteFile=True)` BEFORE closing,
+    deleting that exact file object with zero close-then-unlink race window.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    GENERIC_WRITE = 0x40000000
+    DELETE = 0x00010000
+    CREATE_NEW = 1
+    FILE_ATTRIBUTE_NORMAL = 0x00000080
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    ERROR_FILE_EXISTS = 80
+    ERROR_ALREADY_EXISTS = 183
+    FILE_DISPOSITION_INFO_CLASS = 4
+
+    class _FILE_DISPOSITION_INFO(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    kernel32.FlushFileBuffers.restype = wintypes.BOOL
+    kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    ]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    handle = kernel32.CreateFileW(
+        _win32_long_path(target), GENERIC_WRITE | DELETE, 0, None, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, None
+    )
+    if handle in (None, 0, INVALID_HANDLE_VALUE):
+        err = ctypes.get_last_error()
+        if err in (ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS):
+            raise RuntimeError(
+                f"ERR_UFF_TOCTOU_MODIFIED: Target '{target.name}' was created concurrently before restore."
+            )
+        raise ctypes.WinError(err)
+
+    write_ok = False
+    try:
+        written = 0
+        total = len(data)
+        while written < total:
+            chunk = data[written : written + 65536]
+            n_out = wintypes.DWORD(0)
+            if not kernel32.WriteFile(handle, chunk, len(chunk), ctypes.byref(n_out), None) or n_out.value == 0:
+                raise ctypes.WinError(ctypes.get_last_error())
+            written += int(n_out.value)
+        if not kernel32.FlushFileBuffers(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        write_ok = True
+    finally:
+        if not write_ok:
+            disp = _FILE_DISPOSITION_INFO(1)
+            kernel32.SetFileInformationByHandle(
+                handle, FILE_DISPOSITION_INFO_CLASS, ctypes.byref(disp), ctypes.sizeof(disp)
+            )
+        kernel32.CloseHandle(handle)
+
+
+def _win32_exclusive_cas_write(
+    target: Path,
+    data: bytes,
+    expected_existing_sha256: str,
+    *,
+    retries: int = 8,
+) -> None:
+    """
+    Windows kernel-exclusive compare-and-swap file overwrite:
+    opens `target` with `dwShareMode=0` (`OPEN_EXISTING | FILE_FLAG_OPEN_REPARSE_POINT`) so NO
+    other process can open, read, write, rename, or delete `target` while we verify its exact
+    on-disk SHA-256 and commit the replacement bytes + `SetEndOfFile` + `FlushFileBuffers`.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x00000080
+    FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+    FILE_BEGIN = 0
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    ERROR_FILE_NOT_FOUND = 2
+    ERROR_PATH_NOT_FOUND = 3
+    ERROR_SHARING_VIOLATION = 32
+    ERROR_LOCK_VIOLATION = 33
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", _FILETIME),
+            ("ftLastAccessTime", _FILETIME),
+            ("ftLastWriteTime", _FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    kernel32.SetFilePointerEx.restype = wintypes.BOOL
+    kernel32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    kernel32.SetEndOfFile.restype = wintypes.BOOL
+    kernel32.SetEndOfFile.argtypes = [wintypes.HANDLE]
+    kernel32.FlushFileBuffers.restype = wintypes.BOOL
+    kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    path_str = _win32_long_path(target)
+    handle = INVALID_HANDLE_VALUE
+    last_err = 0
+    for attempt in range(max(1, int(retries))):
+        handle = kernel32.CreateFileW(
+            path_str,
+            GENERIC_READ | GENERIC_WRITE,
+            0,  # exclusive kernel lock (no read/write/delete sharing)
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        if handle not in (None, 0, INVALID_HANDLE_VALUE):
+            break
+        last_err = ctypes.get_last_error()
+        if last_err in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND):
+            raise RuntimeError(
+                f"ERR_UFF_TOCTOU_MODIFIED: File '{target.name}' disappeared before exclusive commit."
+            )
+        if last_err in (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION):
+            time.sleep(min(0.25, 0.04 * (attempt + 1)))
+            continue
+        raise ctypes.WinError(last_err)
+    else:
+        raise ctypes.WinError(last_err)
+
+    try:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY):
+            raise RuntimeError(
+                f"ERR_UFF_TOCTOU_MODIFIED: Target '{target.name}' is a symlink/reparse point or directory."
+            )
+
+        buf = ctypes.create_string_buffer(65536)
+        existing = bytearray()
+        while True:
+            n_read = wintypes.DWORD(0)
+            if not kernel32.ReadFile(handle, buf, len(buf), ctypes.byref(n_read), None):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if n_read.value == 0:
+                break
+            existing.extend(buf.raw[: n_read.value])
+
+        cur_sha = _sha256_bytes(bytes(existing))
+        if cur_sha != expected_existing_sha256:
+            raise RuntimeError(
+                f"ERR_UFF_TOCTOU_MODIFIED: File '{target.name}' changed on disk before exclusive write "
+                f"(expected {expected_existing_sha256}, got {cur_sha})."
+            )
+
+        def _rewrite_locked(payload: bytes) -> None:
+            if not kernel32.SetFilePointerEx(handle, 0, None, FILE_BEGIN):
+                raise ctypes.WinError(ctypes.get_last_error())
+            written = 0
+            total = len(payload)
+            while written < total:
+                chunk = payload[written : written + 65536]
+                n_out = wintypes.DWORD(0)
+                if not kernel32.WriteFile(handle, chunk, len(chunk), ctypes.byref(n_out), None) or n_out.value == 0:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                written += int(n_out.value)
+            if not kernel32.SetEndOfFile(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not kernel32.FlushFileBuffers(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+        try:
+            _rewrite_locked(data)
+        except Exception:
+            try:
+                _rewrite_locked(bytes(existing))
+            except Exception:
+                pass
+            raise
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def _atomic_write_bytes(
     target: Path,
     data: bytes,
@@ -8308,16 +8563,53 @@ def _atomic_write_bytes(
     must_not_exist: bool = False,
 ) -> None:
     """
-    Atomically write `data` to `target` with bounded retry on transient Windows sharing violations.
-    - When `must_not_exist=True`, uses kernel-atomic `O_CREAT | O_EXCL` so a concurrently created
-      file at `target` can NEVER be overwritten.
-    - When `expected_existing_sha256` is provided, re-verifies the target's on-disk SHA-256 on
-      EVERY retry iteration before `os.replace`, failing closed with `ERR_UFF_TOCTOU_MODIFIED`
-      if another process edited the file mid-retry.
+    Concurrency-safe write of `data` to `target`:
+    - When `must_not_exist=True`, writes complete bytes to a sibling temp file and publishes
+      via kernel-atomic `os.link(tmp, target)` (NTFS `CreateHardLinkW` / POSIX `link`), never
+      overwriting a concurrently created file and never unlinking `target` on failure; falls back
+      on non-hardlink filesystems to Win32 `CREATE_NEW` (`dwShareMode=0`) with in-handle
+      `FileDispositionInfo` delete-on-failure.
+    - When `expected_existing_sha256` is provided on Windows, holds a single exclusive kernel
+      handle (`dwShareMode=0`) across SHA-256 verification, rewrite, truncation, and flush (zero
+      check-then-replace TOCTOU window). On POSIX, coordinates with `fcntl.flock(LOCK_EX)`.
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     if must_not_exist:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        tmp = target.parent / f".{target.name}.sciorigin_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        try:
+            tmp.write_bytes(data)
+            try:
+                os.link(str(tmp), str(target))
+                return
+            except FileExistsError as exc:
+                raise RuntimeError(
+                    f"ERR_UFF_TOCTOU_MODIFIED: Target '{target.name}' was created concurrently before restore."
+                ) from exc
+            except OSError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if winerr in (80, 183):
+                    raise RuntimeError(
+                        f"ERR_UFF_TOCTOU_MODIFIED: Target '{target.name}' was created concurrently before restore."
+                    ) from exc
+                import errno as _errno
+
+                hardlink_unsupported = (winerr in (1, 50, 1142)) or (
+                    exc.errno in (_errno.EOPNOTSUPP, _errno.EXDEV, _errno.EMLINK, _errno.EPERM)
+                )
+                if not hardlink_unsupported:
+                    raise
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+        if os.name == "nt":
+            _win32_create_new_exclusive_write(target, data)
+            return
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         try:
             fd = os.open(str(target), flags, 0o600)
         except FileExistsError as exc:
@@ -8333,14 +8625,53 @@ def _atomic_write_bytes(
                 if n <= 0:
                     raise OSError(f"Short write to '{target.name}'")
                 written += n
+            os.fsync(fd)
             write_ok = True
         finally:
-            os.close(fd)
             if not write_ok:
                 try:
-                    target.unlink()
+                    st_fd = os.fstat(fd)
+                    st_path = os.lstat(str(target))
+                    if (st_fd.st_dev, st_fd.st_ino) == (st_path.st_dev, st_path.st_ino):
+                        os.unlink(str(target))
                 except OSError:
                     pass
+            os.close(fd)
+        return
+
+    if expected_existing_sha256 is not None:
+        if os.name == "nt":
+            _win32_exclusive_cas_write(target, data, expected_existing_sha256, retries=retries)
+            return
+        # POSIX: lock existing inode exclusively before verifying SHA-256 and rewriting
+        import fcntl
+
+        fd = os.open(str(target), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            existing = os.pread(fd, max(1, os.fstat(fd).st_size), 0) if os.fstat(fd).st_size > 0 else b""
+            cur_sha = _sha256_bytes(existing)
+            if cur_sha != expected_existing_sha256:
+                raise RuntimeError(
+                    f"ERR_UFF_TOCTOU_MODIFIED: File '{target.name}' changed on disk before exclusive write "
+                    f"(expected {expected_existing_sha256}, got {cur_sha})."
+                )
+            os.lseek(fd, 0, os.SEEK_SET)
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(f"Short write to '{target.name}'")
+                written += n
+            os.ftruncate(fd, len(data))
+            os.fsync(fd)
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
         return
 
     tmp = target.parent / f".{target.name}.sciorigin_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
@@ -8348,13 +8679,6 @@ def _atomic_write_bytes(
     last_exc: Optional[BaseException] = None
     try:
         for attempt in range(max(1, int(retries))):
-            if expected_existing_sha256 is not None:
-                cur_sha = _sha256_bytes(target.read_bytes()) if target.is_file() else None
-                if cur_sha != expected_existing_sha256:
-                    raise RuntimeError(
-                        f"ERR_UFF_TOCTOU_MODIFIED: File '{target.name}' changed on disk during write/retry "
-                        f"(expected {expected_existing_sha256}, got {cur_sha})."
-                    )
             try:
                 os.replace(tmp, target)
                 return
@@ -8401,8 +8725,9 @@ def _decode_text_preserving_meta(raw: bytes, *, label: str = "file") -> Tuple[st
             except UnicodeDecodeError:
                 continue
         if not enc:
-            raise ValueError(
-                f"ERR_UFF_ENCODING_UNSUPPORTED: Cannot strictly decode {label} (unsupported byte encoding)."
+            raise UffHygieneError(
+                "ERR_UFF_ENCODING_UNSUPPORTED",
+                f"Cannot strictly decode {label} (unsupported byte encoding).",
             )
     newline = "\r\n" if "\r\n" in text else "\n"
     has_trailing = text.endswith("\r\n") or text.endswith("\n")
@@ -8413,32 +8738,70 @@ def _encode_text_preserving_meta(text: str, encoding: str, bom: bytes) -> bytes:
     return bom + text.encode(encoding, errors="strict")
 
 
+class UffHygieneError(ValueError):
+    """Typed UFF hygiene error carrying a trusted machine code (never scraped from OS paths)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = str(code)
+        super().__init__(f"{self.code}: {message}")
+
+
 _STRICT_LINE_EOL_RE = re.compile(r"((?:[^\r\n]|\r(?!\n))*)(\r\n|\n|$)")
 _ALLOWED_UFF_CLEAN_FILE_NAMES = frozenset({"user_templates.xml", "MRFiles.ini", "OriginProjHistory.txt"})
 _ALLOWED_UFF_REG_SUBKEY_RE = re.compile(
     r"^Software\\(?:WOW6432Node\\)?OriginLab\\Origin[^\\]+\\International\\Dialogs\\(?:expGraph|expG2img|template_saveas)$",
     re.IGNORECASE,
 )
-_TYPED_ERR_CODE_RE = re.compile(r"\b(ERR_[A-Z0-9_]+)\b")
+_KNOWN_UFF_AUDIT_ERROR_CODES = frozenset(
+    {
+        "ERR_UFF_XML_UNSAFE",
+        "ERR_UFF_XML_ENCODING_UNSUPPORTED",
+        "ERR_UFF_ENCODING_UNSUPPORTED",
+        "ERR_UFF_XML_SPAN_MISMATCH",
+        "ERR_UFF_XML_VERIFY_FAILED",
+        "ERR_UFF_UNREADABLE",
+    }
+)
+_KNOWN_UFF_AUDIT_EXC_TYPES = frozenset(
+    {
+        "PermissionError",
+        "FileNotFoundError",
+        "IsADirectoryError",
+        "OSError",
+        "UnicodeDecodeError",
+        "LookupError",
+        "ParseError",
+        "ValueError",
+    }
+)
+_SAFE_ANON_CODES = _KNOWN_UFF_AUDIT_ERROR_CODES | _KNOWN_UFF_AUDIT_EXC_TYPES
 
 
-def _anonymize_uff_error_code(msg: str, filename: Optional[str] = None, exc_type_name: Optional[str] = None) -> str:
-    """
-    Emit a strictly path-free anonymized error summary (typed code or exception class + bare filename).
-    Never copies raw OS exception messages (which may contain spaced, UNC, or repr-escaped local paths).
-    """
-    m_code = _TYPED_ERR_CODE_RE.search(str(msg or ""))
-    code = m_code.group(1) if m_code else (exc_type_name or "ERR_UFF_UNREADABLE")
-    if filename:
-        return f"{filename}: {code}"
-    for known in ("user_templates.xml", "MRFiles.ini", "OriginProjHistory.txt"):
-        if known in str(msg or ""):
-            return f"{known}: {code}"
-    return code
+def _classify_uff_audit_exc(exc: BaseException) -> str:
+    """Return a strictly allowlisted error code or exception type name; never inspects raw exception text."""
+    if isinstance(exc, UffHygieneError) and exc.code in _KNOWN_UFF_AUDIT_ERROR_CODES:
+        return exc.code
+    tname = type(exc).__name__
+    if tname in _KNOWN_UFF_AUDIT_EXC_TYPES:
+        return tname
+    return "ERR_UFF_UNREADABLE"
+
+
+def _safe_anonymized_code(raw_code: Optional[str]) -> str:
+    s = str(raw_code or "").strip()
+    return s if s in _SAFE_ANON_CODES else "ERR_UFF_UNREADABLE"
 
 
 def anonymize_uff_audit_report(audit: Dict[str, Any]) -> Dict[str, Any]:
-    """Derive a strictly path-free anonymized report from an existing `audit_origin_uff_hygiene` snapshot."""
+    """
+    Derive a strictly path-free anonymized report from an existing `audit_origin_uff_hygiene` snapshot.
+    Never scrapes raw exception messages or OS paths; reads only closed-allowlist `error_code` fields.
+    """
+    sec_files = {
+        "templates": "user_templates.xml",
+        "recent_files": "MRFiles.ini",
+        "project_history": "OriginProjHistory.txt",
+    }
     out: Dict[str, Any] = {
         "status": audit.get("status"),
         "audit_mode": audit.get("audit_mode", "static"),
@@ -8449,33 +8812,76 @@ def anonymize_uff_audit_report(audit: Dict[str, Any]) -> Dict[str, Any]:
         "has_pollution": audit.get("has_pollution"),
         "total_polluted_items": audit.get("total_polluted_items"),
         "informational_external_items": audit.get("informational_external_items"),
-        "audit_errors": [_anonymize_uff_error_code(e) for e in (audit.get("audit_errors") or [])],
+        "audit_errors": [],
     }
-    sec_files = {
-        "templates": "user_templates.xml",
-        "recent_files": "MRFiles.ini",
-        "project_history": "OriginProjHistory.txt",
-    }
+    anon_errors: List[str] = []
     for sec in ("templates", "recent_files", "project_history", "stray_exports", "registry_pathtrack"):
         src = audit.get(sec)
         if not isinstance(src, dict):
             continue
         clean_sec: Dict[str, Any] = {}
+        fname = sec_files.get(sec)
+        has_err = (src.get("status") == "unreadable") or ("error" in src) or ("error_code" in src)
+        safe_code = _safe_anonymized_code(src.get("error_code")) if has_err else None
         for k, v in src.items():
-            if k in ("removed_samples", "kept_external_samples", "files", "plans"):
+            if k in ("removed_samples", "kept_external_samples", "files", "plans", "error", "error_code"):
                 continue
-            if k == "error" and isinstance(v, str):
-                clean_sec[k] = _anonymize_uff_error_code(v, filename=sec_files.get(sec))
-            else:
-                clean_sec[k] = v
+            clean_sec[k] = v
+        if has_err and safe_code is not None:
+            clean_sec["error_code"] = safe_code
+            err_entry = f"{fname}: {safe_code}" if fname else safe_code
+            clean_sec["error"] = err_entry
+            anon_errors.append(err_entry)
         out[sec] = clean_sec
+    if not anon_errors and (audit.get("audit_errors") or []):
+        anon_errors = ["ERR_UFF_UNREADABLE"] * len(audit.get("audit_errors") or [])
+    out["audit_errors"] = anon_errors
     return out
+
+
+def _win_ordinal_equal(a: str, b: str) -> bool:
+    """
+    Windows NTFS ordinal case-insensitive string equality via Win32 `CompareStringOrdinal`
+    (treats `'K'` == `'k'` and `'K'` != `'K'` U+212A, matching Windows kernel rules).
+    Falls back to pure-ASCII case-folding when simulating Windows paths on non-Windows hosts.
+    """
+    if len(a) != len(b):
+        return False
+    if a == b:
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CompareStringOrdinal.restype = ctypes.c_int
+            kernel32.CompareStringOrdinal.argtypes = [
+                wintypes.LPCWSTR, ctypes.c_int, wintypes.LPCWSTR, ctypes.c_int, wintypes.BOOL,
+            ]
+            return int(kernel32.CompareStringOrdinal(a, len(a), b, len(b), True)) == 2
+        except Exception:
+            pass
+    # Pure ASCII case-fold fallback (never folds non-ASCII like U+212A Kelvin sign into 'k')
+    for ca, cb in zip(a, b):
+        if ca == cb:
+            continue
+        oa = ord(ca)
+        ob = ord(cb)
+        if 65 <= oa <= 90:
+            oa += 32
+        if 65 <= ob <= 90:
+            ob += 32
+        if oa != ob:
+            return False
+    return True
 
 
 def _norm_path_for_prefix(raw: Union[str, Path], *, _is_windows: Optional[bool] = None) -> str:
     """
     Lexically normalize a path (collapsing `..` and `.` segments via `ntpath`/`posixpath`)
-    for safe root-containment comparisons without crossing platform separator conventions.
+    preserving original Unicode characters (never using Python `.lower()`, which falsely folds
+    non-ASCII characters such as Kelvin sign `K` U+212A into `'k'`).
     """
     win = (os.name == "nt") if _is_windows is None else bool(_is_windows)
     s = str(raw or "").strip()
@@ -8485,7 +8891,7 @@ def _norm_path_for_prefix(raw: Union[str, Path], *, _is_windows: Optional[bool] 
         s = ntpath.normpath(s.replace("/", "\\"))
         if len(s) > 3:
             s = s.rstrip("\\")
-        return s.lower()
+        return s
     s = posixpath.normpath(s)
     if len(s) > 1:
         s = s.rstrip("/")
@@ -8503,12 +8909,16 @@ def _path_under_root(
     r_norm = _norm_path_for_prefix(root, _is_windows=win)
     if not c_norm or not r_norm:
         return False
+    if win:
+        if _win_ordinal_equal(c_norm, r_norm):
+            return True
+        prefix = r_norm if r_norm.endswith("\\") else (r_norm + "\\")
+        return len(c_norm) >= len(prefix) and _win_ordinal_equal(c_norm[: len(prefix)], prefix)
     if c_norm == r_norm:
         return True
-    sep = "\\" if win else "/"
-    if r_norm == sep:
-        return c_norm.startswith(sep)
-    return c_norm.startswith(r_norm.rstrip(sep) + sep)
+    if r_norm == "/":
+        return c_norm.startswith("/")
+    return c_norm.startswith(r_norm.rstrip("/") + "/")
 
 
 def _is_unc_or_unmounted_path(raw_path: str) -> bool:
@@ -9006,12 +9416,18 @@ def _analyze_and_patch_user_templates_xml(
     before_sha = _sha256_bytes(raw_bytes)
     text, enc, bom, _nl, _trail = _decode_text_preserving_meta(raw_bytes, label=xml_path.name)
     if re.search(r"<!(?:DOCTYPE|ENTITY)\b", text, re.IGNORECASE):
-        raise ValueError(f"ERR_UFF_XML_UNSAFE: Refusing XML containing DOCTYPE/ENTITY declarations: {xml_path}")
+        raise UffHygieneError(
+            "ERR_UFF_XML_UNSAFE",
+            f"Refusing XML containing DOCTYPE/ENTITY declarations: {xml_path}",
+        )
 
     try:
         root = ET.fromstring(raw_bytes)
     except LookupError as exc:
-        raise ValueError(f"ERR_UFF_XML_ENCODING_UNSUPPORTED: Unknown XML encoding in {xml_path.name}: {exc}") from exc
+        raise UffHygieneError(
+            "ERR_UFF_XML_ENCODING_UNSUPPORTED",
+            f"Unknown XML encoding in {xml_path.name}: {exc}",
+        ) from exc
     counts = {
         "total": 0,
         "uff_native": 0,
@@ -9036,13 +9452,17 @@ def _analyze_and_patch_user_templates_xml(
         sec_rx = re.compile(_XML_SECTION_RE_TEMPLATE.format(tag=re.escape(sec_tag)), re.DOTALL)
         m_sec = sec_rx.search(text)
         if m_sec is None:
-            raise ValueError(f"ERR_UFF_XML_SPAN_MISMATCH: Could not locate <{sec_tag}> section span in {xml_path.name}.")
+            raise UffHygieneError(
+                "ERR_UFF_XML_SPAN_MISMATCH",
+                f"Could not locate <{sec_tag}> section span in {xml_path.name}.",
+            )
         body_start = m_sec.start(2)
         body_text = m_sec.group(2)
         t_matches = list(_XML_T_NODE_RE.finditer(body_text))
         if len(t_matches) != len(et_nodes):
-            raise ValueError(
-                f"ERR_UFF_XML_SPAN_MISMATCH: Section <{sec_tag}> regex matched {len(t_matches)} <T> nodes vs ET {len(et_nodes)}."
+            raise UffHygieneError(
+                "ERR_UFF_XML_SPAN_MISMATCH",
+                f"Section <{sec_tag}> regex matched {len(t_matches)} <T> nodes vs ET {len(et_nodes)}.",
             )
 
         kept_canon: List[bytes] = []
@@ -9052,8 +9472,9 @@ def _analyze_and_patch_user_templates_xml(
             label = str(et_node.attrib.get("Label") or "")
             raw_p = str(et_node.findtext("Path") or "").strip()
             if str(reparsed_t.attrib.get("Label") or "") != label or str(reparsed_t.findtext("Path") or "").strip() != raw_p:
-                raise ValueError(
-                    f"ERR_UFF_XML_SPAN_MISMATCH: Span/ET node mismatch for Label={label!r} in <{sec_tag}>."
+                raise UffHygieneError(
+                    "ERR_UFF_XML_SPAN_MISMATCH",
+                    f"Span/ET node mismatch for Label={label!r} in <{sec_tag}>.",
                 )
             cls, full_disp = _classify_user_template_entry(
                 label=label,
@@ -9106,7 +9527,7 @@ def _analyze_and_patch_user_templates_xml(
         cursor = 0
         for s_i, e_i in sorted(spans_to_delete):
             if s_i < cursor:
-                raise ValueError("ERR_UFF_XML_SPAN_MISMATCH: Overlapping XML deletion spans.")
+                raise UffHygieneError("ERR_UFF_XML_SPAN_MISMATCH", "Overlapping XML deletion spans.")
             chunks.append(text[cursor:s_i])
             cursor = e_i
         chunks.append(text[cursor:])
@@ -9119,9 +9540,10 @@ def _analyze_and_patch_user_templates_xml(
             sec_v = verify_root.find(sec_tag)
             got_list = [ET.tostring(t, encoding="utf-8") for t in (sec_v.findall("T") if sec_v is not None else [])]
             if got_list != exp_list:
-                raise ValueError(
-                    f"ERR_UFF_XML_VERIFY_FAILED: Post-splice verification failed for <{sec_tag}> "
-                    f"(expected {len(exp_list)} kept nodes, got {len(got_list)})."
+                raise UffHygieneError(
+                    "ERR_UFF_XML_VERIFY_FAILED",
+                    f"Post-splice verification failed for <{sec_tag}> "
+                    f"(expected {len(exp_list)} kept nodes, got {len(got_list)}).",
                 )
 
     external_total = (
@@ -9201,13 +9623,16 @@ def _analyze_and_patch_mrfiles_ini(
             m_f = _INI_FILE_ENTRY_RE.match(ln)
             if m_f:
                 total_entries += 1
-                val = m_f.group(2).strip()
+                eq_sep = m_f.group(2)
+                raw_rhs = m_f.group(3)
+                val = raw_rhs.strip(" \t")
+                has_ctrl = any(ord(ch) < 32 for ch in raw_rhs)
                 reason: Optional[str] = None
                 if _is_automation_temp_path(val) or _matches_any_external_root(val, include_external_roots):
                     reason = "automation_or_selected_external"
-                elif cur_sec_low == "[recent graphs]" and remove_all_external and Path(val).is_absolute() and not _path_under_root(val, uff_root):
+                elif cur_sec_low == "[recent graphs]" and remove_all_external and (not has_ctrl) and Path(val).is_absolute() and not _path_under_root(val, uff_root):
                     reason = "external_graph_template"
-                elif val and not _is_unc_or_unmounted_path(val) and Path(val).is_absolute():
+                elif val and (not has_ctrl) and not _is_unc_or_unmounted_path(val) and Path(val).is_absolute():
                     try:
                         if not Path(val).exists():
                             reason = "missing_target"
@@ -9217,7 +9642,7 @@ def _analyze_and_patch_mrfiles_ini(
                     removed.append({"section": cur_sec_low, "path": val, "reason": reason})
                 else:
                     sec_file_idx += 1
-                    out_chunks.append(f"File{sec_file_idx}={m_f.group(2)}{eol}")
+                    out_chunks.append(f"File{sec_file_idx}{eq_sep}{raw_rhs}{eol}")
                 continue
         out_chunks.append(ln + eol)
 
@@ -9263,10 +9688,11 @@ def _analyze_and_patch_proj_history(
     kept_chunks: List[str] = []
     removed: List[str] = []
     for ln, eol in line_pairs:
-        m = _HISTORY_LINE_RE.match(ln.strip())
-        path_part = m.group(2).strip() if m else ln.strip()
+        ln_trim = ln.strip(" \t")
+        m = _HISTORY_LINE_RE.match(ln_trim)
+        path_part = m.group(2).strip(" \t") if m else ln_trim
         if _is_automation_temp_path(path_part) or _matches_any_external_root(path_part, include_external_roots):
-            removed.append(ln.strip())
+            removed.append(ln_trim)
         else:
             kept_chunks.append(ln + eol)
 
@@ -9395,13 +9821,10 @@ def audit_origin_uff_hygiene(
             remove_all_external=bool(remove_all_external),
         )
     except (ValueError, ET.ParseError, LookupError, OSError) as exc:
-        err_s = (
-            str(exc)
-            if include_details
-            else _anonymize_uff_error_code(str(exc), filename="user_templates.xml", exc_type_name=type(exc).__name__)
-        )
+        safe_code = _classify_uff_audit_exc(exc)
+        err_s = str(exc) if include_details else f"user_templates.xml: {safe_code}"
         audit_errors.append(f"user_templates.xml: {err_s}" if include_details else err_s)
-        tpl_info = {"exists": True, "status": "unreadable", "error": err_s}
+        tpl_info = {"exists": True, "status": "unreadable", "error": err_s, "error_code": safe_code}
 
     try:
         mru_info = _analyze_and_patch_mrfiles_ini(
@@ -9411,13 +9834,10 @@ def audit_origin_uff_hygiene(
             remove_all_external=bool(remove_all_external),
         )
     except (ValueError, LookupError, OSError) as exc:
-        err_s = (
-            str(exc)
-            if include_details
-            else _anonymize_uff_error_code(str(exc), filename="MRFiles.ini", exc_type_name=type(exc).__name__)
-        )
+        safe_code = _classify_uff_audit_exc(exc)
+        err_s = str(exc) if include_details else f"MRFiles.ini: {safe_code}"
         audit_errors.append(f"MRFiles.ini: {err_s}" if include_details else err_s)
-        mru_info = {"exists": True, "status": "unreadable", "error": err_s}
+        mru_info = {"exists": True, "status": "unreadable", "error": err_s, "error_code": safe_code}
 
     try:
         hist_info = _analyze_and_patch_proj_history(
@@ -9425,13 +9845,10 @@ def audit_origin_uff_hygiene(
             include_external_roots=ext_roots,
         )
     except (ValueError, LookupError, OSError) as exc:
-        err_s = (
-            str(exc)
-            if include_details
-            else _anonymize_uff_error_code(str(exc), filename="OriginProjHistory.txt", exc_type_name=type(exc).__name__)
-        )
+        safe_code = _classify_uff_audit_exc(exc)
+        err_s = str(exc) if include_details else f"OriginProjHistory.txt: {safe_code}"
         audit_errors.append(f"OriginProjHistory.txt: {err_s}" if include_details else err_s)
-        hist_info = {"exists": True, "status": "unreadable", "error": err_s}
+        hist_info = {"exists": True, "status": "unreadable", "error": err_s, "error_code": safe_code}
 
     stray_info = _analyze_stray_mangled_exports(resolved_uff)
     reg_info = _analyze_registry_pathtracks(
@@ -9466,6 +9883,8 @@ def audit_origin_uff_hygiene(
     }
     if tpl_info.get("error"):
         tpl_summary["error"] = str(tpl_info["error"])
+    if tpl_info.get("error_code"):
+        tpl_summary["error_code"] = str(tpl_info["error_code"])
     mru_summary: Dict[str, Any] = {
         "exists": bool(mru_info.get("exists")),
         "status": str(mru_info.get("status") or "ok"),
@@ -9474,6 +9893,8 @@ def audit_origin_uff_hygiene(
     }
     if mru_info.get("error"):
         mru_summary["error"] = str(mru_info["error"])
+    if mru_info.get("error_code"):
+        mru_summary["error_code"] = str(mru_info["error_code"])
     hist_summary: Dict[str, Any] = {
         "exists": bool(hist_info.get("exists")),
         "status": str(hist_info.get("status") or "ok"),
@@ -9482,6 +9903,8 @@ def audit_origin_uff_hygiene(
     }
     if hist_info.get("error"):
         hist_summary["error"] = str(hist_info["error"])
+    if hist_info.get("error_code"):
+        hist_summary["error_code"] = str(hist_info["error_code"])
     stray_summary: Dict[str, Any] = {"count": int(stray_info.get("count") or 0)}
     reg_summary: Dict[str, Any] = {
         "checked_keys": int(reg_info.get("checked_keys") or 0),
@@ -9880,19 +10303,28 @@ def rollback_origin_uff(
     man_uff_real = Path(os.path.realpath(str(man_uff_p))).resolve()
 
     # Bind manifest uff_dir strictly against explicit --uff-root or discovered Origin User Files folders
+    # via kernel file identity (`os.path.samefile`, immune to Unicode Kelvin `K` vs `K` & case differences).
     allowed_uff_reals: List[Path] = []
     if uff_dir is not None and str(uff_dir).strip():
-        allowed_uff_reals.append(Path(os.path.realpath(str(Path(str(uff_dir).strip())))).resolve())
+        cand_au = Path(str(uff_dir).strip())
+        if cand_au.is_dir():
+            allowed_uff_reals.append(Path(os.path.realpath(str(cand_au))).resolve())
     else:
         disc_u, _ = discover_origin_user_files_dirs()
         for du in disc_u:
             try:
-                allowed_uff_reals.append(Path(os.path.realpath(str(du))).resolve())
+                if du.is_dir():
+                    allowed_uff_reals.append(Path(os.path.realpath(str(du))).resolve())
             except OSError:
                 continue
-    if not allowed_uff_reals or not any(
-        _norm_path_for_prefix(man_uff_real) == _norm_path_for_prefix(au) for au in allowed_uff_reals
-    ):
+
+    def _same_dir_identity(p1: Path, p2: Path) -> bool:
+        try:
+            return p1.is_dir() and p2.is_dir() and os.path.samefile(p1, p2)
+        except OSError:
+            return False
+
+    if not allowed_uff_reals or not any(_same_dir_identity(man_uff_real, au) for au in allowed_uff_reals):
         raise ValueError(
             f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Manifest uff_dir '{man_uff_real}' does not match any authorized Origin UFF directory."
         )
@@ -9913,14 +10345,32 @@ def rollback_origin_uff(
         if expected_raw.is_symlink():
             raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Managed UFF file slot is a symlink: {expected_raw}")
         fp_raw = Path(str(item["target_path"]))
-        if fp_raw.is_symlink() or fp_raw.name != lbl:
+        if fp_raw.is_symlink():
+            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Rollback target cannot be a symlink: {fp_raw}")
+        # All managed filenames are pure ASCII; allow Windows ASCII case variants (e.g. MRFILES.INI)
+        # while strictly rejecting non-ASCII homoglyphs or arbitrary filenames.
+        name_ok = (
+            (fp_raw.name.isascii() and fp_raw.name.lower() == lbl.lower())
+            if os.name == "nt"
+            else (fp_raw.name == lbl)
+        )
+        if not name_ok:
             raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Rollback target must match managed filename {lbl!r}: {fp_raw}")
-        fp = Path(os.path.realpath(str(fp_raw))).resolve()
-        expected_fp = Path(os.path.realpath(str(expected_raw))).resolve()
-        if _norm_path_for_prefix(fp) != _norm_path_for_prefix(expected_fp) or not _path_under_root(fp, man_uff_real):
+        if not _same_dir_identity(fp_raw.parent, man_uff_real):
             raise ValueError(
-                f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Rollback target '{fp}' escapes manifest UFF '{man_uff_real}' or mismatches label {lbl!r}."
+                f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Rollback target '{fp_raw}' escapes authorized UFF '{man_uff_real}'."
             )
+        fp = man_uff_real / fp_raw.name
+        if fp.is_symlink():
+            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Managed UFF file slot is a symlink: {fp}")
+        if fp.exists() and expected_raw.exists():
+            try:
+                if not os.path.samefile(fp, expected_raw):
+                    raise ValueError(
+                        f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Rollback target '{fp}' does not match managed slot '{expected_raw}'."
+                    )
+            except OSError as exc:
+                raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Cannot verify rollback target identity: {exc}") from exc
         blob_p = _safe_vault_blob(str(item["backup_blob"]))
         if not blob_p.is_file():
             raise FileNotFoundError(f"ERR_UFF_BACKUP_CORRUPT: Missing backup blob {blob_p}")
@@ -9947,15 +10397,13 @@ def rollback_origin_uff(
         orig_raw = Path(str(item["original_path"]))
         if orig_raw.is_symlink() or not _STRAY_MANGLED_EXPORT_RE.match(orig_raw.name):
             raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Quarantined restore target is invalid or a symlink: {orig_raw}")
-        expected_q_raw = man_uff_real / orig_raw.name
-        if expected_q_raw.is_symlink():
-            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Quarantined restore slot is a symlink: {expected_q_raw}")
-        orig_p = Path(os.path.realpath(str(orig_raw))).resolve()
-        expected_q_p = Path(os.path.realpath(str(expected_q_raw))).resolve()
-        if _norm_path_for_prefix(orig_p) != _norm_path_for_prefix(expected_q_p) or not _path_under_root(orig_p, man_uff_real):
+        if not _same_dir_identity(orig_raw.parent, man_uff_real):
             raise ValueError(
-                f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Quarantined restore target '{orig_p}' must be a top-level stray export inside '{man_uff_real}'."
+                f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Quarantined restore target '{orig_raw}' escapes authorized UFF '{man_uff_real}'."
             )
+        orig_p = man_uff_real / orig_raw.name
+        if orig_p.is_symlink():
+            raise ValueError(f"ERR_UFF_ROLLBACK_TARGET_ESCAPE: Quarantined restore slot is a symlink: {orig_p}")
         q_blob = _safe_vault_blob(str(item["quarantine_blob"]))
         if not q_blob.is_file():
             raise FileNotFoundError(f"ERR_UFF_BACKUP_CORRUPT: Missing quarantine blob {q_blob}")

@@ -337,10 +337,61 @@ class TestV971UffHygiene(unittest.TestCase):
         finally:
             wd.stop()
 
-        # Creation-time mismatch must refuse TerminateProcess (PID-reuse protection)
-        with mock.patch.object(oc, "_query_win32_process_creation_time_and_exe", return_value=(999999, "C:\\Origin64.exe")):
-            if os.name == "nt":
+        # Creation-time mismatch must refuse TerminateProcess on the single pinned Win32 handle
+        if os.name == "nt":
+            import ctypes
+
+            class _FakeFn:
+                def __init__(self, impl):
+                    self._impl = impl
+                    self.restype = None
+                    self.argtypes = None
+
+                def __call__(self, *args):
+                    return self._impl(*args)
+
+            calls: list[tuple] = []
+
+            def _make_fake_k32(ct_val: int, exe_path: str):
+                def _open(access, inherit, pid):
+                    calls.append(("OpenProcess", access, pid))
+                    return 0xBEEF
+
+                def _get_times(h, ct_ptr, _et, _kt, _ut):
+                    calls.append(("GetProcessTimes", h))
+                    ct_struct = ct_ptr._obj
+                    ct_struct.dwLowDateTime = ct_val & 0xFFFFFFFF
+                    ct_struct.dwHighDateTime = (ct_val >> 32) & 0xFFFFFFFF
+                    return 1
+
+                def _query_img(h, _flags, buf, size_ptr):
+                    calls.append(("QueryFullProcessImageNameW", h))
+                    buf.value = exe_path
+                    size_ptr._obj.value = len(exe_path)
+                    return 1
+
+                def _term(h, code):
+                    calls.append(("TerminateProcess", h, code))
+                    return 1
+
+                def _close(h):
+                    calls.append(("CloseHandle", h))
+                    return 1
+
+                return types.SimpleNamespace(
+                    OpenProcess=_FakeFn(_open),
+                    GetProcessTimes=_FakeFn(_get_times),
+                    QueryFullProcessImageNameW=_FakeFn(_query_img),
+                    TerminateProcess=_FakeFn(_term),
+                    CloseHandle=_FakeFn(_close),
+                )
+
+            with mock.patch.object(ctypes, "WinDLL", return_value=_make_fake_k32(999999, "C:\\Origin64.exe")):
                 self.assertFalse(oc._terminate_owned_origin_pid(12345, expected_creation_time=111111))
+            self.assertIn(("OpenProcess", 0x1001, 12345), calls)
+            self.assertIn(("GetProcessTimes", 0xBEEF), calls)
+            self.assertIn(("CloseHandle", 0xBEEF), calls)
+            self.assertFalse(any(c[0] == "TerminateProcess" for c in calls))
 
     def test_08_clean_origin_uff_byte_preserving_and_3state_rollback(self):
         with tempfile.TemporaryDirectory(prefix="uff_hyg_fixture_") as td:
@@ -872,7 +923,9 @@ class TestV971UffHygiene(unittest.TestCase):
             uff.mkdir()
             (uff / "OIMG.INI").write_text("[TIF]\r\nDotsPerInch=600\r\n", encoding="utf-8")
             empty_inv = oc.OriginProcessInventory(status="complete", processes=(), errors=())
-            one_inv = oc.OriginProcessInventory(status="complete", processes=(oc.OriginProcessInfo(pid=555),), errors=())
+            one_inv = oc.OriginProcessInventory(
+                status="complete", processes=(oc.OriginProcessInfo(pid=555, creation_time_100ns=100),), errors=()
+            )
             inv_calls = [empty_inv, one_inv, empty_inv]
 
             class _LateForeignWd:
@@ -1049,27 +1102,71 @@ class TestV971UffHygiene(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
                 oc.rollback_origin_uff(backup_id="tampered_rb", uff_dir=real_uff, vault_dir=vault, apply=False)
 
-        # 4. Blocker #4: _atomic_write_bytes re-verifies SHA-256 on every retry AND must_not_exist uses O_CREAT|O_EXCL
+        # 4. Blocker #4: Kernel-exclusive CAS write detects concurrent edits across retries AND must_not_exist uses atomic link
         with tempfile.TemporaryDirectory(prefix="uff_hyg_r3_atom_") as td:
             t_file = Path(td) / "target.ini"
             t_file.write_bytes(b"INITIAL_V1")
             init_sha = _sha(t_file)
-            orig_replace = os.replace
-            calls = {"n": 0}
 
-            def _fail_once_and_mutate(src, dst):
-                calls["n"] += 1
-                if calls["n"] == 1:
-                    t_file.write_bytes(b"CONCURRENT_USER_EDIT")
-                    raise PermissionError("sharing violation")
-                return orig_replace(src, dst)
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
 
-            with mock.patch("os.replace", side_effect=_fail_once_and_mutate):
+                # Hold a REAL exclusive Windows kernel handle on t_file, edit its contents, then release
+                # while _atomic_write_bytes is retrying past ERROR_SHARING_VIOLATION!
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.CreateFileW.restype = wintypes.HANDLE
+                k32.CreateFileW.argtypes = [
+                    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                    wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+                ]
+                k32.SetFilePointerEx.restype = wintypes.BOOL
+                k32.SetFilePointerEx.argtypes = [
+                    wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
+                ]
+                k32.WriteFile.restype = wintypes.BOOL
+                k32.WriteFile.argtypes = [
+                    wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+                    ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+                ]
+                k32.SetEndOfFile.restype = wintypes.BOOL
+                k32.SetEndOfFile.argtypes = [wintypes.HANDLE]
+                k32.CloseHandle.restype = wintypes.BOOL
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+                lock_held = threading.Event()
+
+                def _concurrent_editor():
+                    h = k32.CreateFileW(str(t_file), 0xC0000000, 0, None, 3, 0x80, None)
+                    lock_held.set()
+                    try:
+                        import time as _t
+
+                        _t.sleep(0.06)
+                        payload = b"CONCURRENT_USER_EDIT"
+                        n_out = wintypes.DWORD(0)
+                        k32.SetFilePointerEx(h, 0, None, 0)
+                        k32.WriteFile(h, payload, len(payload), ctypes.byref(n_out), None)
+                        k32.SetEndOfFile(h)
+                    finally:
+                        k32.CloseHandle(h)
+
+                ed_th = threading.Thread(target=_concurrent_editor)
+                ed_th.start()
+                self.assertTrue(lock_held.wait(timeout=2.0))
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "ERR_UFF_TOCTOU_MODIFIED"):
+                        oc._atomic_write_bytes(t_file, b"STALE_CLEAN", retries=8, expected_existing_sha256=init_sha)
+                finally:
+                    ed_th.join(timeout=2.0)
+                self.assertEqual(t_file.read_bytes(), b"CONCURRENT_USER_EDIT")
+            else:
+                t_file.write_bytes(b"CONCURRENT_USER_EDIT")
                 with self.assertRaisesRegex(RuntimeError, "ERR_UFF_TOCTOU_MODIFIED"):
                     oc._atomic_write_bytes(t_file, b"STALE_CLEAN", retries=3, expected_existing_sha256=init_sha)
-            self.assertEqual(t_file.read_bytes(), b"CONCURRENT_USER_EDIT")
+                self.assertEqual(t_file.read_bytes(), b"CONCURRENT_USER_EDIT")
 
-            # must_not_exist=True refuses overwriting existing file atomically
+            # must_not_exist=True refuses overwriting existing file atomically via os.link
             with self.assertRaisesRegex(RuntimeError, "ERR_UFF_TOCTOU_MODIFIED"):
                 oc._atomic_write_bytes(t_file, b"RESTORE_QUAR", must_not_exist=True)
             self.assertEqual(t_file.read_bytes(), b"CONCURRENT_USER_EDIT")
@@ -1077,12 +1174,15 @@ class TestV971UffHygiene(unittest.TestCase):
             oc._atomic_write_bytes(new_file, b"FRESH_RESTORED", must_not_exist=True)
             self.assertEqual(new_file.read_bytes(), b"FRESH_RESTORED")
 
-        # 5. Blocker #5: Lone CR (\r) inside line is preserved verbatim (never dropped before \r!)
+        # 5. Blocker #5: Lone CR (\r) inside line is preserved verbatim (REAL Path.exists, zero mock!)
         with tempfile.TemporaryDirectory(prefix="uff_hyg_r3_cr_") as td:
-            uff = Path(td) / "UFF"
+            base = Path(td)
+            uff = base / "UFF"
             uff.mkdir()
+            real_opju = base / "real.opju"
+            real_opju.write_bytes(b"CPYUA_REAL")
             hist_raw = (
-                "2026-12-20 D:\\Work\\real.opju\rnote_after_cr\n"
+                f"2026-12-20 {real_opju}\rnote_after_cr\n"
                 "2026-12-28 C:\\Users\\demo\\AppData\\Local\\Temp\\sciorigin_cr\\tmp.opju\r\n"
             )
             (uff / "OriginProjHistory.txt").write_bytes(b"\xef\xbb\xbf" + hist_raw.encode("utf-8"))
@@ -1090,21 +1190,22 @@ class TestV971UffHygiene(unittest.TestCase):
             self.assertEqual(hp["total_lines"], 2)
             self.assertEqual(hp["polluted_count"], 1)
             patched_hist = hp["patched_bytes"][3:].decode("utf-8")
-            self.assertEqual(patched_hist, "2026-12-20 D:\\Work\\real.opju\rnote_after_cr\n")
+            self.assertEqual(patched_hist, f"2026-12-20 {real_opju}\rnote_after_cr\n")
 
             mr_raw = (
                 "[Recent File List]\r\n"
-                "File1=D:\\Work\\real.opju\rtag\n"
-                "File2=C:\\Users\\demo\\AppData\\Local\\Temp\\sciorigin_cr\\tmp.opju\r\n"
+                f"File1={real_opju}\rtag\n"
+                "File2=\rkeep\n"
+                "File3=C:\\Users\\demo\\AppData\\Local\\Temp\\sciorigin_cr\\tmp.opju\r\n"
             )
             (uff / "MRFiles.ini").write_bytes(b"\xff\xfe" + mr_raw.encode("utf-16-le"))
-            with mock.patch.object(Path, "exists", return_value=True):
-                mp = oc._analyze_and_patch_mrfiles_ini(
-                    uff / "MRFiles.ini", uff_root=uff, include_external_roots=[], remove_all_external=False
-                )
+            mp = oc._analyze_and_patch_mrfiles_ini(
+                uff / "MRFiles.ini", uff_root=uff, include_external_roots=[], remove_all_external=False
+            )
             self.assertEqual(mp["polluted_count"], 1)
             patched_mr = mp["patched_bytes"][2:].decode("utf-16-le")
-            self.assertIn("File1=D:\\Work\\real.opju\rtag\n", patched_mr)
+            self.assertIn(f"File1={real_opju}\rtag\n", patched_mr)
+            self.assertIn("File2=\rkeep\n", patched_mr)
 
         # 6. Blocker #6: Anonymized audit strips spaced/UNC/repr-escaped OS paths (verified on parsed JSON values!)
         def _collect_strings(obj):
@@ -1157,6 +1258,278 @@ class TestV971UffHygiene(unittest.TestCase):
             patched = hp["patched_bytes"][3:].decode("utf-8")
             self.assertIn(esc_path, patched)
             self.assertNotIn(in_path, patched)
+
+    def test_18_round4_blockers_all_5_astra_counterexamples_and_pinned_handle_mock(self):
+        # 1a. Blocker #1a: Unicode Kelvin sign 'K' (U+212A) MUST NOT match 'K' in path containment or rollback!
+        self.assertFalse(oc._path_under_root("D:\\Work\\\u212a\\MRFiles.ini", "D:\\Work\\K", _is_windows=True))
+        self.assertTrue(oc._path_under_root("D:\\Work\\k\\MRFiles.ini", "D:\\Work\\K", _is_windows=True))
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r4_kelvin_") as td:
+            base = Path(td)
+            dir_k = base / "K"
+            dir_kelvin = base / "\u212a"
+            dir_k.mkdir()
+            dir_kelvin.mkdir()
+            vault = base / "Vault"
+            bdir = vault / "kelvin_escape"
+            (bdir / "before").mkdir(parents=True)
+            b_data = b"BEFORE_KELVIN"
+            (bdir / "before" / "0001.blob").write_bytes(b_data)
+            b_sha = hashlib.sha256(b_data).hexdigest()
+            (dir_kelvin / "MRFiles.ini").write_bytes(b_data)
+            (bdir / "manifest.json").write_text(
+                json.dumps({
+                    "schema_version": 1, "backup_id": "kelvin_escape", "uff_dir": str(dir_kelvin),
+                    "files": [{"label": "MRFiles.ini", "target_path": str(dir_kelvin / "MRFiles.ini"), "backup_blob": "before/0001.blob", "before_sha256": b_sha, "after_sha256": b_sha}],
+                }),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "ERR_UFF_ROLLBACK_TARGET_ESCAPE"):
+                oc.rollback_origin_uff(backup_id="kelvin_escape", uff_dir=dir_k, vault_dir=vault, apply=False)
+
+        # 1b. Blocker #1b: Legitimate Windows uppercase MRFILES.INI round-trips through clean -> rollback cleanly!
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory(prefix="uff_hyg_r4_upper_") as td:
+                base = Path(td)
+                uff = base / "UFF"
+                uff.mkdir()
+                vault = base / "Vault"
+                user_opju = base / "RealProj.opju"
+                user_opju.write_bytes(b"CPYUA_REAL")
+                upper_mr = uff / "MRFILES.INI"
+                orig_mr_bytes = b"\xff\xfe" + (
+                    "[Recent File List]\r\n"
+                    "File1=C:\\Users\\demo\\AppData\\Local\\Temp\\sciorigin_up\\bad.opju\r\n"
+                    f"File2={user_opju}\r\n"
+                ).encode("utf-16-le")
+                upper_mr.write_bytes(orig_mr_bytes)
+                empty_inv = lambda: oc.OriginProcessInventory(status="complete", processes=(), errors=())
+                cl = oc.clean_origin_uff(uff_dir=uff, vault_dir=vault, apply=True, clean_registry=False, inventory_fn=empty_inv)
+                self.assertEqual(cl["status"], "applied")
+                rb = oc.rollback_origin_uff(backup_id=cl["backup_id"], uff_dir=uff, vault_dir=vault, apply=True, inventory_fn=empty_inv)
+                self.assertEqual(rb["status"], "restored")
+                self.assertEqual(upper_mr.read_bytes(), orig_mr_bytes)
+
+        # 2. Blocker #2: Kernel-exclusive CAS write truncates cleanly AND must_not_exist fallback never blind-unlinks target
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r4_cas_") as td:
+            p = Path(td) / "cas.txt"
+            p.write_bytes(b"LONG_ORIGINAL_CONTENT_1234567890")
+            sha0 = _sha(p)
+            oc._atomic_write_bytes(p, b"SHORT", expected_existing_sha256=sha0)
+            self.assertEqual(p.read_bytes(), b"SHORT")
+
+            # Simulate os.link write-failure / FileExistsError: NEVER touches concurrent target!
+            p2 = Path(td) / "concurrent.pdf"
+            p2.write_bytes(b"OTHER_PROCESS_FILE")
+            with self.assertRaisesRegex(RuntimeError, "ERR_UFF_TOCTOU_MODIFIED"):
+                oc._atomic_write_bytes(p2, b"STALE_QUAR", must_not_exist=True)
+            self.assertEqual(p2.read_bytes(), b"OTHER_PROCESS_FILE")
+
+            # Fallback Win32 CREATE_NEW exclusive write: verify FileDispositionInfo called on WriteFile failure
+            if os.name == "nt":
+                import ctypes
+
+                fb_target = Path(td) / "fb_new.pdf"
+                oc._win32_create_new_exclusive_write(fb_target, b"FB_OK_DATA")
+                self.assertEqual(fb_target.read_bytes(), b"FB_OK_DATA")
+                with self.assertRaisesRegex(RuntimeError, "ERR_UFF_TOCTOU_MODIFIED"):
+                    oc._win32_create_new_exclusive_write(fb_target, b"OVERWRITE_ATTEMPT")
+                self.assertEqual(fb_target.read_bytes(), b"FB_OK_DATA")
+
+                # Verify WriteFile failure marks handle for deletion BEFORE CloseHandle (zero path unlink!)
+                fb_fail = Path(td) / "fb_fail.pdf"
+                orig_windll = ctypes.WinDLL
+                disp_called = {"called": False}
+
+                class _SpyFn:
+                    def __init__(self, real_fn):
+                        self._real = real_fn
+
+                    @property
+                    def restype(self):
+                        return self._real.restype
+
+                    @restype.setter
+                    def restype(self, v):
+                        self._real.restype = v
+
+                    @property
+                    def argtypes(self):
+                        return self._real.argtypes
+
+                    @argtypes.setter
+                    def argtypes(self, v):
+                        self._real.argtypes = v
+
+                    def __call__(self, *a):
+                        disp_called["called"] = True
+                        return self._real(*a)
+
+                class _WrapK32:
+                    def __init__(self, real_k32):
+                        self._real = real_k32
+                        self._spy_disp = _SpyFn(real_k32.SetFileInformationByHandle)
+
+                    def __getattr__(self, name):
+                        if name == "WriteFile":
+                            def _fail_write(*_a):
+                                ctypes.set_last_error(112)  # ERROR_DISK_FULL
+                                return 0
+                            _fail_write.restype = None
+                            _fail_write.argtypes = None
+                            return _fail_write
+                        if name == "SetFileInformationByHandle":
+                            return self._spy_disp
+                        return getattr(self._real, name)
+
+                with mock.patch.object(ctypes, "WinDLL", side_effect=lambda *a, **kw: _WrapK32(orig_windll(*a, **kw))):
+                    with self.assertRaises(OSError):
+                        oc._win32_create_new_exclusive_write(fb_fail, b"WILL_FAIL")
+                self.assertTrue(disp_called["called"])
+                self.assertFalse(fb_fail.exists())
+
+        # 3. Blocker #3: Watchdog detects PID reuse (200, 100) -> (200, 999) and flags foreign_origin_seen=True!
+        import time as _time
+
+        same_proc_inv = oc.OriginProcessInventory(
+            status="complete", processes=(oc.OriginProcessInfo(pid=200, creation_time_100ns=100),), errors=()
+        )
+        reused_proc_inv = oc.OriginProcessInventory(
+            status="complete", processes=(oc.OriginProcessInfo(pid=200, creation_time_100ns=999),), errors=()
+        )
+        with mock.patch.object(oc, "inspect_origin_process_inventory", return_value=same_proc_inv):
+            wd_ok = oc.OriginModalWatchdog(
+                [200],
+                poll_interval_s=0.02,
+                confirm_s=1.0,
+                enabled=True,
+                dialog_finder=lambda _p: [],
+                owned_creation_times={200: 100},
+                track_foreign_pids=True,
+            ).start()
+            try:
+                _time.sleep(0.08)
+            finally:
+                wd_ok.stop()
+            self.assertFalse(wd_ok.foreign_origin_seen)
+
+        with mock.patch.object(oc, "inspect_origin_process_inventory", return_value=reused_proc_inv):
+            wd_reused = oc.OriginModalWatchdog(
+                [200],
+                poll_interval_s=0.02,
+                confirm_s=1.0,
+                enabled=True,
+                dialog_finder=lambda _p: [],
+                owned_creation_times={200: 100},
+                track_foreign_pids=True,
+            ).start()
+            try:
+                deadline = _time.monotonic() + 1.0
+                while not wd_reused.foreign_origin_seen and _time.monotonic() < deadline:
+                    _time.sleep(0.02)
+            finally:
+                wd_reused.stop()
+            self.assertTrue(wd_reused.foreign_origin_seen)
+
+        # 4. Blocker #5: UNC server name matching ERR_* (and even allowlisted code names!) NEVER leaks in anonymized reports!
+        def _collect_strings(obj):
+            if isinstance(obj, str):
+                yield obj
+            elif isinstance(obj, dict):
+                for v in obj.values():
+                    yield from _collect_strings(v)
+            elif isinstance(obj, list):
+                for v in obj:
+                    yield from _collect_strings(v)
+
+        with tempfile.TemporaryDirectory(prefix="uff_hyg_r4_unc_err_") as td:
+            uff = Path(td) / "UFF"
+            uff.mkdir()
+            unc_err1 = PermissionError(13, "Permission denied", r"\\ERR_LAB42\Private Share\MRFiles.ini")
+            unc_err2 = PermissionError(13, "Permission denied", r"\\ERR_UFF_XML_UNSAFE\SecretVault\OriginProjHistory.txt")
+            with (
+                mock.patch.object(oc, "_analyze_and_patch_mrfiles_ini", side_effect=unc_err1),
+                mock.patch.object(oc, "_analyze_and_patch_proj_history", side_effect=unc_err2),
+            ):
+                anon_direct = json.loads(json.dumps(oc.audit_origin_uff_hygiene(uff_dir=uff, include_details=False)))
+                det = oc.audit_origin_uff_hygiene(uff_dir=uff, include_details=True)
+                anon_derived = json.loads(json.dumps(oc.anonymize_uff_audit_report(det)))
+            for payload in (anon_direct, anon_derived):
+                self.assertEqual(payload["recent_files"]["error"], "MRFiles.ini: PermissionError")
+                self.assertEqual(payload["project_history"]["error"], "OriginProjHistory.txt: PermissionError")
+                for s in _collect_strings(payload):
+                    for secret in ("ERR_LAB42", "ERR_UFF_XML_UNSAFE", "Private Share", "SecretVault", "\\\\"):
+                        self.assertNotIn(secret, s, f"Leaked {secret!r} in anonymized value {s!r}")
+
+        # 5. Suggestion: Direct WinDLL mock testing single pinned-handle verification & termination for match vs non-Origin
+        if os.name == "nt":
+            import ctypes
+
+            class _FakeFn:
+                def __init__(self, impl):
+                    self._impl = impl
+                    self.restype = None
+                    self.argtypes = None
+
+                def __call__(self, *args):
+                    return self._impl(*args)
+
+            def _run_pinned_case(ct_val: int, exe_path: str, exp_ct: int):
+                log: list[tuple] = []
+
+                def _open(access, _inh, pid):
+                    log.append(("OpenProcess", access, pid))
+                    return 0xCAFE
+
+                def _times(h, ct_ptr, _et, _kt, _ut):
+                    log.append(("GetProcessTimes", h))
+                    ct_ptr._obj.dwLowDateTime = ct_val & 0xFFFFFFFF
+                    ct_ptr._obj.dwHighDateTime = (ct_val >> 32) & 0xFFFFFFFF
+                    return 1
+
+                def _img(h, _f, buf, sz_ptr):
+                    log.append(("QueryFullProcessImageNameW", h))
+                    buf.value = exe_path
+                    sz_ptr._obj.value = len(exe_path)
+                    return 1
+
+                def _term(h, code):
+                    log.append(("TerminateProcess", h, code))
+                    return 1
+
+                def _close(h):
+                    log.append(("CloseHandle", h))
+                    return 1
+
+                fk = types.SimpleNamespace(
+                    OpenProcess=_FakeFn(_open),
+                    GetProcessTimes=_FakeFn(_times),
+                    QueryFullProcessImageNameW=_FakeFn(_img),
+                    TerminateProcess=_FakeFn(_term),
+                    CloseHandle=_FakeFn(_close),
+                )
+                with mock.patch.object(ctypes, "WinDLL", return_value=fk):
+                    ok = oc._terminate_owned_origin_pid(777, expected_creation_time=exp_ct, require_creation_time=True)
+                return ok, log
+
+            # Non-Origin executable on same handle -> refuse termination, close handle
+            ok_bad_exe, log_bad_exe = _run_pinned_case(55555, r"C:\Windows\System32\notepad.exe", 55555)
+            self.assertFalse(ok_bad_exe)
+            self.assertFalse(any(c[0] == "TerminateProcess" for c in log_bad_exe))
+            self.assertIn(("CloseHandle", 0xCAFE), log_bad_exe)
+
+            # Matching Origin64.exe + creation time -> terminates THAT EXACT SAME pinned handle
+            ok_good, log_good = _run_pinned_case(55555, r"C:\Program Files\OriginLab\Origin2024\Origin64.exe", 55555)
+            self.assertTrue(ok_good)
+            self.assertEqual(
+                log_good,
+                [
+                    ("OpenProcess", 0x1001, 777),
+                    ("GetProcessTimes", 0xCAFE),
+                    ("QueryFullProcessImageNameW", 0xCAFE),
+                    ("TerminateProcess", 0xCAFE, 1),
+                    ("CloseHandle", 0xCAFE),
+                ],
+            )
 
     def test_10_cli_fast_path_uff_commands_zero_numpy(self):
         with tempfile.TemporaryDirectory(prefix="uff_hyg_cli_") as td:
