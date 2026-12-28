@@ -3488,13 +3488,19 @@ def _run_grammar_mode(cfg, out_dir, raw_out_dir, skip_origin, findings, *, origi
         uff_after_shared = origin_compat.get_last_uff_guard_report()
         if uff_after_shared is not None:
             result["uff_hygiene_guard"] = uff_after_shared
-            if isinstance(result.get("origin_compat"), dict):
+        if isinstance(result.get("origin_compat"), dict):
+            if uff_after_shared is not None:
                 result["origin_compat"]["uff_hygiene_guard"] = uff_after_shared
-                oc_warns = list(result["origin_compat"].get("warnings") or [])
-                for _pw in origin_compat.get_session_compat_warnings():
-                    if _pw not in oc_warns:
-                        oc_warns.append(_pw)
-                result["origin_compat"]["warnings"] = oc_warns
+            oc_warns = list(result["origin_compat"].get("warnings") or [])
+            for _pw in origin_compat.get_session_compat_warnings():
+                if _pw not in oc_warns:
+                    oc_warns.append(_pw)
+            result["origin_compat"]["warnings"] = oc_warns
+            oc_diags = list(result["origin_compat"].get("diagnostics") or [])
+            for _pd in origin_compat.get_session_diagnostics():
+                if _pd not in oc_diags:
+                    oc_diags.append(_pd)
+            result["origin_compat"]["diagnostics"] = oc_diags
     return result
 
 

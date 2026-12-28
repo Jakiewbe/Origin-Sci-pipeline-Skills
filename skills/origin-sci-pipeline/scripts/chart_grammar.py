@@ -2196,15 +2196,37 @@ def _compile_dual_y_combo(
     else:
         right_color = right_layer.series[0].color or "#D84B5C"
 
+    left_invert = bool(left_cfg.get("invert", False))
+    right_invert = bool(right_cfg.get("invert", False))
+    if left_invert != right_invert:
+        if "align_zero" in cfg and bool(cfg.get("align_zero")):
+            raise ValueError(
+                "align_zero=True is incompatible with inverting only one Y axis in 'dual_y_combo'; "
+                "set align_zero=False or invert both Y axes."
+            )
+        align_zero = False
+
+    left_hr = left_cfg.get("y_headroom_pct", cfg.get("y_headroom_pct"))
+    right_hr = right_cfg.get("y_headroom_pct", cfg.get("y_headroom_pct"))
+    # Never pre-bake (0, 100) / positive top-pad limits when inverted or when explicit y_headroom_pct is active,
+    # otherwise visual-top headroom & inverted legend padding would be skipped.
     y1_lims = (
         tuple(left_cfg["limits"])
         if left_cfg.get("limits") is not None
-        else (_compute_auto_zero_aligned_limits(left_layer) if align_zero else None)
+        else (
+            _compute_auto_zero_aligned_limits(left_layer)
+            if (align_zero and not left_invert and left_hr is None)
+            else None
+        )
     )
     y2_lims = (
         tuple(right_cfg["limits"])
         if right_cfg.get("limits") is not None
-        else (_compute_auto_zero_aligned_limits(right_layer) if align_zero else None)
+        else (
+            _compute_auto_zero_aligned_limits(right_layer)
+            if (align_zero and not right_invert and right_hr is None)
+            else None
+        )
     )
     if align_zero:
         if y1_lims is not None and y1_lims[0] > 0:
@@ -2219,9 +2241,10 @@ def _compile_dual_y_combo(
         axis_kind="dual_y_left",
         scale=left_cfg.get("scale", "linear"),
         limits=y1_lims,
-        invert=bool(left_cfg.get("invert", False)),
+        invert=left_invert,
         color=left_color,
         align_zero=align_zero,
+        y_headroom_pct=left_hr,
         tick_policy=ot.resolve_axis_tick_policy(
             "dual_y_left",
             left_cfg.get("scale", "linear"),
@@ -2236,9 +2259,10 @@ def _compile_dual_y_combo(
         axis_kind="dual_y_right",
         scale=right_cfg.get("scale", "linear"),
         limits=y2_lims,
-        invert=bool(right_cfg.get("invert", False)),
+        invert=right_invert,
         color=right_color,
         align_zero=align_zero,
+        y_headroom_pct=right_hr,
         tick_policy=ot.resolve_axis_tick_policy(
             "dual_y_right",
             right_cfg.get("scale", "linear"),
@@ -3855,6 +3879,15 @@ def _compile_universal_chart_grammar(
             eff_leg_st = p_cfg.get("legend_style", cfg.get("legend_style", "none" if is_pie_panel else ("interior_top_dual" if has_y2 else "corner_upper_left")))
         eff_coord = "pie" if is_pie_panel else str(p_cfg.get("coord", "cartesian"))
 
+        eff_align_zero = bool(p_cfg.get("align_zero", has_y2))
+        if y2_ax is not None and bool(y1_ax.invert) != bool(y2_ax.invert):
+            if "align_zero" in p_cfg and bool(p_cfg.get("align_zero")):
+                raise ValueError(
+                    "align_zero=True is incompatible with inverting only one Y axis; "
+                    "set align_zero=False or invert both Y axes."
+                )
+            eff_align_zero = False
+
         compiled_panels.append(
             PanelSpec(
                 panel_id=pid,
@@ -3872,7 +3905,7 @@ def _compile_universal_chart_grammar(
                 insets=insets,
                 guides=guides,
                 equal_aspect=bool(p_cfg.get("equal_aspect", False)),
-                align_zero=bool(p_cfg.get("align_zero", has_y2)),
+                align_zero=eff_align_zero,
                 legend_style=eff_leg_st,
                 box_linewidth_pt=float(p_cfg.get("box_linewidth_pt", default_lw)),
                 share_x_with=p_cfg.get("share_x_with"),
@@ -9504,6 +9537,7 @@ def compile_config_to_figure_spec(
                 y_vals_lo: List[float] = []
                 y_vals_hi: List[float] = []
                 is_bar_ax = any("bar" in ly_sp.mark for ly_sp in ax_layers)
+                is_100pct_ax = any(ly_sp.mark == "bar_stacked_100pct" for ly_sp in ax_layers)
                 for ly_sp in ax_layers:
                     if ly_sp.mark in ("bar_stacked", "bar_stacked_100pct"):
                         if ly_sp.mark == "bar_stacked_100pct":
@@ -9554,7 +9588,7 @@ def compile_config_to_figure_spec(
                                 lo_base = d_min
                                 d_min_eff = d_min
                             span = max(d_max - d_min_eff, abs(d_max) * 0.1, 1e-9)
-                            hi_base = d_max + 0.04 * span
+                            hi_base = d_max if is_100pct_ax else (d_max + 0.04 * span)
                         else:
                             span = max(d_max - d_min, abs(d_max) * 0.1, 1e-9)
                             lo_base = 0.0 if (is_bar_ax and d_min >= 0.0) else (d_min - 0.04 * span)

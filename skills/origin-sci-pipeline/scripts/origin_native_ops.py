@@ -3980,6 +3980,36 @@ def compose_figure_origin(
         }
 
 
+def _atomic_copy_verified_derived_file(
+    src_file: Path,
+    dst_file: Path,
+    *,
+    label: str,
+) -> Path:
+    """
+    Verify that `dst_file` and all existing ancestors have zero symlinks/junctions,
+    safely create missing parent directories, and commit via a sibling staged temp file
+    + `os.replace` so neither parent junctions nor leaf symlinks can ever be followed.
+    """
+    dst_checked = pio.assert_no_symlink_lineage(dst_file, label=label)
+    dst_checked.parent.mkdir(parents=True, exist_ok=True)
+    dst_checked = pio.assert_no_symlink_lineage(dst_checked, label=label)
+    staged_d = dst_checked.with_name(
+        f".{dst_checked.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{dst_checked.suffix}"
+    )
+    try:
+        shutil.copy2(src_file, staged_d)
+        pio.assert_no_symlink_lineage(dst_checked, label=label)
+        os.replace(staged_d, dst_checked)
+    finally:
+        if staged_d.exists():
+            try:
+                staged_d.unlink()
+            except OSError:
+                pass
+    return dst_checked
+
+
 def export_compose_opju(
     source_opju: str | Path,
     output_path: str | Path,
@@ -4032,6 +4062,21 @@ def export_compose_opju(
             "execution_mode": "error",
             "error_code": "ERR_TARGET_EXISTS_PROTECTED",
             "detail": f"Target output already exists ({out_p.name}); pass --overwrite or choose a fresh path.",
+        }
+    try:
+        if out_p.exists() and overwrite:
+            pio.assert_no_symlink_lineage(out_p.parent / "_backups", label="backup_dir")
+        if make_qa_preview:
+            pio.assert_no_symlink_lineage(
+                out_p.parent / "_qa_previews" / f"{out_p.stem}_preview.jpg",
+                label="qa_preview_jpg",
+            )
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+            "detail": str(exc),
         }
     lb_norm = str(layout_backend or "auto").strip().lower()
     if lb_norm not in ("auto", "emf_free_direct", "native_expgraph"):
@@ -4182,6 +4227,12 @@ def export_compose_opju(
                 "detail": f"Export did not produce expected image file from {src_p.name}.",
             }
         backup_img: Optional[str] = None
+        qa_dst: Optional[str] = None
+        qa_src_p: Optional[Path] = None
+        if make_qa_preview and figs_out.get("qa_preview_jpg"):
+            cand_qa = Path(figs_out["qa_preview_jpg"])
+            if cand_qa.is_file():
+                qa_src_p = cand_qa
         try:
             pio.assert_no_symlink_lineage(out_p, label="output_path")
         except ValueError as exc:
@@ -4190,51 +4241,43 @@ def export_compose_opju(
                 "execution_mode": "origin_native",
                 "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
                 "detail": str(exc),
+                "uff_hygiene_guard": oc.get_last_uff_guard_report(),
             }
         out_p.parent.mkdir(parents=True, exist_ok=True)
         with pio.delivery_dir_lock(out_p.parent):
             try:
                 pio.assert_no_symlink_lineage(out_p, label="output_path")
+                if qa_src_p is not None:
+                    qa_target = out_p.parent / "_qa_previews" / f"{out_p.stem}_preview.jpg"
+                    pio.assert_no_symlink_lineage(qa_target, label="qa_preview_jpg")
+                if out_p.exists() and not overwrite:
+                    return {
+                        "status": "error",
+                        "execution_mode": "origin_native",
+                        "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+                        "detail": f"Target output appeared concurrently ({out_p.name}); pass --overwrite or choose a fresh path.",
+                        "uff_hygiene_guard": oc.get_last_uff_guard_report(),
+                    }
+                if out_p.exists() and overwrite:
+                    b_dst_i = (
+                        out_p.parent
+                        / "_backups"
+                        / f"export_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                        / out_p.name
+                    )
+                    backup_img = str(_atomic_copy_verified_derived_file(out_p, b_dst_i, label="backup_output"))
+                _atomic_copy_verified_derived_file(produced, out_p, label="output_path")
+                if qa_src_p is not None:
+                    qa_target = out_p.parent / "_qa_previews" / f"{out_p.stem}_preview.jpg"
+                    qa_dst = str(_atomic_copy_verified_derived_file(qa_src_p, qa_target, label="qa_preview_jpg"))
             except ValueError as exc:
                 return {
                     "status": "error",
                     "execution_mode": "origin_native",
                     "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
                     "detail": str(exc),
+                    "uff_hygiene_guard": oc.get_last_uff_guard_report(),
                 }
-            if out_p.exists() and not overwrite:
-                return {
-                    "status": "error",
-                    "execution_mode": "origin_native",
-                    "error_code": "ERR_TARGET_EXISTS_PROTECTED",
-                    "detail": f"Target output appeared concurrently ({out_p.name}); pass --overwrite or choose a fresh path.",
-                }
-            if out_p.exists() and overwrite:
-                b_dir_i = out_p.parent / "_backups" / f"export_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-                b_dir_i.mkdir(parents=True, exist_ok=True)
-                b_dst_i = b_dir_i / out_p.name
-                shutil.copy2(out_p, b_dst_i)
-                backup_img = str(b_dst_i)
-            staged_dst = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{out_p.suffix}")
-            try:
-                shutil.copy2(produced, staged_dst)
-                os.replace(staged_dst, out_p)
-            finally:
-                if staged_dst.exists():
-                    try:
-                        staged_dst.unlink()
-                    except OSError:
-                        pass
-
-        qa_dst: Optional[str] = None
-        if make_qa_preview and figs_out.get("qa_preview_jpg"):
-            qa_src_p = Path(figs_out["qa_preview_jpg"])
-            if qa_src_p.is_file():
-                qa_dir = out_p.parent / "_qa_previews"
-                qa_dir.mkdir(parents=True, exist_ok=True)
-                qa_target = qa_dir / f"{out_p.stem}_preview.jpg"
-                shutil.copy2(qa_src_p, qa_target)
-                qa_dst = str(qa_target)
 
         if size_px is None:
             try:
@@ -4488,9 +4531,35 @@ def sync_compose_layout(
             "opju_committed": False,
         }
 
+    if out_p.exists() and overwrite:
+        try:
+            pio.assert_no_symlink_lineage(out_p.parent / "_backups", label="backup_dir")
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+                "detail": str(exc),
+                "opju_committed": False,
+            }
+
     ref_sha_before = tc.sha256_file(ref_p)
     tgt_sha_before = tc.sha256_file(tgt_p)
-    out_sha_before: Optional[str] = tc.sha256_file(out_p) if out_p.is_file() else None
+    # When overwrite=False, never adopt a concurrently created file into out_sha_before!
+    if not overwrite:
+        out_sha_before: Optional[str] = None
+    elif out_p.exists():
+        if not out_p.is_file():
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+                "detail": f"Output path '{out_p.name}' exists and is not a regular file.",
+                "opju_committed": False,
+            }
+        out_sha_before = tc.sha256_file(out_p)
+    else:
+        out_sha_before = None
     s_state: Dict[str, bool] = {"entered": False}
     opju_committed = False
     tmp_dir = Path(tempfile.mkdtemp(prefix="sciorigin_sync_layout_"))
@@ -4600,37 +4669,72 @@ def sync_compose_layout(
                 ref_panels, tgt_panels, kind="panel", explicit_map=panel_map
             )
             tag_pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-            if sync_tags and ref_tags and tgt_tags:
+            if sync_tags and (ref_tags or tgt_tags):
+                if len(ref_tags) != len(tgt_tags):
+                    raise ValueError(
+                        "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Tag count mismatch between reference "
+                        f"({len(ref_tags)} tags) and target ({len(tgt_tags)} tags) while sync_tags=True. "
+                        "Pass --no-sync-tags to sync panels only."
+                    )
                 derived_tag_map: Optional[Dict[str, str]] = None
                 if panel_map is not None:
-                    tgt_tag_ci = {str(o["name"]).casefold(): str(o["name"]) for o in tgt_tags}
-                    ref_tag_ci = {str(o["name"]).casefold(): str(o["name"]) for o in ref_tags}
-                    if len(tgt_tag_ci) != len(tgt_tags) or len(ref_tag_ci) != len(ref_tags):
-                        raise ValueError(
-                            "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Duplicate tag names prevent deriving 1:1 tag mapping from --panel-map."
-                        )
 
-                    def _find_unique_tag_for_panel(p_name: str, tag_map_ci: Dict[str, str]) -> Optional[str]:
-                        p_stem = (p_name[6:] if p_name.casefold().startswith("panel_") else p_name).casefold()
-                        exact_k = f"tag_{p_stem}"
-                        if exact_k in tag_map_ci:
-                            return tag_map_ci[exact_k]
-                        # Origin truncates object names at 24 chars: `Panel_<id>` (len 6 prefix) loses up to
-                        # 2 more trailing chars than `Tag_<id>` (len 4 prefix), so `tag_stem` starts with `p_stem`.
-                        if len(p_name) >= 20 and p_stem:
-                            prefix_hits = [
-                                orig_nm
-                                for k_ci, orig_nm in tag_map_ci.items()
-                                if k_ci.startswith(exact_k)
+                    def _bind_panels_to_tags_strict(
+                        panel_names: Sequence[str], tag_objs: Sequence[Mapping[str, Any]]
+                    ) -> Dict[str, str]:
+                        tag_map_ci = {str(o["name"]).casefold(): str(o["name"]) for o in tag_objs}
+                        if len(tag_map_ci) != len(tag_objs):
+                            raise ValueError(
+                                "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Duplicate tag names prevent deriving 1:1 tag mapping from --panel-map."
+                            )
+                        panel_to_tag: Dict[str, str] = {}
+                        claimed_ci: set[str] = set()
+                        unbound: List[str] = []
+                        # Pass 1: exact `Tag_<stem>` bindings claim their tags first so shorter panels can never steal them.
+                        for p_nm in panel_names:
+                            p_stem = (p_nm[6:] if p_nm.casefold().startswith("panel_") else p_nm).casefold()
+                            exact_k = f"tag_{p_stem}"
+                            if exact_k in tag_map_ci and exact_k not in claimed_ci:
+                                panel_to_tag[p_nm] = tag_map_ci[exact_k]
+                                claimed_ci.add(exact_k)
+                            else:
+                                unbound.append(p_nm)
+                        # Pass 2: Origin truncates object names at exactly 24 chars (`Panel_` len 6 vs `Tag_` len 4 -> delta 1..2).
+                        trunc_cands: Dict[str, List[str]] = {}
+                        tag_claimers: Dict[str, List[str]] = {}
+                        for p_nm in unbound:
+                            if not (p_nm.casefold().startswith("panel_") and len(p_nm) == 24):
+                                continue
+                            exact_k = f"tag_{p_nm[6:].casefold()}"
+                            hits = [
+                                k_ci
+                                for k_ci in tag_map_ci
+                                if k_ci not in claimed_ci
+                                and k_ci.startswith(exact_k)
+                                and 1 <= (len(k_ci) - len(exact_k)) <= 2
                             ]
-                            if len(prefix_hits) == 1:
-                                return prefix_hits[0]
-                        return None
+                            if hits:
+                                trunc_cands[p_nm] = hits
+                                for hk in hits:
+                                    tag_claimers.setdefault(hk, []).append(p_nm)
+                        for p_nm, hits in trunc_cands.items():
+                            if len(hits) == 1 and len(tag_claimers.get(hits[0], [])) == 1:
+                                hk = hits[0]
+                                panel_to_tag[p_nm] = tag_map_ci[hk]
+                                claimed_ci.add(hk)
+                        return panel_to_tag
 
+                    tgt_p2t = _bind_panels_to_tags_strict([str(o["name"]) for o in tgt_panels], tgt_tags)
+                    ref_p2t = _bind_panels_to_tags_strict([str(o["name"]) for o in ref_panels], ref_tags)
                     cand_tag_map: Dict[str, str] = {}
                     for tp_o, rp_o in panel_pairs:
-                        t_hit = _find_unique_tag_for_panel(str(tp_o["name"]), tgt_tag_ci)
-                        r_hit = _find_unique_tag_for_panel(str(rp_o["name"]), ref_tag_ci)
+                        t_hit = tgt_p2t.get(str(tp_o["name"]))
+                        r_hit = ref_p2t.get(str(rp_o["name"]))
+                        if (t_hit is None) != (r_hit is None):
+                            raise ValueError(
+                                "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING: Explicit --panel-map paired a tagged panel "
+                                f"with an untagged panel ({tp_o['name']} -> {rp_o['name']}). Pass --no-sync-tags to sync panels only."
+                            )
                         if t_hit is not None and r_hit is not None:
                             cand_tag_map[t_hit] = r_hit
                     if len(cand_tag_map) != len(tgt_tags):
@@ -4725,6 +4829,18 @@ def sync_compose_layout(
                     "opju_committed": False,
                     "uff_hygiene_guard": uff_guard_sync,
                 }
+            if out_p.exists() and not overwrite:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+                    "detail": (
+                        f"Output '{out_p.name}' appeared concurrently during sync; "
+                        "refusing to overwrite without --overwrite."
+                    ),
+                    "opju_committed": False,
+                    "uff_hygiene_guard": uff_guard_sync,
+                }
             if out_sha_before is not None:
                 if not out_p.is_file() or tc.sha256_file(out_p) != out_sha_before:
                     return {
@@ -4742,30 +4858,32 @@ def sync_compose_layout(
                 return {
                     "status": "error",
                     "execution_mode": "origin_native",
-                    "error_code": ("ERR_SYNC_LAYOUT_TARGET_MODIFIED" if overwrite else "ERR_TARGET_EXISTS_PROTECTED"),
+                    "error_code": "ERR_SYNC_LAYOUT_TARGET_MODIFIED",
                     "detail": f"Output '{out_p.name}' appeared concurrently during sync; refusing overwrite.",
                     "opju_committed": False,
                     "uff_hygiene_guard": uff_guard_sync,
                 }
 
-            if out_p.exists() and overwrite:
-                b_dir = out_p.parent / "_backups" / f"sync_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-                b_dir.mkdir(parents=True, exist_ok=True)
-                b_dst = b_dir / out_p.name
-                shutil.copy2(out_p, b_dst)
-                backup_path = str(b_dst)
-
-            staged_opju = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp{out_p.suffix}")
             try:
-                shutil.copy2(saved_tmp, staged_opju)
-                os.replace(staged_opju, out_p)
+                if out_p.exists() and overwrite:
+                    b_dst = (
+                        out_p.parent
+                        / "_backups"
+                        / f"sync_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                        / out_p.name
+                    )
+                    backup_path = str(_atomic_copy_verified_derived_file(out_p, b_dst, label="backup_opju"))
+                _atomic_copy_verified_derived_file(saved_tmp, out_p, label="output_opju")
                 opju_committed = True
-            finally:
-                if staged_opju.exists():
-                    try:
-                        staged_opju.unlink()
-                    except OSError:
-                        pass
+            except ValueError as exc:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+                    "detail": str(exc),
+                    "opju_committed": bool(opju_committed),
+                    "uff_hygiene_guard": uff_guard_sync,
+                }
             output_sha256 = tc.sha256_file(out_p)
 
         export_res: Optional[Dict[str, Any]] = None
@@ -4886,7 +5004,15 @@ def export_opju_to_ppt_ole(
             "detail": f"Source Origin project not found or unsupported extension: {src_p}",
         }
 
-    out_p = Path(output_pptx).resolve()
+    try:
+        out_p = pio.assert_no_symlink_lineage(output_pptx, label="output_pptx")
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "execution_mode": "error",
+            "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+            "detail": str(exc),
+        }
     if out_p.suffix.lower() != ".pptx":
         return {
             "status": "error",
@@ -4901,6 +5027,16 @@ def export_opju_to_ppt_ole(
             "error_code": "ERR_TARGET_EXISTS_PROTECTED",
             "detail": f"Target PPTX already exists ({out_p.name}); pass overwrite=True or choose a fresh path.",
         }
+    if out_p.exists() and overwrite:
+        try:
+            pio.assert_no_symlink_lineage(out_p.parent / "_backups", label="backup_dir")
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+                "detail": str(exc),
+            }
 
     tpl_p: Optional[Path] = None
     eff_tpl_raw = insert_into_pptx if (insert_into_pptx is not None and str(insert_into_pptx).strip()) else template_pptx
@@ -5487,17 +5623,48 @@ def export_opju_to_ppt_ole(
                 }
 
         backup_pptx: Optional[str] = None
-        if out_p.exists() and overwrite:
-            b_dir_p = out_p.parent / "_backups" / f"ppt_{time.strftime('%Y%m%d_%H%M%S')}"
-            b_dir_p.mkdir(parents=True, exist_ok=True)
-            b_dst_p = b_dir_p / out_p.name
-            shutil.copy2(out_p, b_dst_p)
-            backup_pptx = str(b_dst_p)
-
+        try:
+            pio.assert_no_symlink_lineage(out_p, label="output_pptx")
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "execution_mode": "origin_native",
+                "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+                "detail": str(exc),
+                "session_entered": session_entered,
+                "uff_hygiene_guard": oc.get_last_uff_guard_report(),
+            }
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        staged_final = out_p.with_name(f".{out_p.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.pptx")
-        shutil.copy2(tmp_pptx, staged_final)
-        os.replace(staged_final, out_p)
+        with pio.delivery_dir_lock(out_p.parent):
+            try:
+                pio.assert_no_symlink_lineage(out_p, label="output_pptx")
+                if out_p.exists() and not overwrite:
+                    return {
+                        "status": "error",
+                        "execution_mode": "origin_native",
+                        "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+                        "detail": f"Target PPTX appeared concurrently ({out_p.name}); pass overwrite=True or choose a fresh path.",
+                        "session_entered": session_entered,
+                        "uff_hygiene_guard": oc.get_last_uff_guard_report(),
+                    }
+                if out_p.exists() and overwrite:
+                    b_dst_p = (
+                        out_p.parent
+                        / "_backups"
+                        / f"ppt_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                        / out_p.name
+                    )
+                    backup_pptx = str(_atomic_copy_verified_derived_file(out_p, b_dst_p, label="backup_pptx"))
+                _atomic_copy_verified_derived_file(tmp_pptx, out_p, label="output_pptx")
+            except ValueError as exc:
+                return {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_TARGET_SYMLINK_FORBIDDEN",
+                    "detail": str(exc),
+                    "session_entered": session_entered,
+                    "uff_hygiene_guard": oc.get_last_uff_guard_report(),
+                }
 
         return {
             "status": "success",

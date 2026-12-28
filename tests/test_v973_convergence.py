@@ -681,6 +681,391 @@ class TestV973ConvergenceUnit(unittest.TestCase):
             self.assertEqual(rp_res["status"], "success", rp_res)
             self.assertEqual(rp_res.get("preview_fidelity"), "approximate_offline")
 
+    def test_10_round3_astra_blockers_1_to_4_and_suggestions(self):
+        # Round-3 Blocker #1: Concurrent file creation between initial exists() check and out_sha_before with overwrite=False MUST NOT overwrite!
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r3_b1_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            out_race = base / "race_new.opju"
+            ref_p.write_bytes(b"REF")
+            tgt_p.write_bytes(b"TGT")
+            fake_snap = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [{"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]}],
+            }
+
+            class _FakeOp:
+                def new(self):
+                    pass
+
+                def lt_exec(self, _cmd):
+                    pass
+
+            @contextlib.contextmanager
+            def _fake_sess(s_state):
+                s_state["entered"] = True
+                yield _FakeOp()
+
+            orig_sha = ono.tc.sha256_file
+            created_flag = {"done": False}
+
+            def _sha_with_race(p):
+                if Path(p) == tgt_p and not created_flag["done"]:
+                    created_flag["done"] = True
+                    out_race.write_bytes(b"FOREIGN_CREATED_IN_RACE")
+                return orig_sha(p)
+
+            with (
+                mock.patch.object(ono.tc, "sha256_file", side_effect=_sha_with_race),
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value=fake_snap),
+                mock.patch.object(ono.oc, "compose_layout_set_obj_rect", return_value=None),
+                mock.patch.object(ono.ob, "save_working_project", side_effect=lambda _op, dst, **_k: Path(dst).write_bytes(b"NEW_DATA")),
+            ):
+                res_r1 = ono.sync_compose_layout(ref_p, tgt_p, output_opju=out_race, overwrite=False)
+            self.assertEqual(res_r1["error_code"], "ERR_TARGET_EXISTS_PROTECTED")
+            self.assertFalse(res_r1["opju_committed"])
+            self.assertEqual(out_race.read_bytes(), b"FOREIGN_CREATED_IN_RACE")
+
+        # Round-3 Blocker #2: Derived delivery paths (_backups junction & _qa_previews symlink/junction) MUST be blocked!
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r3_b2_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            out_ex = base / "existing.opju"
+            ref_p.write_bytes(b"REF")
+            tgt_p.write_bytes(b"TGT")
+            out_ex.write_bytes(b"KEEP_EXISTING")
+
+            # 2a. sync_compose_layout with _backups junction -> blocked cleanly pre-commit
+            with mock.patch.object(ono.pio, "is_symlink_or_junction", side_effect=lambda p: Path(p).name == "_backups"):
+                res_bk = ono.sync_compose_layout(ref_p, tgt_p, output_opju=out_ex, overwrite=True)
+            self.assertEqual(res_bk["error_code"], "ERR_TARGET_SYMLINK_FORBIDDEN")
+            self.assertFalse(res_bk["opju_committed"])
+            self.assertEqual(out_ex.read_bytes(), b"KEEP_EXISTING")
+
+            # 2b. export_compose_opju --qa-preview with leaf symlink target (even with overwrite=False!) -> blocked cleanly
+            with mock.patch.object(
+                ono.pio, "is_symlink_or_junction", side_effect=lambda p: Path(p).name == "out_preview.jpg"
+            ):
+                res_qa_leaf = ono.export_compose_opju(ref_p, base / "out.tif", make_qa_preview=True, overwrite=False)
+            self.assertEqual(res_qa_leaf["error_code"], "ERR_TARGET_SYMLINK_FORBIDDEN")
+
+            # 2c. export_compose_opju mid-flight _qa_previews junction swapped during Origin export -> blocked inside lock before writing out.tif!
+            fake_tif = base / "stage_prod.tif"
+            fake_jpg = base / "stage_prev.jpg"
+            fake_tif.write_bytes(b"TIF_DATA")
+            fake_jpg.write_bytes(b"JPG_DATA")
+            qa_flipped = {"on": False}
+
+            def _is_link_midflight(p):
+                return qa_flipped["on"] and Path(p).name == "_qa_previews"
+
+            def _run_be_flip(*_a, **_k):
+                qa_flipped["on"] = True
+                return {
+                    "supported": True,
+                    "backend_used": "emf_free_direct",
+                    "backend_reason": "auto_emf_free_supported",
+                    "figures": {"tif": str(fake_tif), "qa_preview_jpg": str(fake_jpg)},
+                    "size_px": [10, 10],
+                }
+
+            with (
+                mock.patch.object(ono.pio, "is_symlink_or_junction", side_effect=_is_link_midflight),
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", return_value={"width_lu": 7205, "height_lu": 4800, "objects": []}),
+                mock.patch.object(ono, "_evaluate_and_run_compose_emf_free_backend", side_effect=_run_be_flip),
+            ):
+                res_qa_mid = ono.export_compose_opju(ref_p, base / "mid_out.tif", make_qa_preview=True, overwrite=False)
+            self.assertEqual(res_qa_mid["error_code"], "ERR_TARGET_SYMLINK_FORBIDDEN")
+            self.assertFalse((base / "mid_out.tif").exists())
+
+            # 2d. export_opju_to_ppt_ole with _backups junction -> blocked cleanly
+            ppt_ex = base / "deck.pptx"
+            ppt_ex.write_bytes(b"OLD_PPTX")
+            with mock.patch.object(ono.pio, "is_symlink_or_junction", side_effect=lambda p: Path(p).name == "_backups"):
+                res_ppt_bk = ono.export_opju_to_ppt_ole(ref_p, ppt_ex, overwrite=True)
+            self.assertEqual(res_ppt_bk["error_code"], "ERR_TARGET_SYMLINK_FORBIDDEN")
+            self.assertEqual(ppt_ex.read_bytes(), b"OLD_PPTX")
+
+        # Round-3 Blocker #3: Exact Astra counterexamples on tag binding!
+        with tempfile.TemporaryDirectory(prefix="sciorigin_v973_r3_b3_") as td:
+            base = Path(td)
+            ref_p = base / "ref.opju"
+            tgt_p = base / "tgt.opju"
+            ref_p.write_bytes(b"REF")
+            tgt_p.write_bytes(b"TGT")
+
+            # 3a. 20-char untagged panel MUST NOT steal 21-char sibling's exact tag!
+            ref_snap_3a = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_B", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Tag_A", "rect_lu": [120, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+            tgt_snap_3a = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_ABCDEFGHIJKLMN", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_ABCDEFGHIJKLMNZ", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Tag_ABCDEFGHIJKLMNZ", "rect_lu": [3220, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+            snaps_iter = iter([ref_snap_3a, tgt_snap_3a])
+            with (
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", side_effect=lambda *_a, **_k: next(snaps_iter)),
+            ):
+                res_3a = ono.sync_compose_layout(
+                    ref_p,
+                    tgt_p,
+                    output_opju=base / "out_3a.opju",
+                    panel_map={"Panel_ABCDEFGHIJKLMN": "Panel_A", "Panel_ABCDEFGHIJKLMNZ": "Panel_B"},
+                    sync_tags=True,
+                )
+            self.assertEqual(res_3a["error_code"], "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING")
+            self.assertFalse(res_3a["opju_committed"])
+
+            # 3b. Ref has 0 tags, target has 2 tags -> sync_tags=True MUST fail closed (never leave stale tags unswapped!)
+            ref_snap_no_tag = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_B", "rect_lu": [3200, 100, 3000, 2000]},
+                ],
+            }
+            tgt_snap_with_tags = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_A", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_B", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Tag_A", "rect_lu": [120, 120, 200, 150], "size_pt": 10.0},
+                    {"kind": "tag", "name": "Tag_B", "rect_lu": [3220, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+            snaps_3b = iter([ref_snap_no_tag, tgt_snap_with_tags])
+            with (
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", side_effect=lambda *_a, **_k: next(snaps_3b)),
+            ):
+                res_3b = ono.sync_compose_layout(
+                    ref_p,
+                    tgt_p,
+                    output_opju=base / "out_3b.opju",
+                    panel_map={"Panel_A": "Panel_B", "Panel_B": "Panel_A"},
+                    sync_tags=True,
+                )
+            self.assertEqual(res_3b["error_code"], "ERR_SYNC_LAYOUT_AMBIGUOUS_MAPPING")
+            self.assertFalse(res_3b["opju_committed"])
+
+            # 3c. Legitimate 24-char Origin-truncated panel names pair cleanly 1:1 with their truncated tags!
+            ref_snap_24 = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_RefConditionOne_01", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_RefConditionTwo_02", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Tag_RefConditionOne_01AB", "rect_lu": [120, 120, 200, 150], "size_pt": 10.0},
+                    {"kind": "tag", "name": "Tag_RefConditionTwo_02CD", "rect_lu": [3220, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+            tgt_snap_24 = {
+                "width_lu": 7205,
+                "height_lu": 4800,
+                "objects": [
+                    {"kind": "graph", "name": "Panel_TgtConditionOne_01", "rect_lu": [100, 100, 3000, 2000]},
+                    {"kind": "graph", "name": "Panel_TgtConditionTwo_02", "rect_lu": [3200, 100, 3000, 2000]},
+                    {"kind": "tag", "name": "Tag_TgtConditionOne_01XY", "rect_lu": [120, 120, 200, 150], "size_pt": 10.0},
+                    {"kind": "tag", "name": "Tag_TgtConditionTwo_02ZW", "rect_lu": [3220, 120, 200, 150], "size_pt": 10.0},
+                ],
+            }
+            snaps_3c = iter([ref_snap_24, tgt_snap_24])
+            with (
+                mock.patch.object(ono, "_tracked_origin_session", _fake_sess),
+                mock.patch.object(ono.ob, "open_working_project", return_value=None),
+                mock.patch.object(ono.oc, "ensure_compose_oc_loaded", return_value=None),
+                mock.patch.object(ono.ob, "list_layout_pages_in_project", return_value=["ComposeFig"]),
+                mock.patch.object(ono.ob, "dump_layout_page_state", side_effect=lambda *_a, **_k: next(snaps_3c)),
+                mock.patch.object(ono.oc, "compose_layout_set_obj_rect", return_value=None),
+                mock.patch.object(ono.ob, "save_working_project", side_effect=lambda _op, dst, **_k: Path(dst).write_bytes(b"OK24")),
+            ):
+                res_3c = ono.sync_compose_layout(
+                    ref_p,
+                    tgt_p,
+                    output_opju=base / "out_3c.opju",
+                    panel_map={
+                        "Panel_TgtConditionOne_01": "Panel_RefConditionTwo_02",
+                        "Panel_TgtConditionTwo_02": "Panel_RefConditionOne_01",
+                    },
+                    sync_tags=True,
+                )
+            self.assertEqual(res_3c["status"], "success", res_3c)
+            self.assertEqual(res_3c["tags_synced"], 2)
+            tmap_3c = {m["target"]: m["from"] for m in res_3c["tag_mappings"]}
+            self.assertEqual(
+                tmap_3c,
+                {
+                    "Tag_TgtConditionOne_01XY": "Tag_RefConditionTwo_02CD",
+                    "Tag_TgtConditionTwo_02ZW": "Tag_RefConditionOne_01AB",
+                },
+            )
+
+        # Round-3 Blocker #4a: Single-axis chart_grammar bar_stacked_100pct + invert=True MUST NOT call apply_clamped_0_100_y_ticks and MUST preserve (100, lo<0)!
+        cfg_inv_100 = {
+            "mode": "chart_grammar",
+            "title": "Inv100Single",
+            "legend_style": "interior_top",
+            "x_axis": {"label": "Cat", "axis_kind": "categorical", "categories": ["A", "B"]},
+            "y_axis": {"label": "Share (%)", "invert": True},
+            "layers": [
+                {
+                    "mark": "bar_stacked_100pct",
+                    "series": [
+                        {"name": "S1", "x": [1, 2], "y": [40, 60]},
+                        {"name": "S2", "x": [1, 2], "y": [60, 40]},
+                    ],
+                }
+            ],
+        }
+        fig_inv100 = cg.compile_config_to_figure_spec(cfg_inv_100)
+        ylim_calls: list[tuple[float, float]] = []
+
+        class _FakeGL:
+            def set_xlim(self, *_a, **_k):
+                pass
+
+            def set_ylim(self, y0, y1):
+                ylim_calls.append((float(y0), float(y1)))
+
+            def lt_exec(self, _cmd):
+                pass
+
+            def rescale(self):
+                pass
+
+        class _FakeGP:
+            name = "GInv100"
+
+            def __getitem__(self, _i):
+                return _FakeGL()
+
+        class _FakeOp100:
+            def new_book(self, *_a, **_k):
+                return mock.MagicMock()
+
+        with (
+            mock.patch.object(ornd.oc, "safe_new_graph", return_value=_FakeGP()),
+            mock.patch.object(ornd.ob, "set_graph_page_inches", return_value=None),
+            mock.patch.object(ornd.ob, "activate_layer", return_value=None),
+            mock.patch.object(ornd, "_plot_layer_into_glayer", return_value=[("S1", 0, "#111111"), ("S2", 1, "#222222")]),
+            mock.patch.object(ornd, "_apply_single_axis_layer_style", return_value=((0.4, 2.6), (-30.0, 100.0))),
+            mock.patch.object(ornd.ob, "apply_clamped_0_100_y_ticks", side_effect=AssertionError("MUST NOT call positive 0-100 clamp on inverted Y!")),
+            mock.patch.object(ornd, "_configure_panel_main_legend", return_value="interior_top"),
+            mock.patch.object(ornd, "_apply_axis_breaks_if_any", return_value=None),
+            mock.patch.object(ornd, "_record_graph_render_meta", return_value=None),
+        ):
+            ornd._render_single_panel_page(
+                _FakeOp100(),
+                fig_inv100.panels[0],
+                "GInv100",
+                Path(tempfile.gettempdir()),
+            )
+        self.assertTrue(ylim_calls, "Re-lock set_ylim was skipped on inverted bar_stacked_100pct!")
+        self.assertEqual(ylim_calls[-1], (100.0, -30.0))
+
+        # Round-3 Blocker #4b: dual_y_combo with inverted bar_stacked_100pct & align_zero
+        cfg_dy_one_inv = {
+            "mode": "dual_y_combo",
+            "title": "DualYOneInv",
+            "categories": ["C1", "C2"],
+            "legend_style": "interior_top",
+            "left_y": {"geom": "bar_stacked_100pct", "invert": True, "label": "Frac", "series": [{"name": "A", "y": [30, 70]}, {"name": "B", "y": [70, 30]}]},
+            "right_y": {"geom": "line_scatter", "invert": False, "label": "Rate", "series": [{"name": "R", "y": [10, 20]}]},
+        }
+        fig_dy1 = cg.compile_config_to_figure_spec(cfg_dy_one_inv)
+        self.assertFalse(fig_dy1.panels[0].align_zero)
+        self.assertIsNone(fig_dy1.panels[0].y1_axis.limits)
+        _x_dy1, yb_dy1 = ornd._infer_panel_xy_bounds(fig_dy1.panels[0], y_axis_filter="y1", reserve_top_legend_space=True)
+        self.assertLess(yb_dy1[0], 0.0)
+        self.assertEqual(yb_dy1[1], 100.0)
+
+        # Explicit align_zero=True with single-side inversion MUST raise ValueError!
+        with self.assertRaisesRegex(ValueError, "align_zero"):
+            cg.compile_config_to_figure_spec({**cfg_dy_one_inv, "align_zero": True})
+
+        # Both sides inverted with y_headroom_pct -> preserves visual-top expansion on BOTH axes!
+        cfg_dy_both_inv = {
+            "mode": "dual_y_combo",
+            "title": "DualYBothInv",
+            "categories": ["C1", "C2"],
+            "y_headroom_pct": 20.0,
+            "left_y": {"geom": "bar_stacked_100pct", "invert": True, "label": "Frac", "series": [{"name": "A", "y": [30, 70]}, {"name": "B", "y": [70, 30]}]},
+            "right_y": {"geom": "line_scatter", "invert": True, "label": "Rate", "series": [{"name": "R", "y": [10, 50]}]},
+        }
+        fig_dy2 = cg.compile_config_to_figure_spec(cfg_dy_both_inv)
+        self.assertTrue(fig_dy2.panels[0].align_zero)
+        self.assertEqual(fig_dy2.panels[0].y1_axis.limits, (-20.0, 100.0))
+        self.assertLess(fig_dy2.panels[0].y2_axis.limits[0], 10.0)
+
+        # Round-3 Suggestion #2: Shared session exit diagnostics (even with uff_after_shared=None) merged into origin_compat["diagnostics"]!
+        @contextlib.contextmanager
+        def _fake_shared_sess_diag():
+            yield None
+            oc._LAST_UFF_GUARD_REPORT = None
+            oc.record_session_diagnostic(
+                oc.format_origin_failure_report(RuntimeError("mock exit glitch"), stage="session_cleanup", operation="op.exit")
+            )
+
+        with (
+            mock.patch.object(rp.origin_builder, "shared_origin_session", _fake_shared_sess_diag),
+            mock.patch.object(rp.origin_builder, "get_shared_origin_session_stats", return_value={"reuses": 1}),
+            mock.patch.object(rp, "_preload_grammar_config_data", return_value=({"mode": "chart_grammar", "title": "AH"}, {}, {}, [])),
+            mock.patch.object(rp, "_choose_visual_config", return_value=({"mode": "chart_grammar", "title": "AH"}, [])),
+            mock.patch.object(
+                rp,
+                "_render_grammar_pass",
+                return_value={
+                    "status": "success",
+                    "visual_report": {"score": 95, "issues": []},
+                    "origin_compat": {"warnings": [], "diagnostics": [{"stage": "in_session", "operation": "plot"}]},
+                },
+            ),
+        ):
+            oc._LAST_UFF_GUARD_REPORT = None
+            oc.reset_session_compat_state()
+            ah_diag_res = rp._run_grammar_mode(
+                {"mode": "chart_grammar", "title": "AH", "auto_heal": 2},
+                Path(tempfile.gettempdir()),
+                Path(tempfile.gettempdir()),
+                skip_origin=False,
+                findings=[],
+                auto_heal=2,
+            )
+        diag_ops = [d.get("operation") for d in ah_diag_res["origin_compat"]["diagnostics"]]
+        self.assertIn("plot", diag_ops)
+        self.assertIn("op.exit", diag_ops)
+
 
 class TestV973LiveOriginConvergence(unittest.TestCase):
     """Host live OriginPro 2024 gate validating inverted-Y headroom, sync-layout --panel-map, and UFF telemetry."""
@@ -822,6 +1207,70 @@ class TestV973LiveOriginConvergence(unittest.TestCase):
             self.assertEqual(p_map_applied, {t_b: r_b, t_c: r_a})
             tag_rects = [tuple(m["rect_lu"]) for m in good_sync["tag_mappings"]]
             self.assertEqual(len(set(tag_rects)), 2, f"Swapped tags collapsed to same rect: {good_sync['tag_mappings']}")
+
+            # Round-3 Suggestion #1: Reopen synced_ok.opju on disk and verify actual LayoutPage panel & tag rects match reference!
+            ref_objs_by_nm = {o["name"]: o["rect_lu"] for o in comp_ref["opju_snapshot"]["layouts"][0]["objects"]}
+            ref_tag_a = next(n for n in ref_objs_by_nm if n.lower().startswith("tag_") and "panel_a" in n.lower())
+            ref_tag_b = next(n for n in ref_objs_by_nm if n.lower().startswith("tag_") and "panel_b" in n.lower())
+            oc_verify_dir = base / "oc_reopen"
+            oc_verify_dir.mkdir(parents=True, exist_ok=True)
+            with ob.origin_session() as op_chk:
+                ob.open_working_project(op_chk, base / "synced_ok.opju", readonly=True)
+                oc.ensure_compose_oc_loaded(op_chk, oc_verify_dir)
+                reopen_lays = ob.list_layout_pages_in_project(op_chk, oc_verify_dir)
+                reopen_snap = ob.dump_layout_page_state(op_chk, reopen_lays[0], oc_verify_dir)
+            reopen_by_nm = {o["name"]: o["rect_lu"] for o in reopen_snap["objects"]}
+            tgt_tag_b = next(n for n in reopen_by_nm if n.lower().startswith("tag_") and "panel_b" in n.lower())
+            tgt_tag_c = next(n for n in reopen_by_nm if n.lower().startswith("tag_") and "panel_c" in n.lower())
+            for got_k, exp_k in ((t_b, r_b), (t_c, r_a)):
+                got_r = reopen_by_nm[got_k]
+                exp_r = ref_objs_by_nm[exp_k]
+                for idx_c in range(4):
+                    self.assertLessEqual(
+                        abs(int(got_r[idx_c]) - int(exp_r[idx_c])),
+                        4,
+                        f"Reopened on-disk panel rect mismatch for {got_k} <- {exp_k}: got={got_r}, exp={exp_r}",
+                    )
+            for got_k, exp_k in ((tgt_tag_b, ref_tag_b), (tgt_tag_c, ref_tag_a)):
+                got_r = reopen_by_nm[got_k]
+                exp_r = ref_objs_by_nm[exp_k]
+                # Tag (x, y) anchor must match reference within <=4 LU; text bbox width/height auto-fits glyph ("(a)" vs "(b)").
+                for idx_c in range(2):
+                    self.assertLessEqual(
+                        abs(int(got_r[idx_c]) - int(exp_r[idx_c])),
+                        4,
+                        f"Reopened on-disk tag anchor mismatch for {got_k} <- {exp_k}: got={got_r}, exp={exp_r}",
+                    )
+                self.assertLessEqual(abs(int(got_r[2]) - int(exp_r[2])), 30, f"Tag width drift: {got_r} vs {exp_r}")
+                self.assertLessEqual(abs(int(got_r[3]) - int(exp_r[3])), 15, f"Tag height drift: {got_r} vs {exp_r}")
+
+            # Live OriginPro proof for Blocker #4a: single-axis inverted bar_stacked_100pct preserves (100 -> negative headroom)!
+            fig_inv100_live = cg.compile_config_to_figure_spec(
+                {
+                    "mode": "chart_grammar",
+                    "title": "V973_Inv100Stack",
+                    "output_dir": str(base / "src_inv100"),
+                    "journal_spec": "nature_single_89mm",
+                    "legend_style": "interior_top",
+                    "x_axis": {"label": "Sample", "axis_kind": "categorical", "categories": ["S1", "S2"]},
+                    "y_axis": {"label": "Composition", "unit": "%", "invert": True},
+                    "layers": [
+                        {
+                            "mark": "bar_stacked_100pct",
+                            "series": [
+                                {"name": "Phase A", "x": [1, 2], "y": [35, 65]},
+                                {"name": "Phase B", "x": [1, 2], "y": [65, 35]},
+                            ],
+                        }
+                    ],
+                }
+            )
+            res_inv100 = ornd.render_figure_spec_origin(fig_inv100_live, base / "src_inv100")
+            self.assertTrue(Path(res_inv100["opju"]).is_file())
+            self.assertEqual(res_inv100["origin_compat"]["uff_hygiene_guard"]["status"], "restored")
+            inv100_y = res_inv100["opju_snapshot"]["graphs"][0]["layers"][0]["axes"]["y"]
+            self.assertGreater(inv100_y["from"], inv100_y["to"], f"Live inverted 100% stack overwritten: {inv100_y}")
+            self.assertLess(inv100_y["to"], -5.0, f"Live inverted 100% stack missing visual-top headroom: {inv100_y}")
 
             # Verify live dual-Y inverted plot renders cleanly with zero UFF drift
             fig_dual = cg.compile_config_to_figure_spec(

@@ -4786,9 +4786,10 @@ def _apply_single_axis_layer_style(
             panel, xs_eq, ys_eq, target_ratio=tgt_ratio
         )
         x_from, x_to = (x_bounds[1], x_bounds[0]) if x_invert else (x_bounds[0], x_bounds[1])
+        y_from, y_to = (y_bounds[1], y_bounds[0]) if y_invert else (y_bounds[0], y_bounds[1])
         gl.set_xlim(x_from, x_to)
-        gl.set_ylim(y_bounds[0], y_bounds[1])
-        gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to}; layer.y.from={y_bounds[0]}; layer.y.to={y_bounds[1]};")
+        gl.set_ylim(y_from, y_to)
+        gl.lt_exec(f"layer.x.from={x_from}; layer.x.to={x_to}; layer.y.from={y_from}; layer.y.to={y_to};")
         if eq_step_resolved is not None and eq_step_resolved > 0:
             eq_x_inc = -abs(float(eq_step_resolved)) if x_invert else abs(float(eq_step_resolved))
             eq_y_inc = -abs(float(eq_step_resolved)) if y_invert else abs(float(eq_step_resolved))
@@ -5683,10 +5684,11 @@ def _render_dual_y_panel_page(
                 else:
                     y2_bounds = (0.0, eff_tpct)
             else:
-                if ax_spec.invert:
-                    gl_target.set_ylim(float(y_lim_use[1]), float(y_lim_use[0]))
-                else:
-                    gl_target.set_ylim(float(y_lim_use[0]), float(y_lim_use[1]))
+                y_from_d, y_to_d = (
+                    (float(y_lim_use[1]), float(y_lim_use[0]))
+                    if ax_spec.invert
+                    else (float(y_lim_use[0]), float(y_lim_use[1]))
+                )
                 if not y_log:
                     inc_dy = ob.compute_nice_linear_step(float(y_lim_use[0]), float(y_lim_use[1]), max_ticks=5)
                     if inc_dy:
@@ -5694,7 +5696,19 @@ def _render_dual_y_panel_page(
                         inc_cmd = f" layer.y.inc={eff_inc}; layer.y2.inc={eff_inc};"
                     else:
                         inc_cmd = ""
-                    gl_target.lt_exec(f"layer.y.maxTicks=6; layer.y2.maxTicks=6;{inc_cmd}")
+                    if ax_spec.invert:
+                        gl_target.lt_exec(
+                            f"layer.y.from={y_from_d}; layer.y.to={y_to_d}; "
+                            f"layer.y.maxTicks=6; layer.y2.maxTicks=6;{inc_cmd}"
+                        )
+                        gl_target.set_ylim(y_from_d, y_to_d)
+                        if inc_cmd:
+                            gl_target.lt_exec(inc_cmd.strip())
+                    else:
+                        gl_target.set_ylim(y_from_d, y_to_d)
+                        gl_target.lt_exec(f"layer.y.maxTicks=6; layer.y2.maxTicks=6;{inc_cmd}")
+                else:
+                    gl_target.set_ylim(y_from_d, y_to_d)
 
         if is_bottom_layer:
             if is_cat_x and cats:
@@ -8155,7 +8169,8 @@ def _render_single_panel_page(
         used_sheets=used_sheets,
     )
 
-    if has_stacked_100:
+    use_clamped_100_ticks = bool(has_stacked_100 and not panel.y1_axis.invert)
+    if use_clamped_100_ticks:
         top_100 = (
             float(max(panel.y1_axis.limits))
             if panel.y1_axis.limits is not None
@@ -8229,7 +8244,7 @@ def _render_single_panel_page(
         )
 
     # Re-lock exact axis bounds after guide/leader `add_plot` calls (prevents ViolinBox / template auto-rescale drift!)
-    if not has_stacked_100:
+    if not use_clamped_100_ticks:
         ob.activate_layer(op, gp, 1)
         xf0, xf1 = (x_bounds[1], x_bounds[0]) if panel.x_axis.invert else (x_bounds[0], x_bounds[1])
         yf0, yf1 = (y_bounds[1], y_bounds[0]) if panel.y1_axis.invert else (y_bounds[0], y_bounds[1])
