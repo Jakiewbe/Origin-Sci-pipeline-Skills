@@ -18,6 +18,7 @@
   <a href="#principles"><strong>Core Guarantees</strong></a> &nbsp;·&nbsp;
   <a href="#quickstart"><strong>Quickstart</strong></a> &nbsp;·&nbsp;
   <a href="#agents"><strong>Multi-Agent Setup</strong></a> &nbsp;·&nbsp;
+  <a href="#prompts"><strong>Ready-to-Use Prompts</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>Capabilities</strong></a> &nbsp;·&nbsp;
   <a href="#discipline-styles"><strong>Discipline Presets (13)</strong></a> &nbsp;·&nbsp;
   <a href="#gallery"><strong>Live Plates (11 / 83 Figs)</strong></a> &nbsp;·&nbsp;
@@ -188,6 +189,96 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
     { "panel_id": "d", "kind": "image", "source_image": "./micrograph.png", "row": 1 }
   ]
 }
+```
+
+---
+
+<a id="prompts"></a>
+
+## Ready-to-Use Prompts (Copy for Your AI Agent)
+
+> **For installed AI agents & users**: When handling any workflow below, follow the matching prompt's sequence, field contracts, and self-check loop directly (do not skip validation or bypass safety guards). Users can replace `[...]` placeholders and paste the prompt directly to any agent.
+
+### 1. New Figure From Raw Data (`CSV / XLSX` · `propose` / `extract-style`)
+
+```text
+Use origin-sci-pipeline to generate a publication-ready editable Origin project (.opju) and high-resolution print figures directly from my data table.
+- Data file: [CSV / XLSX path + X/Y/error/group column notes]
+- Style reference: [Optional: lab .otpu/.oth/.opju path, or a style_preset such as style_arial_clean / style_electrochem]
+- Journal width: [e.g. nature_single_89mm / nature_double_183mm / acs_single_3.25in / presentation_4_3]
+- Output directory: [New output directory]
+
+First verify the environment with doctor (if first run) and run propose <data_file> -o task.json to inspect the table, list a "Plot Plan Checklist" (chart mode, X/Y/error column pairing, units/scales, palette/typography, target column width), then refine task.json and render while strictly following these 5 rules:
+1. Faithful data, zero silent edits: Use raw headers as-is; never alter raw values, force log scales unasked, or plot *_SD / *_SE error columns as extra series; never invent peak labels, significance stars, or callouts unsupported by the data.
+2. Style reuse with matched proportions: If a lab template or reference .opju is provided, run extract-style first to export style_preset.json / paper_style.json (preserving plot_area_ratio, margins_pct, and stroke_ratios); otherwise apply the chosen style_preset + journal_spec without loading unused discipline packs.
+3. Exact axis types & crisp typography: Enforce axis_kind="quantitative" on numeric axes (preventing tilted categorical ticks) and align horizontal text cleanly; set export.crop="page" (or tight_in_page + trim_pad_px=24) with fixed_layer_scale=true and lock_legend_pt=true so narrow panels and legends never shrink fonts automatically.
+4. Overwrite safety & validate-first: Write to a new or protected-safe directory and never pass --overwrite over hand-edited files without explicit approval; run validate task.json cleanly before run task.json --auto-heal 2.
+5. Visual QA & native delivery check: Inspect _qa_previews/*_preview.jpg and visual_report in quality_audit.json (text-only agents read visual_report.spatial_digest) to verify zero legend collision, text overlap/overflow, or tick crowding; iterate task.json (up to 2–3 rounds) if needed, and deliver final .opju, 300/600 DPI TIFF/PDF, and Source_Data.xlsx only when execution_mode=="origin_native".
+```
+
+### 2. Strict 1:1 Reference Figure Replication
+
+```text
+Use origin-sci-pipeline to replicate my reference figure strictly 1:1.
+- Reference figure: [Reference image path]
+- Data file: [Data file path and curve/group mapping]
+- Output directory: [New output directory]
+
+First inspect the reference image and list a "Visible Element Inventory" (chart type, axis limits/ticks, colors, exact text, aspect ratio), then write task.json and render while strictly following these 5 rules:
+1. Zero hallucination, no extra annotations: Draw only elements visible in the reference figure. Do not add unrequested peak/plane labels, guide lines, arrows, titles, (a)/(b) tags, or legend frames, and strip default template placeholder annotations.
+2. Flush geometry, never floating: Bars, stick/PDF reference lines, shaded fills, and stacked subpanels must sit flush against baselines or axes—lock explicit axis limits (preventing auto-padding gaps), set gap_mm=0 with shared axes for seamless stacks, and avoid default floating bands.
+3. Level text & clean alignment: Enforce axis_kind="quantitative" on numeric axes (no tilted categorical ticks); keep in-plot labels 0° horizontal (except Y-axis titles) aligned to a shared baseline or column; avoid angled leader arrows and preserve spacing so auto-avoidance never skews labels.
+4. Physical font & canvas fidelity: Lock journal_spec or width_mm/height_mm to match the reference aspect ratio with export.crop="page"; specify font_family, font_weight, and axis_title_pt / tick_label_pt / legend_pt / callout_pt explicitly in style_overrides (callout_pt >= largest in-plot annotation), and enable fixed_layer_scale=true and lock_legend_pt=true.
+5. Image-to-image verification loop: Validate before running, then compare _qa_previews/*_preview.jpg against the reference image item by item (flush baseline/axes, level aligned text, zero extra annotations, matched font/stroke ratios). Fix task.json and rerun (up to 2–3 rounds) until matched before delivering the final .opju and high-DPI print figures.
+```
+
+### 3. Audit & Safely Update Existing `.opju` (`audit-opju` · `update_existing` / D1–D6 Local Edits)
+
+```text
+Use origin-sci-pipeline to audit and safely update my existing Origin project (.opju / .opj).
+- Source project: [.opju / .opj path, or note if reading the currently saved active Origin window]
+- Edit goal: [Path A: refresh data (CSV/XLSX path + Book/Sheet/column mapping); or Path B: local D1–D6 edits to curves/solid bars/legend/dual-Y or dual-X axes, or cross-graph style copy]
+- Output / workspace dir: [New output directory or isolated --workspace path]
+
+Run a read-only triage first, present a "Project Health & Edit Plan", and route cleanly to data refresh (update_existing) or targeted styling (D1–D6 edit workspace) while strictly following these 5 rules:
+1. Triage first, never blindly redraw: Run audit-opju <path> (and inspect-opju as needed) to check the 5 triage states (native_clean / manual_preserve / surgical_update / safe_redraw / open_error). Stop and report immediately on manual_preserve or open_error—never rebuild from scratch or overwrite silently.
+2. Copy-first, zero source mutation: Run all changes inside a fresh output directory or isolated --workspace copy while keeping the source .opju read-only; use inspect-project --from-active-origin for an active Origin window (ask to save first if unsaved). Keep writeback.enabled=false by default and never write back without explicit approval and expected_sha256 verification.
+3. Data refresh guards for formulas & locks: Scaffold via init-template update_existing --from <old.opju> --data <new_table> -o task.json with formula_policy="protect" and recalc.policy="auto_only" to protect formula and locked columns; keep rescale="preserve" and clipping="warn" (clipping="error" if writeback is enabled), and report out-of-range values before switching to fit_affected.
+4. Planned & expected-checked local edits (D1–D6): For curves, solid bars, legends, primary/secondary axes (XB/YL/YR/XT), or selective style copy (--copy-from-ref), follow inspect-project → preview-graph → plan-edit (with --base-revision and expected values) → apply-edit strictly; use #010101 instead of #000000 for pure black, and stop cleanly on guarded errors such as ERR_PLOT_GRADIENT_FILL.
+5. Reopen verification & undoable delivery: Verify the reopened disk diff, formula/lock integrity, and before/after highlight previews (or _qa_previews) after editing; use undo-edit immediately if anything regresses, and deliver only after confirming source SHA-256 is unchanged and execution_mode=="origin_native".
+```
+
+### 4. Template Reuse, Cross-OPJU Composition & PowerPoint Export (`render_template` · `compose_figure`)
+
+```text
+Use origin-sci-pipeline to apply my Origin template or compose multiple .opju projects/images into a publication-ready multi-panel figure.
+- Template or panel sources: [.otpu / .oth path, or source .opju paths (with graph names/indices) and image paths]
+- Data file (for template reuse): [CSV / XLSX path + column mapping; omit for pure composition]
+- Layout & slide requirements: [e.g. nature_double_183mm, 2×2/3×3 grid, Times New Roman (a)–(d) or Arial A–D, optional PPT export]
+- Output directory: [New output directory]
+
+First inspect local templates or source .opju graph pages read-only (list-templates / inspect / inspect-opju), list the "Panel Slot, Sizing & Alignment Plan", then build config and render while strictly following these 5 rules:
+1. Read-only reuse, zero UFF pollution: Scaffold templates via init-template render_template --from <template|theme> --data <table_csv> -o task.json with preserve_template_style=true and verify_reopen=true; copy source .opju files into an isolated sandbox before composing onto a native LayoutPage, and never run template_saveas or changeUFF.
+2. Live-linked panels & EMF-free compositing: Keep every composed .opju panel live-linked and double-click editable, with export.layout_backend="auto" (EMF-free direct raster compositing that avoids Origin LayoutPage EMF hatching, legend drift, and X-axis shifts).
+3. Plot-frame alignment & unified panel tags: Lock journal_spec and canvas (width_mm / height_mm / margin_mm / gap_mm), enable layout.align_mode="plot_frame" to align heterogeneous panel frame heights and column left edges, and keep panel_tags typography uniform across all panels.
+4. Post-GUI round-trip & 1:1 layout sync: After hand-tuning a composed .opju in Origin GUI, run export-compose <tuned.opju> -o <out.tif> --dpi 300 for lossless 1:1 re-export; propagate that exact layout to sibling figures with sync-layout --from <ref.opju> --to <target.opju> -o <synced.opju> --export-tif auto (adding --panel-map when panel names differ).
+5. QA verification & direct PowerPoint delivery: Validate before running, verify _qa_previews and exported TIFF/PDF dimensions, 300/600 DPI, 24-bit RGB LZW, and clean alignment; export slides via export-ppt <composed.opju> -o <slides.pptx> --prefer-layout (default editable origin_ole, or --ppt-mode image_300dpi, with optional --insert-into <deck.pptx> --slide <N>).
+```
+
+### 5. Staged Batch Rendering & Paper-Wide Audit (`run-batch` · `--stage` · `deploy` / `rollback` · `audit-paper`)
+
+```text
+Use origin-sci-pipeline to run this batch of figures using the strict "stage sample -> inspect 1:1 diff -> atomic deploy / rollback -> paper-wide audit" workflow.
+- Batch inputs: [Data directory, multiple task.json paths, or batch_manifest.json]
+- Shared spec: [journal_spec and optional paper_style.json / paper_manifest.json]
+- Target output_dir & batch_id: [Target output_dir and batch_id, e.g. r1]
+
+First summarize the "Batch & Shared Style Manifest", validate every config, and stage 3 sample figures before touching the live delivery folder, strictly following these 5 rules:
+1. Single style source & full pre-validation: Share one journal_spec and paper_style.json across the batch (extract via extract-style --paper-style-out paper_style.json if matching a lab template); run validate on every config before starting Origin.
+2. Shared-session staging, zero live writes: Stage 3 representative figures first—or run run-batch --manifest <manifest.json> --stage --batch-id <r1> --continue-on-error—inside one shared Origin session into _staging/<batch_id>/ without touching live files.
+3. 1:1 diff review & protection guard: Review _qa_previews/*_preview.jpg, _diff_1to1.jpg, and visual_report (or spatial_digest) in staging; if live files trigger ERR_TARGET_EXISTS_PROTECTED due to manual edits, stop and report instead of passing --overwrite unasked.
+4. Atomic promote & lossless rollback: Run deploy <output_dir> --batch-id <r1> only after staged QA passes (automatically creating _backups/<batch_id>/); if any issue appears, run rollback <output_dir> --batch-id <r1> to restore losslessly while preserving post-deploy GUI edits.
+5. Paper-wide final consistency audit: Register delivered figures in paper_manifest.json and run read-only audit-paper paper_manifest.json to verify column widths, fonts, stroke widths, shared-sample colors/markers/line styles, and data SHA-256 hashes before sign-off.
 ```
 
 ---

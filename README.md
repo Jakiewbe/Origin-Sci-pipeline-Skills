@@ -18,6 +18,7 @@
   <a href="#principles"><strong>设计底线</strong></a> &nbsp;·&nbsp;
   <a href="#quickstart"><strong>快速开始</strong></a> &nbsp;·&nbsp;
   <a href="#agents"><strong>多 Agent 部署</strong></a> &nbsp;·&nbsp;
+  <a href="#prompts"><strong>开箱 Prompt</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>核心能力</strong></a> &nbsp;·&nbsp;
   <a href="#discipline-styles"><strong>学科预设（13 图）</strong></a> &nbsp;·&nbsp;
   <a href="#gallery"><strong>实机拼版（11 组 / 83 图）</strong></a> &nbsp;·&nbsp;
@@ -188,6 +189,96 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
     { "panel_id": "d", "kind": "image", "source_image": "./micrograph.png", "row": 1 }
   ]
 }
+```
+
+---
+
+<a id="prompts"></a>
+
+## 开箱 Prompt 模板（发给 AI 直接套用）
+
+> **给已安装本技能的 AI Agent 与使用者**：执行对应任务时，请直接遵循下方对应场景的 Prompt 规则、命令顺序与自检闭环（不要跳步、不要私自绕过护栏）；使用者只需把 `[...]` 替换为本地路径或需求，复制发给 AI 即可。
+
+### 1. 新数据从零画图（`CSV / XLSX` · `propose` / `extract-style`）
+
+```text
+请使用 origin-sci-pipeline 从我的实验数据表直接生成出版级可编辑 Origin 工程（.opju）与高分辨率印刷图。
+- 数据文件：[CSV / XLSX 路径及 X/Y/误差列/分组说明]
+- 风格参考：[可选：课题组 .otpu/.oth/.opju 路径，或填 style_preset 如 style_arial_clean / style_electrochem]
+- 期刊栏宽：[如 nature_single_89mm / nature_double_183mm / acs_single_3.25in / presentation_4_3]
+- 输出目录：[新输出目录]
+
+先用 doctor 确认环境（首次）并用 propose <数据文件> -o task.json 探查数据结构，列出「出图方案清单」（图型、X/Y 与误差列配对、单位与轴尺度、配色字体、画幅栏宽）后再微调 task.json 并出图，严格遵守以下 5 条规则：
+1. 忠实数据、零私改原值：直接读取原始表头，不修改原始数值、不擅自强切对数轴、不把 *_SD / *_SE / 误差列误画成独立曲线；不脑补数据中不存在的峰位、显著性星号或结论标注。
+2. 风格复用、比例与线宽一致：若提供了课题组模板或旧工程，先跑 extract-style 导出 style_preset.json / paper_style.json 复刻 plot_area_ratio、margins_pct 与 stroke_ratios；无模板时按选定 style_preset 与 journal_spec 统一字体、字号和线宽，不加载无关学科包。
+3. 轴型准确、排版清爽不挤：数值轴显式使用 axis_kind="quantitative"（避免误用 categorical 导致刻度倾斜），同类文字保持水平对齐；设 export.crop="page"（或 tight_in_page + trim_pad_px=24）并开启 fixed_layer_scale=true、lock_legend_pt=true，防止窄图或图例自动缩字。
+4. 防误覆盖、先校后跑：目标目录必须为新目录或安全路径，严禁未经授权使用 --overwrite 覆盖手改过的旧文件；先跑 validate task.json，全部字段校验通过后再跑 run task.json --auto-heal 2。
+5. 视觉自检、真机核验交付：逐项检查 _qa_previews/*_preview.jpg 与 quality_audit.json 中的 visual_report（纯文本模型读 visual_report.spatial_digest），确认无图例遮挡、文字重叠/越框、刻度拥挤；不符则改 task.json 重跑（最多 2–3 轮），仅在 execution_mode=="origin_native" 且核验通过后交付最终 .opju、300/600 DPI TIFF/PDF 与 Source_Data.xlsx。
+```
+
+### 2. 严格 1:1 复刻参考图（看图画同款）
+
+```text
+请使用 origin-sci-pipeline 严格 1:1 复刻我提供的参考图。
+- 参考图：[参考图路径]
+- 数据文件：[数据文件路径及各曲线/分组对应关系]
+- 输出目录：[新输出目录]
+
+先读参考图并列出「可见元素清单」（图型、轴范围与刻度、配色、文字内容、排版比例），再写 task.json 并出图，严格遵守以下 5 条规则：
+1. 零脑补、禁私加标注：只画参考图里实际可见的元素。原图没有的文字标注、峰位/晶面、辅助虚线、箭头、标题、(a)/(b) 编号、图例框一律不加，并删掉模板自带的示例标注。
+2. 元素贴合、绝不悬空：柱图、标准棒图/PDF 卡片、阴影填充和上下拼接子图必须紧贴基线或坐标轴——显式锁死坐标轴 limits（避免自动留白把基线抬空），多面板无缝拼接设 gap_mm=0 并共享坐标轴，避免使用会悬空留缝的默认悬浮带。
+3. 文本端正、统一对齐：数值轴强制 axis_kind="quantitative"（禁止误用 categorical 导致刻度倾斜）；图内文字除纵轴标题外默认 0° 水平，同类标签对齐同一基线或同一垂直列；不加斜向引线箭头，并留出足够间距避免自动避让把文字推歪。
+4. 字号与画幅物理一致：按参考图宽高比锁定 journal_spec 或 width_mm/height_mm，设 export.crop="page"；在 style_overrides 中显式写全 font_family、font_weight 及 axis_title_pt / tick_label_pt / legend_pt / callout_pt（callout_pt 不小于图内最大标注字号），并开启 fixed_layer_scale=true 和 lock_legend_pt=true，防止窄子图或图例自动缩字。
+5. 图对图自检闭环：先 validate 再 run，将生成的 _qa_previews/*_preview.jpg 与参考图逐项核对（①元素是否贴底不悬空 ②文字是否横平竖直对齐 ③有无私加多余标注 ④字号与线宽比例是否一致）。任一项不符直接改 task.json 重跑（最多 2–3 轮），核验一致后再交付最终 .opju 与高分辨率图。
+```
+
+### 3. 旧工程先查再改（`audit-opju` · `update_existing` / D1–D6 局部精修）
+
+```text
+请使用 origin-sci-pipeline 安全检查并修改我现有的 Origin 工程（.opju / .opj）。
+- 原工程路径：[.opju / .opj 路径；若读取当前已保存的 Origin 窗口请注明]
+- 修改目标：[路径 A：换新数据（附 CSV/XLSX 路径及目标 Book/Sheet/列映射）；或路径 B：局部改曲线/实色柱/图例/双Y双X轴样式，或跨图抄样式]
+- 输出目录 / 工作区：[新输出目录或 --workspace 隔离目录]
+
+先做只读体检并列出「工程状态与改动方案清单」，明确走「换数据（update_existing）」还是「局部精修（D1–D6 工作区）」后再动手，严格遵守以下 5 条规则：
+1. 先扫再分流、禁盲目重画：先跑 audit-opju <原工程或目录>（并视情况跑 inspect-opju）确认 5 类状态（native_clean / manual_preserve / surgical_update / safe_redraw / open_error）。命中 manual_preserve 或 open_error 时立即停手汇报，严禁私自推倒重画或覆盖原工程。
+2. 副本优先、原文件零破坏：所有修改一律在新输出目录或 --workspace 隔离副本执行，源 .opju 全程只读；读取当前打开窗口必须用 inspect-project --from-active-origin（未保存先提示保存）。换数据默认保持 writeback.enabled=false，未经我明确确认并校验 expected_sha256 绝不回写原文件。
+3. 换数据护栏、守住公式与锁：换数据走 init-template update_existing --from <旧.opju> --data <新表> -o task.json，锁定 formula_policy="protect" 与 recalc.policy="auto_only" 自动避开公式列与锁定列；默认 rescale="preserve" 与 clipping="warn"（开启回写须切 clipping="error"），若新数据越界先报告是否改用 fit_affected，不静默截断。
+4. 局部精修走规划与预期校验（D1–D6）：改曲线颜色/线宽/线型、实色柱填充/边框、图例位置/字号、主副轴（XB/YL/YR/XT）范围与标题，或跨图抄样式（--copy-from-ref）时，严格按 inspect-project → preview-graph → plan-edit（绑定 --base-revision 与 expected 值）→ apply-edit 执行；纯黑颜色用 #010101 不用 #000000，遇渐变柱（ERR_PLOT_GRADIENT_FILL）等边界报错直接停手汇报。
+5. 重开复验与可回退交付：改完必须核对磁盘重开后的结构 diff、公式/锁完整性和前后高亮预览图（或 _qa_previews）；任一项不符立即用 undo-edit 切回上一版本，确认原工程 SHA-256 未变且 execution_mode=="origin_native" 后再交付新 .opju 与高分辨率图。
+```
+
+### 4. 模板套用、跨 OPJU 组图与 PPT 导出（`render_template` · `compose_figure` · 手调回环）
+
+```text
+请使用 origin-sci-pipeline 套用我的 Origin 模板或将多个工程/图片拼成出版级组合图。
+- 模板或子图来源：[.otpu / .oth 模板路径；或各源 .opju（含 Graph 名称/索引）及图片路径]
+- 数据文件（套模板时填写）：[CSV / XLSX 路径及列映射；纯跨 OPJU 组图可留空]
+- 版面与汇报要求：[如 nature_double_183mm、2×2/3×3 网格、Times New Roman (a)–(d) 或 Arial A–D、是否导出 PPT]
+- 输出目录：[新输出目录]
+
+先只读探查本地模板或源 .opju 的图页结构（list-templates / inspect / inspect-opju），列出「子图槽位、尺寸与对齐清单」后再生成配置并执行，严格遵守以下 5 条规则：
+1. 只读复用、禁污染模板库：套模板走 init-template render_template --from <模板/主题> --data <数据> -o task.json，保持 preserve_template_style=true 与 verify_reopen=true；组图先把源 .opju 复制到临时沙箱再拼进原生 LayoutPage，源工程零修改，严禁运行 template_saveas 或 changeUFF 污染 Origin UFF。
+2. 保持活链、默认无 EMF 合图：compose_figure 中每个 .opju 子图保持原生实时链接（双击可编辑），export.layout_backend 保持 "auto"（走 EMF-Free 直出光栅合图，规避 Origin LayoutPage EMF 回放造成的斜线纹、图例漂移与 X 轴下移）。
+3. 画框等高、编号与物理尺寸锁死：按目标期刊锁定 journal_spec 与 canvas（width_mm / height_mm / margin_mm / gap_mm），异构子图开启 layout.align_mode="plot_frame" 对齐坐标轴框高与列左框；统一 panel_tags 字体、字号与编号样式，不混用两套字形。
+4. 手调回环、一次精修跨图同步：若我在 Origin GUI 中手调了组图版面，先用 export-compose <手调.opju> -o <成图.tif> --dpi 300 只读 1:1 无损再导出；需将同套版式复制到另一组图时，用 sync-layout --from <标杆.opju> --to <目标.opju> -o <新.opju> --export-tif auto（子图名不一致时传 --panel-map）。
+5. 审图闭环与 PPT 直出：先 validate 再 run，核验 _qa_previews 与导出 TIFF/PDF 的物理宽度、300/600 DPI、24-bit RGB LZW 及画框对齐无遮挡；需要做组会/答辩 PPT 时，用 export-ppt <成图.opju> -o <slides.pptx> --prefer-layout（默认 origin_ole 双击可改，或 --ppt-mode image_300dpi，支持 --insert-into <模板.pptx> --slide <N>）。
+```
+
+### 5. 批量出图先抽查与整篇一致性审计（`run-batch` · `--stage` · `deploy` / `rollback` · `audit-paper`）
+
+```text
+请使用 origin-sci-pipeline 对这批数据/配置执行批量出图，并严格遵守“先抽查、再替换、可回滚、整篇终审”流程。
+- 批量输入：[数据目录、多个 task.json 路径或 batch_manifest.json 路径]
+- 统一规范：[journal_spec 及可选 paper_style.json / paper_manifest.json 路径]
+- 交付目录与批次号：[目标 output_dir 与 batch_id，如 r1]
+
+先汇总「全批任务与样式单源清单」，全部过 validate 后先抽跑 3 张代表样图进暂存区，严禁未经抽查直接覆盖正式目录，严格遵守以下 5 条规则：
+1. 样式单源、全量先校验：整批共用同一份 journal_spec 与 paper_style.json（若有课题组模板先跑 extract-style --paper-style-out paper_style.json）；所有配置先跑 validate，确认列名、路径与样式字段零报错后再启动 Origin 会话。
+2. 共享会话暂存、零触碰正式目录：先抽选 3 张代表图或用 run-batch --manifest <manifest.json> --stage --batch-id <r1> --continue-on-error 在单次共享 Origin 会话中输出到 _staging/<batch_id>/，正式交付目录全程不动。
+3. 1:1 差异抽查、遇保护拦停即汇报：逐张检查暂存区 _qa_previews/*_preview.jpg、_diff_1to1.jpg 与 visual_report（纯文本模型读 spatial_digest）；若正式目录含手改旧文件触发 ERR_TARGET_EXISTS_PROTECTED，立即停手汇报由我决策，严禁擅自加 --overwrite。
+4. 确认后原子发布、异常秒级回滚：仅在我或抽查确认暂存区全部达标后，才运行 deploy <output_dir> --batch-id <r1> 原子替换正式目录（自动留存 _backups/<batch_id>/）；发现任何异常立即运行 rollback <output_dir> --batch-id <r1> 无损还原。
+5. 整篇论文终审闭环：全部图正式交付后，更新 paper_manifest.json 并运行只读 audit-paper paper_manifest.json，核查全篇栏宽、字号、线宽、同一样品跨图颜色/线型/标记一致性及数据 SHA-256 哈希，输出审定摘要后收尾。
 ```
 
 ---
