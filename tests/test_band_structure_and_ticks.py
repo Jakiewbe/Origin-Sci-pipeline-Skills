@@ -2439,19 +2439,26 @@ def test_round10_live_origin_band_reopen_grouped_breaks_and_custom_ticks(tmp_pat
         ob.activate_layer(op, gp, 1)
         gl = gp[0]
 
-        # 2a. All 6 grouped fast-path curves (+ 1 Fermi-level guide line = 7 plots) survived save+reopen with exact Spin-up vs Spin-dn colors & dash codes
+        # 2a. ALL 6 grouped fast-path curves (+ 1 Fermi-level guide line = 7 plots) survived save+reopen with exact Spin-up vs Spin-dn colors & dash codes
         plots = gl.plot_list()
         assert len(plots) == 7, f"Expected 6 band curves + 1 Fermi guide = 7 plots after reopen, got {len(plots)}"
         exp_up_rgb = ot.hex_to_origin_rgb_int("#2563EB")
         exp_dn_rgb = ot.hex_to_origin_rgb_int("#DC2626")
-        for idx_1based, exp_rgb, exp_dash in ((1, exp_up_rgb, 0), (3, exp_up_rgb, 0), (4, exp_dn_rgb, 1), (6, exp_dn_rgb, 1)):
+        for idx_1based, exp_rgb, exp_dash in (
+            (1, exp_up_rgb, 0),
+            (2, exp_up_rgb, 0),
+            (3, exp_up_rgb, 0),
+            (4, exp_dn_rgb, 1),
+            (5, exp_dn_rgb, 1),
+            (6, exp_dn_rgb, 1),
+        ):
             op.lt_exec(f"range __rr = !{idx_1based}; get __rr -c __r10_c; get __rr -d __r10_d;")
             got_c = int(round(oc.lt_float_safe(op, "__r10_c")))
             got_d = int(round(oc.lt_float_safe(op, "__r10_d")))
             assert got_c == exp_rgb, f"Plot {idx_1based} color mismatch after reopen: {got_c} != {exp_rgb}"
             assert got_d == exp_dash, f"Plot {idx_1based} dash mismatch after reopen: {got_d} != {exp_dash}"
 
-        # 2b. Discontinuous break_before_rows=[4] persisted as a real missing/NaN separator row in the saved band worksheet
+        # 2b. Discontinuous break_before_rows=[4] persisted as a real missing/NaN separator row across ALL 7 columns (X + 6 bands)
         band_wks = None
         for wb_p in op.pages("w"):
             for sh in wb_p:
@@ -2461,26 +2468,30 @@ def test_round10_live_origin_band_reopen_grouped_breaks_and_custom_ticks(tmp_pat
             if band_wks is not None:
                 break
         assert band_wks is not None, "Reopened band worksheet with inserted break row (len=11) not found"
-        col_x_re = band_wks.to_list(0)
-        col_y1_re = band_wks.to_list(1)
-        assert len(col_x_re) == len(k_pts) + 1
-        brk_x = col_x_re[4]
-        brk_y = col_y1_re[4]
-        assert brk_x in (None, "", "--") or (isinstance(brk_x, float) and math.isnan(brk_x)), f"Expected NaN/missing X at break row 4, got {brk_x!r}"
-        assert brk_y in (None, "", "--") or (isinstance(brk_y, float) and math.isnan(brk_y)), f"Expected NaN/missing Y at break row 4, got {brk_y!r}"
+        for col_idx_chk in range(7):
+            col_re = band_wks.to_list(col_idx_chk)
+            assert len(col_re) == len(k_pts) + 1
+            brk_v = col_re[4]
+            assert brk_v in (None, "", "--") or (isinstance(brk_v, float) and math.isnan(brk_v)), (
+                f"Expected NaN/missing value at break row 4 col {col_idx_chk}, got {brk_v!r}"
+            )
 
-        # 2c. Custom quantitative tick dataset bindings survived save+reopen (both label.type=2 dataset AND tick positions/labels workbook!)
+        # 2c. Custom quantitative tick dataset bindings survived save+reopen (both label.type=2 dataset AND Scale.MajorTicksFromDataset!)
         lbl_type = int(round(oc.lt_float_safe(op, "layer.x.label.type")))
         op.lt_exec("string __r10_ds$ = layer.x.label.dataset$;")
         lbl_ds = oc.get_lt_str_safe(op, "__r10_ds$").strip()
         assert lbl_type == 2, f"Expected layer.x.label.type==2 (dataset) after reopen, got {lbl_type}"
-        assert lbl_ds and "!" in lbl_ds, f"Expected non-empty dataset binding in layer.x.label.dataset$, got {lbl_ds!r}"
-        # Verify Scale.IncrementBy == 2 (MajorTicksFromDataset) and bound tick-position dataset range survived save+reopen
+        assert lbl_ds and __import__("re").search(r"!B(?:$|\"|\()", lbl_ds), (
+            f"Expected '!B' label dataset binding in layer.x.label.dataset$, got {lbl_ds!r}"
+        )
         tk_tree = oc.get_axis_ticks_dataset(op, gp.name, 0, axis="x")
         assert tk_tree is not None, "Failed to read Axes.X.Scale format tree after reopen"
         assert tk_tree["increment_by"] == 2, f"Expected Scale.IncrementBy==2 after reopen, got {tk_tree}"
         pos_ds = str(tk_tree["dataset_range"]).strip()
-        assert pos_ds and "!" in pos_ds, f"Expected non-empty Scale.MajorTicksFromDataset after reopen, got {tk_tree}"
+        assert pos_ds and __import__("re").search(r"!A(?:$|\"|\()", pos_ds), (
+            f"Expected '!A' Scale.MajorTicksFromDataset after reopen, got {tk_tree}"
+        )
+        assert pos_ds.split("!")[0] == lbl_ds.split("!")[0], f"Position ({pos_ds!r}) and label ({lbl_ds!r}) tick datasets differ"
 
         # Read back actual persisted tick positions & tick labels from the bound tick worksheet
         m_ds = __import__("re").match(r"^\[([^\]]+)\]([^!]+)!", lbl_ds)
@@ -2488,7 +2499,6 @@ def test_round10_live_origin_band_reopen_grouped_breaks_and_custom_ticks(tmp_pat
         tk_wb = op.find_book("w", m_ds.group(1))
         assert tk_wb is not None, f"Bound tick workbook {m_ds.group(1)!r} missing after reopen"
         tk_sh = tk_wb[m_ds.group(2)]
-        assert pos_ds.split("!")[0] == lbl_ds.split("!")[0], f"Position ({pos_ds!r}) and label ({lbl_ds!r}) tick datasets differ"
         re_pos = [float(v) for v in tk_sh.to_list(0)]
         re_lbl = [str(v) for v in tk_sh.to_list(1)]
         assert np.allclose(re_pos, [0.0, 0.42, 0.95, 1.50]), f"Tick positions mismatch after reopen: {re_pos}"
@@ -2496,3 +2506,142 @@ def test_round10_live_origin_band_reopen_grouped_breaks_and_custom_ticks(tmp_pat
 
         op.new()
     assert oc.list_origin_process_pids() == pids_before
+
+
+def test_round11_invariants_bracket_qualifiers_unicode_minus_errbar_units_and_x_label_unit(tmp_path: Path):
+    import layout_solver as ls_mod
+
+    # 1. Blocker #3 [high] + Low #3: Bracketed unit followed by qualifier `VB (meV) (mean)` / `CB (meV) (mean)` -> bandgap_ev = 0.76 eV!
+    fig_qual_gap = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "k": [0.0, 0.5, 1.0],
+            "bands": {
+                "VB (meV) (mean)": [-20.0, -10.0, -30.0],
+                "CB (meV) (mean)": [800.0, 750.0, 820.0],
+            },
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 1}, "cbm": {"band": 1, "row": 1}},
+        }
+    )
+    assert fig_qual_gap.panels[0].y1_axis.unit == "meV"
+    assert abs(fig_qual_gap.summary_metrics["bandgap"] - 760.0) < 1e-12
+    assert abs(fig_qual_gap.summary_metrics["bandgap_ev"] - 0.76) < 1e-12
+
+    # DOS `Energy (meV) (mean)` MUST be selected as energy col with unit='meV' and conflict against eV bands
+    p_b11 = tmp_path / "b11_ev.csv"
+    p_d11_qual = tmp_path / "d11_qual.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (eV)": [-1.0, -0.5, -1.0], "CB (eV)": [1.0, 0.8, 1.0]}).to_csv(p_b11, index=False)
+    pd.DataFrame({"Total": [5.0, 6.0, 7.0], "Energy (meV) (mean)": [-1000.0, 0.0, 1000.0]}).to_csv(p_d11_qual, index=False)
+    pre_dq, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r11_dq"),
+            "input_file": str(p_b11),
+            "dos": {"input_file": str(p_d11_qual)},
+        },
+        [],
+    )
+    assert pre_dq["dos"]["energy_unit"] == "meV"
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        cg.compile_config_to_figure_spec(pre_dq)
+
+    # Low #3: `Energy_meV (rep1)` vs `Energy_meV (rep2)` preserve distinct replicate qualifiers in parsed labels!
+    lbl_r1, u_r1, _ = cg.parse_header_label_unit("Energy_meV (rep1)", allow_physical_suffix=True)
+    lbl_r2, u_r2, _ = cg.parse_header_label_unit("Energy_meV (rep2)", allow_physical_suffix=True)
+    assert (lbl_r1, u_r1) == ("Energy (rep1)", "meV")
+    assert (lbl_r2, u_r2) == ("Energy (rep2)", "meV")
+
+    # 2. Blocker #4 [high]: Unicode minus U+2212 DOS header `E−E_F (eV)` MUST NOT be double-shifted when main band uses absolute + fermi_energy=5!
+    p_b11_abs = tmp_path / "b11_abs.csv"
+    p_d11_umin = tmp_path / "d11_umin.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (eV)": [4.0, 4.5, 4.0], "CB (eV)": [6.0, 5.8, 6.0]}).to_csv(p_b11_abs, index=False)
+    pd.DataFrame({"E\u2212E_F (eV)": [-1.0, 0.0, 1.0], "Total": [2.0, 0.5, 3.0]}).to_csv(p_d11_umin, index=False)
+    pre_um, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r11_um"),
+            "input_file": str(p_b11_abs),
+            "energy_reference": "absolute",
+            "fermi_energy": 5.0,
+            "dos": {"input_file": str(p_d11_umin)},
+        },
+        [],
+    )
+    assert pre_um["dos"]["energy_reference"] == "fermi_relative"
+    fig_um = cg.compile_config_to_figure_spec(pre_um)
+    assert np.allclose(fig_um.panels[1].layers[0].series[0].y, [-1.0, 0.0, 1.0])
+
+    # 3. Blocker #5 [high]: Generic propose MUST NOT pair `Energy_meV` with unit-mismatched `SD (eV)`, and explicit preload rejects ERR_UNIT_MISMATCH!
+    p_err_mis = tmp_path / "err_unit_mismatch.csv"
+    pd.DataFrame(
+        {"Time (s)": [0.0, 1.0, 2.0], "Energy_meV": [100.0, 200.0, 300.0], "SD (eV)": [0.01, 0.02, 0.03]}
+    ).to_csv(p_err_mis, index=False)
+    ns_em = type("Args", (), {"target": str(p_err_mis), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    rec_em = rp.cmd_propose(ns_em)["chart_recommendation"]
+    st_em = rec_em["starter_config"]
+    all_ser_em = [
+        s
+        for pn in (st_em.get("panels") or [])
+        for ly in (pn.get("layers") or [])
+        for s in (ly.get("series") or [])
+    ]
+    assert not any(s.get("y_err_col") == "SD (eV)" for s in all_ser_em)
+    # Unit-before-SD (`Energy_eV_SD` vs `Energy_meV` or unitless `Energy`) MUST NOT pair, while `Energy_meV_SD` + `Energy_meV` MUST pair!
+    assert rp._error_col_unit_compatible("Energy_eV_SD", "Energy_meV") is False
+    assert rp._error_col_unit_compatible("Energy_eV_SD", "Energy") is False
+    assert rp._error_col_unit_compatible("Energy_meV_SD (eV)", "Energy_meV") is False
+    assert rp._error_col_unit_compatible("Energy_meV_SD", "Energy_meV") is True
+    assert rp._detect_error_column_stem("Energy_meV_SD") == (True, "Energy", "SD")
+    with pytest.raises(ValueError, match="ERR_UNIT_MISMATCH"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "chart_grammar",
+                "output_dir": str(tmp_path / "o_r11_em"),
+                "panels": [
+                    {
+                        "panel_id": "p1",
+                        "layers": [
+                            {
+                                "mark": "line_scatter",
+                                "input_file": str(p_err_mis),
+                                "x_col": "Time (s)",
+                                "series": [{"name": "E", "y_col": "Energy_meV", "y_err_col": "SD (eV)"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+            [],
+        )
+
+    # 4. Blocker #6 [high]: k-axis embedded unit in `x_label` checked for conflict against `k (1/nm)`, and omitted `x_label` with k_unit renders `k (1/nm)`!
+    p_k11 = tmp_path / "b11_knm.csv"
+    pd.DataFrame({"k (1/nm)": [0.0, 0.5, 1.0], "VB (eV)": [-1.0, -0.5, -1.0]}).to_csv(p_k11, index=False)
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r11_kconf"),
+                "input_file": str(p_k11),
+                "x_label": "k (1/Angstrom)",
+            },
+            [],
+        )
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "k": [0.0, 0.5, 1.0],
+                "k_unit": "1/nm",
+                "x_label": "k (1/Angstrom)",
+                "bands": [[-1.0, -0.5, -1.0]],
+            }
+        )
+    pre_knm, _, _, _ = rp._preload_grammar_config_data(
+        {"mode": "band_structure", "output_dir": str(tmp_path / "o_r11_knm"), "input_file": str(p_k11)},
+        [],
+    )
+    fig_knm = cg.compile_config_to_figure_spec(pre_knm)
+    assert fig_knm.panels[0].x_axis.label == "k"
+    assert fig_knm.panels[0].x_axis.unit == "1/nm"
+    assert ls_mod.compose_axis_title_unit(fig_knm.panels[0].x_axis.label, fig_knm.panels[0].x_axis.unit) == "k (1/nm)"

@@ -110,6 +110,8 @@ _FORBIDDEN_CONFIG_KEYS = frozenset({
     "_source_path",
     "_config_dir",
     "_normalized",
+    "_mcp_staged_sha256s",
+    "_mcp_verified_json_cache",
 })
 _MAX_STYLE_JSON_DEPTH = 6
 _WIN_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
@@ -139,6 +141,21 @@ _CONFIG_SCALAR_PATH_KEYS = frozenset({
 })
 _CONFIG_LIST_PATH_KEYS = frozenset({"files", "replicates", "sources", "opju_files"})
 _CONFIG_MIXED_LIST_PATH_KEYS = frozenset({"curves", "series", "datasets"})
+_DATA_FILE_HYDRATE_KEYS: FrozenSet[str] = frozenset({
+    "matrix_x", "matrix_y", "matrix_z", "matrix_c",
+    "x_grid", "y_grid", "z_grid", "color_matrix", "slice_labels",
+    "top_series", "right_series", "series", "groups", "points",
+    "categories", "before", "after", "x_before", "x_after", "values", "deltas",
+    "x", "y", "y_obs", "y_pred", "residuals", "bands",
+    "left_series", "right_y_series", "left_y", "right_y", "inset", "insets", "panels", "layers",
+    "stacks", "models", "matrix", "row_labels", "col_labels", "x_labels", "y_labels",
+    "curves", "curves_left", "curves_right",
+    "size", "sizes", "color_value", "c", "labels", "label_offsets", "pareto_frontier", "items",
+    "y_fit", "y_lo", "y_hi", "y_low", "y_high", "y_err", "x_err", "z", "z_matrix", "guides",
+    "vectors", "u", "v", "genes", "log2fc", "fdr", "p_values", "pvalue", "pvalues",
+    "pathways", "steps", "step_labels", "integrals", "tracks", "horizons", "risk_times",
+    "x_breaks", "y_breaks", "component_labels", "side_panel",
+})
 _ALLOWED_PROJECT_EXTS: FrozenSet[str] = frozenset({".opju", ".opj"})
 _ALLOWED_STYLE_SOURCE_EXTS: FrozenSet[str] = frozenset({".otpu", ".otp", ".oth", ".pal", ".opu", ".opju", ".opj"})
 _OFFLINE_STYLE_SOURCE_EXTS: FrozenSet[str] = frozenset({".pal", ".opu"})
@@ -154,7 +171,7 @@ _PERSISTENT_WORKER_CMDS: FrozenSet[str] = frozenset({
     "export-compose",
     "sync-layout",
 })
-_PERSISTENT_RETRY_READONLY_CMDS: FrozenSet[str] = frozenset({"inspect-project", "audit-opju", "export-compose"})
+_PERSISTENT_RETRY_READONLY_CMDS: FrozenSet[str] = frozenset({"inspect-project", "audit-opju"})
 _STATIC_CACHEABLE_CMDS: FrozenSet[str] = frozenset({"list-modes", "init-template"})
 _STATIC_CLI_CACHE: Dict[Tuple[str, ...], Dict[str, Any]] = {}
 _STATIC_CACHE_LOCK = threading.Lock()
@@ -596,11 +613,13 @@ class _PersistentCliWorker:
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._stderr_fh: Optional[Any] = None
         self._stderr_path: Optional[Path] = None
+        self._allowed_roots_sig: Optional[str] = None
         self._lock = threading.Lock()
 
     def _close_locked(self) -> None:
         proc = self._proc
         self._proc = None
+        self._allowed_roots_sig = None
         fh = self._stderr_fh
         self._stderr_fh = None
         if proc is not None:
@@ -658,7 +677,10 @@ class _PersistentCliWorker:
             return ""
 
     def _ensure_locked(self) -> Tuple[subprocess.Popen[bytes], Optional[Path], int]:
-        if self._proc is not None and self._proc.poll() is None:
+        allowed_roots_env = os.pathsep.join(
+            str(r.resolve()) for r in list(_input_roots()) + [_workspace_root().resolve()]
+        )
+        if self._proc is not None and self._proc.poll() is None and self._allowed_roots_sig == allowed_roots_env:
             offset = self._stderr_path.stat().st_size if (self._stderr_path and self._stderr_path.is_file()) else 0
             return self._proc, self._stderr_path, offset
         self._close_locked()
@@ -666,6 +688,7 @@ class _PersistentCliWorker:
         env.pop("PYTHONPATH", None)
         env["ORIGINSCI_MCP_CALL"] = "1"
         env["ORIGINSCI_MCP_WORKER_CHILD"] = "1"
+        env["ORIGINSCI_MCP_ALLOWED_ROOTS"] = allowed_roots_env
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         stderr_target, log_p = self._open_stderr_log_locked()
@@ -680,6 +703,7 @@ class _PersistentCliWorker:
             cwd=str(REPO_ROOT),
             env=env,
         )
+        self._allowed_roots_sig = allowed_roots_env
         return self._proc, log_p, offset
 
     def request(self, args: List[str], *, timeout_s: float = 900.0) -> Dict[str, Any]:
@@ -789,10 +813,17 @@ def _native_lock(ws_root: Path) -> Iterator[None]:
             pass
 
 
-def _run_cli(args: List[str], *, timeout_s: float = 900.0, use_persistent_worker: bool = False) -> Dict[str, Any]:
+def _run_cli(
+    args: List[str],
+    *,
+    timeout_s: float = 900.0,
+    use_persistent_worker: bool = False,
+    stdin_text: Optional[str] = None,
+) -> Dict[str, Any]:
     cache_key: Optional[Tuple[str, ...]] = None
     if (
-        not use_persistent_worker
+        stdin_text is None
+        and not use_persistent_worker
         and args
         and str(args[0]) in _STATIC_CACHEABLE_CMDS
     ):
@@ -802,7 +833,8 @@ def _run_cli(args: List[str], *, timeout_s: float = 900.0, use_persistent_worker
         if hit is not None:
             return copy.deepcopy(hit)
     if (
-        use_persistent_worker
+        stdin_text is None
+        and use_persistent_worker
         and _persistent_worker_enabled()
         and os.environ.get("ORIGINSCI_MCP_WORKER_CHILD") != "1"
         and args
@@ -816,11 +848,15 @@ def _run_cli(args: List[str], *, timeout_s: float = 900.0, use_persistent_worker
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     env["ORIGINSCI_MCP_CALL"] = "1"
+    env["ORIGINSCI_MCP_ALLOWED_ROOTS"] = os.pathsep.join(
+        str(r.resolve()) for r in list(_input_roots()) + [_workspace_root().resolve()]
+    )
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     try:
         proc = subprocess.run(
             cmd,
+            input=(stdin_text.encode("utf-8") if stdin_text is not None else None),
             capture_output=True,
             text=False,
             timeout=timeout_s,
@@ -1144,6 +1180,39 @@ def _resolve_relative_to_base_inside_roots(raw: str, *, base_dir: Path, allowed_
     return _resolve_input_file(norm, allowed_exts=allowed_exts, label=label)
 
 
+def _read_verified_input_bytes(
+    resolved: Path,
+    *,
+    allowed_roots: Tuple[Path, ...],
+    label: str,
+    max_bytes: int = _MAX_CONFIG_BYTES,
+) -> bytes:
+    """Open an authorized input file via `O_NOFOLLOW`, verify the live handle stays inside `allowed_roots`, and read bounded bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(resolved), flags)
+    except OSError as exc:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"cannot read {label}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be a regular file")
+        if allowed_roots:
+            _verify_open_fd_under_roots(fd, allowed_roots, label)
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > max_bytes:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} exceeds maximum size ({max_bytes} bytes)")
+    return raw
+
+
 def _sanitize_style_json_dict(
     obj: Dict[str, Any],
     *,
@@ -1153,6 +1222,7 @@ def _sanitize_style_json_dict(
     visited: FrozenSet[str],
     depth: int,
     pending_writes: Optional[List[Tuple[Path, str]]] = None,
+    inline_json_assets: bool = False,
 ) -> Dict[str, Any]:
     """Recursively validate and confine nested path/theme/paper_style references inside a style/theme JSON."""
     out: Dict[str, Any] = {}
@@ -1171,18 +1241,18 @@ def _sanitize_style_json_dict(
                 if k != "theme_file" and _is_builtin_preset_name(sv):
                     out[k] = sv
                 elif Path(sv.replace("\\", "/")).suffix.lower() == ".json":
-                    out[k] = str(
-                        _sanitize_style_or_paper_json_file(
-                            sv,
-                            base_dir=base_dir,
-                            job_dir=job_dir,
-                            label=f"{label}.{k}",
-                            require_dict=(k != "preset_file"),
-                            visited=visited,
-                            depth=depth + 1,
-                            pending_writes=pending_writes,
-                        )
+                    san_sub = _sanitize_style_or_paper_json_file(
+                        sv,
+                        base_dir=base_dir,
+                        job_dir=job_dir,
+                        label=f"{label}.{k}",
+                        require_dict=(k != "preset_file"),
+                        visited=visited,
+                        depth=depth + 1,
+                        pending_writes=pending_writes,
+                        inline_json_assets=inline_json_assets,
                     )
+                    out[k] = san_sub if isinstance(san_sub, dict) else str(san_sub)
                 else:
                     out[k] = str(
                         _resolve_relative_to_base_inside_roots(
@@ -1203,6 +1273,7 @@ def _sanitize_style_json_dict(
                     visited=visited,
                     depth=depth + 1,
                     pending_writes=pending_writes,
+                    inline_json_assets=inline_json_assets,
                 )
             else:
                 raise McpToolError("ERR_INVALID_ARGUMENT", f"{label}.{k} must be a non-empty preset or relative path")
@@ -1220,24 +1291,25 @@ def _sanitize_style_json_dict(
                     visited=visited,
                     depth=depth + 1,
                     pending_writes=pending_writes,
+                    inline_json_assets=inline_json_assets,
                 )
             elif isinstance(val, str) and val.strip():
                 sv = val.strip()
                 if _is_builtin_preset_name(sv):
                     out[k] = sv
                 else:
-                    out[k] = str(
-                        _sanitize_style_or_paper_json_file(
-                            sv,
-                            base_dir=base_dir,
-                            job_dir=job_dir,
-                            label=f"{label}.paper_style",
-                            require_dict=True,
-                            visited=visited,
-                            depth=depth + 1,
-                            pending_writes=pending_writes,
-                        )
+                    san_ps_sub = _sanitize_style_or_paper_json_file(
+                        sv,
+                        base_dir=base_dir,
+                        job_dir=job_dir,
+                        label=f"{label}.paper_style",
+                        require_dict=True,
+                        visited=visited,
+                        depth=depth + 1,
+                        pending_writes=pending_writes,
+                        inline_json_assets=inline_json_assets,
                     )
+                    out[k] = san_ps_sub if isinstance(san_ps_sub, dict) else str(san_ps_sub)
             else:
                 raise McpToolError("ERR_INVALID_ARGUMENT", f"{label}.paper_style must be a relative .json path, dict, or null")
             continue
@@ -1296,13 +1368,15 @@ def _sanitize_style_or_paper_json_file(
     visited: Optional[FrozenSet[str]] = None,
     depth: int = 0,
     pending_writes: Optional[List[Tuple[Path, str]]] = None,
-) -> Path:
-    """Validate an authorized theme/paper_style JSON file recursively (UTF-8-SIG, cycle/depth bounded) and stage it."""
+    inline_json_assets: bool = False,
+) -> Path | Dict[str, Any]:
+    """Validate an authorized theme/paper_style JSON file recursively (UTF-8-SIG, cycle/depth bounded) and stage or inline it."""
     if depth >= _MAX_STYLE_JSON_DEPTH:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} exceeds maximum theme nesting depth ({_MAX_STYLE_JSON_DEPTH})")
     ws_style = _resolve_workspace_style_json(raw_ref, label=label)
     if ws_style is not None:
         resolved = ws_style
+        allowed_r = (_workspace_root().resolve(),)
     else:
         resolved = (
             _resolve_relative_to_base_inside_roots(
@@ -1314,16 +1388,12 @@ def _sanitize_style_or_paper_json_file(
             if base_dir is not None
             else _resolve_input_file(raw_ref, allowed_exts=frozenset({".json"}), label=label)
         )
+        allowed_r = tuple(_input_roots())
     norm_key = os.path.normcase(str(resolved))
     seen = visited or frozenset()
     if norm_key in seen:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} contains a cyclic JSON reference: {resolved.name}")
-    try:
-        raw_bytes = resolved.read_bytes()
-    except OSError as exc:
-        raise McpToolError("ERR_INVALID_ARGUMENT", f"cannot read {label}: {exc}") from exc
-    if len(raw_bytes) > _MAX_CONFIG_BYTES:
-        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} exceeds maximum size ({_MAX_CONFIG_BYTES} bytes)")
+    raw_bytes = _read_verified_input_bytes(resolved, allowed_roots=allowed_r, label=label, max_bytes=_MAX_CONFIG_BYTES)
     try:
         obj = json.loads(raw_bytes.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -1340,8 +1410,74 @@ def _sanitize_style_or_paper_json_file(
         visited=seen | {norm_key},
         depth=depth,
         pending_writes=pending_writes,
+        inline_json_assets=inline_json_assets,
     )
+    if inline_json_assets:
+        return resolved if not require_dict else sanitized_obj
     safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("._-") or "style"
+    staged = job_dir / f"{safe_stem}_sanitized_{uuid.uuid4().hex[:8]}.json"
+    serialized = json.dumps(sanitized_obj, indent=2, ensure_ascii=False)
+    if pending_writes is not None:
+        pending_writes.append((staged, serialized))
+    else:
+        _write_file_exclusive_only(staged, serialized, allowed_root=job_dir.resolve())
+    return staged
+
+
+def _sanitize_data_json_file(
+    raw_ref: str,
+    *,
+    base_dir: Optional[Path],
+    job_dir: Path,
+    label: str,
+    visited: Optional[FrozenSet[str]] = None,
+    depth: int = 0,
+    pending_writes: Optional[List[Tuple[Path, str]]] = None,
+    inline_json_assets: bool = False,
+) -> Path | Dict[str, Any]:
+    """Recursively validate & confine EVERY nested path and forbidden key inside a `.json` `data_file`."""
+    if depth >= _MAX_STYLE_JSON_DEPTH:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} exceeds maximum JSON nesting depth ({_MAX_STYLE_JSON_DEPTH})")
+    resolved = (
+        _resolve_relative_to_base_inside_roots(
+            raw_ref,
+            base_dir=base_dir,
+            allowed_exts=frozenset({".json"}),
+            label=label,
+        )
+        if base_dir is not None
+        else _resolve_input_file(raw_ref, allowed_exts=frozenset({".json"}), label=label)
+    )
+    norm_key = os.path.normcase(str(resolved))
+    seen = visited or frozenset()
+    if norm_key in seen:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} contains a cyclic JSON reference: {resolved.name}")
+    raw_bytes = _read_verified_input_bytes(
+        resolved,
+        allowed_roots=tuple(_input_roots()),
+        label=label,
+        max_bytes=_MAX_CONFIG_BYTES,
+    )
+    try:
+        obj = json.loads(raw_bytes.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} is not valid JSON: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} JSON root must be an object")
+    sanitized_obj = _sanitize_plot_config_node(
+        obj,
+        job_dir=job_dir,
+        parent_key="data_file",
+        grandparent_key="",
+        pending_writes=pending_writes,
+        base_dir=resolved.parent,
+        visited=seen | {norm_key},
+        depth=depth + 1,
+        inline_json_assets=inline_json_assets,
+    )
+    if inline_json_assets:
+        return sanitized_obj
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("._-") or "data_file"
     staged = job_dir / f"{safe_stem}_sanitized_{uuid.uuid4().hex[:8]}.json"
     serialized = json.dumps(sanitized_obj, indent=2, ensure_ascii=False)
     if pending_writes is not None:
@@ -1358,9 +1494,24 @@ def _sanitize_plot_config_node(
     parent_key: str = "",
     grandparent_key: str = "",
     pending_writes: Optional[List[Tuple[Path, str]]] = None,
+    base_dir: Optional[Path] = None,
+    visited: Optional[FrozenSet[str]] = None,
+    depth: int = 0,
+    inline_json_assets: bool = False,
 ) -> Any:
+    def _resolve_asset(raw_s: str, lbl: str) -> Path:
+        if base_dir is not None:
+            return _resolve_relative_to_base_inside_roots(
+                raw_s,
+                base_dir=base_dir,
+                allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS,
+                label=lbl,
+            )
+        return _resolve_input_file(raw_s, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=lbl)
+
     if isinstance(node, dict):
         out: Dict[str, Any] = {}
+        hydrated_from_data_file: Optional[Dict[str, Any]] = None
         for raw_k, val in node.items():
             k = str(raw_k)
             if k in _FORBIDDEN_CONFIG_KEYS:
@@ -1381,18 +1532,26 @@ def _sanitize_plot_config_node(
                     if k != "theme_file" and _is_builtin_preset_name(sv):
                         out[k] = sv
                     elif Path(sv.replace("\\", "/")).suffix.lower() == ".json":
-                        out[k] = str(
-                            _sanitize_style_or_paper_json_file(
-                                sv,
-                                base_dir=None,
-                                job_dir=job_dir,
-                                label=k,
-                                require_dict=(k != "preset_file"),
-                                pending_writes=pending_writes,
-                            )
+                        san_s = _sanitize_style_or_paper_json_file(
+                            sv,
+                            base_dir=base_dir,
+                            job_dir=job_dir,
+                            label=k,
+                            require_dict=(k != "preset_file"),
+                            visited=visited,
+                            depth=depth,
+                            pending_writes=pending_writes,
+                            inline_json_assets=inline_json_assets,
                         )
+                        if isinstance(san_s, dict):
+                            if k == "theme_file":
+                                out.setdefault("style_preset", san_s)
+                            else:
+                                out[k] = san_s
+                        else:
+                            out[k] = str(san_s)
                     else:
-                        out[k] = str(_resolve_input_file(sv, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=k))
+                        out[k] = str(_resolve_asset(sv, k))
                 elif val is None:
                     out[k] = None
                 else:
@@ -1402,23 +1561,33 @@ def _sanitize_plot_config_node(
             if k == "paper_style":
                 if isinstance(val, dict):
                     out[k] = _sanitize_plot_config_node(
-                        val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+                        val,
+                        job_dir=job_dir,
+                        parent_key=k,
+                        grandparent_key=parent_key,
+                        pending_writes=pending_writes,
+                        base_dir=base_dir,
+                        visited=visited,
+                        depth=depth,
+                        inline_json_assets=inline_json_assets,
                     )
                 elif isinstance(val, str) and val.strip():
                     sv = val.strip()
                     if _is_builtin_preset_name(sv):
                         out[k] = sv
                     else:
-                        out[k] = str(
-                            _sanitize_style_or_paper_json_file(
-                                sv,
-                                base_dir=None,
-                                job_dir=job_dir,
-                                label="paper_style",
-                                require_dict=True,
-                                pending_writes=pending_writes,
-                            )
+                        san_ps = _sanitize_style_or_paper_json_file(
+                            sv,
+                            base_dir=base_dir,
+                            job_dir=job_dir,
+                            label="paper_style",
+                            require_dict=True,
+                            visited=visited,
+                            depth=depth,
+                            pending_writes=pending_writes,
+                            inline_json_assets=inline_json_assets,
                         )
+                        out[k] = san_ps if isinstance(san_ps, dict) else str(san_ps)
                 elif val is None:
                     out[k] = None
                 else:
@@ -1428,34 +1597,70 @@ def _sanitize_plot_config_node(
             if k in ("template", "theme"):
                 if isinstance(val, dict):
                     out[k] = _sanitize_plot_config_node(
-                        val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+                        val,
+                        job_dir=job_dir,
+                        parent_key=k,
+                        grandparent_key=parent_key,
+                        pending_writes=pending_writes,
+                        base_dir=base_dir,
+                        visited=visited,
+                        depth=depth,
+                        inline_json_assets=inline_json_assets,
                     )
                 elif isinstance(val, str) and val.strip():
                     sv = val.strip()
                     if k == "theme" and _is_builtin_preset_name(sv):
                         out[k] = sv
                     elif k == "theme" and Path(sv.replace("\\", "/")).suffix.lower() == ".json":
-                        out[k] = str(
-                            _sanitize_style_or_paper_json_file(
-                                sv,
-                                base_dir=None,
-                                job_dir=job_dir,
-                                label="theme",
-                                require_dict=True,
-                                pending_writes=pending_writes,
-                            )
+                        san_t = _sanitize_style_or_paper_json_file(
+                            sv,
+                            base_dir=base_dir,
+                            job_dir=job_dir,
+                            label="theme",
+                            require_dict=True,
+                            visited=visited,
+                            depth=depth,
+                            pending_writes=pending_writes,
+                            inline_json_assets=inline_json_assets,
                         )
+                        out[k] = san_t if isinstance(san_t, dict) else str(san_t)
                     else:
-                        out[k] = str(_resolve_input_file(sv, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=k))
+                        out[k] = str(_resolve_asset(sv, k))
                 elif val is None:
                     out[k] = None
                 else:
                     raise McpToolError("ERR_INVALID_ARGUMENT", f"config.{k} must be a relative path string, object, or null")
                 continue
 
+            if k == "data_file":
+                if isinstance(val, str) and val.strip():
+                    sv = val.strip()
+                    if Path(sv.replace("\\", "/")).suffix.lower() == ".json":
+                        san_df = _sanitize_data_json_file(
+                            sv,
+                            base_dir=base_dir,
+                            job_dir=job_dir,
+                            label="data_file",
+                            visited=visited,
+                            depth=depth,
+                            pending_writes=pending_writes,
+                            inline_json_assets=inline_json_assets,
+                        )
+                        if isinstance(san_df, dict):
+                            hydrated_from_data_file = san_df
+                        else:
+                            out[k] = str(san_df)
+                    else:
+                        out[k] = str(_resolve_asset(sv, k))
+                elif val is None:
+                    out[k] = None
+                else:
+                    raise McpToolError("ERR_INVALID_ARGUMENT", "config.data_file must be a relative path string or null")
+                continue
+
             if k in _CONFIG_SCALAR_PATH_KEYS:
                 if isinstance(val, str) and val.strip():
-                    out[k] = str(_resolve_input_file(val, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=k))
+                    out[k] = str(_resolve_asset(val, k))
                 elif val is None:
                     out[k] = None
                 else:
@@ -1464,7 +1669,7 @@ def _sanitize_plot_config_node(
 
             if k == "source" and (parent_key in ("data", "table") or grandparent_key == "data"):
                 if isinstance(val, str) and val.strip():
-                    out[k] = str(_resolve_input_file(val, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=f"{parent_key}.{k}"))
+                    out[k] = str(_resolve_asset(val, f"{parent_key}.{k}"))
                 elif val is None:
                     out[k] = None
                 else:
@@ -1477,9 +1682,7 @@ def _sanitize_plot_config_node(
                     for idx, item in enumerate(val):
                         if not isinstance(item, str) or not item.strip():
                             raise McpToolError("ERR_INVALID_ARGUMENT", f"{k}[{idx}] must be a non-empty relative path string")
-                        resolved_items.append(
-                            str(_resolve_input_file(item, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=f"{k}[{idx}]"))
-                        )
+                        resolved_items.append(str(_resolve_asset(item, f"{k}[{idx}]")))
                     out[k] = resolved_items
                 else:
                     raise McpToolError("ERR_INVALID_ARGUMENT", f"config.{k} must be a list of relative paths")
@@ -1493,30 +1696,64 @@ def _sanitize_plot_config_node(
                             sv = item.strip()
                             if not sv:
                                 raise McpToolError("ERR_INVALID_ARGUMENT", f"{k}[{idx}] must be a non-empty relative path string")
-                            mixed_items.append(
-                                str(_resolve_input_file(sv, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=f"{k}[{idx}]"))
-                            )
+                            mixed_items.append(str(_resolve_asset(sv, f"{k}[{idx}]")))
                         else:
                             mixed_items.append(
                                 _sanitize_plot_config_node(
-                                    item, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+                                    item,
+                                    job_dir=job_dir,
+                                    parent_key=k,
+                                    grandparent_key=parent_key,
+                                    pending_writes=pending_writes,
+                                    base_dir=base_dir,
+                                    visited=visited,
+                                    depth=depth,
+                                    inline_json_assets=inline_json_assets,
                                 )
                             )
                     out[k] = mixed_items
                 else:
                     out[k] = _sanitize_plot_config_node(
-                        val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+                        val,
+                        job_dir=job_dir,
+                        parent_key=k,
+                        grandparent_key=parent_key,
+                        pending_writes=pending_writes,
+                        base_dir=base_dir,
+                        visited=visited,
+                        depth=depth,
+                        inline_json_assets=inline_json_assets,
                     )
                 continue
 
             out[k] = _sanitize_plot_config_node(
-                val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+                val,
+                job_dir=job_dir,
+                parent_key=k,
+                grandparent_key=parent_key,
+                pending_writes=pending_writes,
+                base_dir=base_dir,
+                visited=visited,
+                depth=depth,
+                inline_json_assets=inline_json_assets,
             )
+        if hydrated_from_data_file is not None:
+            for dk, dv in hydrated_from_data_file.items():
+                if dk in _DATA_FILE_HYDRATE_KEYS and out.get(dk) is None:
+                    out[dk] = dv
         return out
     if isinstance(node, list):
         return [
             _sanitize_plot_config_node(
-                it, job_dir=job_dir, parent_key=parent_key, grandparent_key=grandparent_key, pending_writes=pending_writes
+                it,
+                job_dir=job_dir,
+                parent_key=parent_key,
+                grandparent_key=grandparent_key,
+                pending_writes=pending_writes,
+                base_dir=base_dir,
+                visited=visited,
+                depth=depth,
+                inline_json_assets=inline_json_assets,
             )
             for it in node
         ]
@@ -1528,6 +1765,7 @@ def _sanitize_plot_config(
     *,
     job_dir: Path,
     pending_writes: Optional[List[Tuple[Path, str]]] = None,
+    inline_json_assets: bool = False,
 ) -> Dict[str, Any]:
     if not isinstance(cfg, dict) or not cfg:
         raise McpToolError("ERR_INVALID_ARGUMENT", "config must be a non-empty JSON object")
@@ -1537,7 +1775,12 @@ def _sanitize_plot_config(
         raise McpToolError("ERR_INVALID_ARGUMENT", f"config is not JSON-serialisable: {exc}") from exc
     if raw_bytes > _MAX_CONFIG_BYTES:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"config exceeds maximum size ({_MAX_CONFIG_BYTES} bytes)")
-    sanitized = _sanitize_plot_config_node(cfg, job_dir=job_dir, pending_writes=pending_writes)
+    sanitized = _sanitize_plot_config_node(
+        cfg,
+        job_dir=job_dir,
+        pending_writes=pending_writes,
+        inline_json_assets=inline_json_assets,
+    )
     sanitized["output_dir"] = str(job_dir)
     return sanitized
 
@@ -2791,44 +3034,25 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
     t0 = time.time()
     js = str(journal_spec or "").strip()
     params = {"journal_spec": js, "mode": config.get("mode") if isinstance(config, dict) else None}
-    val_dir: Optional[Path] = None
-    val_dir_created = False
-    val_pins: List[_OwnedPinnedFile] = []
     try:
         ws_root = _workspace_root()
         roots = _input_roots()
         plots_root = _plots_root(ws_root)
         if js:
             js = _validate_id(js, "journal_spec")
-        val_dir = plots_root / f"_val_{uuid.uuid4().hex[:10]}"
-        pending_val_files: List[Tuple[Path, str]] = []
-        sanitized_cfg = _sanitize_plot_config(config, job_dir=val_dir, pending_writes=pending_val_files)
-        val_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
-        val_dir_created = True
-        plots_root_real = plots_root.resolve()
-        for p_dst, p_txt in pending_val_files:
-            val_pins.append(_create_pinned_exclusive_text(p_dst, p_txt, allowed_root=plots_root_real))
-        cfg_path = val_dir / "task_config.json"
-        val_pins.append(
-            _create_pinned_exclusive_text(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), allowed_root=plots_root_real)
-        )
-        cli_args = ["validate", str(cfg_path)]
+        # Zero-disk stdin validation: inline sanitized JSON assets in memory and pass config over stdin (`validate -`),
+        # leaving ZERO temporary directories or files on disk on BOTH Windows and POSIX.
+        virtual_val_dir = plots_root / f"_val_{uuid.uuid4().hex[:10]}"
+        sanitized_cfg = _sanitize_plot_config(config, job_dir=virtual_val_dir, inline_json_assets=True)
+        cli_args = ["validate", "-"]
         if js:
             cli_args.extend(["--journal-spec", js])
-        payload = _run_cli(cli_args)
+        payload = _run_cli(cli_args, stdin_text=json.dumps(sanitized_cfg, ensure_ascii=False))
         return _tool_result(payload, tool="validate_plot_config", params=params, t0=t0, relativize_roots=(ws_root, roots))
     except McpToolError as exc:
         return _tool_error(exc.code, exc.detail, tool="validate_plot_config", params=params, t0=t0)
     except Exception as exc:  # pragma: no cover - defensive
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="validate_plot_config", params=params, t0=t0)
-    finally:
-        for pf in reversed(val_pins):
-            pf.delete_and_close()
-        if val_dir_created and val_dir is not None:
-            try:
-                val_dir.rmdir()
-            except OSError:
-                pass
 
 
 @server.tool(
@@ -2894,13 +3118,23 @@ def render_plot(
 
         plot_pins: List[_OwnedPinnedFile] = []
         plots_root_real = plots_root.resolve()
+        staged_sha_map: Dict[str, str] = {}
         try:
             for p_dst, p_txt in pending_plot_files:
-                plot_pins.append(_create_pinned_exclusive_text(p_dst, p_txt, allowed_root=plots_root_real))
+                pf_sub, sha_sub = _create_pinned_exclusive_from_chunks(
+                    p_dst, (p_txt.encode("utf-8"),), allowed_root=plots_root_real
+                )
+                plot_pins.append(pf_sub)
+                staged_sha_map[str(p_dst.resolve())] = sha_sub
+            if staged_sha_map:
+                sanitized_cfg["_mcp_staged_sha256s"] = staged_sha_map
             cfg_path = job_dir / "task_config.json"
-            plot_pins.append(
-                _create_pinned_exclusive_text(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), allowed_root=plots_root_real)
+            cfg_pf, cfg_sha = _create_pinned_exclusive_from_chunks(
+                cfg_path,
+                (json.dumps(sanitized_cfg, indent=2, ensure_ascii=False).encode("utf-8"),),
+                allowed_root=plots_root_real,
             )
+            plot_pins.append(cfg_pf)
         except Exception:
             for pf in reversed(plot_pins):
                 pf.delete_and_close()
@@ -2910,9 +3144,9 @@ def render_plot(
                 pass
             raise
 
-        # Keep kernel read-only pins held across CLI consumption (blocks post-sanitization swap/tamper of task_config & theme JSONs).
+        # Keep kernel read-only pins held across CLI consumption AND pass expected SHA-256 for CLI-side single-fd verification.
         try:
-            cli_args = ["run", str(cfg_path), "--auto-heal", str(auto_heal)]
+            cli_args = ["run", str(cfg_path), "--auto-heal", str(auto_heal), "--expected-config-sha256", cfg_sha]
             if js:
                 cli_args.extend(["--journal-spec", js])
             if skip_origin:
@@ -3029,8 +3263,36 @@ def _sha256_file_mcp(
                 pass
 
 
+def _verify_posix_open_fd_under_roots(fd: int, allowed_roots: Tuple[Path, ...], label: str) -> None:
+    """Verify an open POSIX file descriptor resolves inside `allowed_roots` via `/proc/self/fd` or `fcntl.F_GETPATH`."""
+    raw_p: Optional[str] = None
+    proc_link = f"/proc/self/fd/{fd}"
+    try:
+        cand = os.readlink(proc_link)
+        if cand.endswith(" (deleted)"):
+            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} opened handle refers to a deleted file")
+        raw_p = cand
+    except OSError:
+        raw_p = None
+    if raw_p is None:
+        try:
+            import fcntl  # type: ignore[import-not-found]
+
+            f_getpath = getattr(fcntl, "F_GETPATH", None)
+            if f_getpath is not None:
+                buf = fcntl.fcntl(fd, f_getpath, b"\x00" * 4096)
+                raw_p = buf.split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+        except OSError:
+            raw_p = None
+    if not raw_p:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot verify opened POSIX fd containment for {label}")
+    final_p = Path(raw_p).resolve()
+    if not any(_verify_real_under_root(final_p, r.resolve()) for r in allowed_roots):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} opened POSIX handle escapes authorized directory")
+
+
 def _verify_open_fd_under_roots(fd: int, allowed_roots: Tuple[Path, ...], label: str) -> None:
-    """Verify the actual open OS file handle resolves inside `allowed_roots` (mitigates Windows `O_NOFOLLOW=0`)."""
+    """Verify the actual open OS file handle resolves inside `allowed_roots` on BOTH Windows and POSIX."""
     if not allowed_roots:
         return
     if os.name == "nt":
@@ -3038,6 +3300,8 @@ def _verify_open_fd_under_roots(fd: int, allowed_roots: Tuple[Path, ...], label:
 
         handle = int(msvcrt.get_osfhandle(fd))
         _verify_win_handle_under_roots(handle, allowed_roots, label)
+        return
+    _verify_posix_open_fd_under_roots(fd, allowed_roots, label)
 
 
 def _stage_verified_opju_copy(
@@ -3323,6 +3587,7 @@ def render_batch(
             raise McpToolError("ERR_JOB_EXISTS", f"batch {bid!r} already exists; use a new batch_id or omit it") from None
 
         cfg_paths: List[Path] = []
+        cfg_sha_map: Dict[str, str] = {}
         batch_pins: List[_OwnedPinnedFile] = []
         item_dirs: List[Path] = []
         plots_root_real = plots_root.resolve()
@@ -3330,13 +3595,24 @@ def render_batch(
             for item_dir, sanitized_cfg, item_pending in prepared_items:
                 item_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
                 item_dirs.append(item_dir)
+                item_staged_shas: Dict[str, str] = {}
                 for p_dst, p_txt in item_pending:
-                    batch_pins.append(_create_pinned_exclusive_text(p_dst, p_txt, allowed_root=plots_root_real))
+                    pf_sub, sha_sub = _create_pinned_exclusive_from_chunks(
+                        p_dst, (p_txt.encode("utf-8"),), allowed_root=plots_root_real
+                    )
+                    batch_pins.append(pf_sub)
+                    item_staged_shas[str(p_dst.resolve())] = sha_sub
+                if item_staged_shas:
+                    sanitized_cfg["_mcp_staged_sha256s"] = item_staged_shas
                 cfg_p = item_dir / "task_config.json"
-                batch_pins.append(
-                    _create_pinned_exclusive_text(cfg_p, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), allowed_root=plots_root_real)
+                cfg_pf, cfg_sha = _create_pinned_exclusive_from_chunks(
+                    cfg_p,
+                    (json.dumps(sanitized_cfg, indent=2, ensure_ascii=False).encode("utf-8"),),
+                    allowed_root=plots_root_real,
                 )
+                batch_pins.append(cfg_pf)
                 cfg_paths.append(cfg_p)
+                cfg_sha_map[str(cfg_p.resolve())] = cfg_sha
         except Exception:
             # Kernel-handle deletion of ONLY exact files we created + empty-dir rmdir (zero path-based unlink TOCTOU).
             for pf in reversed(batch_pins):
@@ -3352,9 +3628,13 @@ def render_batch(
                 pass
             raise
 
-        # Keep kernel read-only pins held across CLI consumption (blocks post-sanitization swap/tamper of task_config & theme JSONs).
+        # Keep kernel read-only pins held across CLI consumption AND pass per-config SHA-256 map for single-fd verification.
         try:
-            cli_args = ["run-batch"] + [str(p) for p in cfg_paths] + ["--auto-heal", str(auto_heal)]
+            cli_args = (
+                ["run-batch"]
+                + [str(p) for p in cfg_paths]
+                + ["--auto-heal", str(auto_heal), "--expected-config-sha256s", json.dumps(cfg_sha_map, ensure_ascii=False)]
+            )
             if js:
                 cli_args.extend(["--journal-spec", js])
             if skip_origin:

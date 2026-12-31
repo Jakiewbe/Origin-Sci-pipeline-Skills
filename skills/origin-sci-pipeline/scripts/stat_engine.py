@@ -1415,6 +1415,10 @@ def compute_roc_pr_curves(
             valid = np.isfinite(fpr_in) & np.isfinite(tpr_in)
             fpr_c = np.clip(fpr_in[valid], 0.0, 1.0)
             tpr_c = np.clip(tpr_in[valid], 0.0, 1.0)
+            if fpr_c.size < 2:
+                raise ValueError(
+                    f"Precomputed ROC model {name!r} requires at least 2 finite (fpr, tpr) pairs."
+                )
             order = np.lexsort((tpr_c, fpr_c))
             fpr_c = fpr_c[order]
             tpr_c = tpr_c[order]

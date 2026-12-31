@@ -8932,10 +8932,14 @@ def _compile_parity_residual_plot(
     raw_mref = str(cfg.get("metrics_reference", "auto") or "auto").strip().lower()
     if raw_mref not in ("auto", "y", "y_fit", "x"):
         raise ValueError(f"parity_residual_plot metrics_reference must be 'auto', 'y', 'y_fit', or 'x', got {raw_mref!r}.")
-    if raw_mref == "x" and used_implicit_row_x:
+    if raw_mref == "x" and (used_implicit_row_x or y_fit_eff is None):
         raise ValueError(
             "parity_residual_plot metrics_reference='x' requires explicit X coordinates and an identity parity curve (y_fit == x) "
             "so summary metrics stay consistent with plotted y - y_fit residuals; use 'y' or 'y_fit' for non-identity fits."
+        )
+    if raw_mref == "y_fit" and y_fit_eff is None:
+        raise ValueError(
+            "parity_residual_plot metrics_reference='y_fit' requires 'y_fit' (or a second series) to verify residuals and R^2."
         )
     x_ref_for_res = x_main_eff if x_main_eff is not None else (list(top_series[0].x) if (top_series and top_series[0].x is not None) else None)
     res_x_aligned = (res_x_in is None) or (x_ref_for_res is None) or _arr_matches(res_x_in, x_ref_for_res)
@@ -9330,14 +9334,31 @@ _SUFFIX_UNIT_ALT_EXACT = "|".join(
 _PHYSICAL_UNIT_SUFFIX_RE = re.compile(
     rf"^(?P<base>.+?)[_\-\s]+(?P<unit>states/(?:{_SUFFIX_UNIT_ALT_EXACT})|(?:{_SUFFIX_UNIT_ALT_EXACT}))$"
 )
+# Unicode dash/minus normalization table (ensures U+2212 `−`, en/em/fullwidth dashes match ASCII `-` uniformly).
+_HEADER_DASH_TRANS = str.maketrans({
+    "\u2212": "-",  # MINUS SIGN (−)
+    "\u2010": "-",  # HYPHEN
+    "\u2011": "-",  # NON-BREAKING HYPHEN
+    "\u2012": "-",  # FIGURE DASH
+    "\u2013": "-",  # EN DASH (–)
+    "\u2014": "-",  # EM DASH (—)
+    "\uff0d": "-",  # FULLWIDTH HYPHEN-MINUS (－)
+})
+
+
+def normalize_header_dashes(text: str) -> str:
+    """Normalize Unicode minus/dash glyphs (e.g. `E−E_F`) to ASCII `-` for consistent header parsing."""
+    return str(text or "").translate(_HEADER_DASH_TRANS)
+
+
 # Case-insensitive energy/dispersion label prefix + optional ef/rel qualifier, paired with the EXACT
 # case-sensitive `_SUFFIX_UNIT_ALT_EXACT` suffix so DOS column selection and unit parsing NEVER diverge.
 _DOS_ENERGY_COL_HDR_RE = re.compile(
-    rf"^(?:(?i:e\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+(?i:ef|rel))?(?:[_\-\s]+(?:{_SUFFIX_UNIT_ALT_EXACT}))?)(?:\s*[\(\[（【［].*[\)\]）】］])?$"
+    rf"^(?:(?i:e\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+(?i:ef|rel))?(?:[_\-\s]+(?:{_SUFFIX_UNIT_ALT_EXACT}))?)(?:\s*[\(\[（【［][^\)\]）】］]*[\)\]）】］])*$"
 )
 # Broader energy-like detector used strictly to catch unrecognized/wrong-case suffixes (e.g. `Energy_KJ`) instead of silently swapping axes.
 _DOS_ENERGY_LIKE_HDR_RE = re.compile(
-    r"^(?:e\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+[^\(\[（【［]+)?(?:\s*[\(\[（【［].*[\)\]）】］])?$",
+    r"^(?:e\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+[^\(\[（【［]+)?(?:\s*[\(\[（【［][^\)\]）】］]*[\)\]）】］])*$",
     re.I,
 )
 # Explicit Fermi-relative energy headers (already shifted to E - E_F; must never be shifted again by -fermi_energy).
@@ -9347,7 +9368,7 @@ _FERMI_REL_HDR_RE = re.compile(
 )
 # Common DOS intensity headers that must never be silently adopted as the energy coordinate via column-0 fallback.
 _DOS_VAL_COL_HDR_RE = re.compile(
-    r"^(?:total|t?dos|p?dos|l?dos|dos[_\-\s].+|total[_\-\s].+|spin[_\-\s]?(?:up|dn|down).*|[spdf](?:[_\-\s]?(?:orb|orbital|states?|dos))?)(?:\s*[\(\[（【［].*[\)\]）】］])?$",
+    r"^(?:total|t?dos|p?dos|l?dos|dos[_\-\s].+|total[_\-\s].+|spin[_\-\s]?(?:up|dn|down).*|[spdf](?:[_\-\s]?(?:orb|orbital|states?|dos))?)(?:\s*[\(\[（【［][^\)\]）】］]*[\)\]）】］])*$",
     re.I,
 )
 
@@ -9356,7 +9377,7 @@ def canonicalize_unit_key(raw_unit: Optional[str]) -> str:
     """Single source of truth for unit canonicalization while strictly preserving SI prefix case (`meV` != `MeV`)."""
     if not raw_unit:
         return ""
-    u = str(raw_unit).strip()
+    u = normalize_header_dashes(str(raw_unit).strip())
     u = u.replace("·", " ").replace("⋅", " ").replace("µ", "u").replace("μ", "u")
     u = u.replace("⁻¹", "^-1").replace("⁻²", "^-2").replace("²", "^2").replace("³", "^3")
     u = re.sub(r"\bcm-1\b", "cm^-1", u)
@@ -9370,7 +9391,7 @@ def canonicalize_unit_key(raw_unit: Optional[str]) -> str:
 
 
 def _match_physical_unit_suffix(text: str) -> Optional[Tuple[str, str, str]]:
-    ms = _PHYSICAL_UNIT_SUFFIX_RE.match(text)
+    ms = _PHYSICAL_UNIT_SUFFIX_RE.match(normalize_header_dashes(text))
     if not ms:
         return None
     base_s = (ms.group("base") or "").strip()
@@ -9386,30 +9407,45 @@ def _match_physical_unit_suffix(text: str) -> Optional[Tuple[str, str, str]]:
 
 
 def parse_header_label_unit(col_name: str, *, allow_physical_suffix: bool = False) -> Tuple[str, Optional[str], str]:
-    """Unified label/header unit parser covering ASCII/fullwidth brackets (`() [] （） 【】 ［］`) and optional physical suffixes (`E_meV`)."""
+    """Unified label/header unit parser covering ASCII/fullwidth brackets (`() [] （） 【】 ［］`),
+    trailing non-unit qualifiers (`(mean)`, `(rep1)` — preserved on the returned label), Unicode minus signs,
+    and optional physical suffixes (`E_meV`)."""
     raw = str(col_name or "").strip()
-    suffix_target = raw
-    m = _HEADER_UNIT_RE.match(raw)
+    stem = raw
+    preserved_quals: List[str] = []
+    # Strip trailing non-unit qualifier brackets (e.g. `(mean)`, `(rep1)`, `(n=3)`) while retaining them for legends.
+    for _ in range(4):
+        mq = _HEADER_UNIT_RE.match(stem)
+        if not mq:
+            break
+        base_q = (mq.group(1) or "").strip()
+        qual_cand = next((g for g in mq.groups()[1:] if g is not None), "").strip()
+        if not (base_q and qual_cand and _NON_UNIT_QUALIFIER_RE.fullmatch(qual_cand)):
+            break
+        bracket_txt = stem[len(base_q) :].strip()
+        preserved_quals.insert(0, bracket_txt)
+        stem = base_q
+
+    def _reattach(lbl_core: str) -> str:
+        return f"{lbl_core} {' '.join(preserved_quals)}".strip() if preserved_quals else lbl_core
+
+    m = _HEADER_UNIT_RE.match(stem)
     if m:
         base = (m.group(1) or "").strip()
         unit_cand = next((g for g in m.groups()[1:] if g is not None), "").strip()
-        if base and unit_cand:
-            if not _NON_UNIT_QUALIFIER_RE.fullmatch(unit_cand):
-                uk_brk = canonicalize_unit_key(unit_cand)
-                if allow_physical_suffix:
-                    suf_chk = _match_physical_unit_suffix(base)
-                    if suf_chk is not None and suf_chk[2] and suf_chk[2] != uk_brk:
-                        raise ValueError(
-                            f"Column header {raw!r} declares conflicting physical units ({suf_chk[1]!r} vs {unit_cand!r})."
-                        )
-                return base, unit_cand, uk_brk
-            # Non-unit bracket qualifier (e.g. `Energy_meV (mean)`, `VB_meV (rep1)`):
-            # strip qualifier and still parse physical unit suffixes on `base`!
-            suffix_target = base
+        if base and unit_cand and not _NON_UNIT_QUALIFIER_RE.fullmatch(unit_cand):
+            uk_brk = canonicalize_unit_key(unit_cand)
+            if allow_physical_suffix:
+                suf_chk = _match_physical_unit_suffix(base)
+                if suf_chk is not None and suf_chk[2] and suf_chk[2] != uk_brk:
+                    raise ValueError(
+                        f"Column header {raw!r} declares conflicting physical units ({suf_chk[1]!r} vs {unit_cand!r})."
+                    )
+            return _reattach(base), unit_cand, uk_brk
     if allow_physical_suffix:
-        suf = _match_physical_unit_suffix(suffix_target)
+        suf = _match_physical_unit_suffix(stem)
         if suf is not None:
-            return suf
+            return _reattach(suf[0]), suf[1], suf[2]
     return raw, None, ""
 
 
@@ -10010,10 +10046,25 @@ def _compile_band_structure(
             f"band_structure specifies conflicting x_unit ({raw_xu!r}) and k_unit ({raw_ku!r})."
         )
     x_unit_str = raw_xu or raw_ku
+    raw_x_label = str(cfg.get("x_label") or "").strip()
+    x_label_str = raw_x_label
+    if raw_x_label:
+        xl_base, xl_u, xl_uk = parse_header_label_unit(raw_x_label, allow_physical_suffix=False)
+        if xl_u:
+            if x_unit_str and _norm_band_unit_key(x_unit_str) != xl_uk:
+                raise ValueError(
+                    f"ERR_SHARED_AXIS_CONFLICT: band_structure x_label embedded unit ({xl_u!r}) conflicts with "
+                    f"k_unit/x_unit ({x_unit_str!r})."
+                )
+            x_unit_str = x_unit_str or xl_u
+            x_label_str = xl_base
+    elif x_unit_str and not tick_labels:
+        # Provide a real axis title when k_unit is present without high-symmetry tick labels so unit is visibly rendered.
+        x_label_str = "k"
     x_show_ticks_val = cfg.get("x_show_ticks", False if tick_positions else None)
     band_x_axis = AxisSpec(
         which="x",
-        label=str(cfg.get("x_label") or ""),
+        label=x_label_str,
         unit=x_unit_str,
         axis_kind="quantitative",
         limits=x_limits,
@@ -10838,8 +10889,13 @@ _DATA_FILE_HYDRATE_KEYS: FrozenSet[str] = frozenset({
 
 
 def hydrate_cfg_from_data_file(work_cfg: Dict[str, Any]) -> None:
-    """Safely populate pure-data array keys from a `.json` `data_file` when absent in `work_cfg`."""
+    """Safely populate pure-data array keys from a `.json` `data_file` when absent in `work_cfg`.
+    Honors MCP sandbox roots (`ORIGINSCI_MCP_ALLOWED_ROOTS`) and pinned digest receipts (`_mcp_staged_sha256s`)."""
+    import hashlib
+    import hmac
     import json
+    import os
+    import stat
 
     raw_df = work_cfg.get("data_file")
     if not isinstance(raw_df, str) or not raw_df.strip():
@@ -10852,9 +10908,62 @@ def hydrate_cfg_from_data_file(work_cfg: Dict[str, Any]) -> None:
         if base_hint:
             p = Path(str(base_hint)) / p
     p = p.resolve()
+    p_norm_key = os.path.normcase(str(p))
+    verified_cache = work_cfg.get("_mcp_verified_json_cache")
+    if isinstance(verified_cache, dict) and p_norm_key in verified_cache:
+        payload = verified_cache[p_norm_key]
+        if not isinstance(payload, dict):
+            raise ValueError(f"data_file JSON root must be a dict: {p}")
+        for k, v in payload.items():
+            if str(k) in _DATA_FILE_HYDRATE_KEYS and work_cfg.get(str(k)) is None:
+                work_cfg[str(k)] = copy.deepcopy(v)
+        return
+    if os.environ.get("ORIGINSCI_MCP_CALL") == "1" and os.environ.get("ORIGINSCI_MCP_ALLOWED_ROOTS"):
+        roots_raw = [Path(r).resolve() for r in os.environ["ORIGINSCI_MCP_ALLOWED_ROOTS"].split(os.pathsep) if r.strip()]
+        if roots_raw:
+            inside_any = False
+            for r_ok in roots_raw:
+                try:
+                    p.relative_to(r_ok)
+                    inside_any = True
+                    break
+                except ValueError:
+                    continue
+            if not inside_any:
+                raise PermissionError(f"ERR_PATH_OUTSIDE_ROOT: data_file '{p}' escapes authorized MCP roots.")
     if not p.is_file():
         raise FileNotFoundError(f"data_file JSON not found: {p}")
-    payload = json.loads(p.read_text(encoding="utf-8"))
+    open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(p), open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"ERR_CONFIG_TAMPERED: data_file '{p.name}' must be a regular file.")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    staged_map = work_cfg.get("_mcp_staged_sha256s")
+    if isinstance(staged_map, dict) and staged_map:
+        norm_staged = {
+            os.path.normcase(str(Path(k_s).resolve())): str(v_s).strip().lower()
+            for k_s, v_s in staged_map.items()
+            if isinstance(k_s, str) and isinstance(v_s, str) and k_s.strip() and v_s.strip()
+        }
+        exp_sha = norm_staged.get(p_norm_key)
+        if not exp_sha:
+            if os.environ.get("ORIGINSCI_MCP_CALL") == "1":
+                raise ValueError(f"ERR_CONFIG_TAMPERED: unstaged data_file '{p.name}' missing from _mcp_staged_sha256s.")
+        else:
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+            if not hmac.compare_digest(actual_sha, exp_sha):
+                raise ValueError(f"ERR_CONFIG_TAMPERED: data_file '{p.name}' failed SHA-256 verification.")
+    payload = json.loads(raw_bytes.decode("utf-8-sig"))
     if not isinstance(payload, dict):
         raise ValueError(f"data_file JSON root must be a dict: {p}")
     for k, v in payload.items():

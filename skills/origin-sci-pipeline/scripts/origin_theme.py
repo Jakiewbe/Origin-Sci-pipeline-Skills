@@ -1423,7 +1423,12 @@ def load_paper_style(
     ).strip() or "inline"
 
     raw_base_theme = raw.get("base_theme") or raw.get("style_preset")
-    base_theme = str(raw_base_theme).strip() if raw_base_theme is not None and str(raw_base_theme).strip() else None
+    if isinstance(raw_base_theme, dict):
+        base_theme: Optional[str | Dict[str, Any]] = copy.deepcopy(raw_base_theme) if raw_base_theme else None
+    elif raw_base_theme is not None and str(raw_base_theme).strip():
+        base_theme = str(raw_base_theme).strip()
+    else:
+        base_theme = None
 
     raw_js = raw.get("journal_spec")
     journal_spec: Optional[str] = None
@@ -3438,40 +3443,45 @@ def resolve_theme_file_source(
 
 
 def load_theme(
-    preset_name_or_path: Optional[str | Path] = None,
+    preset_name_or_path: Optional[str | Path | Dict[str, Any]] = None,
     *,
     base_dir: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """
     Load an OriginPro visual theme preset dictionary.
     Defaults to `style_publication_minimal.json` while retaining full compatibility
-    with `style_academic_acs_nature.json` and explicit `.json` file paths.
+    with `style_academic_acs_nature.json`, explicit `.json` file paths, and inline theme dicts.
     """
     default_file = PRESET_DIR / f"{DEFAULT_STYLE_PRESET}.json"
     if not default_file.exists():
         raise FileNotFoundError(f"Default theme preset missing: {default_file}")
     base_theme: Dict[str, Any] = json.loads(default_file.read_text(encoding="utf-8"))
 
-    if preset_name_or_path is None or str(preset_name_or_path).strip() == "":
+    if preset_name_or_path is None or (not isinstance(preset_name_or_path, dict) and str(preset_name_or_path).strip() == ""):
         return copy.deepcopy(base_theme)
 
-    target, is_builtin = resolve_theme_file_source(preset_name_or_path, base_dir)
-
-    loaded: Dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
-    if target.stem == DEFAULT_STYLE_PRESET and is_builtin:
-        return copy.deepcopy(loaded)
+    if isinstance(preset_name_or_path, dict):
+        loaded = copy.deepcopy(preset_name_or_path)
+        is_builtin = False
+        stem_hint = str(loaded.get("preset_id") or "custom_inline")
+    else:
+        target, is_builtin = resolve_theme_file_source(preset_name_or_path, base_dir)
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+        stem_hint = target.stem
+        if stem_hint == DEFAULT_STYLE_PRESET and is_builtin:
+            return copy.deepcopy(loaded)
 
     # Preserve all explicit settings while deep-merging structural sub-dicts (`origin_native`, `semantic_palette`, etc.)
     merged = copy.deepcopy(base_theme)
     if "minimal_axes" not in loaded:
         merged["minimal_axes"] = False
-    merged["preset_id"] = str(loaded.get("preset_id") or target.stem)
+    merged["preset_id"] = str(loaded.get("preset_id") or stem_hint)
     for k, v in copy.deepcopy(loaded).items():
         if isinstance(v, dict) and isinstance(merged.get(k), dict):
             merged[k].update(v)
         else:
             merged[k] = v
-    if (not is_builtin or target.stem in DISCIPLINE_STYLES) and loaded.get("series_palette") and isinstance(loaded["series_palette"], list):
+    if (not is_builtin or stem_hint in DISCIPLINE_STYLES) and loaded.get("series_palette") and isinstance(loaded["series_palette"], list):
         merged["_preset_palette"] = [normalize_hex(str(c)) for c in loaded["series_palette"]]
     return merged
 
@@ -3597,16 +3607,25 @@ def resolve_style_bundle(
     c = cfg if isinstance(cfg, dict) else {}
     eff_base_dir = base_dir if base_dir is not None else c.get("_config_dir")
 
-    raw_ps: Any = cli_paper_style if (cli_paper_style is not None and str(cli_paper_style).strip() != "") else c.get("paper_style")
+    raw_ps: Any = (
+        cli_paper_style
+        if (cli_paper_style is not None and (isinstance(cli_paper_style, dict) or str(cli_paper_style).strip() != ""))
+        else c.get("paper_style")
+    )
     paper_style_norm: Optional[Dict[str, Any]] = None
     if raw_ps is not None and not (isinstance(raw_ps, dict) and not raw_ps) and not (isinstance(raw_ps, str) and not raw_ps.strip()):
         paper_style_norm = load_paper_style(raw_ps, base_dir=eff_base_dir)
 
-    if c.get("style_preset") and str(c["style_preset"]).strip():
-        style_name: Optional[str] = str(c["style_preset"]).strip()
+    raw_sp = c.get("style_preset")
+    if isinstance(raw_sp, dict) and raw_sp:
+        style_name: Optional[str | Dict[str, Any]] = raw_sp
         style_base_dir: Optional[str | Path] = eff_base_dir
+    elif raw_sp is not None and not isinstance(raw_sp, dict) and str(raw_sp).strip():
+        style_name = str(raw_sp).strip()
+        style_base_dir = eff_base_dir
     elif paper_style_norm and paper_style_norm.get("base_theme"):
-        style_name = str(paper_style_norm["base_theme"])
+        bt_ps = paper_style_norm["base_theme"]
+        style_name = bt_ps if isinstance(bt_ps, dict) else str(bt_ps)
         style_base_dir = paper_style_norm.get("_source_dir") or eff_base_dir
     else:
         style_name = DEFAULT_STYLE_PRESET

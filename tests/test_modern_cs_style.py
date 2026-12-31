@@ -824,3 +824,35 @@ def test_round10_invariants_precomputed_pr_no_fake_significance_and_single_point
     assert abs(float(fig_1pt_ok.summary_metrics["mae"]) - 8.0) < 1e-12
     assert "r2" not in fig_1pt_ok.summary_metrics
     assert np.isfinite(float(fig_1pt_ok.summary_metrics["rmse"]))
+
+
+def test_round11_invariants_parity_mref_x_no_yfit_and_all_nan_precomputed_roc():
+    # 1. Blocker #7 [medium]: metrics_reference="x" (or "y_fit") without y_fit MUST reject (never emit bogus RMSE=0, MAE=0!)
+    for bad_mref in ("x", "y_fit"):
+        with pytest.raises(ValueError, match="metrics_reference"):
+            cg.compile_config_to_figure_spec(
+                {
+                    "mode": "parity_residual_plot",
+                    "show_metrics": True,
+                    "metrics_reference": bad_mref,
+                    "x": [1.0, 2.0],
+                    "y": [10.0, 12.0],
+                    "y_residual": [0.0, 0.0],
+                }
+            )
+
+    # 2. Stock observation: All-NaN precomputed ROC raises clean ValueError (never IndexError)
+    with pytest.raises(ValueError, match="at least 2 finite"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "roc_pr_curve",
+                "curve_kind": "roc",
+                "models": [
+                    {
+                        "name": "AllNaN",
+                        "fpr": [float("nan"), float("nan")],
+                        "tpr": [float("nan"), float("nan")],
+                    }
+                ],
+            }
+        )

@@ -517,10 +517,7 @@ def _run_mcp_worker() -> None:
 
                     exit_code, payload = _exec_worker_once()
                     _retryable_cmds = {
-                        "run",
                         "inspect-project",
-                        "export-ppt",
-                        "export-compose",
                         "extract-style",
                         "audit-opju",
                     }
@@ -822,25 +819,65 @@ def _strip_mean_suffix(label: str) -> str:
     return re.sub(r"[\s_\-\.]*(?:mean|avg|average|val|value|均值|平均)$", "", str(label or "").strip(), flags=re.IGNORECASE).strip()
 
 
-def _detect_error_column_stem(col_name: str) -> Tuple[bool, Optional[str], str]:
-    """Return `(is_error_col, base_stem_or_None_if_standalone, err_kind)`."""
-    base_no_unit, _, _ = _parse_header_label_unit(col_name)
+def _parse_error_col_stem_and_unit(col_name: str) -> Tuple[bool, Optional[str], str, str, bool]:
+    """Return `(is_error_col, clean_base_stem, err_kind, effective_unit_key, unit_conflict)`.
+    Extracts units placed EITHER after (`Energy_SD (eV)`, `Energy_SD_meV`) OR before (`Energy_eV_SD`) the error token."""
+    try:
+        base_no_unit, _, outer_uk = _parse_header_label_unit(str(col_name), allow_physical_suffix=True)
+    except ValueError:
+        return True, None, "SD", "", True
     cand = base_no_unit.strip()
     if not cand:
-        return False, None, ""
+        return False, None, "", outer_uk, False
+    raw_stem: Optional[str] = None
+    kind = ""
     if _ERR_STANDALONE_RE.fullmatch(cand):
-        return True, None, cand.upper()
+        return True, None, cand.upper(), outer_uk, False
     m_wrap = _ERR_WRAP_RE.match(cand)
     if m_wrap:
-        return True, m_wrap.group("base").strip(), m_wrap.group("kind").upper()
-    m_suf = _ERR_SUFFIX_RE.match(cand)
-    if m_suf:
-        kind_tok = (m_suf.group("kind_sep") or m_suf.group("kind_sym") or "SD").strip()
-        return True, m_suf.group("base").strip(), kind_tok.upper()
-    m_pre = _ERR_PREFIX_RE.match(cand)
-    if m_pre:
-        return True, m_pre.group("base").strip(), m_pre.group("kind").upper()
-    return False, None, ""
+        raw_stem, kind = m_wrap.group("base").strip(), m_wrap.group("kind").upper()
+    else:
+        m_suf = _ERR_SUFFIX_RE.match(cand)
+        if m_suf:
+            kind_tok = (m_suf.group("kind_sep") or m_suf.group("kind_sym") or "SD").strip()
+            raw_stem, kind = m_suf.group("base").strip(), kind_tok.upper()
+        else:
+            m_pre = _ERR_PREFIX_RE.match(cand)
+            if m_pre:
+                raw_stem, kind = m_pre.group("base").strip(), m_pre.group("kind").upper()
+            else:
+                return False, None, "", outer_uk, False
+    if raw_stem:
+        try:
+            stem_clean, _, inner_uk = _parse_header_label_unit(raw_stem, allow_physical_suffix=True)
+        except ValueError:
+            return True, raw_stem, kind, "", True
+        if outer_uk and inner_uk and outer_uk != inner_uk:
+            return True, stem_clean, kind, "", True
+        return True, stem_clean, kind, (outer_uk or inner_uk), False
+    return True, raw_stem, kind, outer_uk, False
+
+
+def _detect_error_column_stem(col_name: str) -> Tuple[bool, Optional[str], str]:
+    """Return `(is_error_col, base_stem_or_None_if_standalone, err_kind)`."""
+    is_err, stem, kind, _, _ = _parse_error_col_stem_and_unit(col_name)
+    return is_err, stem, kind
+
+
+def _error_col_unit_compatible(err_col_name: str, val_col_name: str) -> bool:
+    """Reject error-bar pairing when physical units conflict or error column has an explicit unit absent on the value column."""
+    _, _, _, e_uk, e_conflict = _parse_error_col_stem_and_unit(str(err_col_name))
+    if e_conflict:
+        return False
+    try:
+        _, _, v_uk = _parse_header_label_unit(str(val_col_name), allow_physical_suffix=True)
+    except ValueError:
+        return False
+    if e_uk and v_uk:
+        return e_uk == v_uk
+    if e_uk and not v_uk:
+        return False
+    return True
 
 
 def _pair_error_columns(
@@ -849,8 +886,8 @@ def _pair_error_columns(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[str, str]], List[Dict[str, str]]]:
     """Pair `*_SD`, `*_SE`, `*_std`, `*_err`, `±`, `误差`, `标准差` columns to matching value columns.
 
-    Orphaned error-named columns with no matching value column are kept as normal value curves
-    so legitimate error metrics (e.g. `MAE_Error`) are never silently dropped.
+    Orphaned error-named columns with no matching value column (or incompatible physical units) are kept as
+    separate curves so unit-mismatched error bars (e.g. `Energy_meV` + `SD (eV)`) are never silently bound.
     """
     candidates = [c for c in numeric_cols if c is not x_col]
     classified: List[Tuple[Dict[str, Any], bool, Optional[str], str]] = []
@@ -862,26 +899,28 @@ def _pair_error_columns(
     if not value_cols:
         return candidates, {}, []
 
-    # Build lookup index for value columns
-    val_key_map: Dict[str, Dict[str, Any]] = {}
+    # Build lookup index for value columns (list per key so unit-compatible sibling is found cleanly)
+    val_key_map: Dict[str, List[Dict[str, Any]]] = {}
     for vc in value_cols:
-        v_base, _, _ = _parse_header_label_unit(vc["name"])
+        v_base, _, _ = _parse_header_label_unit(vc["name"], allow_physical_suffix=True)
         for k_str in (vc["name"], v_base, _strip_mean_suffix(v_base)):
             nk = _norm_match_key(k_str)
-            if nk and nk not in val_key_map:
-                val_key_map[nk] = vc
+            if nk:
+                lst = val_key_map.setdefault(nk, [])
+                if vc not in lst:
+                    lst.append(vc)
 
     paired_map: Dict[str, Tuple[str, str]] = {}
     paired_records: List[Dict[str, str]] = []
     unpaired_err_cols: List[Dict[str, Any]] = []
 
     def _header_tokens(col_name_str: str) -> List[str]:
-        base_s, _, _ = _parse_header_label_unit(col_name_str)
+        base_s, _, _ = _parse_header_label_unit(col_name_str, allow_physical_suffix=True)
         return [t.lower() for t in re.split(r"[\s\-_/&+,()（）【】\[\]]+", base_s) if t.strip()]
 
     def _stem_matches_col(stem_str: str, vc_obj: Dict[str, Any]) -> bool:
         s_nk = _norm_match_key(stem_str)
-        v_base, _, _ = _parse_header_label_unit(vc_obj["name"])
+        v_base, _, _ = _parse_header_label_unit(vc_obj["name"], allow_physical_suffix=True)
         v_nk = _norm_match_key(v_base)
         if s_nk and len(s_nk) >= 2 and (v_nk.startswith(s_nk) or s_nk.startswith(v_nk)):
             return True
@@ -890,6 +929,13 @@ def _pair_error_columns(
             return False
         v_toks = set(_header_tokens(vc_obj["name"]))
         return all(st in v_toks for st in s_toks)
+
+    def _can_pair(err_c: Dict[str, Any], val_c: Optional[Dict[str, Any]]) -> bool:
+        return (
+            val_c is not None
+            and val_c["name"] not in paired_map
+            and _error_col_unit_compatible(err_c["name"], val_c["name"])
+        )
 
     last_val_col: Optional[Dict[str, Any]] = None
     for c, is_err, stem, kind in classified:
@@ -900,22 +946,26 @@ def _pair_error_columns(
         if stem:
             nk = _norm_match_key(stem)
             nk_sm = _norm_match_key(_strip_mean_suffix(stem))
-            matched_val = val_key_map.get(nk) or val_key_map.get(nk_sm)
-            if matched_val is not None and matched_val["name"] in paired_map:
-                matched_val = None
+            for key_cand in (nk, nk_sm):
+                if matched_val is not None:
+                    break
+                for vc_cand in val_key_map.get(key_cand, ()):
+                    if _can_pair(c, vc_cand):
+                        matched_val = vc_cand
+                        break
             if (
                 matched_val is None
+                and _can_pair(c, last_val_col)
                 and last_val_col is not None
-                and last_val_col["name"] not in paired_map
                 and _stem_matches_col(stem, last_val_col)
             ):
                 matched_val = last_val_col
             if matched_val is None:
                 # Global prefix match fallback (e.g., `Pristine_SD` matching `Pristine_Capacity (mAh/g)`)
                 for vc in value_cols:
-                    if vc["name"] in paired_map:
+                    if not _can_pair(c, vc):
                         continue
-                    v_base, _, _ = _parse_header_label_unit(vc["name"])
+                    v_base, _, _ = _parse_header_label_unit(vc["name"], allow_physical_suffix=True)
                     v_nk = _norm_match_key(v_base)
                     if nk and len(nk) >= 2 and (v_nk.startswith(nk) or nk.startswith(v_nk)):
                         matched_val = vc
@@ -923,17 +973,17 @@ def _pair_error_columns(
             if matched_val is None:
                 # Token-in-header fallback (e.g., `Coated_SD` -> `Al2O3-Coated NCM811 (mAh/g)`)
                 for vc in value_cols:
-                    if vc["name"] in paired_map:
+                    if not _can_pair(c, vc):
                         continue
                     if _stem_matches_col(stem, vc):
                         matched_val = vc
                         break
-        elif last_val_col is not None and last_val_col["name"] not in paired_map:
+        elif _can_pair(c, last_val_col):
             matched_val = last_val_col
-        elif len(value_cols) == 1 and value_cols[0]["name"] not in paired_map:
+        elif len(value_cols) == 1 and _can_pair(c, value_cols[0]):
             matched_val = value_cols[0]
 
-        if matched_val is not None and matched_val["name"] not in paired_map:
+        if matched_val is not None and _can_pair(c, matched_val):
             err_label = "SE" if kind in ("SE", "SEM", "标准误") else ("SD" if kind in ("SD", "STD", "STDEV", "标准差") else "error")
             paired_map[matched_val["name"]] = (c["name"], err_label)
             paired_records.append({"value_col": matched_val["name"], "error_col": c["name"], "error_type": err_label})
@@ -1867,6 +1917,22 @@ def cmd_extract_style(args: argparse.Namespace) -> Dict[str, Any]:
     return result
 
 
+def _assert_mcp_allowed_path(resolved: Path, *, field_name: str = "path") -> Path:
+    """Defense-in-depth MCP root confinement enforced even after secondary JSON hydration."""
+    if os.environ.get("ORIGINSCI_MCP_CALL") == "1" and os.environ.get("ORIGINSCI_MCP_ALLOWED_ROOTS"):
+        roots_raw = [Path(r).resolve() for r in os.environ["ORIGINSCI_MCP_ALLOWED_ROOTS"].split(os.pathsep) if r.strip()]
+        if roots_raw:
+            res_real = resolved.resolve()
+            for r_ok in roots_raw:
+                try:
+                    res_real.relative_to(r_ok)
+                    return resolved
+                except ValueError:
+                    continue
+            raise PermissionError(f"ERR_PATH_OUTSIDE_ROOT: {field_name} '{resolved}' escapes authorized MCP roots.")
+    return resolved
+
+
 def _resolve_config_data_path(
     raw_path: str | Path,
     base_dir: Optional[str | Path],
@@ -1878,11 +1944,11 @@ def _resolve_config_data_path(
     """Resolve data file paths against the config directory first (with logged CWD fallback for legacy callers)."""
     p = Path(str(raw_path).strip())
     if p.is_absolute() or not base_dir:
-        return p.resolve()
+        return _assert_mcp_allowed_path(p.resolve(), field_name=field_name)
     base_p = Path(base_dir)
     cand_cfg = (base_p / p).resolve()
     if cand_cfg.exists():
-        return cand_cfg
+        return _assert_mcp_allowed_path(cand_cfg, field_name=field_name)
     if not strict:
         cand_cwd = p.resolve()
         if cand_cwd.exists() and cand_cwd != cand_cfg:
@@ -1897,8 +1963,8 @@ def _resolve_config_data_path(
                         ),
                     }
                 )
-            return cand_cwd
-    return cand_cfg
+            return _assert_mcp_allowed_path(cand_cwd, field_name=field_name)
+    return _assert_mcp_allowed_path(cand_cfg, field_name=field_name)
 
 
 _CONFIG_SCALAR_PATH_KEYS = frozenset(
@@ -2257,6 +2323,10 @@ def _extract_1d_xy_err_from_file_item(
         err_out: Optional[List[float]] = None
         if yerr_ref is not None:
             ec = tc.resolve_column(df, yerr_ref)
+            if not _error_col_unit_compatible(str(ec), str(yc)):
+                raise ValueError(
+                    f"ERR_UNIT_MISMATCH: error column '{ec}' physical unit conflicts with value column '{yc}'."
+                )
             ev_num = pd.to_numeric(df[ec], errors="coerce").to_numpy(dtype=float)
             err_out = [float(v) if np.isfinite(v) else float("nan") for v in ev_num[mask]]
         return x_out, y_out, err_out
@@ -2450,6 +2520,10 @@ def _preload_grammar_config_data_impl(
         xc = tc.resolve_column(df_d, data_blk["x"])
         yc = tc.resolve_column(df_d, data_blk["y"])
         err_c = tc.resolve_column(df_d, data_blk["y_error"]) if data_blk.get("y_error") is not None else None
+        if err_c is not None and not _error_col_unit_compatible(str(err_c), str(yc)):
+            raise ValueError(
+                f"ERR_UNIT_MISMATCH: data.y_error column '{err_c}' physical unit conflicts with data.y column '{yc}'."
+            )
         grp_c = tc.resolve_column(df_d, data_blk["group"]) if data_blk.get("group") is not None else None
         err_type = str(data_blk.get("error_type") or "").strip()
         if err_type:
@@ -2934,10 +3008,10 @@ def _preload_grammar_config_data_impl(
                     c
                     for c in df_b.columns
                     if c not in explicit_primary_bcols
-                    and not _idx_col_hdr_re.match(str(c).strip())
-                    and _k_col_hdr_re.match(str(c).strip())
+                    and not _idx_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip()))
+                    and _k_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip()))
                 ]
-                if _idx_col_hdr_re.match(str(col0_b).strip()) or col0_b in explicit_primary_bcols:
+                if _idx_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(col0_b).strip())) or col0_b in explicit_primary_bcols:
                     if len(k_pool_p) == 1:
                         k_col_spec = k_pool_p[0]
                     else:
@@ -2964,6 +3038,14 @@ def _preload_grammar_config_data_impl(
                         f"ERR_SHARED_AXIS_CONFLICT: band_structure k_unit/x_unit ({_cfg_ku_s!r}) conflicts with "
                         f"primary k-column '{k_col_name}' unit ({primary_k_u!r})."
                     )
+                _raw_xl_pre = str(work_cfg.get("x_label") or "").strip()
+                if _raw_xl_pre:
+                    _, _xl_u_pre, _xl_uk_pre = _parse_header_label_unit(_raw_xl_pre, allow_physical_suffix=False)
+                    if _xl_uk_pre and _xl_uk_pre != primary_k_uk:
+                        raise ValueError(
+                            f"ERR_SHARED_AXIS_CONFLICT: band_structure x_label embedded unit ({_xl_u_pre!r}) conflicts "
+                            f"with primary k-column '{k_col_name}' unit ({primary_k_u!r})."
+                        )
             eff_primary_k_u = primary_k_u or (str(work_cfg.get("k_unit") or work_cfg.get("x_unit") or "").strip() or None)
             eff_primary_k_uk = _canonicalize_unit_key(eff_primary_k_u) if eff_primary_k_u else ""
             k_num = pd.to_numeric(df_b[k_col_name], errors="coerce")
@@ -3064,7 +3146,7 @@ def _preload_grammar_config_data_impl(
                             k_named_g = [
                                 c
                                 for c in cand_pool_g
-                                if (c == k_col_name or _k_col_hdr_re.match(str(c).strip()))
+                                if (c == k_col_name or _k_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip())))
                             ]
                             if len(k_named_g) == 1:
                                 g_k_spec = k_named_g[0]
@@ -3113,7 +3195,8 @@ def _preload_grammar_config_data_impl(
                         bad_non_band_g = [
                             str(c)
                             for c in rem_g
-                            if _idx_col_hdr_re.match(str(c).strip()) or _k_col_hdr_re.match(str(c).strip())
+                            if _idx_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip()))
+                            or _k_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip()))
                         ]
                         if bad_non_band_g:
                             raise ValueError(
@@ -3135,7 +3218,8 @@ def _preload_grammar_config_data_impl(
                     bad_non_band_p = [
                         str(c)
                         for c in rem_p
-                        if _idx_col_hdr_re.match(str(c).strip()) or _k_col_hdr_re.match(str(c).strip())
+                        if _idx_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip()))
+                        or _k_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip()))
                     ]
                     if bad_non_band_p:
                         raise ValueError(
@@ -3212,21 +3296,22 @@ def _preload_grammar_config_data_impl(
                                     explicit_dos_cols.add(tc.resolve_column(df_d, cref_k))
                                 except Exception:
                                     pass
+                _norm_d_hdr = lambda col_v: chart_grammar.normalize_header_dashes(str(col_v).strip())
                 d_col0 = df_d.columns[0]
                 e_cands_d = [
                     c
                     for c in df_d.columns
                     if c not in explicit_dos_cols
-                    and not _idx_col_hdr_re.match(str(c).strip())
-                    and _dos_e_col_hdr_re.match(str(c).strip())
+                    and not _idx_col_hdr_re.match(_norm_d_hdr(c))
+                    and _dos_e_col_hdr_re.match(_norm_d_hdr(c))
                 ]
                 e_like_bad_d = [
                     str(c)
                     for c in df_d.columns
                     if c not in explicit_dos_cols
                     and c not in e_cands_d
-                    and not _idx_col_hdr_re.match(str(c).strip())
-                    and chart_grammar._DOS_ENERGY_LIKE_HDR_RE.match(str(c).strip())
+                    and not _idx_col_hdr_re.match(_norm_d_hdr(c))
+                    and chart_grammar._DOS_ENERGY_LIKE_HDR_RE.match(_norm_d_hdr(c))
                 ]
                 if e_like_bad_d and len(e_cands_d) == 0:
                     raise ValueError(
@@ -3235,9 +3320,9 @@ def _preload_grammar_config_data_impl(
                         "specify 'dos.energy_col' and 'dos.energy_unit' explicitly."
                     )
                 if (
-                    _idx_col_hdr_re.match(str(d_col0).strip())
+                    _idx_col_hdr_re.match(_norm_d_hdr(d_col0))
                     or d_col0 in explicit_dos_cols
-                    or chart_grammar._DOS_VAL_COL_HDR_RE.match(str(d_col0).strip())
+                    or chart_grammar._DOS_VAL_COL_HDR_RE.match(_norm_d_hdr(d_col0))
                 ):
                     if len(e_cands_d) == 1:
                         e_col_spec = e_cands_d[0]
@@ -3256,12 +3341,13 @@ def _preload_grammar_config_data_impl(
                     e_col_spec = 0
             e_col_nm = tc.resolve_column(df_d, e_col_spec)
             e_col_str = str(e_col_nm).strip()
+            e_col_norm = chart_grammar.normalize_header_dashes(e_col_str)
             _, _dos_hdr_u, _dos_hdr_uk = _parse_header_label_unit(e_col_str, allow_physical_suffix=True)
             if (
                 _dos_hdr_u is None
                 and not str(dos_blk.get("energy_unit") or "").strip()
-                and chart_grammar._DOS_ENERGY_LIKE_HDR_RE.match(e_col_str)
-                and not _dos_e_col_hdr_re.match(e_col_str)
+                and chart_grammar._DOS_ENERGY_LIKE_HDR_RE.match(e_col_norm)
+                and not _dos_e_col_hdr_re.match(e_col_norm)
             ):
                 raise ValueError(
                     f"band_structure dos energy column '{e_col_nm}' has an unrecognized or wrong-case unit suffix; "
@@ -3275,7 +3361,7 @@ def _preload_grammar_config_data_impl(
                     raise ValueError(
                         f"band_structure dos.energy_unit ({_cfg_du_s!r}) conflicts with DOS energy column unit ({_dos_hdr_u!r})."
                     )
-            if chart_grammar._FERMI_REL_HDR_RE.match(e_col_str):
+            if chart_grammar._FERMI_REL_HDR_RE.match(e_col_norm):
                 _cfg_dref = str(dos_blk.get("energy_reference") or "").strip().lower()
                 if not _cfg_dref:
                     dos_blk["energy_reference"] = "fermi_relative"
@@ -3329,10 +3415,10 @@ def _preload_grammar_config_data_impl(
                     bad_non_dos = [
                         str(c)
                         for c in rem_d
-                        if _idx_col_hdr_re.match(str(c).strip())
-                        or _k_col_hdr_re.match(str(c).strip())
-                        or _dos_e_col_hdr_re.match(str(c).strip())
-                        or chart_grammar._DOS_ENERGY_LIKE_HDR_RE.match(str(c).strip())
+                        if _idx_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip()))
+                        or _k_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip()))
+                        or _dos_e_col_hdr_re.match(chart_grammar.normalize_header_dashes(str(c).strip()))
+                        or chart_grammar._DOS_ENERGY_LIKE_HDR_RE.match(chart_grammar.normalize_header_dashes(str(c).strip()))
                     ]
                     if bad_non_dos:
                         raise ValueError(
@@ -4472,21 +4558,92 @@ def _render_grammar_pass(
 _NATIVE_RENDER_PATH_MODES = ("render_template", "update_existing", "compose_figure")
 
 
+def _read_verified_json_file(cfg_p: Path, *, expected_sha256: Optional[str] = None, label: str = "config") -> Any:
+    """Read a JSON file via a single `O_NOFOLLOW` descriptor, verify regular file & optional SHA-256 before parsing."""
+    import hashlib
+    import hmac
+    import stat
+
+    if not cfg_p.exists():
+        raise FileNotFoundError(f"{label} file not found: {cfg_p}")
+    open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(cfg_p), open_flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"ERR_CONFIG_TAMPERED: {label} '{cfg_p.name}' must be a regular file.")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_bytes = fh.read()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if expected_sha256 is not None:
+        exp_clean = str(expected_sha256).strip().lower()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+        if not exp_clean or not hmac.compare_digest(actual_sha, exp_clean):
+            raise ValueError(
+                f"ERR_CONFIG_TAMPERED: {label} '{cfg_p.name}' failed SHA-256 verification before consumption."
+            )
+    return json.loads(raw_bytes.decode("utf-8-sig"))
+
+
+def _verify_staged_json_digests(cfg: Dict[str, Any]) -> None:
+    """Single-open SHA-256 verification & in-memory binding for MCP-staged secondary JSONs (zero second disk open)."""
+    staged_map = cfg.get("_mcp_staged_sha256s")
+    if not isinstance(staged_map, dict) or not staged_map:
+        return
+    verified_cache: Dict[str, Any] = {}
+    for raw_p, exp_sha in staged_map.items():
+        if not isinstance(raw_p, str) or not raw_p.strip() or not isinstance(exp_sha, str) or not exp_sha.strip():
+            raise ValueError("ERR_CONFIG_TAMPERED: malformed _mcp_staged_sha256s entry.")
+        p_res = Path(raw_p).resolve()
+        parsed = _read_verified_json_file(p_res, expected_sha256=exp_sha, label="staged JSON")
+        verified_cache[os.path.normcase(str(p_res))] = parsed
+    cfg["_mcp_verified_json_cache"] = verified_cache
+
+    def _bind_verified_style_refs(node: Any) -> Any:
+        if isinstance(node, dict):
+            for sk in ("style_preset", "paper_style", "theme", "base_theme"):
+                sv = node.get(sk)
+                if isinstance(sv, str) and sv.strip():
+                    k_norm = os.path.normcase(str(Path(sv.strip()).resolve()))
+                    if k_norm in verified_cache and isinstance(verified_cache[k_norm], dict):
+                        node[sk] = _bind_verified_style_refs(copy.deepcopy(verified_cache[k_norm]))
+                elif isinstance(sv, dict):
+                    _bind_verified_style_refs(sv)
+            for mk in ("panels", "layers", "subplots", "insets"):
+                mv = node.get(mk)
+                if isinstance(mv, list):
+                    for item in mv:
+                        _bind_verified_style_refs(item)
+        return node
+
+    _bind_verified_style_refs(cfg)
+
+
 def _load_preflight_config(
     cfg_p: Path,
     *,
     journal_spec: Optional[str] = None,
     paper_style: Optional[str | Path | Dict[str, Any]] = None,
+    expected_sha256: Optional[str] = None,
+    preloaded_cfg: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], str, Path]:
     """Shared side-effect-free config gate for `run` and `validate`: root type, mode inference/support, output_dir.
 
     Raises before any directory is created so an invalid config never leaves an empty `output_dir` behind.
     """
-    if not cfg_p.exists():
-        raise FileNotFoundError(f"Config file not found: {cfg_p}")
-    cfg = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+    if preloaded_cfg is not None:
+        cfg = copy.deepcopy(preloaded_cfg)
+    else:
+        cfg = _read_verified_json_file(cfg_p, expected_sha256=expected_sha256, label="config")
     if not isinstance(cfg, dict):
         raise ValueError(f"ERR_CONFIG_ROOT_TYPE: Root JSON value must be an object, got {type(cfg).__name__}.")
+    _verify_staged_json_digests(cfg)
     if "auto_heal" in cfg:
         _heal_budget(cfg["auto_heal"])
     cfg["_config_dir"] = str(cfg_p.parent)
@@ -4839,17 +4996,26 @@ def cmd_run_batch(
     batch_id: Optional[str] = None,
     continue_on_error: bool = False,
     clean_delivery: bool = False,
+    expected_sha256_map: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     paths, manifest_path = _resolve_batch_configs(configs, manifest)
     started = time.perf_counter()
     items: List[Dict[str, Any]] = []
     succeeded = failed = 0
+    norm_sha_map: Dict[str, str] = {}
+    if isinstance(expected_sha256_map, dict):
+        for k_p, v_h in expected_sha256_map.items():
+            if isinstance(k_p, str) and isinstance(v_h, str):
+                norm_sha_map[os.path.normcase(str(Path(k_p).resolve()))] = v_h.strip().lower()
     session_ctx = origin_builder.shared_origin_session(strict_isolation=True) if not skip_origin else nullcontext()
     with session_ctx:
         for cfg_path in paths:
             t0 = time.perf_counter()
             origin_builder.set_active_style(None)
             try:
+                exp_h_cur = norm_sha_map.get(os.path.normcase(str(Path(cfg_path).resolve()))) if norm_sha_map else None
+                if expected_sha256_map is not None and not exp_h_cur:
+                    raise ValueError(f"ERR_CONFIG_TAMPERED: missing expected SHA-256 for batch config '{cfg_path}'.")
                 result = cmd_run_config(
                     cfg_path,
                     skip_origin=skip_origin,
@@ -4860,6 +5026,7 @@ def cmd_run_batch(
                     stage=stage,
                     batch_id=batch_id,
                     clean_delivery=clean_delivery,
+                    expected_config_sha256=exp_h_cur,
                 )
                 if not isinstance(result, dict):
                     result = {"status": "error", "error_code": "ERR_BATCH_BAD_RESULT"}
@@ -4915,11 +5082,17 @@ def cmd_run_config(
     overwrite: bool = False,
     batch_id: Optional[str] = None,
     clean_delivery: bool = False,
+    expected_config_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     if auto_heal is not None:
         _heal_budget(auto_heal)
     cfg_p = Path(config_path).resolve()
-    cfg, mode, target_out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
+    cfg, mode, target_out_dir = _load_preflight_config(
+        cfg_p,
+        journal_spec=journal_spec,
+        paper_style=paper_style,
+        expected_sha256=expected_config_sha256,
+    )
 
     eff_stage, eff_overwrite, eff_batch_id = _validate_delivery_and_reference_cfg(
         cfg,
@@ -5554,16 +5727,34 @@ def cmd_validate_config(
     journal_spec: Optional[str] = None,
     paper_style: Optional[str | Path | Dict[str, Any]] = None,
     allow_origin_extension: bool = False,
+    expected_config_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Zero-Origin dry-run validator for `task_config.json` across all 44 modes + grammar aliases.
+    Zero-Origin dry-run validator for `task_config.json` (or `"-"` for stdin JSON) across all 44 modes + grammar aliases.
     Validates JSON encoding/syntax, mode, paths, style cascade, data contract, layout, export_spec,
     `render_template`/`update_existing`/`compose_figure`, and `origin_extension` preflight
     without launching OriginPro or creating output directories.
     """
-    cfg_p = Path(config_path).resolve()
+    is_stdin = str(config_path).strip() == "-"
+    preloaded_in: Optional[Dict[str, Any]] = None
     try:
-        cfg, mode, out_dir = _load_preflight_config(cfg_p, journal_spec=journal_spec, paper_style=paper_style)
+        if is_stdin:
+            raw_stdin = sys.stdin.read()
+            loaded_in = json.loads(raw_stdin.lstrip("\ufeff"))
+            if not isinstance(loaded_in, dict):
+                raise ValueError(f"ERR_CONFIG_ROOT_TYPE: Root JSON value must be an object, got {type(loaded_in).__name__}.")
+            preloaded_in = loaded_in
+            hint_dir = str(loaded_in.get("output_dir") or "").strip()
+            cfg_p = (Path(hint_dir).resolve() / "task_config.json") if hint_dir else (Path.cwd() / "task_config.json")
+        else:
+            cfg_p = Path(config_path).resolve()
+        cfg, mode, out_dir = _load_preflight_config(
+            cfg_p,
+            journal_spec=journal_spec,
+            paper_style=paper_style,
+            expected_sha256=None if is_stdin else expected_config_sha256,
+            preloaded_cfg=preloaded_in,
+        )
         del_stage, del_ow, del_bid = _validate_delivery_and_reference_cfg(cfg, cfg_p.parent)
         _check_native_source_alias_against_target(cfg, mode, base_dir=cfg_p.parent, target_out_dir=out_dir)
         if del_stage:
@@ -6015,10 +6206,11 @@ def main() -> None:
         help="Write template directly to path as UTF-8 (no BOM) instead of relying on shell redirection.",
     )
 
-    p_val = sub.add_parser("validate", help="Dry-run validate a JSON task config without launching OriginPro")
-    p_val.add_argument("config", help="Path to JSON task config file")
+    p_val = sub.add_parser("validate", help="Dry-run validate a JSON task config (or '-' for stdin) without launching OriginPro")
+    p_val.add_argument("config", help="Path to JSON task config file, or '-' to read JSON from stdin")
     p_val.add_argument("--journal-spec", dest="journal_spec", default=None, help="Optional journal spec override")
     p_val.add_argument("--paper-style", dest="paper_style", default=None, help="Optional paper_style.json override")
+    p_val.add_argument("--expected-config-sha256", dest="expected_config_sha256", default=None, help="Verify config file SHA-256 before parsing")
     p_val.add_argument(
         "--allow-origin-extension",
         dest="allow_origin_extension",
@@ -6029,6 +6221,7 @@ def main() -> None:
 
     p_run = sub.add_parser("run", help="Execute a JSON pipeline task specification")
     p_run.add_argument("config", help="Path to JSON task config file")
+    p_run.add_argument("--expected-config-sha256", dest="expected_config_sha256", default=None, help="Verify config file SHA-256 before parsing")
     p_run.add_argument("--auto-heal", type=int, metavar="N", help="Visual repair attempts (default 2, 0 disables drafts)")
     p_run.add_argument("--visual-critic", dest="visual_critic", default=None, help="Opt-in local cmd: adapter or openai_compat visual critic")
     p_run.add_argument("--skip-origin", action="store_true", help="Offline fallback: skip OriginPro and export Source Data / offline preview")
@@ -6091,6 +6284,7 @@ def main() -> None:
     p_batch.add_argument("--batch-id", dest="batch_id", default=None)
     p_batch.add_argument("--continue-on-error", dest="continue_on_error", action="store_true", default=False)
     p_batch.add_argument("--clean-delivery", dest="clean_delivery", action="store_true", default=False)
+    p_batch.add_argument("--expected-config-sha256s", dest="expected_config_sha256s", default=None, help="JSON object mapping config paths to expected SHA-256 digests")
 
     p_dep = sub.add_parser("deploy", help="Atomically promote a verified staged batch (_staging/<batch_id>) into target output_dir with pre-deploy backup")
     p_dep.add_argument("target", help="Target output_dir (or _staging/<batch_id> directory)")
@@ -6335,8 +6529,16 @@ def main() -> None:
                 journal_spec=args.journal_spec,
                 paper_style=args.paper_style,
                 allow_origin_extension=bool(args.allow_origin_extension),
+                expected_config_sha256=getattr(args, "expected_config_sha256", None),
             )
         elif args.cmd == "run-batch":
+            raw_sha_map = getattr(args, "expected_config_sha256s", None)
+            parsed_sha_map: Optional[Dict[str, str]] = None
+            if raw_sha_map:
+                obj_sm = json.loads(raw_sha_map)
+                if not isinstance(obj_sm, dict):
+                    raise ValueError("ERR_CONFIG_TAMPERED: --expected-config-sha256s must be a JSON object.")
+                parsed_sha_map = obj_sm
             out = cmd_run_batch(
                 args.configs,
                 manifest=args.manifest,
@@ -6349,6 +6551,7 @@ def main() -> None:
                 batch_id=args.batch_id,
                 continue_on_error=bool(args.continue_on_error),
                 clean_delivery=bool(getattr(args, "clean_delivery", False)),
+                expected_sha256_map=parsed_sha_map,
             )
         else:
             out = cmd_run_config(
@@ -6363,6 +6566,7 @@ def main() -> None:
                 batch_id=args.batch_id,
                 visual_critic=getattr(args, "visual_critic", None),
                 clean_delivery=bool(getattr(args, "clean_delivery", False)),
+                expected_config_sha256=getattr(args, "expected_config_sha256", None),
             )
     except Exception as exc:
         if args.debug_traceback:

@@ -968,13 +968,12 @@ def test_round8_mcp_kernel_pinned_staging_o_excl_manifests_and_receipt_verificat
     monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
     monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
 
-    # 1. Blocker #1 + Suggestion #1: validate_plot_config cleans up BOTH task_config.json AND *_sanitized_*.json via handle!
-    seen_val_dir: dict[str, Any] = {}
+    # 1. Blocker #1 + R11 Blocker #2: validate_plot_config runs 100% zero-disk via stdin (`validate -`) with inline sanitized theme!
+    seen_val_call: dict[str, Any] = {}
 
     def _inspect_validate_cli(cli_args, **kw):
-        cfg_p = Path(cli_args[1])
-        seen_val_dir["dir"] = cfg_p.parent
-        seen_val_dir["files"] = sorted(p.name for p in cfg_p.parent.iterdir())
+        seen_val_call["args"] = list(cli_args)
+        seen_val_call["stdin_text"] = kw.get("stdin_text")
         return {"status": "success", "valid": True}
 
     monkeypatch.setattr(srv, "_run_cli", _inspect_validate_cli)
@@ -987,8 +986,10 @@ def test_round8_mcp_kernel_pinned_staging_o_excl_manifests_and_receipt_verificat
         }
     )
     assert res_val.is_error is False
-    assert any("_sanitized_" in nm for nm in seen_val_dir["files"])
-    assert not seen_val_dir["dir"].exists()
+    assert seen_val_call["args"] == ["validate", "-"]
+    val_sent = _json.loads(seen_val_call["stdin_text"])
+    assert val_sent["style_preset"]["font_family"] == "Arial"
+    assert not any(p.name.startswith("_val_") for p in (ws_root / "_plots").iterdir())
 
     # 2. Blocker #1 [critical]: export_compose/sync_layout/export_ppt pin staged copies in kernel (no rmtree -> preserves concurrent file in stage_dir!)
     stage_checks: dict[str, Any] = {}
@@ -1505,3 +1506,179 @@ def test_round10_mcp_stepdown_tamper_detection_parent_change_and_posix_cleanup(t
     pf_bad_ino.delete_and_close()
     assert unlinked_calls == []
     assert set(closed_fds) == {31, 32}
+
+
+def test_round11_mcp_data_file_recursion_stdin_validate_sha_cli_and_no_export_retry(tmp_path: Path, monkeypatch):
+    import io
+    import json as _json
+
+    scripts_dir = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import run_pipeline as rp
+
+    srv = _import_server_module_for_offline_tests()
+    in_root = tmp_path / "inputs"
+    ws_root = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    (in_root / "sub").mkdir(parents=True)
+    ws_root.mkdir()
+    outside.mkdir()
+    secret_csv = outside / "secret.csv"
+    secret_csv.write_text("x,y\n0,1\n1,2\n", encoding="utf-8")
+    good_csv = in_root / "sub" / "ok.csv"
+    good_csv.write_text("x,y\n0,1\n1,2\n", encoding="utf-8")
+
+    # Malicious JSONs inside authorized input_root attempting secondary-load escape or forbidden key injection
+    (in_root / "evil_abs.json").write_text(
+        _json.dumps({"panels": [{"layers": [{"input_file": str(secret_csv)}]}]}),
+        encoding="utf-8",
+    )
+    (in_root / "evil_rel.json").write_text(
+        _json.dumps({"series": [{"name": "S", "file": "../outside/secret.csv"}]}),
+        encoding="utf-8",
+    )
+    (in_root / "evil_forb.json").write_text(
+        _json.dumps({"series": [{"name": "S", "x": [0, 1], "y": [1, 2]}], "writeback": {"enabled": True}}),
+        encoding="utf-8",
+    )
+    (in_root / "good_data.json").write_text(
+        _json.dumps({"series": [{"name": "S", "file": "sub/ok.csv"}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
+
+    # 1. Blocker #1 [critical]: render_batch, render_plot, AND validate_plot_config ALL reject outside-root / forbidden nested refs inside data_file JSON!
+    for bad_name, exp_code in (
+        ("evil_abs.json", "ERR_PATH_OUTSIDE_ROOT"),
+        ("evil_rel.json", "ERR_PATH_OUTSIDE_ROOT"),
+        ("evil_forb.json", "ERR_FORBIDDEN_CONFIG_KEY"),
+    ):
+        cfg_bad = {"mode": "chart_grammar", "title": "Esc", "data_file": bad_name}
+        r_rb = srv.render_batch(configs=[cfg_bad], batch_id=f"r11-rb-{bad_name[:-5]}", skip_origin=True, auto_heal=0)
+        assert r_rb.is_error is True and _json.loads(r_rb.content[0].text)["error_code"] == exp_code
+        assert not (ws_root / "_plots" / f"r11-rb-{bad_name[:-5]}").exists()
+
+        r_rp = srv.render_plot(config=cfg_bad, job_id=f"r11-rp-{bad_name[:-5]}", skip_origin=True, auto_heal=0, include_preview=False)
+        assert r_rp.is_error is True and _json.loads(r_rp.content[0].text)["error_code"] == exp_code
+        assert not (ws_root / "_plots" / f"r11-rp-{bad_name[:-5]}").exists()
+
+        r_val = srv.validate_plot_config(config=cfg_bad)
+        assert r_val.is_error is True and _json.loads(r_val.content[0].text)["error_code"] == exp_code
+
+    # Authorized nested data_file JSON succeeds cleanly in render_plot & render_batch (passing expected SHA-256!)
+    seen_rp_args: dict[str, Any] = {}
+
+    def _capture_rp(cli_args, **kw):
+        seen_rp_args["args"] = list(cli_args)
+        cfg_p = Path(cli_args[1])
+        cfg_obj = _json.loads(cfg_p.read_text(encoding="utf-8"))
+        seen_rp_args["cfg"] = cfg_obj
+        return {"status": "success", "execution_mode": "offline_preview", "opju": None}
+
+    monkeypatch.setattr(srv, "_run_cli", _capture_rp)
+    r_rp_ok = srv.render_plot(
+        config={"mode": "line_scatter", "title": "GoodDF", "data_file": "good_data.json"},
+        job_id="r11-rp-gooddf",
+        skip_origin=True,
+        auto_heal=0,
+        include_preview=False,
+    )
+    assert r_rp_ok.is_error is False
+    assert "--expected-config-sha256" in seen_rp_args["args"]
+    staged_df_p = Path(seen_rp_args["cfg"]["data_file"])
+    assert "_sanitized_" in staged_df_p.name
+    assert str(staged_df_p.resolve()) in seen_rp_args["cfg"]["_mcp_staged_sha256s"]
+    assert _json.loads(staged_df_p.read_text(encoding="utf-8"))["series"][0]["file"] == str(good_csv.resolve())
+
+    # CLI defense-in-depth: _resolve_config_data_path rejects outside-root path under ORIGINSCI_MCP_ALLOWED_ROOTS
+    monkeypatch.setenv("ORIGINSCI_MCP_CALL", "1")
+    monkeypatch.setenv("ORIGINSCI_MCP_ALLOWED_ROOTS", str(in_root.resolve()))
+    with pytest.raises(PermissionError, match="ERR_PATH_OUTSIDE_ROOT"):
+        rp._resolve_config_data_path(str(secret_csv), in_root)
+    monkeypatch.delenv("ORIGINSCI_MCP_CALL", raising=False)
+    monkeypatch.delenv("ORIGINSCI_MCP_ALLOWED_ROOTS", raising=False)
+
+    # 2. Blocker #2 [high]: CLI rejects tampered task_config.json via --expected-config-sha256 & --expected-config-sha256s;
+    # stdin `validate -` works with zero disk file; POSIX _verify_open_fd_under_roots enforces containment!
+    cfg_tamper = tmp_path / "tamper_cfg.json"
+    cfg_tamper.write_text(
+        _json.dumps({"mode": "line_scatter", "title": "T", "output_dir": str(tmp_path / "o"), "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="ERR_CONFIG_TAMPERED"):
+        rp.cmd_run_config(cfg_tamper, skip_origin=True, expected_config_sha256="0" * 64)
+    res_b_tamp = rp.cmd_run_batch([str(cfg_tamper)], skip_origin=True, expected_sha256_map={str(cfg_tamper): "0" * 64})
+    assert res_b_tamp["status"] == "error"
+    assert res_b_tamp["items"][0].get("error_code") == "ERR_CONFIG_TAMPERED"
+
+    monkeypatch.setattr(
+        rp.sys,
+        "stdin",
+        io.StringIO(
+            _json.dumps(
+                {
+                    "mode": "chart_grammar",
+                    "title": "StdinVal",
+                    "output_dir": str(tmp_path / "o_st"),
+                    "panels": [
+                        {
+                            "panel_id": "p1",
+                            "layers": [{"mark": "line_scatter", "series": [{"name": "s", "x": [0.0, 1.0], "y": [0.0, 1.0]}]}],
+                        }
+                    ],
+                }
+            )
+        ),
+    )
+    res_stdin_v = rp.cmd_validate_config("-")
+    assert res_stdin_v["status"] == "valid", res_stdin_v
+
+    # POSIX _verify_posix_open_fd_under_roots enforcement (without mutating global os.name; direct os.readlink handles unlinked deleted fds)
+    monkeypatch.setattr(srv.os, "readlink", lambda p: str(outside / "secret.csv"), raising=False)
+    with pytest.raises(srv.McpToolError) as exc_pos_out:
+        srv._verify_posix_open_fd_under_roots(99, (in_root.resolve(),), "posix_out")
+    assert exc_pos_out.value.code == "ERR_PATH_OUTSIDE_ROOT"
+
+    monkeypatch.setattr(srv.os, "readlink", lambda p: f"{in_root / 'sub' / 'ok.csv'} (deleted)", raising=False)
+    with pytest.raises(srv.McpToolError) as exc_pos_del:
+        srv._verify_posix_open_fd_under_roots(99, (in_root.resolve(),), "posix_del")
+    assert exc_pos_del.value.code == "ERR_PATH_OUTSIDE_ROOT"
+
+    monkeypatch.setattr(srv.os, "readlink", lambda p: str(good_csv.resolve()), raising=False)
+    srv._verify_posix_open_fd_under_roots(99, (in_root.resolve(),), "posix_ok")
+
+    # End-to-end real stdin `validate -` with external .json style_preset + paper_style(base_theme=.json) + data_file=.json (zero temp files on disk!)
+    (in_root / "custom_base.json").write_text(_json.dumps({"preset_id": "custom_base", "font_family": "Arial"}), encoding="utf-8")
+    (in_root / "custom_paper.json").write_text(
+        _json.dumps({"paper_id": "p_r11", "base_theme": "custom_base.json", "journal_spec": "nature_single"}),
+        encoding="utf-8",
+    )
+    (in_root / "inline_data.json").write_text(
+        _json.dumps({"panels": [{"panel_id": "p1", "layers": [{"mark": "line_scatter", "series": [{"name": "s", "x": [0, 1], "y": [1, 2]}]}]}], "ignored_extra": "nope"}),
+        encoding="utf-8",
+    )
+    monkeypatch.undo()
+    monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
+    r_val_e2e = srv.validate_plot_config(
+        config={"mode": "chart_grammar", "title": "E2EStdin", "paper_style": "custom_paper.json", "data_file": "inline_data.json"}
+    )
+    assert r_val_e2e.is_error is False, r_val_e2e.content[0].text
+    assert not [p for p in (ws_root / "_plots").iterdir() if p.name.startswith("_val_")]
+    # Caller-supplied `_mcp_staged_sha256s` is forbidden!
+    r_forb_sha = srv.validate_plot_config(
+        config={"mode": "line_scatter", "title": "BadSha", "_mcp_staged_sha256s": {"x": "y"}, "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]}
+    )
+    assert r_forb_sha.is_error is True and _json.loads(r_forb_sha.content[0].text)["error_code"] == "ERR_FORBIDDEN_CONFIG_KEY"
+
+    # 3. Low Suggestion #2: writable export commands MUST NOT be auto-retried on persistent worker fault
+    assert "export-compose" not in srv._PERSISTENT_RETRY_READONLY_CMDS
+    assert "export-ppt" not in srv._PERSISTENT_RETRY_READONLY_CMDS
+    rp_src = (REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts" / "run_pipeline.py").read_text(encoding="utf-8")
+    idx_rt = rp_src.index("_retryable_cmds = {")
+    rt_blk = rp_src[idx_rt : idx_rt + 220]
+    assert '"export-compose"' not in rt_blk
+    assert '"export-ppt"' not in rt_blk
+    assert '"run"' not in rt_blk
