@@ -487,6 +487,7 @@ Twelve plates were assembled via `compose_figure` on Origin `LayoutPage` with fr
 | [Plate 11 · Biomed &amp; Climate Open-L Set](#plate-11) | Arial Bold · A–I | `3×3` · `183.0 × 130.9` | 3-arm KM + risk table, 4PL IC<sub>50</sub>, single-cell violin, bar-dot significance, volcano, Bland-Altman, CTD 3-track, monsoon polar, SSP warming bands |
 | [Plate 12 · CS / LLM Modern Sans-Serif](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 141.7` | LLM loss + 95% CI, Scaling Law fit, borderless grouped bars, shaded ROC, CKA heatmap, hyperparameter 2D contour, serving-latency violin, quantization dumbbell, 6-axis radar |
 | [Plate 13 · Systems, RL &amp; Algorithms Modern Set](#plate-13) | Arial Bold · A–I | `3×3` · `183.0 × 143.2` | Throughput–P99 inset, 100% borderless step breakdown, multi-seed RL CI bands, ANN 4D Pareto bubble, compiler speedup forest, embedding L-shape KDE, GPU box+jitter, broken-X RPC tail, activation ridge |
+| [Featured Demo · Native Band + PDOS](#demo-band-pdos) | Arial · `1×2` coupled | `1×2` · `183.0 × 96.0` | `band_structure` non-uniform `Γ–X–W–K\|U–L–Γ` ticks, `K\|U` path break, spin polarization, `E_g = 1.52 eV` direct gap &amp; shared-energy orbital PDOS |
 
 ### Times New Roman Plates (`style_publication_minimal` · bold `(a), (b), ...`)
 
@@ -636,6 +637,18 @@ Twelve plates were assembled via `compose_figure` on Origin `LayoutPage` with fr
 </p>
 <p align="center">
   <sub><strong>Row 1</strong>: A. Serving throughput–P99 latency knee + zoom inset (<code>curve_with_inset</code>) · B. Distributed 100% step breakdown (<code>bar_stacked_100pct</code>) · C. Multi-seed RL returns + 95% CI bands (<code>chart_grammar</code>)<br/><strong>Row 2</strong>: D. Vector search ANN 4D Pareto bubble (<code>bubble_4d_scatter</code>) · E. Compiler &amp; kernel pass speedup forest (<code>forest_ablation_plot</code>) · F. Embedding clusters L-shape marginal KDE (<code>marginal_joint_lshape</code>)<br/><strong>Row 3</strong>: G. Cross-GPU decode throughput box+jitter (<code>stat_distribution</code>) · H. Broken-X RPC tail exceedance (<code>broken_axis_plot</code>) · I. Transformer layer activation ridge evolution (<code>ridge_joyplot</code>)</sub>
+</p>
+
+<a id="demo-band-pdos"></a>
+
+#### Featured Demo · Native Electronic Band Structure &amp; Coupled Orbital PDOS (`band_structure` · OriginPro 2024 Live `.opju` Render)
+<sub><code>1×2</code> shared energy axis (<code>width_ratios: [2.05, 1.0]</code> · <code>183.0 × 96.0 mm</code> · Arial · reproducible via <a href="./examples/demo_band_structure_pdos.py"><code>examples/demo_band_structure_pdos.py</code></a>)</sub>
+
+<p align="center">
+  <img src="assets/gallery/demo_band_structure_pdos.jpg" alt="OriginPro 2024 native band_structure spin-polarized electronic bands with K|U break, direct bandgap Eg = 1.52 eV, and coupled orbital PDOS" width="88%" />
+</p>
+<p align="center">
+  <sub><strong>Left panel (Bands)</strong>: Non-uniform high-symmetry k-path <code>Γ–X–W–K|U–L–Γ</code> with vertical dividers · bridge-free <code>K|U</code> discontinuity (<code>break_before_rows</code>) · <code>Spin ↑ / ↓</code> groups · explicit VBM/CBM &amp; direct gap <code>E<sub>g</sub> = 1.52 eV</code> at <code>L</code> · Fermi level guide at <code>0 eV</code><br/><strong>Right panel (Coupled PDOS)</strong>: Shared <code>E − E<sub>F</sub> (eV)</code> axis · translucent <code>Total / d / p / s</code> orbital fills strictly vanishing across the bandgap · every curve, tick, and label remains natively editable in <code>.opju</code></sub>
 </p>
 
 <details>

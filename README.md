@@ -487,6 +487,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 | [拼版 11 · 生医与气候开放 L 轴合集](#plate-11) | Arial Bold · A–I | `3×3` · `183.0 × 130.9` | 三臂生存曲线+风险表、4PL IC<sub>50</sub>、单细胞小提琴、显著性柱点、基因火山图、Bland-Altman、三道 CTD 剖面、季风极坐标、SSP 温升置信带 |
 | [拼版 12 · CS / LLM 顶会现代无衬线风](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 141.7` | LLM 预训练损失带、Scaling Law 拟合、多基准无边分组柱、增益阴影 ROC、层级 CKA 热图、超参 2D 等高面、推理延迟小提琴、量化哑铃、六维能力雷达 |
 | [拼版 13 · 系统、强化学习与算法现代风](#plate-13) | Arial Bold · A–I | `3×3` · `183.0 × 143.2` | 吞吐–P99 膝点插图、分布式 100% 无边堆叠柱、多算法 RL 置信带、ANN 4D Pareto 气泡、编译优化森林图、嵌入 L 型 KDE、跨 GPU 箱线抖动、RPC 断轴长尾、层激活山脊 |
+| [专题示范 · 原生能带与耦合 PDOS](#demo-band-pdos) | Arial · `1×2` 联动 | `1×2` · `183.0 × 96.0` | `band_structure` 非均匀 `Γ–X–W–K\|U–L–Γ` 刻度、`K\|U` 断线、自旋极化、`E_g = 1.52 eV` 直接带隙与共享能量轴轨道 PDOS |
 
 ### Times New Roman 预设合集（`style_publication_minimal` · 加粗小写括号 `(a), (b), ...`）
 
@@ -636,6 +637,18 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 </p>
 <p align="center">
   <sub><strong>第 1 行</strong>：A. 推理吞吐–P99 尾延迟膝点与放大插图（<code>curve_with_inset</code>） · B. 分布式训练 100% 无边耗时拆解（<code>bar_stacked_100pct</code>） · C. 多算法 RL 回报与 95% CI 阴影带（<code>chart_grammar</code>）<br/><strong>第 2 行</strong>：D. 向量检索 ANN 4D Pareto 气泡前沿（<code>bubble_4d_scatter</code>） · E. 算子与编译优化加速比森林图（<code>forest_ablation_plot</code>） · F. 语义嵌入空间 L 型联合边缘 KDE（<code>marginal_joint_lshape</code>）<br/><strong>第 3 行</strong>：G. 跨 GPU 解码吞吐箱线抖动分布（<code>stat_distribution</code>） · H. RPC 尾延迟断轴衰减曲线（<code>broken_axis_plot</code>） · I. Transformer 层激活分布山脊图（<code>ridge_joyplot</code>）</sub>
+</p>
+
+<a id="demo-band-pdos"></a>
+
+#### 专题示范 · 原生电子能带结构与耦合轨道 PDOS（`band_structure` · OriginPro 2024 实机原生 `.opju` 渲染）
+<sub><code>1×2</code> 共享能量轴（<code>width_ratios: [2.05, 1.0]</code> · <code>183.0 × 96.0 mm</code> · Arial · 复现脚本 <a href="./examples/demo_band_structure_pdos.py"><code>examples/demo_band_structure_pdos.py</code></a>）</sub>
+
+<p align="center">
+  <img src="assets/gallery/demo_band_structure_pdos.jpg" alt="OriginPro 2024 native band_structure spin-polarized electronic bands with K|U break, direct bandgap Eg = 1.52 eV, and coupled orbital PDOS" width="88%" />
+</p>
+<p align="center">
+  <sub><strong>左面板（能带）</strong>：非均匀高对称 k 路径 <code>Γ–X–W–K|U–L–Γ</code> 与竖向分隔线 · <code>K|U</code> 无连桥路径断点（<code>break_before_rows</code>） · <code>Spin ↑ / ↓</code> 自旋极化分组 · <code>L</code> 点显式 VBM/CBM 与直接带隙 <code>E<sub>g</sub> = 1.52 eV</code> · <code>E − E<sub>F</sub> = 0 eV</code> 费米虚线<br/><strong>右面板（耦合 PDOS）</strong>：与能带共享 <code>E − E<sub>F</sub> (eV)</code> 纵轴 · <code>Total / d / p / s</code> 轨道半透明填充与带隙严格零态密度对齐 · 全部曲线与文本均可直接在 <code>.opju</code> 中双击编辑</sub>
 </p>
 
 <details>
