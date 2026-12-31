@@ -1426,12 +1426,13 @@ class FigureSpec:
 
 
 def _resolve_table_column_name(table_obj: Any, col_spec: Any) -> Optional[str]:
-    """Return the actual column header string resolved from a DataFrame or dict-of-lists."""
+    """Return the actual column header string resolved from a DataFrame or dict-of-lists (supporting negative iloc indices)."""
     if table_obj is None or col_spec is None:
         return None
     if hasattr(table_obj, "iloc") and hasattr(table_obj, "columns"):
-        if isinstance(col_spec, int):
-            if 0 <= col_spec < len(table_obj.columns):
+        if isinstance(col_spec, int) and not isinstance(col_spec, bool):
+            ncols_t = len(table_obj.columns)
+            if -ncols_t <= col_spec < ncols_t:
                 return str(table_obj.columns[col_spec])
             return None
         col_str = str(col_spec).strip()
@@ -9293,7 +9294,7 @@ def _compile_dumbbell_slope_plot(
     )
 
 
-_NON_ENERGY_DISPERSION_UNITS = frozenset({"THz", "GHz", "MHz", "kHz", "Hz", "cm^-1", "cm-1", "cm⁻¹"})
+_NON_ENERGY_DISPERSION_UNITS = frozenset({"THz", "GHz", "MHz", "kHz", "Hz", "mHz", "cm^-1", "cm-1", "cm⁻¹"})
 
 
 def validate_monotonic_k_coords(k_vals: Sequence[float]) -> Tuple[float, float]:
@@ -9355,8 +9356,47 @@ _DISPERSION_PHYSICAL_UNITS: Tuple[str, ...] = (
     "MHz",
     "kHz",
     "Hz",
+    "mHz",
 )
-_ALL_PHYSICAL_SUFFIX_UNITS: Tuple[str, ...] = _ENERGY_PHYSICAL_UNITS + _DISPERSION_PHYSICAL_UNITS
+# General multi-char SI physical unit suffixes (case-sensitive to preserve `mV != MV`, `mA != MA`, `mHz != MHz`, etc.).
+_GENERAL_SI_SUFFIX_UNITS: Tuple[str, ...] = (
+    "mAh/g", "Wh/kg", "W/kg", "mA/cm^2", "mA/cm2", "mS/cm", "uS/cm", "µS/cm", "μS/cm", "S/cm", "S/m",
+    "MOhm", "kOhm", "mOhm", "Ohm", "MΩ", "kΩ", "mΩ", "Ω",
+    "GPa", "MPa", "kPa", "hPa", "Pa", "mbar", "atm", "Torr",
+    "kV", "mV", "uV", "µV", "μV", "MV",
+    "kA", "mA", "uA", "µA", "μA", "nA", "pA", "MA",
+    "GW", "MW", "kW", "mW", "uW", "µW", "μW",
+    "kg", "mg", "ug", "µg", "μg", "ng",
+    "km", "mm", "um", "µm", "μm", "nm", "pm", "cm",
+    "ms", "us", "µs", "μs", "ns", "ps", "fs",
+    "mF", "uF", "µF", "μF", "nF", "pF",
+    "mH", "uH", "µH", "μH", "nH",
+    "mT", "uT", "µT", "μT",
+    "degC", "°C",
+    "mmol", "umol", "µmol", "μmol", "mol",
+    "mM", "uM", "µM", "μM", "nM", "pM",
+    "ppm", "ppb", "rpm", "mAh",
+)
+# Domain-qualified single-letter SI unit suffixes (prevents false positives on `Sample_A`, `Band_K`, `State_A`).
+_DOMAIN_SINGLE_LETTER_UNIT_STEMS: Dict[str, re.Pattern[str]] = {
+    "V": re.compile(r"(?:^|[\s_\-])(?:volt(?:age)?|pot(?:ential)?|bias|emf|ocv|vgs|vds|vth|vce|vbe|gate|drain|cell)(?:$|[\s_\-\d])", re.I),
+    "A": re.compile(r"(?:^|[\s_\-])(?:curr(?:ent)?|amp(?:ere)?|ids|drain|leakage)(?:$|[\s_\-\d])", re.I),
+    "W": re.compile(r"(?:^|[\s_\-])(?:pow(?:er)?|watt(?:age)?|output|input)(?:$|[\s_\-\d])", re.I),
+    "K": re.compile(r"(?:^|[\s_\-])(?:temp(?:erature)?|kelvin)(?:$|[\s_\-\d])", re.I),
+    "s": re.compile(r"(?:^|[\s_\-])(?:time|dur(?:ation)?|delay|latency|period|elapsed|age)(?:$|[\s_\-\d])", re.I),
+    "m": re.compile(r"(?:^|[\s_\-])(?:len(?:gth)?|dist(?:ance)?|height|width|thick(?:ness)?|depth|rad(?:ius)?|diam(?:eter)?|pos(?:ition)?)(?:$|[\s_\-\d])", re.I),
+    "g": re.compile(r"(?:^|[\s_\-])(?:mass|weight|load(?:ing)?)(?:$|[\s_\-\d])", re.I),
+    "N": re.compile(r"(?:^|[\s_\-])(?:force|load|stress|thrust)(?:$|[\s_\-\d])", re.I),
+    "C": re.compile(r"(?:^|[\s_\-])(?:charge|coulomb)(?:$|[\s_\-\d])", re.I),
+    "F": re.compile(r"(?:^|[\s_\-])(?:cap(?:acitance)?|farad)(?:$|[\s_\-\d])", re.I),
+    "H": re.compile(r"(?:^|[\s_\-])(?:induct(?:ance)?|henry)(?:$|[\s_\-\d])", re.I),
+    "T": re.compile(r"(?:^|[\s_\-])(?:field|mag(?:netic)?|flux|tesla)(?:$|[\s_\-\d])", re.I),
+    "L": re.compile(r"(?:^|[\s_\-])(?:vol(?:ume)?|liter|litre)(?:$|[\s_\-\d])", re.I),
+}
+_DOMAIN_SINGLE_LETTER_SUFFIX_RE = re.compile(
+    rf"^(?P<base>.+?)[_\-\s]+(?P<unit>{'|'.join(re.escape(k) for k in _DOMAIN_SINGLE_LETTER_UNIT_STEMS)})$"
+)
+_ALL_PHYSICAL_SUFFIX_UNITS: Tuple[str, ...] = _ENERGY_PHYSICAL_UNITS + _DISPERSION_PHYSICAL_UNITS + _GENERAL_SI_SUFFIX_UNITS
 # Multi-character lowercase aliases safe for suffix parsing (excludes single-letter `j` so `band_j` stays an index label).
 _LOWERCASE_SUFFIX_UNIT_NORM: Dict[str, str] = {
     "hartree": "Hartree",
@@ -9375,6 +9415,14 @@ _LOWERCASE_SUFFIX_UNIT_NORM: Dict[str, str] = {
     "khz": "kHz",
     "hz": "Hz",
 }
+_BAND_DOS_SUFFIX_ALT_EXACT = "|".join(
+    re.escape(u)
+    for u in sorted(
+        set(_ENERGY_PHYSICAL_UNITS) | set(_DISPERSION_PHYSICAL_UNITS) | set(_LOWERCASE_SUFFIX_UNIT_NORM.keys()),
+        key=len,
+        reverse=True,
+    )
+)
 _SUFFIX_UNIT_ALT_EXACT = "|".join(
     re.escape(u) for u in sorted(set(_ALL_PHYSICAL_SUFFIX_UNITS) | set(_LOWERCASE_SUFFIX_UNIT_NORM.keys()), key=len, reverse=True)
 )
@@ -9399,9 +9447,9 @@ def normalize_header_dashes(text: str) -> str:
 
 
 # Case-insensitive energy/dispersion label prefix + optional ef/rel qualifier, paired with the EXACT
-# case-sensitive `_SUFFIX_UNIT_ALT_EXACT` suffix so DOS column selection and unit parsing NEVER diverge.
+# case-sensitive `_BAND_DOS_SUFFIX_ALT_EXACT` suffix so DOS column selection and unit parsing NEVER diverge.
 _DOS_ENERGY_COL_HDR_RE = re.compile(
-    rf"^(?:(?i:e(?:nergy)?\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+(?i:ef|rel))?(?:[_\-\s]+(?:{_SUFFIX_UNIT_ALT_EXACT}))?)(?:\s*[\(\[（【［][^\)\]）】］]*[\)\]）】］])*$"
+    rf"^(?:(?i:e(?:nergy)?\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+(?i:ef|rel))?(?:[_\-\s]+(?:{_BAND_DOS_SUFFIX_ALT_EXACT}))?)(?:\s*[\(\[（【［][^\)\]）】］]*[\)\]）】］])*$"
 )
 # Broader energy-like detector used strictly to catch unrecognized/wrong-case suffixes (e.g. `Energy_KJ`) instead of silently swapping axes.
 _DOS_ENERGY_LIKE_HDR_RE = re.compile(
@@ -9438,19 +9486,41 @@ def canonicalize_unit_key(raw_unit: Optional[str]) -> str:
 
 
 def _match_physical_unit_suffix(text: str) -> Optional[Tuple[str, str, str]]:
-    ms = _PHYSICAL_UNIT_SUFFIX_RE.match(normalize_header_dashes(text))
-    if not ms:
-        return None
-    base_s = (ms.group("base") or "").strip()
-    u_raw = (ms.group("unit") or "").strip()
-    if not (base_s and u_raw):
-        return None
-    if u_raw.startswith("states/"):
-        den = u_raw[7:]
-        u_norm = f"states/{_LOWERCASE_SUFFIX_UNIT_NORM.get(den, den)}"
-    else:
-        u_norm = _LOWERCASE_SUFFIX_UNIT_NORM.get(u_raw, u_raw)
-    return base_s, u_norm, canonicalize_unit_key(u_norm)
+    norm_t = normalize_header_dashes(text)
+    ms = _PHYSICAL_UNIT_SUFFIX_RE.match(norm_t)
+    if ms:
+        base_s = (ms.group("base") or "").strip()
+        u_raw = (ms.group("unit") or "").strip()
+        if base_s and u_raw:
+            if u_raw.startswith("states/"):
+                den = u_raw[7:]
+                u_norm = f"states/{_LOWERCASE_SUFFIX_UNIT_NORM.get(den, den)}"
+            else:
+                u_norm = _LOWERCASE_SUFFIX_UNIT_NORM.get(u_raw, u_raw)
+            return base_s, u_norm, canonicalize_unit_key(u_norm)
+    md = _DOMAIN_SINGLE_LETTER_SUFFIX_RE.match(norm_t)
+    if md:
+        base_d = (md.group("base") or "").strip()
+        u_d = (md.group("unit") or "").strip()
+        pat_d = _DOMAIN_SINGLE_LETTER_UNIT_STEMS.get(u_d)
+        if base_d and u_d and pat_d is not None and pat_d.search(base_d):
+            return base_d, u_d, canonicalize_unit_key(u_d)
+    return None
+
+
+def strip_trailing_qualifier_brackets(text: str) -> str:
+    """Strip trailing non-unit qualifier brackets (`(mean)`, `(rep1)`, `(n=3)`) for canonical key matching."""
+    stem = str(text or "").strip()
+    for _ in range(4):
+        mq = _HEADER_UNIT_RE.match(stem)
+        if not mq:
+            break
+        base_q = (mq.group(1) or "").strip()
+        qual_cand = next((g for g in mq.groups()[1:] if g is not None), "").strip()
+        if not (base_q and qual_cand and _NON_UNIT_QUALIFIER_RE.fullmatch(qual_cand)):
+            break
+        stem = base_q
+    return stem
 
 
 def parse_header_label_unit(col_name: str, *, allow_physical_suffix: bool = False) -> Tuple[str, Optional[str], str]:
@@ -9521,7 +9591,7 @@ def parse_error_col_stem_and_unit(col_name: str) -> Tuple[bool, Optional[str], s
         base_no_unit, _, outer_uk = parse_header_label_unit(str(col_name), allow_physical_suffix=True)
     except ValueError:
         return True, None, "SD", "", True
-    cand = base_no_unit.strip()
+    cand = strip_trailing_qualifier_brackets(base_no_unit).strip()
     if not cand:
         return False, None, "", outer_uk, False
     raw_stem: Optional[str] = None
@@ -9549,7 +9619,7 @@ def parse_error_col_stem_and_unit(col_name: str) -> Tuple[bool, Optional[str], s
             return True, raw_stem, kind, "", True
         if outer_uk and inner_uk and outer_uk != inner_uk:
             return True, stem_clean, kind, "", True
-        return True, stem_clean, kind, (outer_uk or inner_uk), False
+        return True, strip_trailing_qualifier_brackets(stem_clean), kind, (outer_uk or inner_uk), False
     return True, raw_stem, kind, outer_uk, False
 
 
@@ -9570,7 +9640,7 @@ def error_col_unit_compatible(err_col_name: str, val_col_name: str) -> bool:
 
 
 _NON_ENERGY_DISPERSION_UNIT_KEYS: FrozenSet[str] = frozenset(
-    {canonicalize_unit_key(u) for u in _NON_ENERGY_DISPERSION_UNITS} | {"mHz"}
+    canonicalize_unit_key(u) for u in _DISPERSION_PHYSICAL_UNITS
 )
 _ENERGY_PHYSICAL_UNIT_KEYS: FrozenSet[str] = frozenset(canonicalize_unit_key(u) for u in _ENERGY_PHYSICAL_UNITS)
 
@@ -9708,6 +9778,24 @@ def _compile_band_structure(
         fermi_shift = float(raw_ef)
         if not math.isfinite(fermi_shift):
             raise ValueError(f"band_structure fermi_energy must be finite, got {raw_ef!r}.")
+        # Never double-shift primary bands whose y_label or column names already declare Fermi-relative energy (`E-E_F`, `Energy−E_F`)!
+        _fermi_rel_chk_names: List[str] = []
+        if y_lbl_stripped:
+            _fermi_rel_chk_names.append(y_lbl_stripped)
+        if isinstance(cfg.get("bands"), dict):
+            _fermi_rel_chk_names.extend(str(k) for k in cfg["bands"].keys())
+        for _bg_chk in (cfg.get("band_groups") or []):
+            if isinstance(_bg_chk, dict) and isinstance(_bg_chk.get("bands"), dict):
+                _fermi_rel_chk_names.extend(str(k) for k in _bg_chk["bands"].keys())
+        for _sr_chk in (cfg.get("series") or []):
+            if isinstance(_sr_chk, dict) and _sr_chk.get("name"):
+                _fermi_rel_chk_names.append(str(_sr_chk["name"]))
+        for _chk_nm in _fermi_rel_chk_names:
+            if _FERMI_REL_HDR_RE.match(normalize_header_dashes(str(_chk_nm).strip())):
+                raise ValueError(
+                    f"Ambiguous band energy reference: primary band header/label {_chk_nm!r} is explicitly Fermi-relative "
+                    f"and cannot be combined with energy_reference='absolute' (would double-shift by -fermi_energy={raw_ef!r})."
+                )
     elif raw_ref == "fermi_relative":
         if raw_ef is not None and not isinstance(raw_ef, bool):
             ef_chk = float(raw_ef)
@@ -11113,6 +11201,20 @@ def hydrate_cfg_from_data_file(
         _depth,
         _visited or frozenset(),
     )
+    raw_panels_h = work_cfg.get("panels")
+    if isinstance(raw_panels_h, list):
+        for p_item_h in raw_panels_h:
+            if isinstance(p_item_h, dict) and isinstance(p_item_h.get("data_file"), str) and p_item_h["data_file"].strip():
+                injected_ctx: List[str] = []
+                for ctx_k in ("_config_dir", "_source_dir", "_mcp_staged_sha256s", "_mcp_verified_json_cache"):
+                    if ctx_k not in p_item_h and work_cfg.get(ctx_k) is not None:
+                        p_item_h[ctx_k] = work_cfg[ctx_k]
+                        injected_ctx.append(ctx_k)
+                try:
+                    hydrate_cfg_from_data_file(p_item_h, _depth=_depth + 1, _visited=_visited)
+                finally:
+                    for ctx_k in injected_ctx:
+                        p_item_h.pop(ctx_k, None)
 
 
 def compile_config_to_figure_spec(

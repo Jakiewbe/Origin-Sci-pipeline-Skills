@@ -819,6 +819,18 @@ def check_ssot_and_versions(errors: List[str]) -> Dict[str, int]:
         errors.append(f"SSOT-TEMPLATES: run_pipeline.TEMPLATES ({len(rp.TEMPLATES)}) != union ({len(expected_templates)})")
     if set(ot.VALID_JOURNAL_SPECS) != spec_keys:
         errors.append("SSOT-JOURNAL: origin_theme.VALID_JOURNAL_SPECS != journal_specs.json")
+    mcp_srv_p = REPO_ROOT / "integrations" / "originsci_mcp" / "server.py"
+    if mcp_srv_p.is_file():
+        mcp_tree = ast.parse(mcp_srv_p.read_text(encoding="utf-8"))
+        srv_df_keys: Optional[Set[str]] = None
+        for n_m in ast.walk(mcp_tree):
+            if isinstance(n_m, (ast.Assign, ast.AnnAssign)):
+                tgt = n_m.targets[0] if isinstance(n_m, ast.Assign) and len(n_m.targets) == 1 else getattr(n_m, "target", None)
+                if isinstance(tgt, ast.Name) and tgt.id == "_DATA_FILE_HYDRATE_KEYS" and isinstance(n_m.value, ast.Call):
+                    if n_m.value.args and isinstance(n_m.value.args[0], (ast.Set, ast.Tuple, ast.List)):
+                        srv_df_keys = {str(e.value) for e in n_m.value.args[0].elts if isinstance(e, ast.Constant)}
+        if srv_df_keys is None or srv_df_keys != set(cg._DATA_FILE_HYDRATE_KEYS):
+            errors.append("SSOT-DATA-FILE-KEYS: integrations/originsci_mcp/server.py._DATA_FILE_HYDRATE_KEYS != chart_grammar._DATA_FILE_HYDRATE_KEYS")
     specs_iter = pk._PACK_SPECS.values() if isinstance(pk._PACK_SPECS, dict) else pk._PACK_SPECS
     for spec in specs_iter:
         rec = spec.get("recommended_modes", ()) if isinstance(spec, dict) else getattr(spec, "recommended_modes", ())

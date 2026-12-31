@@ -1806,3 +1806,120 @@ def test_round12_verified_cache_panel_mode_preset_file_recursive_data_file_and_p
         rp.cmd_propose(ns_ow)
     assert raw_csv.read_text(encoding="utf-8") == orig_body
 
+
+def test_round13_propose_hardlink_preset_strict_data_file_parity_and_posix_flock(tmp_path: Path, monkeypatch):
+    """Focused regression tests for Round-13 blockers #1, #2, #3, #8, and Low #3."""
+    import json as _json
+
+    scripts_dir = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import chart_grammar as cg
+    import domain_workflows as dw
+    import run_pipeline as rp
+
+    srv = _import_server_module_for_offline_tests()
+
+    # 1. Blocker #1 [high] + Stock Obs #2: `propose -o` rejects NTFS hardlink to raw CSV AND existing `.opju` without truncating!
+    raw_csv = tmp_path / "raw_hl.csv"
+    raw_body = "x,y\n0,1\n1,2\n2,3\n"
+    raw_csv.write_text(raw_body, encoding="utf-8")
+    hl_json = tmp_path / "hardlink_out.json"
+    os.link(raw_csv, hl_json)
+    ns_hl = type("Args", (), {"target": str(raw_csv), "output": str(hl_json), "journal_spec": None, "style_preset": None, "sheet": 0, "output_dir": None})()
+    with pytest.raises(ValueError, match="ERR_OVERWRITE_INPUT"):
+        rp.cmd_propose(ns_hl)
+    assert raw_csv.read_text(encoding="utf-8") == raw_body
+
+    opju_prot = tmp_path / "existing.opju"
+    opju_prot.write_bytes(b"PROTECTED_OPJU")
+    ns_opju = type("Args", (), {"target": str(raw_csv), "output": str(opju_prot), "journal_spec": None, "style_preset": None, "sheet": 0, "output_dir": None})()
+    with pytest.raises(ValueError, match="ERR_OVERWRITE_PROTECTED"):
+        rp.cmd_propose(ns_opju)
+    assert opju_prot.read_bytes() == b"PROTECTED_OPJU"
+
+    # 2. Blocker #2 [high]: Non-dict JSON (`[1,2,3]`) and `.txt` external `preset_file` rejected by MCP; domain_workflows rejects unstaged MCP external preset_file even with empty staged_map!
+    in_root = tmp_path / "inputs"
+    ws_root = tmp_path / "ws"
+    in_root.mkdir()
+    ws_root.mkdir()
+    (in_root / "xps.csv").write_text("BE,Int\n284,10\n285,50\n", encoding="utf-8")
+    (in_root / "arr_preset.json").write_text("[1, 2, 3]", encoding="utf-8")
+    (in_root / "txt_preset.txt").write_text('{"regions": {}}', encoding="utf-8")
+    monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_PERSISTENT_WORKER", "0")
+
+    for bad_pre in ("arr_preset.json", "txt_preset.txt"):
+        r_bad_pre = srv.render_plot(
+            config={"mode": "deconvolve", "input_file": "xps.csv", "preset_file": bad_pre},
+            job_id=f"r13-badpre-{bad_pre.split('.')[0]}",
+            skip_origin=True,
+            auto_heal=0,
+            include_preview=False,
+        )
+        assert r_bad_pre.is_error is True
+        assert _json.loads(r_bad_pre.content[0].text)["error_code"] == "ERR_INVALID_ARGUMENT"
+
+    monkeypatch.setenv("ORIGINSCI_MCP_CALL", "1")
+    with pytest.raises(ValueError, match="ERR_CONFIG_TAMPERED"):
+        dw._load_explicit_preset_and_regions({"preset_file": str((in_root / "txt_preset.txt").resolve())})
+    monkeypatch.delenv("ORIGINSCI_MCP_CALL", raising=False)
+
+    # 3. Blocker #3 [high]: Validate/render parity for (a) top-level `data_file` supplying `panels` WITHOUT explicit `mode`, AND (b) regular `panels[i].data_file` supplying `layers`!
+    (in_root / "layers_only.json").write_text(
+        _json.dumps({"layers": [{"mark": "line_scatter", "series": [{"name": "P0", "x": [0.0, 1.0], "y": [1.0, 2.0]}]}]}),
+        encoding="utf-8",
+    )
+    (in_root / "top_panels.json").write_text(
+        _json.dumps({"panels": [{"panel_id": "p1", "data_file": "layers_only.json"}]}),
+        encoding="utf-8",
+    )
+    cfg_no_mode = {"title": "NoModeDF", "data_file": "top_panels.json"}
+    r_v_nm = srv.validate_plot_config(config=cfg_no_mode)
+    assert r_v_nm.is_error is False, r_v_nm.content[0].text
+    r_rp_nm = srv.render_plot(config=cfg_no_mode, job_id="r13-nomode-rp", skip_origin=True, auto_heal=0, include_preview=False)
+    assert r_rp_nm.is_error is False, r_rp_nm.content[0].text
+    r_rb_nm = srv.render_batch(configs=[cfg_no_mode], batch_id="r13-nomode-rb", skip_origin=True, auto_heal=0)
+    assert r_rb_nm.is_error is False and _json.loads(r_rb_nm.content[0].text).get("succeeded") == 1
+
+    # Low #3: Mechanical SSOT parity between server._DATA_FILE_HYDRATE_KEYS and chart_grammar._DATA_FILE_HYDRATE_KEYS
+    assert srv._DATA_FILE_HYDRATE_KEYS == cg._DATA_FILE_HYDRATE_KEYS
+
+    # 4. Blocker #8 [medium]: POSIX cleanup enforces strict 0o700 (`& 0o077 == 0`, rejecting 0o750/0o755) AND `st_nlink == 1`!
+    unlinked_p: list[tuple[str, int]] = []
+    closed_p: list[int] = []
+
+    class _FSt13:
+        def __init__(self, st_dev, st_ino, st_uid=1000, st_mode=0o040700, st_nlink=1):
+            self.st_dev = st_dev
+            self.st_ino = st_ino
+            self.st_uid = st_uid
+            self.st_mode = st_mode
+            self.st_nlink = st_nlink
+
+    monkeypatch.setattr(srv.os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(srv.os, "close", lambda fd: closed_p.append(fd))
+    monkeypatch.setattr(srv.os, "unlink", lambda nm, dir_fd=None: unlinked_p.append((nm, dir_fd)))
+    monkeypatch.setattr(srv.os, "stat", lambda nm, dir_fd=None, follow_symlinks=True: _FSt13(1, 777))
+
+    # 0o750 (group-readable dir!) must be refused under strict 0o077 check
+    monkeypatch.setattr(
+        srv.os,
+        "fstat",
+        lambda fd: _FSt13(1, 777, st_mode=0o100400, st_nlink=1) if fd == 41 else _FSt13(1, 10, st_mode=0o040750),
+    )
+    srv._OwnedPinnedFile(Path("/tmp/v/a.json"), posix_fd=41, posix_dir_fd=42, posix_dev_ino=(1, 777)).delete_and_close()
+    assert unlinked_p == [] and set(closed_p) == {41, 42}
+
+    # st_nlink == 2 (unexpected hardlink) must be refused
+    closed_p.clear()
+    monkeypatch.setattr(
+        srv.os,
+        "fstat",
+        lambda fd: _FSt13(1, 777, st_mode=0o100400, st_nlink=2) if fd == 51 else _FSt13(1, 10, st_mode=0o040700),
+    )
+    srv._OwnedPinnedFile(Path("/tmp/v/a.json"), posix_fd=51, posix_dir_fd=52, posix_dev_ino=(1, 777)).delete_and_close()
+    assert unlinked_p == [] and set(closed_p) == {51, 52}
+
+

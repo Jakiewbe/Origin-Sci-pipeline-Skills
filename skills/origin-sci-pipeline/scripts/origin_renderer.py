@@ -3469,16 +3469,31 @@ def _plot_layer_into_glayer(
     col_specs: List[Tuple[str, str, List[Any]]] = []
     series_col_map: List[Dict[str, Optional[int]]] = []
 
+    def _try_parse_finite_floats(seq: Sequence[Any]) -> Optional[List[float]]:
+        out_f: List[float] = []
+        for item in seq:
+            if isinstance(item, bool):
+                return None
+            try:
+                fv = float(item)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(fv):
+                return None
+            out_f.append(fv)
+        return out_f
+
     for s in layer.series:
         yv = list(s.y or [])
         n_pts = len(yv)
         if categorical_linked_x:
             xv: List[Any] = [float(i + 1) for i in range(n_pts)]
         elif s.x is not None and len(s.x) == n_pts:
-            if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in s.x):
-                xv = [float(v) for v in s.x]
-            else:
+            if panel.x_axis.axis_kind == "categorical":
                 xv = [str(v) for v in s.x]
+            else:
+                parsed_num_x = _try_parse_finite_floats(s.x)
+                xv = parsed_num_x if parsed_num_x is not None else [str(v) for v in s.x]
         elif layer.categories and len(layer.categories) == n_pts:
             xv = list(layer.categories)
         else:
@@ -3491,13 +3506,14 @@ def _plot_layer_into_glayer(
             if not bool(getattr(oc.get_session_capabilities(), "supports_missing_row_line_break", True)):
                 raise RuntimeError("ERR_ORIGIN_CAPABILITY: Active Origin version does not support missing-row line breaks.")
         if s_breaks and not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in xv):
-            # Single-layer categorical string X with explicit row breaks: plot on 1..N numeric slots with
-            # preserved category tick labels so Origin breaks the line without creating a blank category tick.
+            # Single-layer categorical string X with explicit row breaks: plot on 1..N numeric slots and store
+            # renderer-only tick override in panel.meta (NEVER mutate panel.x_axis, keeping AxisSpec.validate() intact).
             orig_cat_labels = [str(v) for v in xv]
-            if not getattr(panel.x_axis, "tick_positions", None):
-                panel.x_axis.tick_positions = [float(i + 1) for i in range(n_pts)]
-            if not getattr(panel.x_axis, "tick_labels", None):
-                panel.x_axis.tick_labels = orig_cat_labels
+            if isinstance(panel.meta, dict) and "_renderer_cat_tick_override" not in panel.meta:
+                panel.meta["_renderer_cat_tick_override"] = {
+                    "positions": [float(i + 1) for i in range(n_pts)],
+                    "labels": orig_cat_labels,
+                }
             xv = [float(i + 1) for i in range(n_pts)]
         if s_breaks and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in xv):
             pack_cols: List[List[Any]] = [xv, yv]
@@ -5234,6 +5250,12 @@ def _apply_single_axis_layer_style(
     y_plan_step = getattr(y1_plan, "major_step", None) if y1_plan is not None else None
     x_custom_tpos = (getattr(x_plan, "tick_positions", None) if x_plan is not None else None) or getattr(x_ax, "tick_positions", None)
     x_custom_tlbl = (getattr(x_plan, "tick_labels", None) if x_plan is not None else None) or getattr(x_ax, "tick_labels", None)
+    cat_brk_ov = (panel.meta or {}).get("_renderer_cat_tick_override") if isinstance(panel.meta, dict) else None
+    has_cat_brk_ticks = False
+    if x_custom_tpos is None and isinstance(cat_brk_ov, dict) and cat_brk_ov.get("positions") and cat_brk_ov.get("labels"):
+        x_custom_tpos = list(cat_brk_ov["positions"])
+        x_custom_tlbl = list(cat_brk_ov["labels"])
+        has_cat_brk_ticks = True
     y_custom_tpos = (getattr(y1_plan, "tick_positions", None) if y1_plan is not None else None) or getattr(y_ax, "tick_positions", None)
     y_custom_tlbl = (getattr(y1_plan, "tick_labels", None) if y1_plan is not None else None) or getattr(y_ax, "tick_labels", None)
     x_invert = bool(getattr(x_plan, "invert", x_ax.invert)) if x_plan is not None else bool(x_ax.invert)
@@ -5258,7 +5280,7 @@ def _apply_single_axis_layer_style(
     has_forest = any(ly.mark in ("forest_ci", "dumbbell_slope") for ly in panel.layers)
     is_cat_x = ((x_ax.axis_kind == "categorical") or has_stat) and not has_2d_mat and not has_forest
     is_cat_y = (y_ax.axis_kind == "categorical" or has_forest) and not has_2d_mat
-    has_custom_x_ticks = bool(x_custom_tpos) and not is_cat_x and not has_heatmap_mat and not x_is_log
+    has_custom_x_ticks = bool(x_custom_tpos) and (not is_cat_x or has_cat_brk_ticks) and not has_heatmap_mat and not x_is_log
     has_custom_y_ticks = bool(y_custom_tpos) and not is_cat_y and not has_heatmap_mat and not has_2d_state_y and not y_is_log
 
     minor_lin = max(0, int(spec.get("minor_ticks_linear", 1)))
@@ -5382,11 +5404,11 @@ def _apply_single_axis_layer_style(
             if x0 > x1:
                 x_invert = True
             x_bounds = (min(x0, x1), max(x0, x1))
-        elif has_custom_x_ticks and x_custom_tpos:
-            x_bounds = (min(x_bounds[0], min(float(v) for v in x_custom_tpos)), max(x_bounds[1], max(float(v) for v in x_custom_tpos)))
         elif is_cat_x and cats:
             rc_x = ot.compute_nice_axis_range(1.0, float(len(cats)), axis_kind="categorical", n_categories=len(cats))
             x_bounds = (float(rc_x["from"]), float(rc_x["to"]))
+        elif has_custom_x_ticks and x_custom_tpos:
+            x_bounds = (min(x_bounds[0], min(float(v) for v in x_custom_tpos)), max(x_bounds[1], max(float(v) for v in x_custom_tpos)))
 
         if y_plan_limits is not None:
             y_bounds = (float(min(y_plan_limits)), float(max(y_plan_limits)))

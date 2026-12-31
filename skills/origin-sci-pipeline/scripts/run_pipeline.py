@@ -841,11 +841,12 @@ def _pair_error_columns(
     if not value_cols:
         return candidates, {}, []
 
-    # Build lookup index for value columns (list per key so unit-compatible sibling is found cleanly)
+    # Build lookup index for value columns (list per key; strip qualifier brackets like `(mean)` so exact stems match!)
     val_key_map: Dict[str, List[Dict[str, Any]]] = {}
     for vc in value_cols:
         v_base, _, _ = _parse_header_label_unit(vc["name"], allow_physical_suffix=True)
-        for k_str in (vc["name"], v_base, _strip_mean_suffix(v_base)):
+        v_core = chart_grammar.strip_trailing_qualifier_brackets(v_base)
+        for k_str in (vc["name"], v_base, v_core, _strip_mean_suffix(v_base), _strip_mean_suffix(v_core)):
             nk = _norm_match_key(k_str)
             if nk:
                 lst = val_key_map.setdefault(nk, [])
@@ -1720,7 +1721,24 @@ def cmd_propose(args: argparse.Namespace) -> Dict[str, Any]:
     out_p: Optional[Path] = None
     if out_path_raw:
         out_p = Path(out_path_raw).resolve()
-        if out_p == target_p.resolve():
+        if out_p.suffix.lower() in (".opju", ".opj"):
+            raise ValueError(
+                f"ERR_OVERWRITE_PROTECTED: propose -o output path '{out_p}' must be a JSON config, never an Origin project."
+            )
+        if out_p.exists():
+            try:
+                is_same_underlying = os.path.samefile(out_p, target_p)
+            except OSError:
+                is_same_underlying = (out_p == target_p.resolve())
+            if is_same_underlying:
+                raise ValueError(
+                    f"ERR_OVERWRITE_INPUT: propose -o output path '{out_p}' points to the same underlying file (or hardlink) as raw input '{target_p}'."
+                )
+            if out_p.suffix.lower() != ".json":
+                raise ValueError(
+                    f"ERR_OVERWRITE_PROTECTED: propose -o refuses to overwrite existing non-JSON file '{out_p}'."
+                )
+        elif out_p == target_p.resolve():
             raise ValueError(
                 f"ERR_OVERWRITE_INPUT: propose -o output path '{out_p}' must not overwrite the raw input data file."
             )
@@ -1748,8 +1766,38 @@ def cmd_propose(args: argparse.Namespace) -> Dict[str, Any]:
     if out_p is not None:
         if not isinstance(starter, dict):
             raise ValueError("ERR_PROPOSE_NO_STARTER: Could not infer a plottable starter_config from this table.")
+        if out_p.exists():
+            try:
+                if os.path.samefile(out_p, target_p):
+                    raise ValueError(
+                        f"ERR_OVERWRITE_INPUT: propose -o output path '{out_p}' points to the same underlying file (or hardlink) as raw input '{target_p}'."
+                    )
+            except OSError:
+                pass
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(starter, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # Atomic sibling write + os.replace so an existing file/hardlink is NEVER truncated in place!
+        payload_bytes = (json.dumps(starter, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        tmp_p = out_p.parent / f".{out_p.name}.propose_{os.getpid()}_{time.time_ns()}.tmp"
+        fd_w = os.open(str(tmp_p), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            with os.fdopen(fd_w, "wb") as fh_w:
+                fd_w = -1
+                fh_w.write(payload_bytes)
+                fh_w.flush()
+                os.fsync(fh_w.fileno())
+            os.replace(str(tmp_p), str(out_p))
+        except Exception:
+            if fd_w >= 0:
+                try:
+                    os.close(fd_w)
+                except OSError:
+                    pass
+            try:
+                if tmp_p.exists():
+                    tmp_p.unlink()
+            except OSError:
+                pass
+            raise
         report["output_file"] = str(out_p)
         report["encoding"] = "utf-8"
         report["next_command"] = f'run "{out_p.name}"'
@@ -3200,8 +3248,16 @@ def _preload_grammar_config_data_impl(
                     b_dict[str(rc_nm)] = vals_c.astype(float).tolist()
                 work_cfg["bands"] = b_dict
 
-            # Enforce/infer physical unit consistency from loaded band column headers (e.g. `VB (meV)`, `VB［meV］`, `VB_meV`)
+            # Enforce/infer physical unit consistency & Fermi-relative header conflict check on loaded band column headers
             if loaded_band_col_names:
+                _cfg_b_ref = str(work_cfg.get("energy_reference") or "").strip().lower()
+                if _cfg_b_ref == "absolute":
+                    for _bnm_chk in loaded_band_col_names:
+                        if chart_grammar._FERMI_REL_HDR_RE.match(chart_grammar.normalize_header_dashes(str(_bnm_chk).strip())):
+                            raise ValueError(
+                                f"Ambiguous band energy reference: primary band column '{_bnm_chk}' is explicitly Fermi-relative "
+                                "and cannot be combined with energy_reference='absolute' (would double-shift by -fermi_energy)."
+                            )
                 _parsed_bu = [_parse_header_label_unit(nm, allow_physical_suffix=True) for nm in loaded_band_col_names]
                 _raw_bu = [p[1] for p in _parsed_bu if p[1]]
                 _keys_bu = [p[2] for p in _parsed_bu]
@@ -4623,6 +4679,9 @@ def _load_preflight_config(
     if "auto_heal" in cfg:
         _heal_budget(cfg["auto_heal"])
     cfg["_config_dir"] = str(cfg_p.parent)
+    # Hydrate `.json` `data_file` (top-level & panel-level, purely from verified cache under MCP) BEFORE mode inference
+    # so `validate_plot_config`, `render_plot`, `render_batch`, and direct CLI share 100% identical semantics.
+    chart_grammar.hydrate_cfg_from_data_file(cfg)
     if paper_style is not None:
         if isinstance(paper_style, dict):
             cfg["paper_style"] = copy.deepcopy(paper_style)

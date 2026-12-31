@@ -338,9 +338,9 @@ def _load_explicit_preset_and_regions(
                 is_builtin_preset = True
             except ValueError:
                 is_builtin_preset = False
-            if os.environ.get("ORIGINSCI_MCP_CALL") == "1" and isinstance(staged_map, dict) and staged_map and not is_builtin_preset:
+            if os.environ.get("ORIGINSCI_MCP_CALL") == "1" and not is_builtin_preset:
                 raise ValueError(
-                    f"ERR_CONFIG_TAMPERED: unstaged preset_file '{pf_res.name}' missing from verified MCP cache."
+                    f"ERR_CONFIG_TAMPERED: external preset_file '{pf_res.name}' must be verified via MCP staging cache."
                 )
             if not pf_res.exists():
                 raise FileNotFoundError(f"Configured preset_file not found: {pf}")

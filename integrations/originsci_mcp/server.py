@@ -1246,23 +1246,28 @@ def _sanitize_style_json_dict(
                         base_dir=base_dir,
                         job_dir=job_dir,
                         label=f"{label}.{k}",
-                        require_dict=(k != "preset_file"),
+                        require_dict=True,
                         visited=visited,
                         depth=depth + 1,
                         pending_writes=pending_writes,
                         inline_json_assets=inline_json_assets,
                     )
                     out[k] = san_sub if isinstance(san_sub, dict) else str(san_sub)
+                elif k in ("preset_file", "style_preset", "base_theme"):
+                    raise McpToolError(
+                        "ERR_INVALID_ARGUMENT",
+                        f"{label}.{k} must be a built-in preset name or a relative .json object file",
+                    )
                 else:
                     out[k] = str(
                         _resolve_relative_to_base_inside_roots(
                             sv,
                             base_dir=base_dir,
-                            allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS,
+                            allowed_exts=_ALLOWED_STYLE_SOURCE_EXTS,
                             label=f"{label}.{k}",
                         )
                         if base_dir is not None
-                        else _resolve_input_file(sv, allowed_exts=_ALLOWED_CONFIG_ASSET_EXTS, label=f"{label}.{k}")
+                        else _resolve_input_file(sv, allowed_exts=_ALLOWED_STYLE_SOURCE_EXTS, label=f"{label}.{k}")
                     )
             elif k == "theme" and isinstance(val, dict):
                 out[k] = _sanitize_style_json_dict(
@@ -1537,7 +1542,7 @@ def _sanitize_plot_config_node(
                             base_dir=base_dir,
                             job_dir=job_dir,
                             label=k,
-                            require_dict=(k != "preset_file"),
+                            require_dict=True,
                             visited=visited,
                             depth=depth,
                             pending_writes=pending_writes,
@@ -1550,8 +1555,22 @@ def _sanitize_plot_config_node(
                                 out[k] = san_s
                         else:
                             out[k] = str(san_s)
+                    elif k in ("preset_file", "style_preset", "base_theme"):
+                        raise McpToolError(
+                            "ERR_INVALID_ARGUMENT",
+                            f"config.{k} must be a built-in preset name or a relative .json object file",
+                        )
                     else:
-                        out[k] = str(_resolve_asset(sv, k))
+                        out[k] = str(
+                            _resolve_relative_to_base_inside_roots(
+                                sv,
+                                base_dir=base_dir,
+                                allowed_exts=_ALLOWED_STYLE_SOURCE_EXTS,
+                                label=k,
+                            )
+                            if base_dir is not None
+                            else _resolve_input_file(sv, allowed_exts=_ALLOWED_STYLE_SOURCE_EXTS, label=k)
+                        )
                 elif val is None:
                     out[k] = None
                 else:
@@ -2059,6 +2078,55 @@ def _write_file_exclusive_only(path: Path, text: str, *, allowed_root: Path) -> 
             os.close(fd)
 
 
+def _posix_safe_unlink_pinned(
+    name: str,
+    p_fd: int,
+    d_fd: int,
+    expected_dev_ino: Tuple[int, int],
+    allowed_root: Optional[Path] = None,
+) -> None:
+    """Best-possible POSIX cleanup inside an exclusive `0o700` private dir: holds `flock(LOCK_EX)` on `d_fd`
+    (serializing all cooperative processes), verifies strict `0o700` owner-only dir mode (`& 0o077 == 0`),
+    `d_fd` containment under `allowed_root`, `st_nlink == 1`, and `(st_dev, st_ino)` match before `unlink(dir_fd)`.
+    (POSIX kernels expose no atomic `funlink(fd)` syscall; Windows uses atomic handle disposition with zero unlink.)"""
+    fcntl_mod: Any = None
+    locked = False
+    try:
+        import fcntl as _fcntl  # type: ignore[import-not-found]
+
+        fcntl_mod = _fcntl
+    except ImportError:
+        fcntl_mod = None
+    try:
+        if fcntl_mod is not None and hasattr(fcntl_mod, "flock"):
+            fcntl_mod.flock(d_fd, fcntl_mod.LOCK_EX)
+            locked = True
+        st_open = os.fstat(p_fd)
+        st_dir = os.fstat(d_fd)
+        owner_ok = (
+            hasattr(os, "getuid")
+            and st_dir.st_uid == os.getuid()
+            and (st_dir.st_mode & 0o077) == 0
+        )
+        if not owner_ok:
+            return
+        if allowed_root is not None:
+            _verify_posix_open_fd_under_roots(d_fd, (allowed_root.resolve(),), f"posix_cleanup_dir:{name}")
+        if (st_open.st_dev, st_open.st_ino) != expected_dev_ino:
+            return
+        if getattr(st_open, "st_nlink", 1) != 1:
+            return
+        st_ent = os.stat(name, dir_fd=d_fd, follow_symlinks=False)
+        if (st_ent.st_dev, st_ent.st_ino) == expected_dev_ino:
+            os.unlink(name, dir_fd=d_fd)
+    finally:
+        if locked and fcntl_mod is not None:
+            try:
+                fcntl_mod.flock(d_fd, fcntl_mod.LOCK_UN)
+            except OSError:
+                pass
+
+
 class _OwnedPinnedFile:
     """Kernel-handle-pinned exclusive file object.
     - On Windows: created inside a pinned non-reparse parent chain via `CreateFileW(CREATE_NEW, FILE_SHARE_READ,
@@ -2067,7 +2135,8 @@ class _OwnedPinnedFile:
       read normally, re-verified by streaming SHA-256 directly through the final `FILE_SHARE_READ` handle, and deleted
       strictly by handle via `ReOpenFile(DELETE)` + `SetFileInformationByHandle(FileDispositionInfo)` (zero unlink).
     - On POSIX: created exclusively inside an owner-only (`0o700`) `O_NOFOLLOW` `dir_fd`, locked `0o400`, verified via
-      `lseek`+read SHA-256, and cleaned up deterministically via `dir_fd` + `(st_dev, st_ino)` + owner-dir checks.
+      `lseek`+read SHA-256, and cleaned up under `flock(LOCK_EX)` on `dir_fd` with strict `0o700` owner-dir, root
+      containment, `st_nlink == 1`, and `(st_dev, st_ino)` checks.
     """
 
     def __init__(
@@ -2078,12 +2147,14 @@ class _OwnedPinnedFile:
         posix_fd: Optional[int] = None,
         posix_dir_fd: Optional[int] = None,
         posix_dev_ino: Optional[Tuple[int, int]] = None,
+        posix_allowed_root: Optional[Path] = None,
     ) -> None:
         self.path = path
         self._win_handle = win_handle
         self._posix_fd = posix_fd
         self._posix_dir_fd = posix_dir_fd
         self._posix_dev_ino = posix_dev_ino
+        self._posix_allowed_root = posix_allowed_root
         self._closed = False
 
     def release_keep(self) -> None:
@@ -2126,18 +2197,14 @@ class _OwnedPinnedFile:
         try:
             if p_fd is not None and d_fd is not None and dev_ino is not None:
                 try:
-                    st_open = os.fstat(p_fd)
-                    st_dir = os.fstat(d_fd)
-                    owner_ok = (
-                        hasattr(os, "getuid")
-                        and st_dir.st_uid == os.getuid()
-                        and (st_dir.st_mode & 0o022) == 0
+                    _posix_safe_unlink_pinned(
+                        self.path.name,
+                        p_fd,
+                        d_fd,
+                        dev_ino,
+                        allowed_root=self._posix_allowed_root,
                     )
-                    if owner_ok and (st_open.st_dev, st_open.st_ino) == dev_ino:
-                        st_ent = os.stat(self.path.name, dir_fd=d_fd, follow_symlinks=False)
-                        if (st_ent.st_dev, st_ent.st_ino) == dev_ino:
-                            os.unlink(self.path.name, dir_fd=d_fd)
-                except OSError as exc:
+                except (OSError, McpToolError) as exc:
                     sys.stderr.write(f"[originsci-mcp] warn: posix pinned cleanup failed for {self.path.name}: {exc}\n")
         finally:
             if p_fd is not None:
@@ -2409,6 +2476,7 @@ def _create_pinned_exclusive_from_chunks(
                     posix_fd=ret_fd,
                     posix_dir_fd=ret_dfd,
                     posix_dev_ino=(st_c.st_dev, st_c.st_ino),
+                    posix_allowed_root=allowed_root,
                 ),
                 expected_sha,
             )
@@ -2422,16 +2490,14 @@ def _create_pinned_exclusive_from_chunks(
                 try:
                     if posix_dfd is not None:
                         st_o = os.fstat(fd)
-                        st_d = os.fstat(posix_dfd)
-                        if (
-                            hasattr(os, "getuid")
-                            and st_d.st_uid == os.getuid()
-                            and (st_d.st_mode & 0o022) == 0
-                        ):
-                            st_e = os.stat(path.name, dir_fd=posix_dfd, follow_symlinks=False)
-                            if (st_e.st_dev, st_e.st_ino) == (st_o.st_dev, st_o.st_ino):
-                                os.unlink(path.name, dir_fd=posix_dfd)
-                except OSError:
+                        _posix_safe_unlink_pinned(
+                            path.name,
+                            fd,
+                            posix_dfd,
+                            (st_o.st_dev, st_o.st_ino),
+                            allowed_root=allowed_root,
+                        )
+                except (OSError, McpToolError):
                     pass
                 try:
                     os.close(fd)

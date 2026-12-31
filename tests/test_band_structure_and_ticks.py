@@ -2898,6 +2898,339 @@ def test_round12_errbar_cross_quantity_bar_units_wavenumber_unicode_dos_energy_e
     )
     wks_cs = wb_cs.sheets[0]
     assert len(wks_cs.data[0]) == 5 and math.isnan(wks_cs.data[0][2]) and math.isnan(wks_cs.data[1][2])
-    assert fig_cat_s.panels[0].x_axis.tick_labels == ["A", "B", "C", "D"]
-    assert fig_cat_s.panels[0].x_axis.tick_positions == [1.0, 2.0, 3.0, 4.0]
+    # Blocker #7 [high]: MUST NOT mutate panel.x_axis in place (AxisSpec.validate() stays valid!); override lives in panel.meta!
+    assert fig_cat_s.panels[0].x_axis.tick_positions is None
+    fig_cat_s.panels[0].x_axis.validate()
+    assert fig_cat_s.panels[0].meta["_renderer_cat_tick_override"] == {
+        "positions": [1.0, 2.0, 3.0, 4.0],
+        "labels": ["A", "B", "C", "D"],
+    }
+
+
+def test_round13_errbar_qualifier_neg_iloc_voltage_band_fermi_mhz_and_quant_string_breaks(tmp_path: Path, monkeypatch):
+    """Focused regression tests for Round-13 blockers #4, #5, #6, and #7."""
+    import math
+    import pandas as pd
+    import chart_grammar as cg
+    import origin_renderer as ornd
+    import run_pipeline as rp
+
+    # 1. Blocker #4a [high]: `Energy_meV (mean)` + `EnergyLoss_eV` + `Energy_SD_eV` MUST NOT pair `Energy_SD_eV` to `EnergyLoss_eV`!
+    p_qerr = tmp_path / "qual_err_cross.csv"
+    pd.DataFrame(
+        {
+            "Time (s)": [0.0, 1.0, 2.0],
+            "Energy_meV (mean)": [100.0, 200.0, 300.0],
+            "EnergyLoss_eV": [1.0, 2.0, 3.0],
+            "Energy_SD_eV": [0.05, 0.05, 0.05],
+        }
+    ).to_csv(p_qerr, index=False)
+    ns_q = type("Args", (), {"target": str(p_qerr), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    st_q = rp.cmd_propose(ns_q)["chart_recommendation"]["starter_config"]
+    ser_q = [s for pn in (st_q.get("panels") or []) for ly in (pn.get("layers") or []) for s in (ly.get("series") or [])]
+    assert not any(s.get("y_err_col") == "Energy_SD_eV" for s in ser_q)
+
+    # 2. Blocker #4b [high]: Direct DataFrame negative iloc index `y_err_col=-1` MUST NOT bypass ERR_UNIT_MISMATCH!
+    df_neg = pd.DataFrame({"Sample": ["A", "B", "C"], "Energy_meV": [100.0, 200.0, 300.0], "SD (eV)": [0.01, 0.02, 0.03]})
+    with pytest.raises(ValueError, match="ERR_UNIT_MISMATCH"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "bar_grouped_gradient",
+                "categories": ["A", "B", "C"],
+                "table_key": "tneg",
+                "series": [{"name": "E", "y_col": 1, "y_err_col": -1}],
+            },
+            loaded_tables={"tneg": df_neg},
+        )
+    with pytest.raises(ValueError, match="ERR_UNIT_MISMATCH"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "chart_grammar",
+                "panels": [
+                    {
+                        "panel_id": "p1",
+                        "layers": [
+                            {
+                                "mark": "line_scatter",
+                                "table_key": "tneg",
+                                "x_col": 0,
+                                "series": [{"name": "E", "y_col": 1, "y_err_col": -1}],
+                            }
+                        ],
+                    }
+                ],
+            },
+            loaded_tables={"tneg": df_neg},
+        )
+
+    # 3. Blocker #4c [high]: Electrical/SI suffixes (`Voltage_mV` vs `Voltage_V_SD`) MUST NOT pair, while `Sample_A` stays unitless!
+    assert cg.error_col_unit_compatible("Voltage_V_SD", "Voltage_mV") is False
+    assert cg.error_col_unit_compatible("Voltage_mV_SD", "Voltage_mV") is True
+    assert cg.error_col_unit_compatible("Current_A_SD", "Current_mA") is False
+    assert cg.parse_header_label_unit("Sample_A", allow_physical_suffix=True) == ("Sample_A", None, "")
+    assert cg.parse_header_label_unit("Error_bar", allow_physical_suffix=True) == ("Error_bar", None, "")
+    p_volt = tmp_path / "voltage_err.csv"
+    pd.DataFrame(
+        {"Time (s)": [0.0, 1.0, 2.0], "Voltage_mV": [100.0, 200.0, 300.0], "Voltage_V_SD": [0.01, 0.02, 0.03]}
+    ).to_csv(p_volt, index=False)
+    ns_v = type("Args", (), {"target": str(p_volt), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    st_v = rp.cmd_propose(ns_v)["chart_recommendation"]["starter_config"]
+    ser_v = [s for pn in (st_v.get("panels") or []) for ly in (pn.get("layers") or []) for s in (ly.get("series") or [])]
+    assert not any(s.get("y_err_col") == "Voltage_V_SD" for s in ser_v)
+
+    # 4. Blocker #5 [high]: Primary band table with `Energy−E_F (eV)` + `energy_reference="absolute", fermi_energy=5.0` MUST fail loudly (never double-shift)!
+    p_bf = tmp_path / "band_fermi_rel.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "Energy\u2212E_F (eV)": [-1.0, 0.0, 1.0]}).to_csv(p_bf, index=False)
+    with pytest.raises(ValueError, match="Ambiguous band energy reference"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_bf13"),
+                "input_file": str(p_bf),
+                "energy_reference": "absolute",
+                "fermi_energy": 5.0,
+            },
+            [],
+        )
+    with pytest.raises(ValueError, match="Ambiguous band energy reference"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "k": [0.0, 0.5, 1.0],
+                "energy_reference": "absolute",
+                "fermi_energy": 5.0,
+                "bands": {"Energy\u2212E_F (eV)": [-1.0, 0.0, 1.0]},
+            }
+        )
+
+    # 5. Blocker #6 [high]: `VB_mHz` suffix resolves identically to `VB (mHz)` -> Frequency (mHz), as_provided, NO Fermi line!
+    p_mhz = tmp_path / "band_mhz.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB_mHz": [10.0, 20.0, 30.0]}).to_csv(p_mhz, index=False)
+    pre_mhz, _, _, _ = rp._preload_grammar_config_data(
+        {"mode": "band_structure", "output_dir": str(tmp_path / "o_mhz"), "input_file": str(p_mhz)},
+        [],
+    )
+    fig_mhz = cg.compile_config_to_figure_spec(pre_mhz)
+    assert fig_mhz.panels[0].y1_axis.label == "Frequency"
+    assert fig_mhz.panels[0].y1_axis.unit == "mHz"
+    assert not any(g.orientation == "horizontal" and abs(float(g.value)) < 1e-9 for g in fig_mhz.panels[0].guides)
+
+    # 6. Blocker #7 [high]: Quantitative numeric-string X `["0.1","1","10","100"]` + `break_before_rows=[2]` preserves real X coordinates `[0.1, 1.0, NaN, 10.0, 100.0]`!
+    class _FWks13:
+        def __init__(self):
+            self.name = ""
+            self.cols = 0
+            self.data: dict[int, list[Any]] = {}
+
+        def from_list(self, idx: int, vals, lname: str = "", axis: str = "Y"):
+            self.data[idx] = list(vals)
+
+        def cols_axis(self, spec: str):
+            pass
+
+        def lt_exec(self, cmd: str):
+            pass
+
+    class _FBk13:
+        def __init__(self):
+            self.sheets = [_FWks13()]
+
+        def __getitem__(self, idx: int):
+            return self.sheets[idx]
+
+        def add_sheet(self, name: str = ""):
+            w = _FWks13()
+            self.sheets.append(w)
+            return w
+
+    class _FPl13:
+        color = 0
+        transparency = 0
+        symbol_size = 5
+        symbol_kind = 0
+        symbol_interior = 0
+        symbol_edge_color = 0
+        symbol_fill_color = 0
+
+        def set_fill_area(self, **kw):
+            pass
+
+        def set_int(self, *a, **kw):
+            pass
+
+        def set_str(self, *a, **kw):
+            pass
+
+    class _FGL13:
+        def __init__(self):
+            self.plots: list[_FPl13] = []
+
+        def add_plot(self, wks, *a, **kw):
+            p = _FPl13()
+            self.plots.append(p)
+            return p
+
+        def plot_list(self):
+            return self.plots
+
+        def lt_exec(self, cmd: str):
+            pass
+
+    monkeypatch.setattr(ornd.ob, "activate_layer", lambda op, gp, ln: None)
+    monkeypatch.setattr(ornd.ob, "get_tnr_face_dword", lambda op: 1)
+    monkeypatch.setattr(ornd.ob, "_hex_to_origin_color", lambda op, h: 1)
+    monkeypatch.setattr(ornd.oc, "get_session_capabilities", lambda: type("C", (), {"supports_missing_row_line_break": True})())
+
+    fig_qstr = cg.compile_config_to_figure_spec(
+        {
+            "mode": "chart_grammar",
+            "title": "QuantStrBrk",
+            "panels": [
+                {
+                    "panel_id": "p1",
+                    "x_axis": {"axis_kind": "quantitative"},
+                    "layers": [
+                        {
+                            "mark": "line_scatter",
+                            "series": [{"name": "Q", "x": ["0.1", "1", "10", "100"], "y": [1.0, 2.0, 3.0, 4.0], "break_before_rows": [2]}],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    wb_q = _FBk13()
+    ornd._plot_layer_into_glayer(
+        None, type("GP", (), {"name": "GQ"})(), _FGL13(), 1, fig_qstr.panels[0].layers[0], fig_qstr.panels[0], wb_q, set(), tmp_path, categorical_linked_x=False
+    )
+    x_written = wb_q.sheets[0].data[0]
+    assert len(x_written) == 5 and math.isnan(x_written[2])
+    assert [x_written[0], x_written[1], x_written[3], x_written[4]] == [0.1, 1.0, 10.0, 100.0]
+    assert "_renderer_cat_tick_override" not in fig_qstr.panels[0].meta
+    fig_qstr.panels[0].x_axis.validate()
+
+
+def test_round13_live_origin_reopen_categorical_and_quant_string_breaks(tmp_path: Path):
+    """Low #2: Live OriginPro cold save->exit->reopen readback verifying BOTH quantitative numeric-string X breaks
+    (`[0.1, 1.0, NaN, 10.0, 100.0]`) AND categorical string-X breaks (`[1, 2, NaN, 3, 4]` + custom category tick dataset)."""
+    import json as _json
+    import math
+    import os
+    import subprocess
+    import time
+
+    if os.name != "nt" or os.environ.get("ORIGINSCI_SKIP_LIVE_ORIGIN") == "1" or os.environ.get("SCIO_SKIP_LIVE") == "1":
+        pytest.skip("Live OriginPro COM test requires Windows with OriginPro enabled")
+    pytest.importorskip("originpro")
+    import origin_builder as ob
+    import origin_compat as oc
+
+    def _parse_tail_json(txt: str) -> dict[str, Any]:
+        dec = _json.JSONDecoder()
+        for idx in range(len(txt)):
+            if txt[idx] == "{":
+                try:
+                    obj, _ = dec.raw_decode(txt[idx:])
+                    if isinstance(obj, dict) and "execution_mode" in obj:
+                        return obj
+                except ValueError:
+                    continue
+        raise AssertionError(f"No top-level JSON payload found in stdout:\n{txt}")
+
+    rendered_cases: list[tuple[str, Path, list[float], list[str] | None]] = []
+    for tag, cfg_body, exp_x, exp_cat_lbls in (
+        (
+            "quant_str_x_brk",
+            {
+                "mode": "chart_grammar",
+                "title": "LiveQStrBrk",
+                "output_dir": str(tmp_path / "out_qstr"),
+                "panels": [
+                    {
+                        "panel_id": "p1",
+                        "x_axis": {"axis_kind": "quantitative"},
+                        "layers": [
+                            {
+                                "mark": "line_scatter",
+                                "series": [{"name": "Q", "x": ["0.1", "1", "10", "100"], "y": [1.0, 2.0, 3.0, 4.0], "break_before_rows": [2]}],
+                            }
+                        ],
+                    }
+                ],
+            },
+            [0.1, 1.0, float("nan"), 10.0, 100.0],
+            None,
+        ),
+        (
+            "cat_str_x_brk",
+            {
+                "mode": "chart_grammar",
+                "title": "LiveCatBrk",
+                "output_dir": str(tmp_path / "out_cat"),
+                "panels": [
+                    {
+                        "panel_id": "p1",
+                        "x_axis": {"axis_kind": "categorical", "categories": ["A", "B", "C", "D"]},
+                        "layers": [
+                            {
+                                "mark": "line_scatter",
+                                "series": [{"name": "C", "x": ["A", "B", "C", "D"], "y": [1.0, 2.0, 3.0, 4.0], "break_before_rows": [2]}],
+                            }
+                        ],
+                    }
+                ],
+            },
+            [1.0, 2.0, float("nan"), 3.0, 4.0],
+            ["A", "B", "C", "D"],
+        ),
+    ):
+        cfg_p = tmp_path / f"{tag}.json"
+        cfg_p.write_text(_json.dumps(cfg_body, indent=2), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS_DIR / "run_pipeline.py"), "run", str(cfg_p), "--auto-heal", "0"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{tag} failed: {proc.stdout}\n{proc.stderr}"
+        payload = _parse_tail_json(proc.stdout)
+        assert payload.get("execution_mode") == "origin_native", payload
+        opju_p = Path(payload["opju"])
+        assert opju_p.is_file()
+        rendered_cases.append((tag, opju_p, exp_x, exp_cat_lbls))
+        time.sleep(1.0)
+
+    # Reopen BOTH saved .opju files cold in a fresh OriginPro session and read back persisted X/Y breaks & custom category ticks!
+    with ob.origin_session() as op:
+        for tag, opju_p, exp_x, exp_cat_lbls in rendered_cases:
+            ob.open_working_project(op, opju_p)
+            data_wks = None
+            tk_wks = None
+            for wb_cur in op.pages("w"):
+                for sh_cur in wb_cur:
+                    if str(getattr(sh_cur, "name", "") or "").startswith("XTk"):
+                        tk_wks = sh_cur
+                    elif data_wks is None and sh_cur.cols >= 2 and sh_cur.rows == 5:
+                        data_wks = sh_cur
+            assert data_wks is not None, f"{tag}: data worksheet with 5 rows not found"
+            col_x = data_wks.to_list(0)
+            col_y = data_wks.to_list(1)
+            assert len(col_x) == 5 and len(col_y) == 5
+            assert col_x[2] in (None, "", "--") or (isinstance(col_x[2], float) and math.isnan(col_x[2]))
+            assert col_y[2] in (None, "", "--") or (isinstance(col_y[2], float) and math.isnan(col_y[2]))
+            for idx_c in (0, 1, 3, 4):
+                assert abs(float(col_x[idx_c]) - exp_x[idx_c]) < 1e-6
+            if exp_cat_lbls is not None:
+                assert tk_wks is not None, "categorical break custom tick worksheet not found"
+                assert [str(v) for v in tk_wks.to_list(1)] == exp_cat_lbls
+                gp_list = list(op.pages("g"))
+                assert gp_list
+                gp_chk = gp_list[0]
+                ob.activate_layer(op, gp_chk, 1)
+                lbl_type = int(round(oc.lt_float_safe(op, "layer.x.label.type")))
+                assert lbl_type == 2, f"Expected layer.x.label.type==2 for categorical breaks, got {lbl_type}"
+                tk_read = oc.get_axis_ticks_dataset(op, gp_chk.name, 0, axis="x")
+                assert tk_read is not None and tk_read.get("increment_by") == 2, tk_read
+
 
