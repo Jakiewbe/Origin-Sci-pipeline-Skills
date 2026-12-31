@@ -67,6 +67,7 @@ def test_rewrite_starter_data_paths_covers_top_level_and_nested_band_fields():
 def test_server_static_contracts_18_tools_and_safe_worker_routing():
     src = SERVER_PY.read_text(encoding="utf-8")
     assert src.count("@server.tool(") == 18
+    assert 'SERVER_VERSION = "0.4.0"' in src
     for tok in (
         'name="export_compose"',
         'name="sync_layout"',
@@ -75,8 +76,14 @@ def test_server_static_contracts_18_tools_and_safe_worker_routing():
         '"sync-layout"',
         '"run-batch"',
         "_STATIC_CLI_CACHE",
+        'payload.get("opju_committed")',
+        '"ERR_REVISION_TAMPERED"',
+        "not (0 <= auto_heal <= 3)",
+        "duplicate target panel key",
     ):
         assert tok in src
+    # Ensure wildcard rev_dir.glob("*.opju") is gone from _resolve_opju_source_arg and export_ppt!
+    assert 'rev_dir.glob("*.opju")' not in src
 
     rp_src = (REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts" / "run_pipeline.py").read_text(encoding="utf-8")
     # Ensure writable `sync-layout` is NOT blindly retried in persistent worker loop

@@ -616,8 +616,8 @@ Twelve plates were assembled via `compose_figure` on native `LayoutPage` with fr
 
 <a id="plate-12"></a>
 
-#### Plate 12 · CS / LLM / Deep Learning Modern Style (NeurIPS / ICLR Aesthetic · Native Editable `.opju`)
-<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 141.7 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless flat bars + 95% CI &amp; shaded ROC gain)</sub>
+#### Plate 12 · CS / LLM / Deep Learning Modern Style (NeurIPS / ICLR Aesthetic · OriginPro 2024 Live Renders)
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 141.7 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless flat bars + 95% CI &amp; shaded ROC gain; showcase plates composite rendered figures for repo size—set <code>build_opju: true</code> per figure for curve-editable `.opju` projects)</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_cs_neurips.jpg" alt="Arial modern NeurIPS/ICLR CS and LLM 9-panel composite plate A-I" width="96%" />
@@ -628,8 +628,8 @@ Twelve plates were assembled via `compose_figure` on native `LayoutPage` with fr
 
 <a id="plate-13"></a>
 
-#### Plate 13 · Systems, Reinforcement Learning &amp; Algorithms Modern Style (OSDI / SIGCOMM / ICML Aesthetic · Native Editable `.opju`)
-<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 143.2 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless 100% stacked bars + knee inset &amp; L-shape KDE)</sub>
+#### Plate 13 · Systems, Reinforcement Learning &amp; Algorithms Modern Style (OSDI / SIGCOMM / ICML Aesthetic · OriginPro 2024 Live Renders)
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 143.2 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless 100% stacked bars + knee inset &amp; L-shape KDE; set <code>build_opju: true</code> per figure for curve-editable `.opju` projects)</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_cs_systems.jpg" alt="Arial modern OSDI/SIGCOMM systems, RL and algorithms 9-panel composite plate A-I" width="96%" />

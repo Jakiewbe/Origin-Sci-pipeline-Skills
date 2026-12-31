@@ -57,7 +57,7 @@ except ImportError:
     import env_config as _env_cfg  # type: ignore[no-redef]
 
 SERVER_NAME = "originsci"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = _env_cfg.resolve_repo_root(Path(__file__))
 RUN_PIPELINE = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts" / "run_pipeline.py"
@@ -2130,8 +2130,11 @@ def scaffold_plot_config(mode: str = "chart_grammar", data_path: str = "", data_
                 cfg["input_file"] = norm_dp
             elif cfg.get("mode") == "band_structure":
                 cfg["input_file"] = norm_dp
-                cfg.pop("k", None)
-                cfg.pop("bands", None)
+                cfg["energy_reference"] = "as_provided"
+                cfg["energy_unit"] = ""
+                cfg["fermi_line"] = False
+                for _demo_k in ("k", "bands", "k_path", "y_limits", "energy_limits"):
+                    cfg.pop(_demo_k, None)
             elif "file_path" in cfg:
                 cfg["file_path"] = norm_dp
             elif isinstance(cfg.get("series"), list) and cfg["series"] and isinstance(cfg["series"][0], dict) and "file" in cfg["series"][0]:
@@ -2334,6 +2337,14 @@ def render_plot(
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="render_plot", params=params, t0=t0)
 
 
+def _sha256_file_mcp(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _resolve_opju_source_arg(
     ws_root: Path,
     *,
@@ -2343,7 +2354,7 @@ def _resolve_opju_source_arg(
     revision: str = "",
     label_prefix: str = "",
 ) -> Tuple[Path, str]:
-    """Resolve exactly one of `project_path`, `plot_job_id`, or `workspace_id` (+ optional `revision`) to a confined `.opju/.opj`."""
+    """Resolve exactly one of `project_path`, `plot_job_id`, or `workspace_id` (+ optional `revision`) to a confined, ledger-verified `.opju/.opj`."""
     pp = str(project_path or "").strip()
     pjid = str(plot_job_id or "").strip()
     wid_in = str(workspace_id or "").strip()
@@ -2361,41 +2372,83 @@ def _resolve_opju_source_arg(
     if pjid:
         pjid = _validate_id(pjid, f"{pfx}plot_job_id")
         job_dir = _plots_root(ws_root) / pjid
+        _assert_no_symlink_components(job_dir, "plot job directory")
         mpath = job_dir / "plot_manifest.json"
+        _assert_no_symlink_components(mpath, "plot manifest")
         if not mpath.is_file():
             raise McpToolError("ERR_JOB_NOT_FOUND", f"plot job {pjid!r} not found")
         try:
             pmeta = json.loads(mpath.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise McpToolError("ERR_JOB_CORRUPT", f"plot job {pjid!r} manifest is unreadable: {exc}") from exc
+        if not isinstance(pmeta, dict):
+            raise McpToolError("ERR_JOB_CORRUPT", f"plot job {pjid!r} manifest must be a JSON object")
         opju_rel = str(pmeta.get("opju_rel") or "").strip()
         if not opju_rel:
             raise McpToolError("ERR_NO_OPJU_OUTPUT", f"plot job {pjid!r} produced no .opju file")
+        if os.path.isabs(opju_rel) or Path(opju_rel).drive or ".." in opju_rel.replace("\\", "/").split("/"):
+            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"plot job {pjid!r} opju_rel is invalid")
         _assert_no_symlink_components(ws_root / opju_rel, "plot job opju")
         cand = (ws_root / opju_rel).resolve()
         if not _verify_real_under_root(cand, job_dir.resolve()):
             raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"plot job opju escapes {pjid!r}")
+        if not cand.is_file():
+            raise McpToolError("ERR_SOURCE_NOT_FOUND", f"plot job {pjid!r} .opju file is missing on disk")
         src = _assert_under_input_roots(str(cand))
         return src, pjid
     wid = _validate_id(wid_in, f"{pfx}workspace_id")
     ws_dir = _workspace_dir(wid, ws_root)
+    _assert_no_symlink_components(ws_dir, "workspace directory")
     wjson = ws_dir / "workspace.json"
+    _assert_no_symlink_components(wjson, "workspace metadata")
     if not wjson.is_file():
         raise McpToolError("ERR_WORKSPACE_MISSING", f"workspace {wid!r} does not exist")
     try:
         wmeta = json.loads(wjson.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise McpToolError("ERR_WORKSPACE_CORRUPT", f"workspace {wid!r} metadata is unreadable: {exc}") from exc
+    if not isinstance(wmeta, dict) or not isinstance(wmeta.get("revisions"), dict):
+        raise McpToolError("ERR_WORKSPACE_CORRUPT", f"workspace {wid!r} metadata is malformed")
     rev = _validate_rev(rev_in, f"{pfx}revision") if rev_in else str(wmeta.get("current_revision") or "").strip()
-    if not rev or rev not in (wmeta.get("revisions") or {}):
+    revs_map = wmeta["revisions"]
+    if not rev or rev not in revs_map:
         raise McpToolError("ERR_REVISION_MISSING", f"revision {rev!r} not found in workspace {wid!r}")
+    rec = revs_map[rev]
+    if not isinstance(rec, dict):
+        raise McpToolError("ERR_WORKSPACE_CORRUPT", f"revision {rev!r} entry in workspace {wid!r} is malformed")
+    proj_rel = str(rec.get("project_rel") or "").strip()
+    if not proj_rel or os.path.isabs(proj_rel) or Path(proj_rel).drive or ".." in proj_rel.replace("\\", "/").split("/"):
+        raise McpToolError("ERR_WORKSPACE_CORRUPT", f"revision {rev!r} missing valid project_rel in workspace ledger")
     rev_dir = ws_dir / "revisions" / rev
-    opju_cands = sorted(rev_dir.glob("*.opju")) + sorted(rev_dir.glob("*.opj"))
-    if not opju_cands:
-        raise McpToolError("ERR_SOURCE_NOT_FOUND", f"no .opju/.opj file stored for {wid}/{rev}")
-    src = opju_cands[0].resolve()
-    if not _verify_real_under_root(src, ws_dir.resolve()):
-        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "revision project escapes workspace")
+    _assert_no_symlink_components(rev_dir, "revision directory")
+    proj_raw = ws_dir / proj_rel
+    _assert_no_symlink_components(proj_raw, "revision project")
+    src = proj_raw.resolve()
+    if not _verify_real_under_root(src, rev_dir.resolve()):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"revision {rev!r} project escapes its revision directory")
+    if src.suffix.lower() not in _ALLOWED_PROJECT_EXTS or not src.is_file():
+        raise McpToolError("ERR_SOURCE_NOT_FOUND", f"verified project file missing for {wid}/{rev}")
+    recorded_sha = str(rec.get("project_sha256") or "").strip().lower()
+    if not recorded_sha:
+        raise McpToolError("ERR_WORKSPACE_CORRUPT", f"revision {rev!r} ledger missing project_sha256")
+    actual_sha = _sha256_file_mcp(src).lower()
+    if not hmac.compare_digest(actual_sha, recorded_sha):
+        raise McpToolError(
+            "ERR_REVISION_TAMPERED",
+            f"revision {rev!r} project hash mismatch ({actual_sha[:12]} != {recorded_sha[:12]})",
+        )
+    man_rel = str(rec.get("manifest_rel") or "").strip()
+    man_sha = str(rec.get("manifest_sha256") or "").strip().lower()
+    if man_rel and man_sha:
+        if os.path.isabs(man_rel) or Path(man_rel).drive or ".." in man_rel.replace("\\", "/").split("/"):
+            raise McpToolError("ERR_WORKSPACE_CORRUPT", f"revision {rev!r} has invalid manifest_rel")
+        man_raw = ws_dir / man_rel
+        _assert_no_symlink_components(man_raw, "revision manifest")
+        man_real = man_raw.resolve()
+        if not _verify_real_under_root(man_real, rev_dir.resolve()) or not man_real.is_file():
+            raise McpToolError("ERR_REVISION_MISSING", f"revision {rev!r} manifest missing or outside revision directory")
+        if not hmac.compare_digest(_sha256_file_mcp(man_real).lower(), man_sha):
+            raise McpToolError("ERR_REVISION_TAMPERED", f"revision {rev!r} manifest hash mismatch")
     return src, f"{wid}_{rev}"
 
 
@@ -2440,8 +2493,8 @@ def render_batch(
             )
         if js:
             js = _validate_id(js, "journal_spec")
-        if type(auto_heal) is not int or auto_heal < 0:
-            raise McpToolError("ERR_INVALID_ARGUMENT", "auto_heal must be a non-negative integer")
+        if type(auto_heal) is not int or not (0 <= auto_heal <= 3):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "auto_heal must be an integer between 0 and 3")
         bid = _validate_id(bid_in, "batch_id") if bid_in else f"batch-{uuid.uuid4().hex[:10]}"
         params["batch_id"] = bid
 
@@ -2501,7 +2554,7 @@ def render_batch(
                 continue
             it_out = dict(it)
             cfg_key = str(Path(str(it_out.get("config") or "")).resolve()) if it_out.get("config") else ""
-            matched_idx = cfg_to_idx.get(cfg_key, idx)
+            matched_idx = cfg_to_idx.get(cfg_key, -1) if cfg_key else idx
             if 0 <= matched_idx < len(item_dirs):
                 idir = item_dirs[matched_idx]
                 opju_abs = _resolve_opju_from_run_payload(idir, it_out)
@@ -2751,6 +2804,8 @@ def sync_layout(
                 sv = str(pv or "").strip()
                 if not sk or not sv or len(sk) > 128 or len(sv) > 128 or "\x00" in sk or "\x00" in sv:
                     raise McpToolError("ERR_INVALID_ARGUMENT", "panel_map keys and values must be non-empty bounded panel names")
+                if sk in clean_pmap:
+                    raise McpToolError("ERR_INVALID_ARGUMENT", f"panel_map has duplicate target panel key {sk!r}")
                 if sv in seen_vals:
                     raise McpToolError("ERR_INVALID_ARGUMENT", f"panel_map must be 1:1; duplicate reference panel {sv!r}")
                 seen_vals.add(sv)
@@ -2810,11 +2865,22 @@ def sync_layout(
         with _native_lock(ws_root):
             payload = _run_cli(cli_args, use_persistent_worker=True)
 
+        ws_real = ws_root.resolve()
         if payload.get("status") != "success":
+            if bool(payload.get("opju_committed")) and out_opju.is_file():
+                # Preserve committed synced .opju even when post-commit TIFF export fails!
+                if export_tif and bool(payload.get("export_failed")) and out_tif.is_file():
+                    try:
+                        out_tif.unlink()
+                    except OSError:
+                        pass
+                payload["export_id"] = eid
+                payload["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+                payload["partial_success"] = True
+                return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
             shutil.rmtree(out_dir, ignore_errors=True)
             return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
-        ws_real = ws_root.resolve()
         payload["export_id"] = eid
         if out_opju.is_file():
             payload["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
@@ -2890,43 +2956,13 @@ def export_ppt(
         if len(req_pages) > 64 or any(len(p) > 128 or "," in p or "\x00" in p for p in req_pages):
             raise McpToolError("ERR_INVALID_ARGUMENT", "pages must contain bounded Origin page names without commas")
 
-        if pp:
-            src = _resolve_input_project(pp)
-            stem = Path(pp).stem
-        elif pjid:
-            pjid = _validate_id(pjid, "plot_job_id")
-            job_dir = _plots_root(ws_root) / pjid
-            mpath = job_dir / "plot_manifest.json"
-            if not mpath.is_file():
-                raise McpToolError("ERR_JOB_NOT_FOUND", f"plot job {pjid!r} not found")
-            pmeta = json.loads(mpath.read_text(encoding="utf-8"))
-            opju_rel = str(pmeta.get("opju_rel") or "").strip()
-            if not opju_rel:
-                raise McpToolError("ERR_NO_OPJU_OUTPUT", f"plot job {pjid!r} produced no .opju file")
-            cand = (ws_root / opju_rel).resolve()
-            _assert_no_symlink_components(ws_root / opju_rel, "plot job opju")
-            if not _verify_real_under_root(cand, job_dir.resolve()):
-                raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"plot job opju escapes {pjid!r}")
-            src = _assert_under_input_roots(str(cand))
-            stem = pjid
-        else:
-            wid = _validate_id(wid_in, "workspace_id")
-            ws_dir = _workspace_dir(wid, ws_root)
-            wjson = ws_dir / "workspace.json"
-            if not wjson.is_file():
-                raise McpToolError("ERR_WORKSPACE_MISSING", f"workspace {wid!r} does not exist")
-            wmeta = json.loads(wjson.read_text(encoding="utf-8"))
-            rev = _validate_rev(rev_in, "revision") if rev_in else str(wmeta.get("current_revision") or "").strip()
-            if not rev or rev not in (wmeta.get("revisions") or {}):
-                raise McpToolError("ERR_REVISION_MISSING", f"revision {rev!r} not found in workspace {wid!r}")
-            rev_dir = ws_dir / "revisions" / rev
-            opju_cands = sorted(rev_dir.glob("*.opju")) + sorted(rev_dir.glob("*.opj"))
-            if not opju_cands:
-                raise McpToolError("ERR_SOURCE_NOT_FOUND", f"no .opju/.opj file stored for {wid}/{rev}")
-            src = opju_cands[0].resolve()
-            if not _verify_real_under_root(src, ws_dir.resolve()):
-                raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "revision project escapes workspace")
-            stem = f"{wid}_{rev}"
+        src, stem = _resolve_opju_source_arg(
+            ws_root,
+            project_path=pp,
+            plot_job_id=pjid,
+            workspace_id=wid_in,
+            revision=rev_in,
+        )
 
         tpl_resolved: Optional[Path] = None
         if tpl_in:

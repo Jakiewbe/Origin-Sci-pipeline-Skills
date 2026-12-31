@@ -1067,8 +1067,13 @@ def solve_figure_layout_inches(
         ]
         if len(custom_pos_list) >= 2:
             ref_tp = custom_pos_list[0]
+            ref_tp_span = max(abs(max(ref_tp) - min(ref_tp)), max((abs(v) for v in ref_tp), default=0.0))
+            tp_abs_tol = 1e-12 * ref_tp_span
             for tp_other in custom_pos_list[1:]:
-                if len(tp_other) != len(ref_tp) or any(abs(a - b) > 1e-9 for a, b in zip(ref_tp, tp_other)):
+                if len(tp_other) != len(ref_tp) or any(
+                    not math.isclose(a, b, rel_tol=1e-9, abs_tol=tp_abs_tol)
+                    for a, b in zip(ref_tp, tp_other)
+                ):
                     raise ValueError(
                         f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has mismatched tick_positions."
                     )

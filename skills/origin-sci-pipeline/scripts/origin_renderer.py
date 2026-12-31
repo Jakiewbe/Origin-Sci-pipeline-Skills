@@ -3212,6 +3212,8 @@ def _plot_layer_into_glayer(
     # writes 1+N columns (shared X + N Ys), issues 1 `plotxy` per style run, ungroups in descending index order,
     # and applies uniform color/width/dash in ONE LabTalk command (5-15x faster than N serial COM `add_plot` loops).
     def _can_use_shared_x_grouped_fast_path() -> bool:
+        if not bool(getattr(oc.get_session_capabilities(), "supports_grouped_line_plotxy", True)):
+            return False
         if layer.mark != "line_scatter" or categorical_linked_x or len(layer.series) < 6:
             return False
         s0_fp = layer.series[0]
@@ -3250,7 +3252,7 @@ def _plot_layer_into_glayer(
                 isinstance(v, (int, float))
                 and not isinstance(v, bool)
                 and math.isfinite(float(v))
-                and abs(float(v) - rx) <= 1e-12
+                and float(v) == rx
                 for v, rx in zip(s_fp.x, ref_x_fp)
             ):
                 return False
@@ -3259,6 +3261,8 @@ def _plot_layer_into_glayer(
     if _can_use_shared_x_grouped_fast_path():
         s0_fp = layer.series[0]
         raw_brk_fp = getattr(s0_fp, "break_before_rows", None)
+        if raw_brk_fp and not bool(getattr(oc.get_session_capabilities(), "supports_missing_row_line_break", True)):
+            raise RuntimeError("ERR_ORIGIN_CAPABILITY: Active Origin version does not support missing-row line breaks.")
         exp_cols_fp = _expand_cols_with_row_breaks(
             [[float(v) for v in (s0_fp.x or [])]] + [[float(v) for v in (s.y or [])] for s in layer.series],
             raw_brk_fp,
@@ -3319,18 +3323,24 @@ def _plot_layer_into_glayer(
                     f"for(ii={p_start_1}; ii<={p_end_1}; ii++) {{ range rr = !$(ii); set rr -c {rgb_fp}; set rr -w {w_u}; set rr -d {d_c}; }};"
                 )
             gl.lt_exec(" ".join(lt_parts_fp))
+            if len(gl.plot_list()) != after_total_fp:
+                raise RuntimeError(
+                    f"ERR_ORIGIN_FASTPATH_STYLE: plot count drifted during grouped style loop ({len(gl.plot_list())} != {after_total_fp})."
+                )
             for idx_fp, s_fp in enumerate(layer.series):
                 if not s_fp.meta.get("skip_legend"):
                     c_h, _w_u, d_c = style_keys_fp[idx_fp]
                     sw_fp = "line_dashed" if d_c == 1 else "line"
                     leg_entries.append((before_total_fp + idx_fp + 1, s_fp.name, c_h, sw_fp))
             return leg_entries
-        # Unexpected plotxy count mismatch (e.g., legacy Origin): fall back safely by removing partial plots and running serial loop
+        # Unexpected plotxy count mismatch (e.g., legacy Origin): roll back partial plots and verify restored count before serial fallback
         for rm_idx in range(after_total_fp, before_total_fp, -1):
-            try:
-                gl.lt_exec(f"layer -e {rm_idx};")
-            except Exception:
-                pass
+            gl.lt_exec(f"layer -e {rm_idx};")
+        if len(gl.plot_list()) != before_total_fp:
+            raise RuntimeError(
+                f"ERR_ORIGIN_FASTPATH_ROLLBACK: failed to restore plot count after grouped plotxy mismatch "
+                f"(expected {before_total_fp}, got {len(gl.plot_list())})."
+            )
 
     col_specs: List[Tuple[str, str, List[Any]]] = []
     series_col_map: List[Dict[str, Optional[int]]] = []
@@ -4875,8 +4885,13 @@ def _apply_custom_quantitative_ticks(
     show_labels: bool = True,
     show_ticks: bool = True,
     rotation_deg: Optional[float] = None,
+    label_show_code: int = 1,
 ) -> Tuple[Any, set]:
     """Bind native OriginPro non-uniform quantitative ticks (`Scale.MajorTicksFromDataset` + `label.type=2`)."""
+    if not bool(getattr(oc.get_session_capabilities(), "supports_custom_quantitative_ticks", True)):
+        raise RuntimeError(
+            "ERR_ORIGIN_CAPABILITY: Active Origin version does not support dataset-backed custom quantitative ticks."
+        )
     ax_k = "x" if str(axis).strip().lower() == "x" else "y"
     if wb is None:
         wb = op.new_book("w", lname=f"{gp.name}_Ticks")
@@ -4897,6 +4912,10 @@ def _apply_custom_quantitative_ticks(
     lbl_rng: Optional[str] = None
     if has_lbls:
         fmt_lbls = [_format_origin_cat_tick_text(str(v)) for v in (tick_labels or [])]
+        try:
+            wks_tk.obj[1].DataFormat = 1
+        except Exception:
+            pass
         wks_tk.from_list(1, fmt_lbls, lname=f"{ax_k.upper()}TickLabel", axis="N")
         try:
             wks_tk.obj[1].DataFormat = 1
@@ -4907,27 +4926,31 @@ def _apply_custom_quantitative_ticks(
     ob.activate_layer(op, gp, layer_num_1based)
     oc.set_axis_ticks_dataset(op, gp.name, layer_num_1based - 1, axis=ax_k, dataset_range=pos_rng)
 
-    f_clause = f"layer.{ax_k}.label.font={font_id}; " if font_id > 0 else ""
-    rot_clause = (
-        f"layer.{ax_k}.label.rotate={float(rotation_deg):.1f}; "
-        if (rotation_deg is not None and math.isfinite(float(rotation_deg)))
-        else ""
-    )
+    show_code = int(label_show_code)
+    use_opp = bool(show_code & 2)
+    lbl_targets = (ax_k, f"{ax_k}2") if use_opp else (ax_k,)
     tk_clause = "" if show_ticks else f"layer.{ax_k}.ticks=0; layer.{ax_k}2.ticks=0; "
-    if has_lbls and show_labels and lbl_rng:
-        post_lt = (
-            f"{tk_clause}layer.{ax_k}.minorTicks=0; layer.{ax_k}.showMinorTicks=0; "
-            f'layer.{ax_k}.showLabels=1; layer.{ax_k}.label.type=2; layer.{ax_k}.label.dataset$="{lbl_rng}"; '
-            f"{f_clause}{rot_clause}layer.{ax_k}.label.pt={comp_tick_pt:.4f}; "
-            f"layer.{ax_k}.label.bold={bold_i}; layer.{ax_k}.label.color={ink_int};"
+    minor_clause = (
+        f"layer.{ax_k}.minorTicks=0; layer.{ax_k}.showMinorTicks=0; "
+        + (f"layer.{ax_k}2.minorTicks=0; layer.{ax_k}2.showMinorTicks=0; " if use_opp else "")
+    )
+    style_parts: List[str] = []
+    for lk in lbl_targets:
+        if has_lbls and show_labels and lbl_rng:
+            style_parts.append(f'layer.{lk}.label.type=2; layer.{lk}.label.dataset$="{lbl_rng}";')
+        if font_id > 0:
+            style_parts.append(f"layer.{lk}.label.font={font_id};")
+        if rotation_deg is not None and math.isfinite(float(rotation_deg)):
+            style_parts.append(f"layer.{lk}.label.rotate={float(rotation_deg):.1f};")
+        style_parts.append(
+            f"layer.{lk}.label.pt={comp_tick_pt:.4f}; "
+            f"layer.{lk}.label.bold={bold_i}; layer.{lk}.label.color={ink_int};"
         )
-    else:
-        post_lt = (
-            f"{tk_clause}layer.{ax_k}.minorTicks=0; layer.{ax_k}.showMinorTicks=0; "
-            f"layer.{ax_k}.showLabels={1 if show_labels else 0}; "
-            f"{f_clause}{rot_clause}layer.{ax_k}.label.pt={comp_tick_pt:.4f}; "
-            f"layer.{ax_k}.label.bold={bold_i}; layer.{ax_k}.label.color={ink_int};"
-        )
+    post_lt = (
+        f"{tk_clause}{minor_clause}"
+        f"layer.{ax_k}.showLabels={show_code if show_labels else 0}; "
+        + " ".join(style_parts)
+    )
     gl.lt_exec(post_lt)
     _CUSTOM_TICK_BINDINGS[(str(gp.name), int(layer_num_1based), ax_k)] = (pos_rng, lbl_rng, post_lt)
     return wb, used_sheets
@@ -5900,6 +5923,8 @@ def _render_dual_y_panel_page(
 
     bot_template = _resolve_clean_origin_template(bot_layers)
     gp = oc.safe_new_graph(op, lname=page_lname, template=bot_template)
+    for _ck_d in [k for k in _CUSTOM_TICK_BINDINGS if k[0] == str(gp.name)]:
+        _CUSTOM_TICK_BINDINGS.pop(_ck_d, None)
     ob.set_graph_page_inches(gp, pw, ph)
 
     gl_bot = gp[0]
@@ -6127,7 +6152,8 @@ def _render_dual_y_panel_page(
                     if ax_spec.invert
                     else (float(y_lim_use[0]), float(y_lim_use[1]))
                 )
-                if not y_log:
+                has_custom_y_dual = bool(getattr(ax_spec, "tick_positions", None)) and not y_log
+                if not y_log and not has_custom_y_dual:
                     inc_dy = ob.compute_nice_linear_step(float(y_lim_use[0]), float(y_lim_use[1]), max_ticks=5)
                     if inc_dy:
                         eff_inc = -abs(float(inc_dy)) if ax_spec.invert else abs(float(inc_dy))
@@ -6147,6 +6173,25 @@ def _render_dual_y_panel_page(
                         gl_target.lt_exec(f"layer.y.maxTicks=6; layer.y2.maxTicks=6;{inc_cmd}")
                 else:
                     gl_target.set_ylim(y_from_d, y_to_d)
+                    if has_custom_y_dual and ax_spec.tick_positions:
+                        _apply_custom_quantitative_ticks(
+                            op,
+                            gp,
+                            gl_target,
+                            lay_num,
+                            axis="y",
+                            tick_positions=ax_spec.tick_positions,
+                            tick_labels=ax_spec.tick_labels,
+                            wb=wb,
+                            used_sheets=used_sheets,
+                            comp_tick_pt=comp_tk_pt,
+                            font_id=f_id,
+                            bold_i=bold_i,
+                            ink_int=c_y,
+                            show_labels=True,
+                            show_ticks=(getattr(ax_spec, "show_ticks", None) is not False),
+                            label_show_code=y_show_lbl,
+                        )
 
         if is_bottom_layer:
             if is_cat_x and cats:
@@ -6167,6 +6212,24 @@ def _render_dual_y_panel_page(
                     color_int=ink_int,
                     show_outward_ticks=False,
                     dataset_range=rng_dcat,
+                )
+            elif getattr(panel.x_axis, "tick_positions", None) and not x_log:
+                _apply_custom_quantitative_ticks(
+                    op,
+                    gp,
+                    gl_target,
+                    lay_num,
+                    axis="x",
+                    tick_positions=panel.x_axis.tick_positions,
+                    tick_labels=panel.x_axis.tick_labels,
+                    wb=wb,
+                    used_sheets=used_sheets,
+                    comp_tick_pt=comp_tk_pt,
+                    font_id=f_id,
+                    bold_i=bold_i,
+                    ink_int=ink_int,
+                    show_labels=True,
+                    show_ticks=(getattr(panel.x_axis, "show_ticks", None) is not False),
                 )
             ob.style_origin_native_axis_title(
                 gl_target,
@@ -6210,6 +6273,8 @@ def _render_dual_y_panel_page(
         if g_y2:
             gl_for_y2, lnum_y2 = (gl_bot, 1) if bot_side == "y2" else (gl_top, 2)
             _render_guides_into_glayer(op, gp, gl_for_y2, lnum_y2, g_y2, wb, used_sheets, x_b2, y2_bounds)
+    _rebind_custom_quantitative_ticks(op, gp, gl_bot, 1, panel=panel)
+    _rebind_custom_quantitative_ticks(op, gp, gl_top, 2, panel=panel)
 
     if has_leg_any:
         any_bar_leg = y1_has_bar or y2_has_bar

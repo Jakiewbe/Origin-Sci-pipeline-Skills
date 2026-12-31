@@ -2083,6 +2083,12 @@ def _compile_line_scatter_layer(
         if fill_base_flag and eff_fill_alpha is None:
             eff_fill_alpha = float(block.get("fill_alpha", 0.28))
 
+        eff_fill_axis = str(s_item.get("fill_axis", block.get("fill_axis", "y")) or "y").strip().lower()
+        raw_fill_base = s_item.get("fill_baseline", block.get("fill_baseline"))
+        eff_fill_base = float(raw_fill_base) if raw_fill_base is not None else None
+        raw_bbr_s = s_item.get("break_before_rows", block.get("break_before_rows"))
+        eff_bbr_s = [int(r) for r in raw_bbr_s] if raw_bbr_s is not None else None
+
         compiled.append(
             SeriesSpec(
                 name=ot.clean_semantic_sample_name(s_item.get("name", f"Curve {idx + 1}"), clean_prefix),
@@ -2101,6 +2107,9 @@ def _compile_line_scatter_layer(
                 marker_every=s_marker_every,
                 fill_alpha=eff_fill_alpha,
                 fill_to_baseline=fill_base_flag,
+                fill_axis=eff_fill_axis,
+                fill_baseline=eff_fill_base,
+                break_before_rows=eff_bbr_s,
                 baseline_ref=(str(s_item["baseline_ref"]).strip() if s_item.get("baseline_ref") is not None else None),
                 stack_group=(
                     str(s_item.get("stack_group", block.get("stack_group"))).strip()
@@ -3952,6 +3961,8 @@ def _compile_universal_chart_grammar(
                 scale=y2_d.get("scale", "linear"),
                 limits=y2_lims_val,
                 invert=bool(y2_d.get("invert", False)) or y2_desc_limits,
+                tick_positions=y2_d.get("tick_positions"),
+                tick_labels=y2_d.get("tick_labels"),
                 color=right_col,
                 major_step=float(y2_d["major_step"]) if y2_d.get("major_step") is not None else None,
                 tick_policy=y2_tp_cfg,
@@ -6511,6 +6522,19 @@ def _compile_roc_pr_curve(
     best_opt: Optional[Tuple[float, float, str, str]] = None
     best_auc = -1.0
 
+    # Select highest-performing model by AUROC (for ROC) or AUPRC (for PR), tie-breaking deterministically by lowest index.
+    best_fill_idx: Optional[int] = None
+    if bool(cfg.get("fill_top_model", False)) and curves_list:
+        def _roc_pr_score(i_m: int) -> Tuple[float, int]:
+            rec_m = curves_list[i_m]
+            if curve_kind == "pr" and rec_m.get("auprc") is not None:
+                sc_m = float(rec_m["auprc"])
+            else:
+                sc_m = float(rec_m.get("auroc", 0.0))
+            return (sc_m, -i_m)
+
+        best_fill_idx = max(range(len(curves_list)), key=_roc_pr_score)
+
     for idx, c_rec in enumerate(curves_list):
         m_nm = str(c_rec.get("name", norm_models[idx]["name"]))
         c_hex = ot.normalize_hex(str(c_rec.get("color") or norm_models[idx]["color"]))
@@ -6536,7 +6560,7 @@ def _compile_roc_pr_curve(
 
         fill_flag = bool(
             norm_models[idx].get("fill_to_baseline")
-            or (idx == 0 and bool(cfg.get("fill_top_model", False)))
+            or (best_fill_idx is not None and idx == best_fill_idx)
         )
         raw_fa = norm_models[idx].get("fill_alpha", cfg.get("fill_alpha") if fill_flag else None)
         eff_fa = float(raw_fa) if raw_fa is not None else (0.14 if fill_flag else None)
@@ -8683,11 +8707,39 @@ def _compile_parity_residual_plot(
     mae_val = float(_np.mean(_np.abs(res_arr))) if res_arr.size > 0 else 0.0
     r2_val: Optional[float] = None
     if y_main is not None and y_fit is not None and len(y_main) == len(y_fit) and len(y_main) > 1:
-        y_obs_a = _np.asarray(y_main, dtype=float)
-        ss_tot = float(_np.sum((y_obs_a - float(_np.mean(y_obs_a))) ** 2))
-        ss_res = float(_np.sum(res_arr * res_arr))
-        if ss_tot > 1e-12:
-            r2_val = 1.0 - (ss_res / ss_tot)
+        y_m_a = _np.asarray(y_main, dtype=float)
+        y_f_a = _np.asarray(y_fit, dtype=float)
+        x_m_a = _np.asarray(x_main, dtype=float) if (x_main is not None and len(x_main) == len(y_main)) else None
+        raw_mref = str(cfg.get("metrics_reference", "auto") or "auto").strip().lower()
+        if raw_mref not in ("auto", "y", "y_fit", "x"):
+            raise ValueError(f"parity_residual_plot metrics_reference must be 'auto', 'y', 'y_fit', or 'x', got {raw_mref!r}.")
+        is_identity_parity = bool(x_m_a is not None and _np.allclose(y_f_a, x_m_a, rtol=1e-9, atol=1e-12))
+        if raw_mref == "x" and x_m_a is not None:
+            y_ref_a, y_pred_a = x_m_a, y_m_a
+        elif raw_mref == "y_fit" or (raw_mref == "auto" and is_identity_parity):
+            # Parity plot (y = Prediction, y_fit = x = Reference ground truth): SS_tot MUST use Reference!
+            y_ref_a, y_pred_a = y_f_a, y_m_a
+        else:
+            # Curve-fit residual plot (y = Observed ground truth, y_fit = Model prediction): SS_tot uses Observed!
+            y_ref_a, y_pred_a = y_m_a, y_f_a
+        true_err_a = y_pred_a - y_ref_a
+        ext_res_consistent = (
+            cfg.get("y_residual") is None
+            or (
+                res_arr.shape == true_err_a.shape
+                and (
+                    bool(_np.allclose(res_arr, true_err_a, rtol=1e-6, atol=1e-9))
+                    or bool(_np.allclose(res_arr, -true_err_a, rtol=1e-6, atol=1e-9))
+                )
+            )
+        )
+        if ext_res_consistent:
+            rmse_val = float(_np.sqrt(_np.mean(true_err_a * true_err_a)))
+            mae_val = float(_np.mean(_np.abs(true_err_a)))
+            ss_tot = float(_np.sum((y_ref_a - float(_np.mean(y_ref_a))) ** 2))
+            ss_res = float(_np.sum(true_err_a * true_err_a))
+            if ss_tot > 1e-12:
+                r2_val = 1.0 - (ss_res / ss_tot)
     if bool(cfg.get("show_metrics", False)) and len(all_xs) >= 2:
         all_ys_top = [float(v) for s in top_series for v in (s.y or []) if isinstance(v, (int, float))]
         if all_ys_top:
@@ -8749,7 +8801,12 @@ def _compile_parity_residual_plot(
         panels=[panel_top, panel_bot],
         output_dir=cfg.get("output_dir"),
         build_opju=bool(cfg.get("build_opju", True)),
-        summary_metrics={"n_points": len(res_y), "rmse": round(float(_np.sqrt(_np.mean(res_arr * res_arr))), 5)},
+        summary_metrics={
+            "n_points": len(res_y),
+            "rmse": round(rmse_val, 5),
+            "mae": round(mae_val, 5),
+            **({"r2": round(r2_val, 6)} if r2_val is not None else {}),
+        },
         meta=fig_meta,
     )
 
@@ -9057,6 +9114,14 @@ def _compile_band_structure(
             }
         )
     elif isinstance(cfg.get("series"), list) and cfg["series"]:
+        for s_i, s_it in enumerate(cfg["series"]):
+            if isinstance(s_it, dict) and s_it.get("x") is not None:
+                sx_chk = [float(v) for v in s_it["x"]]
+                if len(sx_chk) != len(k_vals) or any(abs(a - b) > 1e-9 * max(1.0, abs(a), abs(b)) for a, b in zip(sx_chk, k_vals)):
+                    raise ValueError(
+                        f"band_structure series[{s_i}] x-coordinates do not match shared k-path; "
+                        "all bands must share identical k-coordinates."
+                    )
         g_bands = _normalize_band_matrix(cfg["series"], "Bands")
         if not g_bands:
             raise ValueError("band_structure 'series' must contain at least one band curve.")
@@ -9190,12 +9255,57 @@ def _compile_band_structure(
             eg_val = ec - ev
             r_lo, r_hi = min(rv, rc), max(rv, rc)
             crossed_break = bool(break_rows and any(r_lo < br <= r_hi for br in break_rows))
-            is_direct = (abs(kv - kc) <= 1e-6) and (not crossed_break)
+            k_span_tol = max(1e-9, 1e-7 * (k_max - k_min))
+            same_k_visual = abs(kv - kc) <= k_span_tol
+
+            def _match_non_split_sym_label(k_pos: float) -> Optional[str]:
+                if not tick_positions or not tick_labels or len(tick_positions) != len(tick_labels):
+                    return None
+                for tp_v, tl_v in zip(tick_positions, tick_labels):
+                    if abs(float(tp_v) - k_pos) <= k_span_tol:
+                        lbl_s = str(tl_v).strip()
+                        if lbl_s and "|" not in lbl_s:
+                            return lbl_s
+                        return None
+                return None
+
+            raw_gap_type = str(gap_cfg.get("gap_type") or "").strip().lower()
+            if raw_gap_type:
+                if raw_gap_type not in ("direct", "indirect"):
+                    raise ValueError(f"band_structure gap.gap_type must be 'direct' or 'indirect', got {raw_gap_type!r}.")
+                is_direct: Optional[bool] = (raw_gap_type == "direct")
+            elif same_k_visual and not crossed_break:
+                is_direct = True
+            else:
+                lbl_vbm = _match_non_split_sym_label(kv)
+                lbl_cbm = _match_non_split_sym_label(kc)
+                if lbl_vbm is not None and lbl_cbm is not None:
+                    is_direct = (lbl_vbm == lbl_cbm)
+                elif not crossed_break:
+                    is_direct = False
+                else:
+                    # Separated across a discontinuous path break without verified k-point identity: stay honestly unknown.
+                    is_direct = None
+
+            _unit_key_exact = energy_unit.strip()
+            eg_ev_conv: Optional[float] = None
+            if _unit_key_exact == "eV":
+                eg_ev_conv = eg_val
+            elif _unit_key_exact == "meV":
+                eg_ev_conv = eg_val * 1e-3
+            elif _unit_key_exact == "keV":
+                eg_ev_conv = eg_val * 1e3
+            elif _unit_key_exact in ("µeV", "μeV", "ueV"):
+                eg_ev_conv = eg_val * 1e-6
+
             gap_col = ot.normalize_hex(str(gap_cfg.get("color") or "#0F766E"))
             gap_lbl = str(gap_cfg.get("label") or f"E_g = {eg_val:.2f} {energy_unit}".strip())
             gap_summary = {
                 "eg": round(eg_val, 4),
+                "unit": energy_unit,
+                **({"eg_ev": round(eg_ev_conv, 6)} if eg_ev_conv is not None else {}),
                 "is_direct": is_direct,
+                "gap_type": ("direct" if is_direct is True else ("indirect" if is_direct is False else "unknown")),
                 "vbm": {"k": kv, "energy": round(ev, 4), "row": rv},
                 "cbm": {"k": kc, "energy": round(ec, 4), "row": rc},
             }
@@ -9230,7 +9340,7 @@ def _compile_band_structure(
                     )
                 )
             if bool(gap_cfg.get("show_arrow", True)):
-                if is_direct:
+                if same_k_visual and is_direct is True:
                     band_guides.append(
                         GuideSpec(
                             kind="span_v",
@@ -9330,7 +9440,7 @@ def _compile_band_structure(
     dos_cfg = cfg.get("dos")
     if isinstance(dos_cfg, dict) and (dos_cfg.get("series") or dos_cfg.get("energy")):
         dos_unit = str(dos_cfg.get("energy_unit", energy_unit)).strip()
-        if dos_unit and energy_unit and dos_unit.casefold() != energy_unit.casefold():
+        if dos_unit and energy_unit and dos_unit != energy_unit:
             raise ValueError(
                 f"ERR_SHARED_AXIS_CONFLICT: DOS energy_unit ({dos_unit!r}) != band_structure energy_unit ({energy_unit!r})."
             )
@@ -9512,7 +9622,17 @@ def _compile_band_structure(
             "n_kpoints": len(k_vals),
             "has_dos": len(panels_out) == 2,
             "energy_reference": raw_ref,
-            **({"bandgap_ev": gap_summary["eg"], "direct_gap": gap_summary["is_direct"]} if gap_summary else {}),
+            **(
+                {
+                    "bandgap": gap_summary["eg"],
+                    "bandgap_unit": gap_summary["unit"],
+                    "gap_type": gap_summary["gap_type"],
+                    "direct_gap": gap_summary["is_direct"],
+                    **({"bandgap_ev": gap_summary["eg_ev"]} if "eg_ev" in gap_summary else {}),
+                }
+                if gap_summary
+                else {}
+            ),
         },
         meta=fig_meta,
     )

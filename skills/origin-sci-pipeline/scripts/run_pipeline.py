@@ -368,20 +368,26 @@ validate_origin_extension_property = _origin_ext_mod.validate_origin_extension_p
 validate_render_template_config = native_workflows.validate_render_template_config
 validate_update_existing_config = native_workflows.validate_update_existing_config
 validate_compose_figure_config = native_workflows.validate_compose_figure_config
+import contextvars
+
 _load_plain_tabular_sheet = tc.load_dataframe_sheet
 _load_strict_tabular_table = tc.load_strict_table
-_ACTIVE_PRELOAD_TABLE_CACHE: Optional[Dict[Tuple[str, Any, Any], Any]] = None
+_ACTIVE_PRELOAD_TABLE_CACHE_VAR: contextvars.ContextVar[Optional[Dict[Tuple[Any, ...], Any]]] = contextvars.ContextVar(
+    "sciorigin_preload_table_cache",
+    default=None,
+)
 
 
 def _load_plain_tabular_sheet_cached(path: Path, *, sheet: Any = 0, header_row: Any = 0) -> Any:
-    """Request-scoped table cache active only inside `_preload_grammar_config_data`."""
-    cache = _ACTIVE_PRELOAD_TABLE_CACHE
+    """Request-local table cache active only inside `_preload_grammar_config_data` (preserves int vs str sheet selector type)."""
+    cache = _ACTIVE_PRELOAD_TABLE_CACHE_VAR.get()
     if cache is None:
         return _load_plain_tabular_sheet(path, sheet=sheet, header_row=header_row)
     try:
-        key = (str(Path(path).resolve()), str(sheet), str(header_row))
+        resolved_p = str(Path(path).resolve())
     except Exception:
-        key = (str(path), str(sheet), str(header_row))
+        resolved_p = str(path)
+    key = (resolved_p, type(sheet).__name__, sheet, type(header_row).__name__, header_row)
     if key in cache:
         return cache[key]
     df_loaded = _load_plain_tabular_sheet(path, sheet=sheet, header_row=header_row)
@@ -1231,6 +1237,7 @@ def _recommend_table_chart(
                 _dn_cols = [c["name"] for c in ys if re.match(r"^(?:spin_?dn|spin_?down|dn|down)[_\-\s]?\d*$", str(c["name"]).strip(), re.I)]
                 _band_preset = style_preset or "style_semiconductor"
                 _band_js = js_norm or "nature_single_89mm"
+                _, _inferred_y_unit = _derive_group_y_axis(ys)
                 _band_cfg: Dict[str, Any] = {
                     "mode": "band_structure",
                     "title": path.stem,
@@ -1239,14 +1246,9 @@ def _recommend_table_chart(
                     "journal_spec": _band_js,
                     "input_file": eff_data_ref,
                     "k_col": x_name,
-                    "energy_reference": "fermi_relative",
-                    "energy_unit": "eV",
-                    "fermi_line": True,
-                    "k_path": {
-                        "tick_positions": [round(float(_k_ser[0]), 6), round(float(_k_ser[-1]), 6)],
-                        "tick_labels": ["Γ", "Γ"],
-                        "dividers": True,
-                    },
+                    "energy_reference": "as_provided",
+                    "energy_unit": str(_inferred_y_unit or ""),
+                    "fermi_line": False,
                     "gap": {"mode": "off"},
                     "export": {"formats": ["tif", "pdf"], "dpi": 300, "compression": "lzw", "crop": "tight_in_page", "build_opju": True},
                 }
@@ -1266,7 +1268,7 @@ def _recommend_table_chart(
                         f"Detected wide band-structure table ({len(ys)} bands along monotonic '{x_name}'); routed to native mode='band_structure' with uniform color and suppressed legend."
                     )
                 assumptions.append(
-                    "Set k_path.tick_positions/tick_labels to actual high-symmetry points (e.g. Γ-M-K-Γ) and energy_reference='absolute'+fermi_energy if energies are not yet Fermi-shifted."
+                    "Preserved energy_reference='as_provided' (no fabricated Fermi shift or Γ-point labels). Add explicit k_path.tick_positions/tick_labels and energy_reference='fermi_relative' or 'absolute'+fermi_energy once verified."
                 )
                 return {
                     "mode": "band_structure",
@@ -2348,13 +2350,11 @@ def _preload_grammar_config_data(
     Preload external tabular / matrix / pulse / dQ-dV / spectroscopic files into `work_cfg`
     and `loaded_tables` before calling `chart_grammar.compile_config_to_figure_spec`.
     """
-    global _ACTIVE_PRELOAD_TABLE_CACHE
-    prev_cache = _ACTIVE_PRELOAD_TABLE_CACHE
-    _ACTIVE_PRELOAD_TABLE_CACHE = {}
+    tok_cache = _ACTIVE_PRELOAD_TABLE_CACHE_VAR.set({})
     try:
         return _preload_grammar_config_data_impl(cfg, findings)
     finally:
-        _ACTIVE_PRELOAD_TABLE_CACHE = prev_cache
+        _ACTIVE_PRELOAD_TABLE_CACHE_VAR.reset(tok_cache)
 
 
 def _preload_grammar_config_data_impl(
@@ -2845,7 +2845,7 @@ def _preload_grammar_config_data_impl(
                     audit_notes.append(f"bode_dual_panel EIS parse failed for {fpath_raw}: {_e}")
         return work_cfg, loaded_tables, summary_tables, audit_notes
 
-    # 8b. band_structure (preserves exact k-path row order; caches wide CSV/XLSX reads once per request)
+    # 8b. band_structure (strict row order & coordinate alignment; zero silent row drops)
     if mode == "band_structure":
         inp_b = work_cfg.get("input_file")
         if inp_b and (work_cfg.get("k") is None or (work_cfg.get("bands") is None and not any(isinstance(g, dict) and g.get("bands") for g in (work_cfg.get("band_groups") or [])))):
@@ -2858,9 +2858,22 @@ def _preload_grammar_config_data_impl(
             k_col_spec = work_cfg.get("k_col") if work_cfg.get("k_col") is not None else work_cfg.get("x_col", 0)
             k_col_name = tc.resolve_column(df_b, k_col_spec)
             k_num = pd.to_numeric(df_b[k_col_name], errors="coerce")
-            valid_rows = k_num.notna()
-            df_bv = df_b.loc[valid_rows].reset_index(drop=True)
-            work_cfg["k"] = k_num.loc[valid_rows].astype(float).tolist()
+            if k_num.isna().any():
+                bad_rows_k = [int(i) for i in k_num.index[k_num.isna()].tolist()[:5]]
+                raise ValueError(
+                    f"band_structure k-column '{k_col_name}' contains non-numeric/missing rows {bad_rows_k}; "
+                    "refusing to drop rows silently because break_before_rows and gap.vbm/cbm row indices depend on exact row positions."
+                )
+            df_bv = df_b.reset_index(drop=True)
+            primary_k = k_num.astype(float).to_numpy(dtype=float)
+            if work_cfg.get("k") is None:
+                work_cfg["k"] = primary_k.tolist()
+            else:
+                inline_k = np.asarray([float(v) for v in work_cfg["k"]], dtype=float)
+                if len(inline_k) != len(primary_k) or not bool(np.allclose(inline_k, primary_k, rtol=1e-9, atol=1e-12)):
+                    raise ValueError(
+                        "band_structure specifies both inline 'k' and 'input_file' with mismatched k-coordinates."
+                    )
 
             raw_grps_b = work_cfg.get("band_groups")
             if isinstance(raw_grps_b, list) and raw_grps_b:
@@ -2868,6 +2881,7 @@ def _preload_grammar_config_data_impl(
                     if not isinstance(g_it, dict) or g_it.get("bands") is not None:
                         continue
                     g_df = df_bv
+                    g_k_col_exclude: Optional[Any] = k_col_name
                     if g_it.get("file"):
                         g_df_raw = _load_plain_tabular_sheet_cached(
                             g_it["file"],
@@ -2875,25 +2889,34 @@ def _preload_grammar_config_data_impl(
                             header_row=g_it.get("header_row", work_cfg.get("header_row", 0)),
                         )
                         loaded_tables[str(g_it["file"])] = g_df_raw
-                        if len(g_df_raw) == len(df_b) and not bool(valid_rows.all()):
-                            g_df = g_df_raw.loc[valid_rows.to_numpy()].reset_index(drop=True)
-                        else:
-                            g_df = g_df_raw.reset_index(drop=True)
-                        if len(g_df) != len(work_cfg["k"]):
+                        g_df = g_df_raw.reset_index(drop=True)
+                        if len(g_df) != len(primary_k):
                             raise ValueError(
                                 f"band_structure external group file {g_it['file']!r} row count ({len(g_df)}) "
-                                f"does not align with k-path length ({len(work_cfg['k'])})."
+                                f"does not match primary k-path length ({len(primary_k)})."
                             )
-                    col_specs_g = g_it.get("cols") or g_it.get("band_cols") or []
-                    if not col_specs_g:
-                        col_specs_g = [c for c in g_df.columns if c != k_col_name]
+                        g_k_spec = g_it.get("k_col") if g_it.get("k_col") is not None else (k_col_name if k_col_name in g_df.columns else None)
+                        if g_k_spec is not None:
+                            g_k_nm = tc.resolve_column(g_df, g_k_spec)
+                            g_k_num = pd.to_numeric(g_df[g_k_nm], errors="coerce")
+                            if g_k_num.isna().any() or not bool(np.allclose(g_k_num.to_numpy(dtype=float), primary_k, rtol=1e-9, atol=1e-12)):
+                                raise ValueError(
+                                    f"band_structure external group file {g_it['file']!r} k-column '{g_k_nm}' "
+                                    "does not match primary k-path coordinates point-by-point."
+                                )
+                            g_k_col_exclude = g_k_nm
+                        else:
+                            g_k_col_exclude = None
+                    col_specs_g = g_it.get("cols") if g_it.get("cols") is not None else g_it.get("band_cols")
+                    if col_specs_g is None:
+                        col_specs_g = [c for c in g_df.columns if c != g_k_col_exclude]
                     g_dict: Dict[str, List[float]] = {}
                     for cs in col_specs_g:
                         rc_nm = tc.resolve_column(g_df, cs)
                         g_dict[str(rc_nm)] = pd.to_numeric(g_df[rc_nm], errors="coerce").astype(float).tolist()
                     g_it["bands"] = g_dict
             elif work_cfg.get("bands") is None:
-                b_cols_spec = work_cfg.get("band_cols") or [c for c in df_bv.columns if c != k_col_name]
+                b_cols_spec = work_cfg.get("band_cols") if work_cfg.get("band_cols") is not None else [c for c in df_bv.columns if c != k_col_name]
                 b_dict: Dict[str, List[float]] = {}
                 for cs in b_cols_spec:
                     rc_nm = tc.resolve_column(df_bv, cs)
@@ -2912,24 +2935,34 @@ def _preload_grammar_config_data_impl(
             e_col_spec = dos_blk.get("energy_col") if dos_blk.get("energy_col") is not None else 0
             e_col_nm = tc.resolve_column(df_d, e_col_spec)
             e_num = pd.to_numeric(df_d[e_col_nm], errors="coerce")
-            m_de = e_num.notna()
-            df_dv = df_d.loc[m_de].reset_index(drop=True)
-            if dos_blk.get("energy") is None:
-                dos_blk["energy"] = e_num.loc[m_de].astype(float).tolist()
-            elif len(dos_blk["energy"]) != len(df_dv):
+            if e_num.isna().any():
+                bad_rows_e = [int(i) for i in e_num.index[e_num.isna()].tolist()[:5]]
                 raise ValueError(
-                    f"band_structure dos specifies both inline 'energy' (len={len(dos_blk['energy'])}) "
-                    f"and 'input_file' (valid rows={len(df_dv)}) with conflicting lengths."
+                    f"band_structure dos energy column '{e_col_nm}' contains non-numeric/missing rows {bad_rows_e}."
                 )
+            df_dv = df_d.reset_index(drop=True)
+            file_dos_e = e_num.astype(float).to_numpy(dtype=float)
+            if dos_blk.get("energy") is None:
+                dos_blk["energy"] = file_dos_e.tolist()
+            else:
+                inline_dos_e = np.asarray([float(v) for v in dos_blk["energy"]], dtype=float)
+                if len(inline_dos_e) != len(file_dos_e) or not bool(np.allclose(inline_dos_e, file_dos_e, rtol=1e-9, atol=1e-12)):
+                    raise ValueError(
+                        "band_structure dos specifies both inline 'energy' and 'input_file' with mismatched energy grids."
+                    )
             if isinstance(dos_blk.get("series"), list) and dos_blk["series"]:
                 for ds_it in dos_blk["series"]:
                     if isinstance(ds_it, dict) and ds_it.get("values") is None and ds_it.get("dos") is None:
-                        col_ref = ds_it.get("col") or ds_it.get("y_col") or ds_it.get("name")
+                        col_ref = (
+                            ds_it["col"]
+                            if ds_it.get("col") is not None
+                            else (ds_it["y_col"] if ds_it.get("y_col") is not None else ds_it.get("name"))
+                        )
                         if col_ref is not None:
                             rc_d = tc.resolve_column(df_dv, col_ref)
                             ds_it["values"] = pd.to_numeric(df_dv[rc_d], errors="coerce").astype(float).tolist()
             else:
-                d_cols = dos_blk.get("cols") or [c for c in df_dv.columns if c != e_col_nm]
+                d_cols = dos_blk.get("cols") if dos_blk.get("cols") is not None else [c for c in df_dv.columns if c != e_col_nm]
                 dos_blk["series"] = [
                     {
                         "name": str(tc.resolve_column(df_dv, dc)),

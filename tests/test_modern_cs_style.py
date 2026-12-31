@@ -62,6 +62,7 @@ def test_modern_grid_and_borderless_bar_style_resolution():
 
 
 def test_roc_fill_top_model_and_parity_show_metrics():
+    # Reversed model order: weaker model FIRST, stronger model SECOND -> shading must follow highest AUROC (index 1)!
     roc_cfg = {
         "mode": "roc_pr_curve",
         "curve_kind": "roc",
@@ -69,30 +70,63 @@ def test_roc_fill_top_model_and_parity_show_metrics():
         "fill_top_model": True,
         "fill_alpha": 0.14,
         "models": [
-            {"name": "M1", "y_true": [0, 0, 0, 1, 1, 1], "y_score": [0.1, 0.2, 0.3, 0.7, 0.8, 0.9]},
-            {"name": "M2", "y_true": [0, 0, 0, 1, 1, 1], "y_score": [0.2, 0.4, 0.5, 0.55, 0.7, 0.8]},
+            {"name": "Weak", "y_true": [0, 0, 0, 0, 1, 1, 1, 1], "y_score": [0.45, 0.60, 0.30, 0.55, 0.50, 0.65, 0.40, 0.70]},
+            {"name": "Strong", "y_true": [0, 0, 0, 0, 1, 1, 1, 1], "y_score": [0.05, 0.12, 0.18, 0.25, 0.75, 0.85, 0.92, 0.98]},
         ],
     }
     roc_spec = cg.compile_config_to_figure_spec(roc_cfg)
-    s0, s1, chance = roc_spec.panels[0].layers[0].series[:3]
-    assert s0.y_low is not None and s0.y_high is not None
-    assert s0.fill_to_baseline is False
-    assert abs(float(s0.fill_alpha) - 0.14) < 1e-9
-    assert s1.y_low is None
+    s_weak, s_strong, chance = roc_spec.panels[0].layers[0].series[:3]
+    assert s_weak.y_low is None
+    assert s_strong.y_low is not None and s_strong.y_high is not None
+    assert s_strong.fill_to_baseline is False
+    assert abs(float(s_strong.fill_alpha) - 0.14) < 1e-9
     assert chance.meta["is_chance_line"]
 
-    par_cfg = {
-        "mode": "parity_residual_plot",
-        "style_preset": "style_machine_learning",
-        "show_metrics": True,
-        "x": [1.0, 2.0, 3.0, 4.0, 5.0],
-        "y": [1.1, 1.9, 3.2, 3.8, 5.1],
-        "y_fit": [1.0, 2.0, 3.0, 4.0, 5.0],
+    # Tie-break deterministically by lowest index when scores are equal (PR curve)
+    pr_tie_cfg = {
+        "mode": "roc_pr_curve",
+        "curve_kind": "pr",
+        "fill_top_model": True,
+        "models": [
+            {"name": "TieA", "y_true": [0, 0, 1, 1], "y_score": [0.1, 0.2, 0.8, 0.9]},
+            {"name": "TieB", "y_true": [0, 0, 1, 1], "y_score": [0.1, 0.2, 0.8, 0.9]},
+        ],
     }
-    par_spec = cg.compile_config_to_figure_spec(par_cfg)
+    pr_spec = cg.compile_config_to_figure_spec(pr_tie_cfg)
+    assert pr_spec.panels[0].layers[0].series[0].y_low is not None
+    assert pr_spec.panels[0].layers[0].series[1].y_low is None
+
+    # Exact independent R^2 / RMSE check on `discipline_gallery.machine_learning` parity plot (SS_tot uses Reference, NOT noisy Prediction!)
+    import numpy as np
+    from examples.discipline_gallery import configurations as _disc_cfgs
+
+    ml_cfg = dict(_disc_cfgs()["machine_learning"])
+    ml_cfg["style_preset"] = "style_machine_learning"
+    par_spec = cg.compile_config_to_figure_spec(ml_cfg)
+    ref_arr = np.asarray(ml_cfg["x"], dtype=float)
+    pred_arr = np.asarray(ml_cfg["y"], dtype=float)
+    err_arr = pred_arr - ref_arr
+    expected_r2 = 1.0 - float(np.sum(err_arr ** 2)) / float(np.sum((ref_arr - float(np.mean(ref_arr))) ** 2))
+    expected_rmse = float(np.sqrt(np.mean(err_arr ** 2)))
+    assert abs(par_spec.summary_metrics["r2"] - expected_r2) < 1e-6
+    assert abs(par_spec.summary_metrics["rmse"] - expected_rmse) < 1e-5
     txt_guides = [g for g in par_spec.panels[0].guides if g.kind == "text"]
     assert len(txt_guides) == 1
-    assert "R^2 =" in txt_guides[0].label and "RMSE =" in txt_guides[0].label and "MAE =" in txt_guides[0].label
+    assert f"R^2 = {expected_r2:.3f}" in txt_guides[0].label
+    assert "R^2 = 0.986" in txt_guides[0].label
+
+    # Mismatched external y_residual must NOT fabricate an R^2 from incompatible residuals
+    bad_res_spec = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "x": [1.0, 2.0, 3.0, 4.0],
+            "y": [1.1, 2.1, 3.1, 4.1],
+            "y_fit": [1.0, 2.0, 3.0, 4.0],
+            "y_residual": [5.0, -5.0, 5.0, -5.0],
+        }
+    )
+    assert "r2" not in bad_res_spec.summary_metrics
 
 
 @pytest.mark.parametrize("item", build_part8_specs(), ids=lambda it: it["jpg"])

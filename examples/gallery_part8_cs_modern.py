@@ -139,7 +139,7 @@ def build_part8_entries() -> List[Dict[str, Any]]:
             "style_overrides": _cs_style(grid="xy"),
             "title": "P12B_Scaling_Law_Fit", "locale": "en",
             "model": "linear", "ci_level": 0.95, "color": "#2563EB",
-            "scatter_name": "Iso-FLOP Runs", "fit_name": "Power-Law Fit (95% CI)",
+            "scatter_name": "Iso-FLOP Runs", "fit_name": "Linear Fit vs log_{10}(C) (95% CI)",
             "x_label": "Compute log_{10}(FLOPs)", "y_label": "Test Loss L(C)",
             "marker_style": "circle_solid", "marker_size_pt": 8.0, "legend_style": "corner_upper_right",
         },

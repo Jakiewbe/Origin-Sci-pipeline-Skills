@@ -616,8 +616,8 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 <a id="plate-12"></a>
 
-#### 拼版 12 · CS / LLM / 深度学习现代顶会风（NeurIPS / ICLR 审美 · 原生 `.opju` 可编辑）
-<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 141.7 mm</code> · Arial Bold <code>A–I</code>（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代扁平柱 + 95% CI 与增益阴影）</sub>
+#### 拼版 12 · CS / LLM / 深度学习现代顶会风（NeurIPS / ICLR 审美 · OriginPro 2024 实机渲染）
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 141.7 mm</code> · Arial Bold <code>A–I</code>（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代扁平柱 + 95% CI 与增益阴影；展示版为单图栅格拼版以控制仓库体积，各子图设 <code>build_opju: true</code> 即可输出曲线级可编辑 `.opju`）</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_cs_neurips.jpg" alt="Arial modern NeurIPS/ICLR CS and LLM 9-panel composite plate A-I" width="96%" />
@@ -628,8 +628,8 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 <a id="plate-13"></a>
 
-#### 拼版 13 · 系统架构、强化学习与算法现代顶会风（OSDI / SIGCOMM / ICML 审美 · 原生 `.opju` 可编辑）
-<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 143.2 mm</code> · Arial Bold <code>A–I</code>（开放 L 轴 + 淡灰虚线网格 + 无粗黑边 100% 堆叠柱 + 膝点插图与 L 型 KDE）</sub>
+#### 拼版 13 · 系统架构、强化学习与算法现代顶会风（OSDI / SIGCOMM / ICML 审美 · OriginPro 2024 实机渲染）
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 143.2 mm</code> · Arial Bold <code>A–I</code>（开放 L 轴 + 淡灰虚线网格 + 无粗黑边 100% 堆叠柱 + 膝点插图与 L 型 KDE；各子图设 <code>build_opju: true</code> 即可输出曲线级可编辑 `.opju`）</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_cs_systems.jpg" alt="Arial modern OSDI/SIGCOMM systems, RL and algorithms 9-panel composite plate A-I" width="96%" />

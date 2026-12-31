@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "originsci-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "OriginSci MCP adapter & zero-friction CLI launcher for publication-grade OriginPro scientific plotting and safe .opju editing."
 readme = "integrations/originsci_mcp/README.md"
 license = { text = "MIT" }
