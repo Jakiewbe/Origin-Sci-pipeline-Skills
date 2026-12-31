@@ -1370,6 +1370,7 @@ def _recommend_table_chart(
                                             "panel_id": "panel_a",
                                             "x_axis": {"label": _bk_name, **({"unit": _bk_unit} if _bk_unit else {})},
                                             "y1_axis": _alt_y1_ax,
+                                            **({"legend_style": "none"} if len(_band_ys_cand) > 12 else {}),
                                             "layers": [
                                                 {
                                                     "mark": "line_scatter",
@@ -1377,7 +1378,7 @@ def _recommend_table_chart(
                                                     **({"sheet": sheet} if sheet not in (None, 0, "0") else {}),
                                                     "x_col": _bk_name,
                                                     "marker_style": "none",
-                                                    "series": [{"name": c["name"], "y_col": c["name"]} for c in _band_ys_cand[:12]],
+                                                    "series": [{"name": c["name"], "y_col": c["name"]} for c in _band_ys_cand],
                                                 }
                                             ],
                                         }
@@ -2915,6 +2916,18 @@ def _preload_grammar_config_data_impl(
 
     # 8b. band_structure (strict row order & coordinate alignment; zero silent row drops)
     if mode == "band_structure":
+        _k_col_hdr_re = re.compile(
+            r"^(?:k(?:[_\-\s]?(?:dist|path|coord|point|vec|val))?|kpt|wave[_\-\s]?vector|x|coord)(?:\s*[\(\[].*[\)\]])?$",
+            re.I,
+        )
+        _idx_col_hdr_re = re.compile(
+            r"^(?:row[_\-\s]?(?:idx|id|num|no)|index|idx|id|unnamed:\s*\d+|序号|编号)$",
+            re.I,
+        )
+        _dos_e_col_hdr_re = re.compile(
+            r"^(?:e(?:nergy)?(?:[_\-\s]?(?:ev|mev|ef|rel))?|e\s*-\s*e[_]?f|freq(?:uency)?|omega|wavenumber|ν|ω)(?:\s*[\(\[].*[\)\]])?$",
+            re.I,
+        )
         inp_b = work_cfg.get("input_file")
         if inp_b and (work_cfg.get("k") is None or (work_cfg.get("bands") is None and not any(isinstance(g, dict) and g.get("bands") for g in (work_cfg.get("band_groups") or [])))):
             df_b = _load_plain_tabular_sheet_cached(
@@ -2923,7 +2936,44 @@ def _preload_grammar_config_data_impl(
                 header_row=work_cfg.get("header_row", 0),
             )
             loaded_tables[str(inp_b)] = df_b
-            k_col_spec = work_cfg.get("k_col") if work_cfg.get("k_col") is not None else work_cfg.get("x_col", 0)
+            if work_cfg.get("k_col") is not None:
+                k_col_spec: Any = work_cfg["k_col"]
+            elif work_cfg.get("x_col") is not None:
+                k_col_spec = work_cfg["x_col"]
+            else:
+                explicit_primary_bcols: set[Any] = set()
+                if isinstance(work_cfg.get("band_cols"), list):
+                    for cs in work_cfg["band_cols"]:
+                        try:
+                            explicit_primary_bcols.add(tc.resolve_column(df_b, cs))
+                        except Exception:
+                            pass
+                if isinstance(work_cfg.get("band_groups"), list):
+                    for g_it_k in work_cfg["band_groups"]:
+                        if isinstance(g_it_k, dict) and not g_it_k.get("file"):
+                            for cs in (g_it_k.get("cols") or g_it_k.get("band_cols") or []):
+                                try:
+                                    explicit_primary_bcols.add(tc.resolve_column(df_b, cs))
+                                except Exception:
+                                    pass
+                col0_b = df_b.columns[0]
+                if _idx_col_hdr_re.match(str(col0_b).strip()) or col0_b in explicit_primary_bcols:
+                    k_pool_p = [
+                        c
+                        for c in df_b.columns
+                        if c not in explicit_primary_bcols
+                        and not _idx_col_hdr_re.match(str(c).strip())
+                        and _k_col_hdr_re.match(str(c).strip())
+                    ]
+                    if len(k_pool_p) == 1:
+                        k_col_spec = k_pool_p[0]
+                    else:
+                        raise ValueError(
+                            f"band_structure primary table leading column '{col0_b}' is an index or band column "
+                            f"and no unique k-coordinate column could be inferred (candidates={k_pool_p}); specify 'k_col' explicitly."
+                        )
+                else:
+                    k_col_spec = 0
             k_col_name = tc.resolve_column(df_b, k_col_spec)
             k_num = pd.to_numeric(df_b[k_col_name], errors="coerce")
             if k_num.isna().any():
@@ -2953,14 +3003,6 @@ def _preload_grammar_config_data_impl(
                         "band_structure specifies both inline 'k' and 'input_file' with mismatched k-coordinates."
                     )
 
-            _k_col_hdr_re = re.compile(
-                r"^(?:k(?:[_\-\s]?(?:dist|path|coord|point|vec|val))?|kpt|wave[_\-\s]?vector|x|coord)(?:\s*[\(\[].*[\)\]])?$",
-                re.I,
-            )
-            _idx_col_hdr_re = re.compile(
-                r"^(?:row[_\-\s]?(?:idx|id|num|no)|index|idx|id|unnamed:\s*\d+|序号|编号)$",
-                re.I,
-            )
             loaded_band_col_names: List[str] = []
 
             raw_grps_b = work_cfg.get("band_groups")
@@ -3092,14 +3134,26 @@ def _preload_grammar_config_data_impl(
                 if len(_raw_bu) == len(loaded_band_col_names) and len(_nonempty_bu) == 1:
                     _hdr_u_b = _raw_bu[0]
                     _hdr_uk_b = next(iter(_nonempty_bu))
-                    if work_cfg.get("energy_unit") is None and work_cfg.get("y_unit") is None:
+                    _cfg_eu_s = str(work_cfg.get("energy_unit") or "").strip()
+                    _cfg_yu_s = str(work_cfg.get("y_unit") or "").strip()
+                    _, _ylbl_u_b, _ylbl_uk_b = _parse_header_label_unit(str(work_cfg.get("y_label") or ""))
+                    if _cfg_eu_s and _canonicalize_unit_key(_cfg_eu_s) != _hdr_uk_b:
+                        raise ValueError(
+                            f"band_structure config energy_unit ({_cfg_eu_s!r}) conflicts with source band column unit ({_hdr_u_b!r})."
+                        )
+                    if _cfg_yu_s and _canonicalize_unit_key(_cfg_yu_s) != _hdr_uk_b:
+                        raise ValueError(
+                            f"band_structure config y_unit ({_cfg_yu_s!r}) conflicts with source band column unit ({_hdr_u_b!r})."
+                        )
+                    if _ylbl_uk_b and _ylbl_uk_b != _hdr_uk_b:
+                        raise ValueError(
+                            f"band_structure config y_label ({work_cfg.get('y_label')!r}) embeds unit ({_ylbl_u_b!r}) "
+                            f"which conflicts with source band column unit ({_hdr_u_b!r})."
+                        )
+                    if not _cfg_eu_s and not _cfg_yu_s:
                         work_cfg["energy_unit"] = _hdr_u_b
-                    else:
-                        _cfg_eu_s = str(work_cfg.get("energy_unit") or work_cfg.get("y_unit") or "").strip()
-                        if _cfg_eu_s and _canonicalize_unit_key(_cfg_eu_s) != _hdr_uk_b:
-                            raise ValueError(
-                                f"band_structure config unit ({_cfg_eu_s!r}) conflicts with source band column unit ({_hdr_u_b!r})."
-                            )
+                        if work_cfg.get("y_unit") is not None and not _cfg_yu_s:
+                            work_cfg.pop("y_unit", None)
 
         dos_blk = work_cfg.get("dos")
         if isinstance(dos_blk, dict) and dos_blk.get("input_file"):
@@ -3109,18 +3163,53 @@ def _preload_grammar_config_data_impl(
                 header_row=dos_blk.get("header_row", 0),
             )
             loaded_tables[str(dos_blk["input_file"])] = df_d
-            e_col_spec = dos_blk.get("energy_col") if dos_blk.get("energy_col") is not None else 0
+            if dos_blk.get("energy_col") is not None:
+                e_col_spec: Any = dos_blk["energy_col"]
+            else:
+                explicit_dos_cols: set[Any] = set()
+                if isinstance(dos_blk.get("cols"), list):
+                    for dc in dos_blk["cols"]:
+                        try:
+                            explicit_dos_cols.add(tc.resolve_column(df_d, dc))
+                        except Exception:
+                            pass
+                if isinstance(dos_blk.get("series"), list):
+                    for ds_k in dos_blk["series"]:
+                        if isinstance(ds_k, dict):
+                            cref_k = ds_k.get("col") if ds_k.get("col") is not None else (ds_k.get("y_col") if ds_k.get("y_col") is not None else ds_k.get("name"))
+                            if cref_k is not None:
+                                try:
+                                    explicit_dos_cols.add(tc.resolve_column(df_d, cref_k))
+                                except Exception:
+                                    pass
+                d_col0 = df_d.columns[0]
+                if _idx_col_hdr_re.match(str(d_col0).strip()) or d_col0 in explicit_dos_cols:
+                    e_cands_d = [
+                        c
+                        for c in df_d.columns
+                        if c not in explicit_dos_cols
+                        and not _idx_col_hdr_re.match(str(c).strip())
+                        and _dos_e_col_hdr_re.match(str(c).strip())
+                    ]
+                    if len(e_cands_d) == 1:
+                        e_col_spec = e_cands_d[0]
+                    else:
+                        raise ValueError(
+                            f"band_structure dos leading column '{d_col0}' is an index or data column "
+                            f"and no unique energy column could be inferred (candidates={e_cands_d}); specify 'dos.energy_col' explicitly."
+                        )
+                else:
+                    e_col_spec = 0
             e_col_nm = tc.resolve_column(df_d, e_col_spec)
             _, _dos_hdr_u, _dos_hdr_uk = _parse_header_label_unit(str(e_col_nm))
             if _dos_hdr_u:
-                if dos_blk.get("energy_unit") is None:
+                _cfg_du_s = str(dos_blk.get("energy_unit") or "").strip()
+                if not _cfg_du_s:
                     dos_blk["energy_unit"] = _dos_hdr_u
-                else:
-                    _cfg_du_s = str(dos_blk.get("energy_unit") or "").strip()
-                    if _cfg_du_s and _canonicalize_unit_key(_cfg_du_s) != _dos_hdr_uk:
-                        raise ValueError(
-                            f"band_structure dos.energy_unit ({_cfg_du_s!r}) conflicts with DOS energy column unit ({_dos_hdr_u!r})."
-                        )
+                elif _canonicalize_unit_key(_cfg_du_s) != _dos_hdr_uk:
+                    raise ValueError(
+                        f"band_structure dos.energy_unit ({_cfg_du_s!r}) conflicts with DOS energy column unit ({_dos_hdr_u!r})."
+                    )
             e_num = pd.to_numeric(df_d[e_col_nm], errors="coerce")
             if e_num.isna().any():
                 bad_rows_e = [int(i) for i in e_num.index[e_num.isna()].tolist()[:5]]
@@ -3158,7 +3247,21 @@ def _preload_grammar_config_data_impl(
                             rc_d = tc.resolve_column(df_dv, col_ref)
                             ds_it["values"] = pd.to_numeric(df_dv[rc_d], errors="coerce").astype(float).tolist()
             else:
-                d_cols = dos_blk.get("cols") if dos_blk.get("cols") is not None else [c for c in df_dv.columns if c != e_col_nm]
+                if dos_blk.get("cols") is not None:
+                    d_cols = dos_blk["cols"]
+                else:
+                    rem_d = [c for c in df_dv.columns if c != e_col_nm]
+                    bad_non_dos = [
+                        str(c)
+                        for c in rem_d
+                        if _idx_col_hdr_re.match(str(c).strip()) or _k_col_hdr_re.match(str(c).strip())
+                    ]
+                    if bad_non_dos:
+                        raise ValueError(
+                            f"band_structure dos table contains non-DOS index/coordinate column(s) {bad_non_dos} "
+                            "while 'dos.cols'/'dos.series' was omitted; specify explicit 'dos.cols' or 'dos.series'."
+                        )
+                    d_cols = rem_d
                 dos_blk["series"] = [
                     {
                         "name": str(tc.resolve_column(df_dv, dc)),

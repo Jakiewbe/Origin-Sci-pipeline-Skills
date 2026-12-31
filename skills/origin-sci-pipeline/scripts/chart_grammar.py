@@ -1296,6 +1296,19 @@ class PanelSpec:
             self.z_axis.validate()
         for ly in self.layers:
             ly.validate()
+        if any(ly.mark == "matrix_heatmap" for ly in self.layers):
+            if self.x_axis.tick_positions is not None or self.y1_axis.tick_positions is not None:
+                raise ValueError(
+                    f"PanelSpec '{self.panel_id}': matrix_heatmap uses categorical grid cells and cannot use quantitative tick_positions."
+                )
+        if any(
+            ly.mark == "contour_pseudocolor" and any(s.meta.get("state_labels") for s in ly.series)
+            for ly in self.layers
+        ):
+            if self.y1_axis.tick_positions is not None:
+                raise ValueError(
+                    f"PanelSpec '{self.panel_id}': contour_pseudocolor with state_labels cannot combine y1_axis.tick_positions."
+                )
         for ins in self.insets:
             ins.validate()
         for gd in self.guides:
@@ -6543,18 +6556,33 @@ def _compile_roc_pr_curve(
     best_opt: Optional[Tuple[float, float, str, str]] = None
     best_auc = -1.0
 
+    def _has_valid_pr_record(rec_m: Dict[str, Any]) -> bool:
+        rec_seq = rec_m.get("recall")
+        prec_seq = rec_m.get("precision")
+        auprc_m = rec_m.get("auprc")
+        return bool(
+            auprc_m is not None
+            and math.isfinite(float(auprc_m))
+            and isinstance(rec_seq, (list, tuple))
+            and isinstance(prec_seq, (list, tuple))
+            and len(rec_seq) >= 2
+            and len(rec_seq) == len(prec_seq)
+        )
+
+    def _curve_pos_rate(rec_m: Dict[str, Any]) -> float:
+        raw_pr = rec_m.get("pos_rate")
+        return float(raw_pr) if (raw_pr is not None and math.isfinite(float(raw_pr))) else 0.5
+
+    all_pr_rates = [_curve_pos_rate(rec_m) for rec_m in curves_list] if curves_list else [0.5]
+    has_heterogeneous_pr_rates = bool(
+        curve_kind == "pr" and len(all_pr_rates) >= 2 and (max(all_pr_rates) - min(all_pr_rates)) > 1e-6
+    )
+
     # Select highest-performing model by AUROC (for ROC) or genuine AUPRC (for PR; never mix ROC-only fallback AUROC into PR ranking).
     best_fill_idx: Optional[int] = None
     if bool(cfg.get("fill_top_model", False)) and curves_list:
         if curve_kind == "pr":
-            pr_candidates = [
-                i_m
-                for i_m, rec_m in enumerate(curves_list)
-                if rec_m.get("auprc") is not None
-                and bool(rec_m.get("recall"))
-                and bool(rec_m.get("precision"))
-                and math.isfinite(float(rec_m["auprc"]))
-            ]
+            pr_candidates = [i_m for i_m, rec_m in enumerate(curves_list) if _has_valid_pr_record(rec_m)]
             if pr_candidates:
                 best_fill_idx = max(pr_candidates, key=lambda i_m: (float(curves_list[i_m]["auprc"]), -i_m))
         else:
@@ -6573,11 +6601,12 @@ def _compile_roc_pr_curve(
         ci_lo = c_rec.get("ci_low")
         ci_hi = c_rec.get("ci_high")
         auprc = c_rec.get("auprc")
+        has_real_pr = _has_valid_pr_record(c_rec)
 
         if curve_kind == "pr":
-            xv = _as_float_list(c_rec.get("recall") or c_rec.get("fpr"), f"models[{idx}].recall") or [0.0, 1.0]
-            yv = _as_float_list(c_rec.get("precision") or c_rec.get("tpr"), f"models[{idx}].precision") or [1.0, 0.5]
-            metric_val = float(auprc) if auprc is not None else auroc
+            xv = _as_float_list(c_rec.get("recall") if has_real_pr else c_rec.get("fpr"), f"models[{idx}].recall") or [0.0, 1.0]
+            yv = _as_float_list(c_rec.get("precision") if has_real_pr else c_rec.get("tpr"), f"models[{idx}].precision") or [1.0, 0.5]
+            metric_val = float(auprc) if has_real_pr else auroc
             disp_nm = f"{m_nm} (AUPRC = {metric_val:.3f})"
         else:
             xv = _as_float_list(c_rec.get("fpr"), f"models[{idx}].fpr") or [0.0, 1.0]
@@ -6589,11 +6618,6 @@ def _compile_roc_pr_curve(
                     best_auc = auroc
                     best_opt = (float(opt_d["fpr"]), float(opt_d["tpr"]), c_hex, m_nm)
 
-        has_real_pr = bool(
-            auprc is not None
-            and c_rec.get("recall") is not None
-            and c_rec.get("precision") is not None
-        )
         manual_fill_req = bool(norm_models[idx].get("fill_to_baseline"))
         raw_model_fa = norm_models[idx].get("fill_alpha")
         has_pos_model_fa = (
@@ -6604,7 +6628,7 @@ def _compile_roc_pr_curve(
         if curve_kind == "pr" and (manual_fill_req or has_pos_model_fa) and not has_real_pr:
             raise ValueError(
                 f"roc_pr_curve(curve_kind='pr'): model {m_nm!r} requests area shading (fill_to_baseline/fill_alpha) "
-                "but has no precision-recall curve data (only ROC fpr/tpr); refusing to shade ROC fallback as PR."
+                "but has no valid precision-recall curve data (requires >=2 finite recall/precision points); refusing to shade ROC fallback as PR."
             )
         fill_flag = bool(
             manual_fill_req
@@ -6620,7 +6644,7 @@ def _compile_roc_pr_curve(
             if curve_kind == "roc":
                 shade_lo = [round(min(float(yi), float(xi)), 6) for xi, yi in zip(xv, yv)]
             else:
-                pos_r_b = float(c_rec.get("pos_rate") or 0.5)
+                pos_r_b = _curve_pos_rate(c_rec)
                 shade_lo = [round(min(float(yi), pos_r_b), 6) for yi in yv]
             shade_hi = [float(yi) for yi in yv]
         series_specs.append(
@@ -6678,19 +6702,37 @@ def _compile_roc_pr_curve(
                 )
             )
     else:
-        pos_rate = float(curves_list[0].get("pos_rate") or 0.5) if curves_list else 0.5
-        series_specs.append(
-            SeriesSpec(
-                name="Baseline",
-                x=[0.0, 1.0],
-                y=[pos_rate, pos_rate],
-                color="#888888",
-                line_style="dashed",
-                line_width_pt=max(0.8, round(base_lw * 0.52, 2)),
-                marker_style="none",
-                meta={"skip_legend": True, "is_chance_line": True},
+        if has_heterogeneous_pr_rates:
+            for idx_b, c_rec_b in enumerate(curves_list):
+                m_pr = _curve_pos_rate(c_rec_b)
+                m_nm_b = str(c_rec_b.get("name", norm_models[idx_b]["name"]))
+                m_col_b = ot.normalize_hex(str(c_rec_b.get("color") or norm_models[idx_b]["color"]))
+                series_specs.append(
+                    SeriesSpec(
+                        name=f"{m_nm_b} Baseline",
+                        x=[0.0, 1.0],
+                        y=[m_pr, m_pr],
+                        color=m_col_b,
+                        line_style="dashed",
+                        line_width_pt=max(0.8, round(base_lw * 0.52, 2)),
+                        marker_style="none",
+                        meta={"skip_legend": True, "is_chance_line": True, "baseline_for": m_nm_b, "pos_rate": m_pr},
+                    )
+                )
+        else:
+            pos_rate = all_pr_rates[0] if all_pr_rates else 0.5
+            series_specs.append(
+                SeriesSpec(
+                    name="Baseline",
+                    x=[0.0, 1.0],
+                    y=[pos_rate, pos_rate],
+                    color="#888888",
+                    line_style="dashed",
+                    line_width_pt=max(0.8, round(base_lw * 0.52, 2)),
+                    marker_style="none",
+                    meta={"skip_legend": True, "is_chance_line": True, "pos_rate": pos_rate},
+                )
             )
-        )
 
     layer = LayerSpec(
         layer_id="roc_pr_main",
@@ -8766,8 +8808,7 @@ def _compile_parity_residual_plot(
         is_identity_parity = False
         if x_m_a is not None and x_m_a.size > 0:
             x_span_p = float(_np.max(x_m_a) - _np.min(x_m_a))
-            x_mag_p = float(_np.max(_np.abs(x_m_a)))
-            id_tol_p = max(1e-9 * x_span_p, 1e-14 * x_mag_p) if x_span_p > 0.0 else max(1e-12, 1e-14 * x_mag_p)
+            id_tol_p = 1e-9 * x_span_p if x_span_p > 0.0 else 0.0
             is_identity_parity = bool(float(_np.max(_np.abs(y_f_a - x_m_a))) <= id_tol_p)
         if raw_mref == "x":
             if x_m_a is None or not is_identity_parity:
@@ -8787,11 +8828,8 @@ def _compile_parity_residual_plot(
             float(_np.max(_np.abs(pair_err_a))) if pair_err_a.size else 0.0,
             float(_np.max(_np.abs(res_arr))) if res_arr.size else 0.0,
         )
-        val_mag_p = max(
-            float(_np.max(_np.abs(y_m_a))) if y_m_a.size else 0.0,
-            float(_np.max(_np.abs(y_f_a))) if y_f_a.size else 0.0,
-        )
-        res_cmp_tol_p = max(1e-6 * err_scale_p, 1e-14 * val_mag_p)
+        # Scale residual consistency tolerance strictly to residual magnitude (never bloated by large 1e15 offsets)
+        res_cmp_tol_p = (1e-6 * err_scale_p) if err_scale_p > 0.0 else 0.0
         ext_res_consistent = (
             cfg.get("y_residual") is None
             or (
@@ -8804,9 +8842,12 @@ def _compile_parity_residual_plot(
             )
         )
         if ext_res_consistent:
-            y_ref_span = float(_np.max(y_ref_a) - _np.min(y_ref_a)) if y_ref_a.size else 0.0
+            # Two-pass shifted variance avoids catastrophic cancellation on large-offset data (e.g. 1e15 + 0.125)
+            y_ref_shifted = y_ref_a - float(_np.min(y_ref_a)) if y_ref_a.size else y_ref_a
+            y_ref_span = float(_np.max(y_ref_shifted)) if y_ref_shifted.size else 0.0
             if y_ref_span > 0.0:
-                ss_tot = float(_np.sum((y_ref_a - float(_np.mean(y_ref_a))) ** 2))
+                y_ref_centered = y_ref_shifted - float(_np.mean(y_ref_shifted))
+                ss_tot = float(_np.sum(y_ref_centered * y_ref_centered))
                 ss_res = float(_np.sum(res_arr * res_arr))
                 if ss_tot > 0.0:
                     r2_val = 1.0 - (ss_res / ss_tot)
@@ -9085,20 +9126,34 @@ def _compile_band_structure(
     locale = str(cfg.get("locale") or "en")
     palette = list(theme.get("series_palette") or ot.DEFAULT_PALETTE)
 
+    def _norm_band_unit_key(u_txt: str) -> str:
+        s_u = str(u_txt or "").strip()
+        if not s_u:
+            return ""
+        s_u = s_u.replace("μ", "µ")
+        if s_u == "ueV":
+            return "µeV"
+        if s_u in ("cm-1", "cm⁻¹"):
+            return "cm^-1"
+        return s_u
+
     # 1. Resolve physical unit BEFORE energy_reference so phonon/dispersion units (THz, cm^-1) never default to E - E_F
     raw_energy_unit = cfg.get("energy_unit")
     raw_y_unit = cfg.get("y_unit")
+    eu_explicit = str(raw_energy_unit).strip() if (raw_energy_unit is not None and str(raw_energy_unit).strip()) else ""
     y_unit_explicit = str(raw_y_unit).strip() if (raw_y_unit is not None and str(raw_y_unit).strip()) else ""
-    if raw_energy_unit is not None:
-        energy_unit = str(raw_energy_unit).strip()
+    if eu_explicit and y_unit_explicit and _norm_band_unit_key(eu_explicit) != _norm_band_unit_key(y_unit_explicit):
+        raise ValueError(
+            f"band_structure conflicting y_unit ({y_unit_explicit!r}) and energy_unit ({eu_explicit!r}); units must match exactly."
+        )
+    if eu_explicit:
+        energy_unit = eu_explicit
     elif y_unit_explicit:
         energy_unit = y_unit_explicit
+    elif raw_energy_unit is not None:
+        energy_unit = ""
     else:
         energy_unit = "eV"
-    if y_unit_explicit and energy_unit and y_unit_explicit != energy_unit:
-        raise ValueError(
-            f"band_structure conflicting y_unit ({y_unit_explicit!r}) and energy_unit ({energy_unit!r}); units must match exactly."
-        )
     is_non_energy_disp = energy_unit in _NON_ENERGY_DISPERSION_UNITS
 
     # Strict energy reference & Fermi-shift contract (zero silent double-subtraction)
@@ -9135,8 +9190,16 @@ def _compile_band_structure(
     raw_y_lbl = cfg.get("y_label")
     if raw_y_lbl is not None and str(raw_y_lbl).strip():
         y_label_str = str(raw_y_lbl).strip()
-        # Preserve explicit y_unit; otherwise attach energy_unit unless y_label already embeds a bracketed unit
-        _lbl_has_unit = bool(re.search(r"[\(\[][^()\[\]]+[\)\]]\s*$", y_label_str))
+        # Reject conflicting embedded unit inside y_label (e.g. y_label="Energy (eV)" with energy_unit="meV")
+        _m_lbl_u = re.search(r"[\(\[]([^()\[\]]+)[\)\]]\s*$", y_label_str)
+        _lbl_has_unit = bool(_m_lbl_u)
+        if _m_lbl_u and energy_unit:
+            _lbl_u_tok = _m_lbl_u.group(1).strip()
+            if _lbl_u_tok and _norm_band_unit_key(_lbl_u_tok) != _norm_band_unit_key(energy_unit):
+                raise ValueError(
+                    f"band_structure y_label {y_label_str!r} embeds unit {_lbl_u_tok!r} "
+                    f"which conflicts with energy_unit ({energy_unit!r})."
+                )
         y_unit_str = (y_unit_explicit or (None if _lbl_has_unit else (energy_unit or None)))
     else:
         if raw_ref in ("fermi_relative", "absolute"):
@@ -9605,8 +9668,17 @@ def _compile_band_structure(
     # 6. Optional coupled right-hand DOS / PDOS panel sharing energy Y-axis
     dos_cfg = cfg.get("dos")
     if isinstance(dos_cfg, dict) and (dos_cfg.get("series") or dos_cfg.get("energy")):
-        dos_unit = str(dos_cfg.get("energy_unit", energy_unit)).strip()
-        if dos_unit and energy_unit and dos_unit != energy_unit:
+        raw_dos_u = dos_cfg.get("energy_unit")
+        if raw_dos_u is not None:
+            dos_unit = str(raw_dos_u).strip()
+            if not dos_unit and energy_unit:
+                raise ValueError(
+                    f"ERR_SHARED_AXIS_CONFLICT: DOS energy_unit ('') cannot be blank when band_structure energy_unit is {energy_unit!r}; "
+                    f"omit dos.energy_unit to inherit or specify {energy_unit!r}."
+                )
+        else:
+            dos_unit = energy_unit
+        if dos_unit and energy_unit and _norm_band_unit_key(dos_unit) != _norm_band_unit_key(energy_unit):
             raise ValueError(
                 f"ERR_SHARED_AXIS_CONFLICT: DOS energy_unit ({dos_unit!r}) != band_structure energy_unit ({energy_unit!r})."
             )

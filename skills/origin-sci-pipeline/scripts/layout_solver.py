@@ -1107,10 +1107,27 @@ def solve_figure_layout_inches(
                     )
 
         explicit_step = next((float(ax.major_step) for ax in ax_list if ax.major_step is not None), None)
-        if grp_tpos is not None and explicit_step is not None:
-            raise ValueError(
-                f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} cannot combine explicit major_step={explicit_step} with custom tick_positions."
-            )
+        if grp_tpos is not None:
+            if explicit_step is not None:
+                raise ValueError(
+                    f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} cannot combine explicit major_step={explicit_step} with custom tick_positions."
+                )
+            if any(bool(getattr(ax, "breaks", None)) for ax in ax_list):
+                raise ValueError(
+                    f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} cannot combine custom tick_positions with axis breaks."
+                )
+            if any(getattr(ax, "linked_top", None) is not None for ax in ax_list):
+                raise ValueError(
+                    f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} cannot combine custom tick_positions with linked_top."
+                )
+            if scale != "linear":
+                raise ValueError(
+                    f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} custom tick_positions requires scale='linear', got {scale!r}."
+                )
+            if kind == "categorical":
+                raise ValueError(
+                    f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} cannot combine custom tick_positions with axis_kind='categorical'."
+                )
         if explicit_lims:
             lo_f, hi_f = explicit_lims[0]
             if grp_tpos is not None:

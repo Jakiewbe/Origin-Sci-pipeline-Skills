@@ -103,6 +103,13 @@ def build_part8_entries() -> List[Dict[str, Any]]:
     # Exact two-sided 95% Student-t critical value for df = 4 (n_seeds = 5): t_{0.975, 4} = 2.7764451051977987
     _T95_DF4 = 2.7764451051977987
 
+    def _student_t_crit_95(df: int) -> float:
+        if df == 4:
+            return _T95_DF4
+        from scipy import stats as _sp_stats
+
+        return float(_sp_stats.t.ppf(0.975, df=df))
+
     def _simulate_seed_mean_ci95(
         base_curve: np.ndarray,
         noise_scale: np.ndarray,
@@ -112,6 +119,8 @@ def build_part8_entries() -> List[Dict[str, Any]]:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Generate `n_seeds` correlated synthetic seed trajectories on an isolated RNG stream
         and compute exact unclipped sample mean +/- Student-t 95% CI (without shifting shared `rng`)."""
+        if type(n_seeds) is not int or n_seeds < 2:
+            raise ValueError(f"n_seeds must be an integer >= 2, got {n_seeds!r}")
         ci_rng = np.random.default_rng(int(seed_id))
         n_pts = base_curve.size
         runs = np.empty((n_seeds, n_pts), dtype=float)
@@ -126,7 +135,7 @@ def build_part8_entries() -> List[Dict[str, Any]]:
             runs[s_i] = base_curve + noise_scale * (0.65 * ar + seed_offset)
         mean_c = runs.mean(axis=0)
         sem_c = runs.std(axis=0, ddof=1) / np.sqrt(float(n_seeds))
-        ci_hw = _T95_DF4 * sem_c
+        ci_hw = _student_t_crit_95(n_seeds - 1) * sem_c
         return mean_c, mean_c - ci_hw, mean_c + ci_hw
 
     toks = np.linspace(20.0, 1000.0, 42)

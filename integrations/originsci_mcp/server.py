@@ -2132,9 +2132,8 @@ def scaffold_plot_config(mode: str = "chart_grammar", data_path: str = "", data_
             elif cfg.get("mode") == "band_structure":
                 cfg["input_file"] = norm_dp
                 cfg["energy_reference"] = "as_provided"
-                cfg["energy_unit"] = ""
                 cfg["fermi_line"] = False
-                for _demo_k in ("k", "bands", "k_path", "y_limits", "energy_limits"):
+                for _demo_k in ("k", "bands", "k_path", "y_limits", "energy_limits", "energy_unit", "y_unit"):
                     cfg.pop(_demo_k, None)
             elif "file_path" in cfg:
                 cfg["file_path"] = norm_dp
@@ -2732,6 +2731,30 @@ def render_batch(
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="render_batch", params=params, t0=t0)
 
 
+def _cleanup_export_dir_safe(out_dir: Path) -> None:
+    """Remove only SciOrigin-owned temp/lock artifacts and remove `out_dir` iff completely empty.
+    Never deletes concurrently created or protected user files (`.opju`, `.tif`, `.png`, `.pptx`, etc.)."""
+    if not out_dir.exists() or out_dir.is_symlink() or not out_dir.is_dir():
+        return
+    try:
+        for child in list(out_dir.iterdir()):
+            if child.is_symlink():
+                continue
+            if child.is_file() and (".tmp" in child.name or child.name == ".sciorigin_delivery.lock"):
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+            elif child.is_dir() and child.name == "_qa_previews":
+                try:
+                    child.rmdir()
+                except OSError:
+                    pass
+        out_dir.rmdir()
+    except OSError:
+        pass
+
+
 @server.tool(
     name="export_compose",
     description=(
@@ -2853,7 +2876,7 @@ def export_compose(
                 payload = _run_cli(cli_args, use_persistent_worker=True)
         except Exception:
             if out_dir_created:
-                shutil.rmtree(out_dir, ignore_errors=True)
+                _cleanup_export_dir_safe(out_dir)
             raise
         finally:
             if stage_dir_created:
@@ -2862,7 +2885,7 @@ def export_compose(
         assert out_img is not None
 
         if payload.get("status") != "success":
-            shutil.rmtree(out_dir, ignore_errors=True)
+            _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         ws_real = ws_root.resolve()
@@ -2991,19 +3014,38 @@ def sync_layout(
             )
 
         def _recover_committed_sync_payload(err_payload: Dict[str, Any]) -> Optional[CallToolResult]:
+            # Never contradict an explicit native uncommitted status or protected-target collision.
+            if err_payload.get("opju_committed") is False:
+                return None
+            if err_payload.get("error_code") in (
+                "ERR_TARGET_EXISTS_PROTECTED",
+                "ERR_SYNC_LAYOUT_TARGET_MODIFIED",
+                "ERR_COMPOSE_SOURCE_MUTATED",
+                "ERR_REVISION_TAMPERED",
+                "ERR_TARGET_SYMLINK_FORBIDDEN",
+                "ERR_COMPOSE_SOURCE_ALIAS",
+            ):
+                return None
             if not _is_committed_file(out_opju):
                 return None
             assert out_opju is not None
-            # Both .opju and .tif are committed via OS-atomic replace in origin_native_ops; preserve committed artifacts.
-            tif_committed_ok = bool(export_tif) and _is_committed_file(out_tif) and not bool(err_payload.get("export_failed"))
-            if export_tif and out_tif is not None and out_tif.exists() and not out_tif.is_symlink() and out_tif.is_file():
-                if not tif_committed_ok:
-                    try:
-                        out_tif.unlink()
-                    except OSError:
-                        pass
+            exp_sha_out = str(err_payload.get("output_sha256") or "").strip().lower()
+            if exp_sha_out:
+                try:
+                    if hashlib.sha256(out_opju.read_bytes()).hexdigest().lower() != exp_sha_out:
+                        return None
+                except OSError:
+                    return None
+            # Both .opju and .tif are committed via OS-atomic replace in origin_native_ops; NEVER delete a
+            # pre-existing or concurrently created .tif (only clean owned .tmp leftovers).
+            tif_committed_ok = (
+                bool(export_tif)
+                and _is_committed_file(out_tif)
+                and not bool(err_payload.get("export_failed"))
+                and err_payload.get("export_error_code") != "ERR_TARGET_EXISTS_PROTECTED"
+            )
             for leftover in out_dir.iterdir():
-                if leftover != out_opju and (not tif_committed_ok or leftover != out_tif) and ".tmp" in leftover.name and leftover.is_file():
+                if leftover != out_opju and leftover != out_tif and ".tmp" in leftover.name and leftover.is_file():
                     try:
                         leftover.unlink()
                     except OSError:
@@ -3089,7 +3131,7 @@ def sync_layout(
                 )
                 if recovered is not None:
                     return recovered
-                shutil.rmtree(out_dir, ignore_errors=True)
+                _cleanup_export_dir_safe(out_dir)
             raise
         except Exception as exc:
             if out_dir_created:
@@ -3102,7 +3144,7 @@ def sync_layout(
                 )
                 if recovered is not None:
                     return recovered
-                shutil.rmtree(out_dir, ignore_errors=True)
+                _cleanup_export_dir_safe(out_dir)
             raise
         finally:
             if stage_dir_created:
@@ -3113,7 +3155,7 @@ def sync_layout(
             recovered = _recover_committed_sync_payload(payload)
             if recovered is not None:
                 return recovered
-            shutil.rmtree(out_dir, ignore_errors=True)
+            _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         payload["export_id"] = eid
@@ -3237,7 +3279,7 @@ def export_ppt(
                 payload = _run_cli(cli_args, use_persistent_worker=True)
         except Exception:
             if out_dir_created:
-                shutil.rmtree(out_dir, ignore_errors=True)
+                _cleanup_export_dir_safe(out_dir)
             raise
         finally:
             if stage_dir_created:
@@ -3246,7 +3288,7 @@ def export_ppt(
         assert out_pptx is not None
 
         if payload.get("status") != "success":
-            shutil.rmtree(out_dir, ignore_errors=True)
+            _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         payload["export_id"] = eid

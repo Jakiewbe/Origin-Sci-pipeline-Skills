@@ -1430,3 +1430,218 @@ def test_round4_invariants_index_cols_header_units_deconv_baseline_and_dual_y_au
     prev_dy = plotter.render_figure_spec_offline_preview(fig_dy_auto, tmp_path / "off_dy_auto")
     assert Path(prev_dy["qa_preview_jpg"]).is_file()
     assert any(min(lo, hi) <= 0.0 and max(lo, hi) >= 100.0 for lo, hi in captured_y2_lims)
+
+
+def test_round5_invariants_empty_units_index_cols_small_grid_interp_equal_aspect_contour_and_60band_alt(tmp_path: Path, monkeypatch):
+    import matplotlib.axes
+    import origin_renderer as ornd
+    import plotter
+
+    # 1. Blocker #2: empty y_unit="", dos.energy_unit="", and conflicting embedded y_label="Energy (eV)"
+    p_mev5 = tmp_path / "bands_mev5.csv"
+    p_dos_ev5 = tmp_path / "dos_ev5.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (meV)": [-100.0, -100.0, -150.0], "CB (meV)": [200.0, 200.0, 250.0]}).to_csv(p_mev5, index=False)
+    pd.DataFrame({"E (eV)": [-1.0, 0.0, 1.0], "Total": [0.2, 0.0, 0.5]}).to_csv(p_dos_ev5, index=False)
+
+    for blank_kw in ({"y_unit": ""}, {"energy_unit": ""}):
+        pre_blk, _, _, _ = rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r5_blk"),
+                "input_file": str(p_mev5),
+                "k_col": "k",
+                "band_cols": ["VB (meV)", "CB (meV)"],
+                "energy_reference": "fermi_relative",
+                "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 1}, "cbm": {"band": 1, "row": 1}},
+                **blank_kw,
+            },
+            [],
+        )
+        fig_blk = cg.compile_config_to_figure_spec(pre_blk)
+        assert abs(fig_blk.summary_metrics["bandgap_ev"] - 0.3) < 1e-12
+
+    pre_dos_conflict, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r5_dosu"),
+            "input_file": str(p_mev5),
+            "k_col": "k",
+            "band_cols": ["VB (meV)", "CB (meV)"],
+            "energy_reference": "fermi_relative",
+            "dos": {"input_file": str(p_dos_ev5), "energy_unit": ""},
+        },
+        [],
+    )
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        cg.compile_config_to_figure_spec(pre_dos_conflict)
+
+    with pytest.raises(ValueError, match="conflicts with source band column unit"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r5_ylbl"),
+                "input_file": str(p_mev5),
+                "k_col": "k",
+                "band_cols": ["VB (meV)", "CB (meV)"],
+                "y_label": "Energy (eV)",
+            },
+            [],
+        )
+
+    with pytest.raises(ValueError, match="embeds unit"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "energy_unit": "meV",
+                "y_label": "Energy (eV)",
+                "k": [0.0, 0.5, 1.0],
+                "bands": [[-100.0, -50.0, -100.0]],
+            }
+        )
+
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "energy_unit": "meV",
+                "k": [0.0, 0.5, 1.0],
+                "bands": [[-100.0, -50.0, -100.0]],
+                "dos": {"energy_unit": "", "energy": [-1.0, 0.0, 1.0], "series": [{"name": "T", "values": [1.0, 0.0, 1.0]}]},
+            }
+        )
+
+    # 2. Blocker #3: explicit band_cols with omitted k_col skips row_idx; DOS skips row_idx & rejects row_idx as DOS curve
+    p_ridx_b = tmp_path / "ridx_bands.csv"
+    p_ridx_d = tmp_path / "ridx_dos.csv"
+    pd.DataFrame({"row_idx": [0, 1, 2], "k": [0.0, 0.5, 1.0], "VB": [-1.0, -0.5, -1.0], "CB": [1.0, 0.8, 1.0]}).to_csv(p_ridx_b, index=False)
+    pd.DataFrame({"row_idx": [0, 1, 2], "E (eV)": [-1.0, 0.0, 1.0], "Total": [0.2, 0.0, 0.5]}).to_csv(p_ridx_d, index=False)
+
+    pre_ridx, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r5_ridx"),
+            "input_file": str(p_ridx_b),
+            "band_cols": ["VB", "CB"],
+            "dos": {"input_file": str(p_ridx_d), "cols": ["Total"]},
+        },
+        [],
+    )
+    assert np.allclose(pre_ridx["k"], [0.0, 0.5, 1.0])
+    assert np.allclose(pre_ridx["dos"]["energy"], [-1.0, 0.0, 1.0])
+
+    with pytest.raises(ValueError, match="non-DOS index/coordinate"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r5_dos_ridx"),
+                "input_file": str(p_ridx_b),
+                "band_cols": ["VB", "CB"],
+                "dos": {"input_file": str(p_ridx_d)},
+            },
+            [],
+        )
+
+    # 3. Blocker #6: offline baseline interpolation does NOT skip distinct 1e-9 grids due to np.allclose atol=1e-8
+    fig_tiny_dec = cg.compile_config_to_figure_spec(
+        {
+            "mode": "chart_grammar",
+            "title": "Tiny_Grid_Baseline_Interp",
+            "panels": [
+                {
+                    "panel_id": "p_tiny_dec",
+                    "layers": [
+                        {
+                            "layer_id": "l_td",
+                            "mark": "deconv_envelope",
+                            "series": [
+                                {"name": "BG", "role": "baseline", "x": [0.0, 1e-9, 2e-9], "y": [0.0, 10.0, 0.0]},
+                                {
+                                    "name": "Peak",
+                                    "x": [0.0, 5e-10, 2e-9],
+                                    "y": [0.0, 15.0, 0.0],
+                                    "fill_to_baseline": True,
+                                    "fill_alpha": 0.35,
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    tiny_fills: list[np.ndarray] = []
+    orig_fb_t = matplotlib.axes.Axes.fill_between
+
+    def _spy_fb_t(self, x, y1, y2=0, *a, **kw):
+        tiny_fills.append(np.asarray(y1, dtype=float))
+        return orig_fb_t(self, x, y1, y2, *a, **kw)
+
+    monkeypatch.setattr(matplotlib.axes.Axes, "fill_between", _spy_fb_t)
+    prev_td = plotter.render_figure_spec_offline_preview(fig_tiny_dec, tmp_path / "off_td")
+    assert Path(prev_td["qa_preview_jpg"]).is_file()
+    assert tiny_fills and any(np.allclose(arr, [0.0, 5.0, 0.0], atol=1e-9) for arr in tiny_fills)
+
+    # 4. Blocker #7: equal_aspect honors tick_positions [0, 50, 100]; matrix_heatmap rejects tick_positions; shared breaks+ticks conflict
+    p_eq_tp = cg.PanelSpec(
+        panel_id="eq_tp",
+        equal_aspect=True,
+        x_axis=cg.AxisSpec(which="x", tick_positions=[0.0, 50.0, 100.0], tick_labels=["0", "50", "100"]),
+        y1_axis=cg.AxisSpec(which="y1"),
+        layers=[cg.LayerSpec(layer_id="l_eq", mark="line_scatter", series=[cg.SeriesSpec(name="s", x=[0.0, 1.0], y=[0.0, 1.0])])],
+    )
+    xb_eq, _ = ornd._infer_panel_xy_bounds(p_eq_tp, y_axis_filter="y1")
+    assert xb_eq[0] <= 0.0 and xb_eq[1] >= 100.0
+
+    with pytest.raises(ValueError, match="matrix_heatmap"):
+        cg.PanelSpec(
+            panel_id="hm_bad_tp",
+            x_axis=cg.AxisSpec(which="x", tick_positions=[1.0, 2.0], tick_labels=["A", "B"]),
+            y1_axis=cg.AxisSpec(which="y1"),
+            layers=[
+                cg.LayerSpec(
+                    layer_id="l_hm",
+                    mark="matrix_heatmap",
+                    series=[cg.SeriesSpec(name="m", matrix_x=[1.0, 2.0], matrix_y=[1.0, 2.0], matrix_z=[[1.0, 2.0], [3.0, 4.0]])],
+                )
+            ],
+        )
+
+    p_sh_tp = cg.PanelSpec(
+        panel_id="sh_tp",
+        row=0,
+        col=0,
+        x_axis=cg.AxisSpec(which="x", limits=(0.0, 100.0), tick_positions=[0.0, 50.0, 100.0], tick_labels=["0", "50", "100"]),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 1.0)),
+        layers=[cg.LayerSpec(layer_id="l1", mark="line_scatter", series=[cg.SeriesSpec(name="a", x=[0.0, 100.0], y=[0.1, 0.9])])],
+    )
+    p_sh_brk = cg.PanelSpec(
+        panel_id="sh_brk",
+        row=1,
+        col=0,
+        x_axis=cg.AxisSpec(which="x", limits=(0.0, 100.0), breaks=[{"from": 20.0, "to": 80.0}]),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 1.0)),
+        layers=[cg.LayerSpec(layer_id="l2", mark="line_scatter", series=[cg.SeriesSpec(name="b", x=[0.0, 100.0], y=[0.2, 0.8])])],
+    )
+    with pytest.raises(ValueError, match="cannot combine custom tick_positions with axis breaks"):
+        ls.solve_figure_layout_inches(
+            cg.FigureSpec(
+                title="SharedBreakTickConflict",
+                mode="chart_grammar",
+                nrows=2,
+                ncols=1,
+                panels=[p_sh_tp, p_sh_brk],
+                layout=cg.LayoutSpec(type="grid", nrows=2, ncols=1, share_x="all"),
+            ),
+            ot.resolve_runtime_spec("style_publication_minimal"),
+        )
+
+    # 5. Blocker #8: 60-band wide table fallback line_scatter keeps ALL 60 series (zero [:12] truncation)
+    p_60b = tmp_path / "bands_60.csv"
+    k60 = np.linspace(0.0, 3.0, 20)
+    pd.DataFrame({"k_dist": k60, **{f"Band{i}": -3.0 + 0.1 * i + 0.2 * np.cos(k60) for i in range(1, 61)}}).to_csv(p_60b, index=False)
+    ns_60 = type("Args", (), {"target": str(p_60b), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    rec_60 = rp.cmd_propose(ns_60)["chart_recommendation"]
+    assert rec_60["mode"] == "band_structure"
+    assert len(rec_60["starter_config"]["band_cols"]) == 60
+    alt_ser_60 = rec_60["alternatives"][0]["starter_config"]["panels"][0]["layers"][0]["series"]
+    assert len(alt_ser_60) == 60

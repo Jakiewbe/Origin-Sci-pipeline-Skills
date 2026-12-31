@@ -1444,9 +1444,23 @@ def compute_roc_pr_curves(
 
             rec_in = cfg.get("recall")
             prec_in = cfg.get("precision")
-            if rec_in is not None and prec_in is not None:
-                rec_arr = np.clip(np.asarray(rec_in, dtype=float).ravel(), 0.0, 1.0)
-                prec_arr = np.clip(np.asarray(prec_in, dtype=float).ravel(), 0.0, 1.0)
+            if rec_in is not None or prec_in is not None:
+                if rec_in is None or prec_in is None:
+                    raise ValueError(
+                        f"Precomputed PR model {name!r} must provide both recall and precision arrays."
+                    )
+                rec_raw = np.asarray(rec_in, dtype=float).ravel()
+                prec_raw = np.asarray(prec_in, dtype=float).ravel()
+                if (
+                    rec_raw.size != prec_raw.size
+                    or rec_raw.size < 2
+                    or not bool(np.all(np.isfinite(rec_raw)) and np.all(np.isfinite(prec_raw)))
+                ):
+                    raise ValueError(
+                        f"Precomputed PR model {name!r} requires equal-length finite recall and precision arrays of length >= 2."
+                    )
+                rec_arr = np.clip(rec_raw, 0.0, 1.0)
+                prec_arr = np.clip(prec_raw, 0.0, 1.0)
                 rec_order = np.argsort(rec_arr, kind="mergesort")
                 rec_arr = rec_arr[rec_order]
                 prec_arr = prec_arr[rec_order]

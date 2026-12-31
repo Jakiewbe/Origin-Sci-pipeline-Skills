@@ -318,12 +318,13 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
         assert preserved.is_file()
         assert preserved.read_bytes() == b"COMMITTED_SYNCED_OPJU_CONTENT"
 
-    # Explicit export_failed deletes uncommitted TIFF while preserving committed .opju
+    # Explicit export_failed preserves committed .opju, never claims tif_committed, and never deletes existing .tif (only owned .tmp)
     def _fake_export_failed(cli_args, **kw):
         out_opju = Path(cli_args[cli_args.index("-o") + 1])
         out_tif = Path(cli_args[cli_args.index("--export-tif") + 1])
         out_opju.write_bytes(b"COMMITTED_OPJU_EXPFAIL")
-        out_tif.write_bytes(b"STALE_TIF")
+        out_tif.write_bytes(b"PROTECTED_OR_EXISTING_TIF")
+        (out_opju.parent / "stage.tmp").write_bytes(b"OWNED_TMP")
         return {"status": "error", "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED", "opju_committed": True, "export_failed": True}
 
     monkeypatch.setattr(srv, "_run_cli", _fake_export_failed)
@@ -335,8 +336,10 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
     )
     pay_ef = _json.loads(res_ef.content[0].text)
     assert pay_ef["opju_committed"] is True and pay_ef["partial_success"] is True
+    assert pay_ef.get("tif_committed") is not True and "export_tif_rel" not in pay_ef
     assert (ws_root / pay_ef["output_opju_rel"]).is_file()
-    assert not (ws_root / pay_ef["output_opju_rel"]).with_suffix(".tif").exists()
+    assert (ws_root / pay_ef["output_opju_rel"]).with_suffix(".tif").read_bytes() == b"PROTECTED_OR_EXISTING_TIF"
+    assert not ((ws_root / pay_ef["output_opju_rel"]).parent / "stage.tmp").exists()
 
     # Atomically committed .tif BEFORE crash/timeout MUST NOT be deleted when export_failed is absent
     def _fake_crash_after_both_committed(cli_args, **kw):
@@ -539,3 +542,93 @@ def test_revision_toctou_manifest_validation_and_native_hash_guards(tmp_path: Pa
     assert pay_rec["partial_success"] is True
     assert pay_rec["error_code"] == "ERR_CLI_TIMEOUT"
     assert (ws_root / pay_rec["output_opju_rel"]).is_file()
+
+    # 8. Blocker #1: sync_layout MUST preserve explicit opju_committed=False on concurrent protected file & never delete it
+    def _concurrent_opju_protected(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        out_p.write_bytes(b"CONCURRENT_OTHER_PROCESS_OPJU")
+        return {
+            "status": "error",
+            "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+            "detail": "concurrent file appeared",
+            "opju_committed": False,
+        }
+
+    monkeypatch.setattr(srv, "_run_cli", _concurrent_opju_protected)
+    res_prot = srv.sync_layout(
+        reference_project_path="ref_s.opju",
+        target_project_path="tgt_s.opju",
+        export_id="sync-concurrent-opju",
+        export_tif=False,
+    )
+    assert res_prot.is_error is True
+    pay_prot = _json.loads(res_prot.content[0].text)
+    assert pay_prot["opju_committed"] is False
+    assert pay_prot.get("partial_success") is not True
+    prot_opju_p = ws_root / "_exports" / "sync-concurrent-opju" / "tgt_s_synced.opju"
+    assert prot_opju_p.is_file() and prot_opju_p.read_bytes() == b"CONCURRENT_OTHER_PROCESS_OPJU"
+
+    # 9. Blocker #1: sync_layout export_failed=True with concurrent protected TIFF MUST NOT delete that TIFF
+    def _concurrent_tif_protected(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        tif_p = Path(cli_args[cli_args.index("--export-tif") + 1])
+        out_p.write_bytes(b"OUR_SYNCED_OPJU")
+        tif_p.write_bytes(b"PROTECTED_CONCURRENT_TIFF")
+        return {
+            "status": "error",
+            "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED",
+            "export_error_code": "ERR_TARGET_EXISTS_PROTECTED",
+            "detail": "protected tif existed",
+            "opju_committed": True,
+            "export_failed": True,
+        }
+
+    monkeypatch.setattr(srv, "_run_cli", _concurrent_tif_protected)
+    res_ptif = srv.sync_layout(
+        reference_project_path="ref_s.opju",
+        target_project_path="tgt_s.opju",
+        export_id="sync-concurrent-tif",
+        export_tif=True,
+    )
+    assert res_ptif.is_error is True
+    pay_ptif = _json.loads(res_ptif.content[0].text)
+    assert pay_ptif["opju_committed"] is True
+    assert pay_ptif.get("tif_committed") is not True
+    assert "export_tif_rel" not in pay_ptif
+    prot_tif_p = ws_root / "_exports" / "sync-concurrent-tif" / "tgt_s_synced.tif"
+    assert prot_tif_p.is_file() and prot_tif_p.read_bytes() == b"PROTECTED_CONCURRENT_TIFF"
+
+    # 10. Blocker #1: export_compose & export_ppt MUST NOT delete concurrently created protected target files
+    def _concurrent_export_protected(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        out_p.write_bytes(b"PROTECTED_EXPORT_ARTIFACT")
+        return {"status": "error", "error_code": "ERR_TARGET_EXISTS_PROTECTED", "detail": "exists"}
+
+    monkeypatch.setattr(srv, "_run_cli", _concurrent_export_protected)
+    res_ec_p = srv.export_compose(project_path="ref_s.opju", export_id="ec-concurrent-prot")
+    assert res_ec_p.is_error is True
+    assert (ws_root / "_exports" / "ec-concurrent-prot" / "ref_s.tif").read_bytes() == b"PROTECTED_EXPORT_ARTIFACT"
+    res_ppt_p = srv.export_ppt(project_path="ref_s.opju", export_id="ppt-concurrent-prot")
+    assert res_ppt_p.is_error is True
+    assert (ws_root / "_exports" / "ppt-concurrent-prot" / "ref_s.pptx").read_bytes() == b"PROTECTED_EXPORT_ARTIFACT"
+
+    # 11. Blocker #2: band_structure MCP scaffold_plot_config MUST NOT inject blank energy_unit=""
+    b_csv = in_root / "bands_tpl.csv"
+    b_csv.write_text("k,VB (meV),CB (meV)\n0,-100,200\n1,-50,250\n", encoding="utf-8")
+    monkeypatch.setattr(
+        srv,
+        "_run_cli",
+        lambda args, **kw: {
+            "mode": "band_structure",
+            "energy_reference": "fermi_relative",
+            "energy_unit": "eV",
+            "k": [0.0, 1.0],
+            "bands": [[-1.0, -0.5]],
+        },
+    )
+    tpl_res = srv.scaffold_plot_config(mode="band_structure", data_path="bands_tpl.csv")
+    assert tpl_res.is_error is False
+    tpl_pay = _json.loads(tpl_res.content[0].text)
+    tpl_cfg = tpl_pay.get("config") or tpl_pay.get("template") or {}
+    assert tpl_cfg.get("input_file") == "bands_tpl.csv"
+    assert "energy_unit" not in tpl_cfg and "y_unit" not in tpl_cfg

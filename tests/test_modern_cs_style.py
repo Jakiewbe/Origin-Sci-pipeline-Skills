@@ -177,7 +177,7 @@ def test_roc_fill_top_model_and_parity_show_metrics():
 
     # PR manual fill_to_baseline=True OR positive fill_alpha on ROC-only fallback model MUST fail fast (refuse fake PR shading)
     for bad_fill_kw in ({"fill_to_baseline": True}, {"fill_alpha": 0.3}):
-        with pytest.raises(ValueError, match="no precision-recall curve data"):
+        with pytest.raises(ValueError, match="precision-recall curve data"):
             cg.compile_config_to_figure_spec(
                 {
                     "mode": "roc_pr_curve",
@@ -207,6 +207,63 @@ def test_roc_fill_top_model_and_parity_show_metrics():
     )
     assert "r2" not in const_par.summary_metrics
     assert abs(const_par.summary_metrics["rmse"] - 0.1) < 1e-12
+
+    # Blocker #4: large-offset (1e15) R^2 uses shifted variance (returns exact -1.0, not 0.0) & rejects fake zero residual
+    hi_off_par = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "metrics_reference": "y",
+            "x": [0.0, 1.0],
+            "y": [1e15, 1e15 + 0.125],
+            "y_fit": [1e15, 1e15],
+        }
+    )
+    assert abs(hi_off_par.summary_metrics["r2"] - (-1.0)) < 1e-12
+
+    hi_fake_res = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "metrics_reference": "y",
+            "x": [0.0, 1.0, 2.0],
+            "y": [1e15, 1e15 + 1.0, 1e15 + 2.0],
+            "y_fit": [1e15, 1e15, 1e15],
+            "y_residual": [0.0, 0.0, 0.0],
+        }
+    )
+    assert "r2" not in hi_fake_res.summary_metrics
+
+    # Blocker #5: PR empty recall=[]/precision=[] rejected; heterogeneous prevalences emit matched per-model baselines
+    with pytest.raises(ValueError, match="length >= 2"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "roc_pr_curve",
+                "curve_kind": "pr",
+                "models": [
+                    {"name": "EmptyPR", "fpr": [0.0, 0.2, 1.0], "tpr": [0.0, 0.8, 1.0], "recall": [], "precision": [], "fill_to_baseline": True},
+                ],
+            }
+        )
+
+    het_pr = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "pr",
+            "fill_top_model": True,
+            "models": [
+                {"name": "LowPrev", "y_true": [0] * 9 + [1], "y_score": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.65]},
+                {"name": "HalfPrev", "y_true": [0] * 5 + [1] * 5, "y_score": [0.05, 0.1, 0.15, 0.2, 0.25, 0.75, 0.8, 0.85, 0.9, 0.95]},
+            ],
+        }
+    )
+    het_series = het_pr.panels[0].layers[0].series
+    win_ser = het_series[1]
+    assert win_ser.y_low is not None and min(win_ser.y_low) == pytest.approx(0.5, abs=1e-6)
+    base_lines = [s for s in het_series if s.meta.get("is_chance_line")]
+    assert len(base_lines) == 2
+    assert base_lines[0].y == [pytest.approx(0.1, abs=1e-6), pytest.approx(0.1, abs=1e-6)]
+    assert base_lines[1].y == [pytest.approx(0.5, abs=1e-6), pytest.approx(0.5, abs=1e-6)]
 
     # Parity scale invariance: offset x=1e9 rejects y_fit = x + 0.75 under metrics_reference='x'
     with pytest.raises(ValueError, match="metrics_reference='x'"):
@@ -261,7 +318,18 @@ def test_part8_cs_modern_rng_isolation_and_exact_unclipped_ci():
 
     entries = {e["id"]: e for e in build_part8_entries()}
 
-    # Blocker #8: isolated RNG for CI bands preserves exact committed p12_b R^2 and p12_d AUCs
+    # Blocker #8 + Suggestion #1: isolated RNG preserves exact committed p12_b, p12_d, p12_g, p13_f, p13_g data
+    import hashlib
+    import json
+
+    for pid_h, exp_h in (
+        ("p12_g", "795cb7c67dd3c472"),
+        ("p13_f", "2f17a805f2e13238"),
+        ("p13_g", "fb25148863cdadaa"),
+    ):
+        blob = json.dumps(entries[pid_h]["data"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+        assert hashlib.sha256(blob).hexdigest()[:16] == exp_h
+
     p12b_x = np.asarray(entries["p12_b"]["data"]["x"], dtype=float)
     p12b_y = np.asarray(entries["p12_b"]["data"]["y"], dtype=float)
     sl, ic = np.polyfit(p12b_x, p12b_y, 1)
