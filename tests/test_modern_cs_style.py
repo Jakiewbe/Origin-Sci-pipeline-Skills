@@ -635,3 +635,104 @@ def test_round8_parity_top_x_implicit_index_and_pr_prevalence_parity():
     )
     assert abs(float(pre_noshade.panels[0].layers[0].series[0].meta["auprc"]) - 0.625) < 1e-12
     assert not any(s.meta.get("is_chance_line") for s in pre_noshade.panels[0].layers[0].series)
+
+
+def test_round9_invariants_parity_implicit_x_r2_and_precomputed_pr_counts():
+    import numpy as np
+
+    # 1. Blocker #6a [high]: Omitted-X series where Fit=[1, 2, 3] happens to equal implicit row indices [1, 2, 3]
+    # MUST NOT trigger identity-parity classification -> SS_tot uses Obs=[2, 4, 6] (SS_tot=8, SS_res=14 -> R^2 = -0.75, NOT -6.0!)
+    fig_imp_fit = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "series": [
+                {"name": "Obs", "y": [2.0, 4.0, 6.0]},
+                {"name": "Fit", "y": [1.0, 2.0, 3.0]},
+            ],
+        }
+    )
+    assert abs(float(fig_imp_fit.summary_metrics["r2"]) - (-0.75)) < 1e-12
+
+    # Explicitly requesting metrics_reference="x" when X was omitted MUST fail fast
+    with pytest.raises(ValueError, match="requires explicit X coordinates"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "metrics_reference": "x",
+                "series": [
+                    {"name": "Obs", "y": [2.0, 4.0, 6.0]},
+                    {"name": "Fit", "y": [1.0, 2.0, 3.0]},
+                ],
+            }
+        )
+
+    # 2. Blocker #6b [high]: Top-level `x` with mismatched length alongside omitted-X `series` MUST raise ValueError (never silently drop `x`!)
+    with pytest.raises(ValueError, match="top-level 'x' length"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "x": [10.0, 20.0, 30.0, 40.0],
+                "series": [
+                    {"name": "Obs", "y": [2.0, 4.0, 6.0]},
+                    {"name": "Fit", "y": [1.0, 2.0, 3.0]},
+                ],
+            }
+        )
+
+    # Conflicting top-level `x` against series[1] explicit `x` MUST also fail fast
+    with pytest.raises(ValueError, match="conflicting top-level 'x'"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "x": [1.0, 2.0, 3.0],
+                "series": [
+                    {"name": "Obs", "x": [1.0, 2.0, 3.0], "y": [2.0, 4.0, 6.0]},
+                    {"name": "Fit", "x": [1.0, 2.0, 4.0], "y": [1.0, 2.0, 3.0]},
+                ],
+            }
+        )
+
+    # 3. Blocker #7 [medium]: Precomputed PR/ROC rejects conflicting pos_rate vs n_pos/n_neg, bool/float counts, and partial counts
+    base_pr_model = {
+        "name": "M",
+        "fpr": [0.0, 1.0],
+        "tpr": [0.0, 1.0],
+        "recall": [0.0, 1.0],
+        "precision": [1.0, 0.25],
+    }
+    for bad_extra, err_pat in (
+        ({"n_pos": 1, "n_neg": 3, "pos_rate": 0.75}, "conflicting pos_rate"),
+        ({"n_pos": True, "n_neg": 3}, "positive integers"),
+        ({"n_pos": 1, "n_neg": False}, "positive integers"),
+        ({"n_pos": 1.9, "n_neg": 3}, "positive integers"),
+        ({"n_pos": 1, "n_neg": 3.0}, "positive integers"),
+        ({"n_pos": 1}, "both 'n_pos' and 'n_neg'"),
+        ({"n_neg": 3}, "both 'n_pos' and 'n_neg'"),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            cg.compile_config_to_figure_spec(
+                {
+                    "mode": "roc_pr_curve",
+                    "curve_kind": "pr",
+                    "fill_top_model": True,
+                    "models": [{**base_pr_model, **bad_extra}],
+                }
+            )
+
+    # Consistent n_pos=1, n_neg=3, pos_rate=0.25 succeeds cleanly with exact 0.375 gain area
+    ok_both = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "pr",
+            "fill_top_model": True,
+            "models": [{**base_pr_model, "n_pos": 1, "n_neg": 3, "pos_rate": 0.25}],
+        }
+    )
+    s_ok = ok_both.panels[0].layers[0].series[0]
+    area_ok = float(
+        np.trapezoid(np.asarray(s_ok.y_high) - np.asarray(s_ok.y_low), np.asarray(s_ok.x))
+        if hasattr(np, "trapezoid")
+        else np.trapz(np.asarray(s_ok.y_high) - np.asarray(s_ok.y_low), np.asarray(s_ok.x))
+    )
+    assert abs(area_ok - 0.375) < 1e-12

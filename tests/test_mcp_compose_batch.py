@@ -283,6 +283,7 @@ def _import_server_module_for_offline_tests():
 
 
 def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_json(tmp_path: Path, monkeypatch):
+    import hashlib
     import json as _json
 
     srv = _import_server_module_for_offline_tests()
@@ -323,11 +324,19 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
     def _fake_export_failed(cli_args, **kw):
         out_opju = Path(cli_args[cli_args.index("-o") + 1])
         out_tif = Path(cli_args[cli_args.index("--export-tif") + 1])
-        out_opju.write_bytes(b"COMMITTED_OPJU_EXPFAIL")
+        opju_b_ef = b"COMMITTED_OPJU_EXPFAIL"
+        out_opju.write_bytes(opju_b_ef)
         out_tif.write_bytes(b"PROTECTED_OR_EXISTING_TIF")
         (out_opju.parent / ".tgt_synced.12345.a1b2c3d4.tmp.tif").write_bytes(b"OWNED_STAGED_TMP")
         (out_opju.parent / "user.tmp.keep").write_bytes(b"USER_FILE_WITH_DOT_TMP")
-        return {"status": "error", "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED", "opju_committed": True, "export_failed": True}
+        return {
+            "status": "error",
+            "execution_mode": "origin_native",
+            "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED",
+            "opju_committed": True,
+            "output_sha256": hashlib.sha256(opju_b_ef).hexdigest(),
+            "export_failed": True,
+        }
 
     monkeypatch.setattr(srv, "_run_cli", _fake_export_failed)
     res_ef = srv.sync_layout(
@@ -483,7 +492,11 @@ def test_revision_toctou_manifest_validation_and_native_hash_guards(tmp_path: Pa
         seen_cli["exp_sha"] = cli_args[cli_args.index("--expected-src-sha256") + 1]
         out_p = Path(cli_args[cli_args.index("-o") + 1])
         out_p.write_bytes(b"OK_TIF")
-        return {"status": "success"}
+        return {
+            "status": "success",
+            "execution_mode": "origin_native",
+            "output_sha256": hashlib.sha256(b"OK_TIF").hexdigest(),
+        }
 
     monkeypatch.setattr(srv, "_run_cli", _inspect_cli)
     res_ok = srv.export_compose(workspace_id="ws_toctou", export_id="ec-toctou")
@@ -583,10 +596,12 @@ def test_revision_toctou_manifest_validation_and_native_hash_guards(tmp_path: Pa
         tif_p.write_bytes(b"PROTECTED_CONCURRENT_TIFF")
         return {
             "status": "error",
+            "execution_mode": "origin_native",
             "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED",
             "export_error_code": "ERR_TARGET_EXISTS_PROTECTED",
             "detail": "protected tif existed",
             "opju_committed": True,
+            "output_sha256": hashlib.sha256(b"OUR_SYNCED_OPJU").hexdigest(),
             "export_failed": True,
         }
 
@@ -756,6 +771,7 @@ def test_round7_mcp_zero_unowned_unlink_receipt_hash_and_native_opju_guards(tmp_
         out_p.write_bytes(b"DIFFERENT_BYTES_ON_DISK")
         return {
             "status": "error",
+            "execution_mode": "origin_native",
             "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED",
             "opju_committed": True,
             "export_failed": True,
@@ -782,7 +798,12 @@ def test_round7_mcp_zero_unowned_unlink_receipt_hash_and_native_opju_guards(tmp_
     monkeypatch.setattr(
         srv,
         "_run_cli",
-        lambda args, **kw: {"status": "error", "error_code": "ERR_SYNC_LAYOUT", "opju_committed": True},
+        lambda args, **kw: {
+            "status": "error",
+            "execution_mode": "origin_native",
+            "error_code": "ERR_SYNC_LAYOUT",
+            "opju_committed": True,
+        },
     )
     res_miss = srv.sync_layout(
         reference_project_path="ref.opju",
@@ -805,6 +826,7 @@ def test_round7_mcp_zero_unowned_unlink_receipt_hash_and_native_opju_guards(tmp_
         tif_p.write_bytes(b"CONCURRENT_UNVERIFIED_TIF")
         return {
             "status": "error",
+            "execution_mode": "origin_native",
             "error_code": "ERR_SYNC_LAYOUT",
             "opju_committed": True,
             "output_sha256": opju_sha,
@@ -835,6 +857,7 @@ def test_round7_mcp_zero_unowned_unlink_receipt_hash_and_native_opju_guards(tmp_
         tif_p.write_bytes(tif_bytes)
         return {
             "status": "error",
+            "execution_mode": "origin_native",
             "error_code": "ERR_POST_CLEANUP",
             "opju_committed": True,
             "output_sha256": opju_sha,
@@ -987,7 +1010,11 @@ def test_round8_mcp_kernel_pinned_staging_o_excl_manifests_and_receipt_verificat
         out_p = Path(cli_args[cli_args.index("-o") + 1])
         out_bytes = b"OK_EXPORT_TIF_BYTES"
         out_p.write_bytes(out_bytes)
-        return {"status": "success", "output_sha256": hashlib.sha256(out_bytes).hexdigest()}
+        return {
+            "status": "success",
+            "execution_mode": "origin_native",
+            "output_sha256": hashlib.sha256(out_bytes).hexdigest(),
+        }
 
     monkeypatch.setattr(srv, "_run_cli", _probe_stage_pin_and_concurrent)
     res_ec_pin = srv.export_compose(project_path="ref.opju", export_id="r8-ec-stage-pin", include_preview=False)
@@ -1034,7 +1061,11 @@ def test_round8_mcp_kernel_pinned_staging_o_excl_manifests_and_receipt_verificat
     tif_h = hashlib.sha256(tif_b).hexdigest()
 
     # 4a: Missing OPJU without output_sha256
-    monkeypatch.setattr(srv, "_run_cli", lambda args, **kw: {"status": "success", "opju_committed": True})
+    monkeypatch.setattr(
+        srv,
+        "_run_cli",
+        lambda args, **kw: {"status": "success", "execution_mode": "origin_native", "opju_committed": True},
+    )
     r_miss_opju = srv.sync_layout(
         reference_project_path="ref.opju",
         target_project_path="tgt.opju",
@@ -1049,7 +1080,14 @@ def test_round8_mcp_kernel_pinned_staging_o_excl_manifests_and_receipt_verificat
     def _ok_then_tif_missing(cli_args, **kw):
         out_p = Path(cli_args[cli_args.index("-o") + 1])
         out_p.write_bytes(opju_b)
-        return {"status": "success", "opju_committed": True, "output_sha256": opju_h, "tif_committed": True, "export_sha256": tif_h}
+        return {
+            "status": "success",
+            "execution_mode": "origin_native",
+            "opju_committed": True,
+            "output_sha256": opju_h,
+            "tif_committed": True,
+            "export_sha256": tif_h,
+        }
 
     monkeypatch.setattr(srv, "_run_cli", _ok_then_tif_missing)
     r_miss_tif = srv.sync_layout(
@@ -1068,7 +1106,14 @@ def test_round8_mcp_kernel_pinned_staging_o_excl_manifests_and_receipt_verificat
         tif_p = Path(cli_args[cli_args.index("--export-tif") + 1])
         out_p.write_bytes(opju_b)
         tif_p.write_bytes(b"TAMPERED_TIF_BYTES")
-        return {"status": "success", "opju_committed": True, "output_sha256": opju_h, "tif_committed": True, "export_sha256": tif_h}
+        return {
+            "status": "success",
+            "execution_mode": "origin_native",
+            "opju_committed": True,
+            "output_sha256": opju_h,
+            "tif_committed": True,
+            "export_sha256": tif_h,
+        }
 
     monkeypatch.setattr(srv, "_run_cli", _ok_then_tif_tampered)
     r_bad_tif = srv.sync_layout(
@@ -1100,3 +1145,250 @@ def test_round8_mcp_kernel_pinned_staging_o_excl_manifests_and_receipt_verificat
     assert r_perm["opju_committed"] is False
     assert r_perm["tif_committed"] is False
     assert "sharing violation" in r_perm["detail"]
+
+
+def test_round9_mcp_pinned_configs_root_verified_parent_zero_unlink_and_strict_native_receipts(tmp_path: Path, monkeypatch):
+    import hashlib
+    import json as _json
+
+    srv = _import_server_module_for_offline_tests()
+    in_root = tmp_path / "inputs"
+    ws_root = tmp_path / "ws"
+    out_outside = tmp_path / "outside"
+    in_root.mkdir()
+    ws_root.mkdir()
+    out_outside.mkdir()
+    (in_root / "ref.opju").write_bytes(b"R9_REF_OPJU")
+    (in_root / "tgt.opju").write_bytes(b"R9_TGT_OPJU")
+    (in_root / "custom_theme.json").write_text('{"font_family": "Arial"}', encoding="utf-8")
+    monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
+
+    # 1. Blocker #3 [high]: Static guard ensuring ZERO path-based unlink() or shutil.rmtree() in server.py
+    srv_src = SERVER_PY.read_text(encoding="utf-8")
+    assert ".unlink(" not in srv_src
+    assert "os.unlink(" not in srv_src
+    assert "shutil.rmtree(" not in srv_src
+
+    # 2. Blocker #2 [critical]: _create_pinned_exclusive_text & _write_file_exclusive_only reject targets outside allowed_root BEFORE writing bytes
+    plots_root = ws_root / "_plots"
+    plots_root.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(srv.McpToolError) as exc_p1:
+        srv._create_pinned_exclusive_text(out_outside / "escape1.json", '{"bad": true}', allowed_root=plots_root)
+    assert exc_p1.value.code == "ERR_PATH_OUTSIDE_ROOT"
+    assert not (out_outside / "escape1.json").exists()
+
+    with pytest.raises(srv.McpToolError) as exc_p2:
+        srv._write_file_exclusive_only(out_outside / "escape2.json", '{"bad": true}', allowed_root=plots_root)
+    assert exc_p2.value.code == "ERR_PATH_OUTSIDE_ROOT"
+    assert not (out_outside / "escape2.json").exists()
+
+    if os.name == "nt":
+        pin_sub = plots_root / "pin_parent_test"
+        pin_sub.mkdir()
+        with srv._pin_verified_parent_dir(pin_sub, plots_root, "pin_test"):
+            with pytest.raises(PermissionError):
+                pin_sub.rename(plots_root / "pin_parent_renamed")
+        pin_sub.rmdir()
+
+    # 3. Blocker #1 [critical]: render_plot AND render_batch keep task_config.json & *_sanitized_*.json kernel-pinned across _run_cli, then release handles!
+    plot_pin_obs: dict[str, Any] = {}
+
+    def _probe_plot_pins(cli_args, **kw):
+        cfg_p = Path(cli_args[1])
+        san_files = [p for p in cfg_p.parent.iterdir() if "_sanitized_" in p.name]
+        assert len(san_files) == 1
+        san_p = san_files[0]
+        plot_pin_obs["cfg_p"] = cfg_p
+        plot_pin_obs["san_p"] = san_p
+        # Readable by CLI child
+        assert _json.loads(cfg_p.read_text(encoding="utf-8"))["mode"] == "line_scatter"
+        assert _json.loads(san_p.read_text(encoding="utf-8"))["font_family"] == "Arial"
+        if os.name == "nt":
+            for target_p in (cfg_p, san_p):
+                with pytest.raises(PermissionError):
+                    target_p.write_text("TAMPER", encoding="utf-8")
+                with pytest.raises(PermissionError):
+                    target_p.unlink()
+                with pytest.raises(PermissionError):
+                    target_p.rename(target_p.with_suffix(".swapped"))
+        return {"status": "success", "execution_mode": "offline_preview", "opju": None}
+
+    monkeypatch.setattr(srv, "_run_cli", _probe_plot_pins)
+    res_rp = srv.render_plot(
+        config={
+            "mode": "line_scatter",
+            "title": "PinPlot",
+            "theme_file": "custom_theme.json",
+            "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}],
+        },
+        job_id="r9-pin-plot",
+        skip_origin=True,
+        auto_heal=0,
+        include_preview=False,
+    )
+    assert res_rp.is_error is False
+    # Handles MUST be released cleanly after render_plot returns (no leaked Windows file handles!)
+    if os.name == "nt":
+        for released_p in (plot_pin_obs["cfg_p"], plot_pin_obs["san_p"]):
+            with open(released_p, "r+b"):
+                pass
+
+    batch_pin_obs: dict[str, Any] = {}
+
+    def _probe_batch_pins(cli_args, **kw):
+        cfg_list = [Path(a) for a in cli_args[1:] if str(a).endswith("task_config.json")]
+        assert len(cfg_list) == 2
+        san_files = [p for p in cfg_list[0].parent.iterdir() if "_sanitized_" in p.name]
+        assert len(san_files) == 1
+        all_pinned = cfg_list + san_files
+        batch_pin_obs["files"] = all_pinned
+        for p in all_pinned:
+            assert p.read_text(encoding="utf-8").strip().startswith("{")
+            if os.name == "nt":
+                with pytest.raises(PermissionError):
+                    p.write_text("TAMPER", encoding="utf-8")
+                with pytest.raises(PermissionError):
+                    p.unlink()
+                with pytest.raises(PermissionError):
+                    p.rename(p.with_suffix(".swapped"))
+        return {
+            "status": "success",
+            "execution_mode": "offline_preview",
+            "items": [{"config": str(c), "status": "success"} for c in cfg_list],
+        }
+
+    monkeypatch.setattr(srv, "_run_cli", _probe_batch_pins)
+    res_rb = srv.render_batch(
+        configs=[
+            {"mode": "line_scatter", "title": "B1", "theme_file": "custom_theme.json", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]},
+            {"mode": "line_scatter", "title": "B2", "series": [{"name": "s", "x": [0, 1], "y": [1, 2]}]},
+        ],
+        batch_id="r9-pin-batch",
+        skip_origin=True,
+        auto_heal=0,
+    )
+    assert res_rb.is_error is False
+    if os.name == "nt":
+        for released_p in batch_pin_obs["files"]:
+            with open(released_p, "r+b"):
+                pass
+
+    # 4. Blocker #4 [high]: Strict origin_native + mandatory streaming SHA-256 receipts in export_compose, sync_layout, and export_ppt
+    ok_b = b"R9_NATIVE_OUTPUT_BYTES"
+    ok_h = hashlib.sha256(ok_b).hexdigest()
+    tif_b = b"R9_NATIVE_TIF_BYTES"
+    tif_h = hashlib.sha256(tif_b).hexdigest()
+
+    # 4a. export_compose rejects missing execution_mode, missing output_sha256, and mismatched output_sha256
+    for idx_ec, (pay_ret, exp_err) in enumerate(
+        (
+            ({"status": "success", "output_sha256": ok_h}, "ERR_EXPORT_NOT_NATIVE"),
+            ({"status": "success", "execution_mode": "origin_native"}, "ERR_EXPORT_MISSING_DIGEST"),
+            ({"status": "success", "execution_mode": "origin_native", "output_sha256": "0" * 64}, "ERR_EXPORT_HASH_MISMATCH"),
+        )
+    ):
+        def _ec_mock(cli_args, _r=pay_ret, **kw):
+            Path(cli_args[cli_args.index("-o") + 1]).write_bytes(ok_b)
+            return dict(_r)
+
+        monkeypatch.setattr(srv, "_run_cli", _ec_mock)
+        r_ec = srv.export_compose(project_path="ref.opju", export_id=f"r9-ec-strict-{idx_ec}", include_preview=False)
+        assert r_ec.is_error is True
+        assert _json.loads(r_ec.content[0].text)["error_code"] == exp_err
+
+    # 4b. sync_layout rejects non-native, missing output_sha256, nested export.status=='success' with tif_committed=False, and missing export_sha256
+    for idx_sl, (pay_ret, exp_err, use_tif) in enumerate(
+        (
+            ({"status": "success", "opju_committed": True, "output_sha256": ok_h}, "ERR_SYNC_LAYOUT_NOT_NATIVE", False),
+            ({"status": "success", "execution_mode": "origin_native", "opju_committed": True}, "ERR_SYNC_LAYOUT_MISSING_DIGEST", False),
+            (
+                {
+                    "status": "success",
+                    "execution_mode": "origin_native",
+                    "opju_committed": True,
+                    "output_sha256": ok_h,
+                    "tif_committed": False,
+                    "export": {"status": "success", "output_sha256": tif_h},
+                },
+                "ERR_SYNC_LAYOUT_EXPORT_UNVERIFIED",
+                True,
+            ),
+            (
+                {
+                    "status": "success",
+                    "execution_mode": "origin_native",
+                    "opju_committed": True,
+                    "output_sha256": ok_h,
+                    "tif_committed": True,
+                },
+                "ERR_SYNC_LAYOUT_EXPORT_MISSING_DIGEST",
+                True,
+            ),
+            (
+                {
+                    "status": "error",
+                    "error_code": "ERR_POST",
+                    "opju_committed": True,
+                    "output_sha256": ok_h,
+                },
+                "ERR_SYNC_LAYOUT_NOT_NATIVE",
+                False,
+            ),
+            (
+                {
+                    "status": "error",
+                    "execution_mode": "origin_native",
+                    "error_code": "ERR_POST",
+                    "opju_committed": True,
+                },
+                "ERR_SYNC_LAYOUT_MISSING_DIGEST",
+                False,
+            ),
+        )
+    ):
+        def _sl_mock(cli_args, _r=pay_ret, _t=use_tif, **kw):
+            Path(cli_args[cli_args.index("-o") + 1]).write_bytes(ok_b)
+            if _t:
+                Path(cli_args[cli_args.index("--export-tif") + 1]).write_bytes(tif_b)
+            return dict(_r)
+
+        monkeypatch.setattr(srv, "_run_cli", _sl_mock)
+        r_sl = srv.sync_layout(
+            reference_project_path="ref.opju",
+            target_project_path="tgt.opju",
+            export_tif=use_tif,
+            export_id=f"r9-sl-strict-{idx_sl}",
+        )
+        assert r_sl.is_error is True
+        p_sl = _json.loads(r_sl.content[0].text)
+        assert p_sl["error_code"] == exp_err
+        if exp_err == "ERR_SYNC_LAYOUT_EXPORT_UNVERIFIED":
+            assert p_sl["tif_committed"] is False
+            assert "export_tif_rel" not in p_sl
+
+    # 4c. export_ppt rejects non-native, missing pptx_sha256, and mismatched pptx_sha256, and succeeds with valid receipt
+    for idx_pp, (pay_ret, exp_err) in enumerate(
+        (
+            ({"status": "success", "pptx_sha256": ok_h}, "ERR_EXPORT_NOT_NATIVE"),
+            ({"status": "success", "execution_mode": "origin_native"}, "ERR_EXPORT_MISSING_DIGEST"),
+            ({"status": "success", "execution_mode": "origin_native", "pptx_sha256": "0" * 64}, "ERR_EXPORT_HASH_MISMATCH"),
+        )
+    ):
+        def _pp_mock(cli_args, _r=pay_ret, **kw):
+            Path(cli_args[cli_args.index("-o") + 1]).write_bytes(ok_b)
+            return dict(_r)
+
+        monkeypatch.setattr(srv, "_run_cli", _pp_mock)
+        r_pp = srv.export_ppt(project_path="ref.opju", export_id=f"r9-ppt-strict-{idx_pp}")
+        assert r_pp.is_error is True
+        assert _json.loads(r_pp.content[0].text)["error_code"] == exp_err
+
+    def _pp_ok(cli_args, **kw):
+        Path(cli_args[cli_args.index("-o") + 1]).write_bytes(ok_b)
+        return {"status": "success", "execution_mode": "origin_native", "pptx_sha256": ok_h}
+
+    monkeypatch.setattr(srv, "_run_cli", _pp_ok)
+    r_pp_ok = srv.export_ppt(project_path="ref.opju", export_id="r9-ppt-ok")
+    assert r_pp_ok.is_error is False
+    assert _json.loads(r_pp_ok.content[0].text)["pptx_rel"] == "_exports/r9-ppt-ok/ref.pptx"

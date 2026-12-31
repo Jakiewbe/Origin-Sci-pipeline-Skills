@@ -8732,6 +8732,17 @@ def _compile_parity_residual_plot(
     y_low = _as_float_list(cfg.get("y_low"), "y_low")
     y_high = _as_float_list(cfg.get("y_high"), "y_high")
 
+    def _arr_matches(a: Optional[List[float]], b: Optional[List[float]]) -> bool:
+        if a is None or b is None or len(a) != len(b):
+            return False
+        if not a:
+            return True
+        aa = _np.asarray(a, dtype=float)
+        bb = _np.asarray(b, dtype=float)
+        sp = float(_np.max(aa) - _np.min(aa))
+        tol = (1e-9 * sp) if sp > 0.0 else 0.0
+        return bool(float(_np.max(_np.abs(aa - bb))) <= tol)
+
     top_series: List[SeriesSpec] = []
     if top_series_in:
         pal_t = ot.resolve_series_colors(max(1, len(top_series_in)), scheme=str(cfg.get("color_scheme", "paired_semantic")))
@@ -8740,8 +8751,18 @@ def _compile_parity_residual_plot(
                 continue
             sx_cur = _as_float_list(s.get("x"), "x")
             sy_cur = _as_float_list(s.get("y"), "y")
-            if sx_cur is None and x_main is not None and (sy_cur is None or len(x_main) == len(sy_cur)):
+            if sx_cur is None and x_main is not None:
+                if sy_cur is not None and len(x_main) != len(sy_cur):
+                    raise ValueError(
+                        f"parity_residual_plot top-level 'x' length ({len(x_main)}) does not match "
+                        f"series[{i}] 'y' length ({len(sy_cur)})."
+                    )
                 sx_cur = list(x_main)
+            elif sx_cur is not None and x_main is not None and not _arr_matches(x_main, sx_cur):
+                raise ValueError(
+                    f"parity_residual_plot specifies conflicting top-level 'x' alongside series[{i}] 'x'; "
+                    "plotted curves and residuals must share one X grid."
+                )
             top_series.append(
                 SeriesSpec(
                     name=str(s.get("name") or f"Series {i+1}"),
@@ -8788,20 +8809,10 @@ def _compile_parity_residual_plot(
     else:
         raise ValueError("parity_residual_plot requires `series` or `x` and `y`.")
 
-    def _arr_matches(a: Optional[List[float]], b: Optional[List[float]]) -> bool:
-        if a is None or b is None or len(a) != len(b):
-            return False
-        if not a:
-            return True
-        aa = _np.asarray(a, dtype=float)
-        bb = _np.asarray(b, dtype=float)
-        sp = float(_np.max(aa) - _np.min(aa))
-        tol = (1e-9 * sp) if sp > 0.0 else 0.0
-        return bool(float(_np.max(_np.abs(aa - bb))) <= tol)
-
     # Single source of truth between plotted top_series and residual/fit metrics:
     # When `series` is provided, reject conflicting top-level `y`/`y_fit` and derive metrics strictly from plotted series.
     top_series_x_mismatch = False
+    used_implicit_row_x = False
     if top_series_in:
         s0_y = list(top_series[0].y) if (top_series and top_series[0].y is not None) else None
         s1_y = list(top_series[1].y) if (len(top_series) >= 2 and top_series[1].y is not None) else None
@@ -8824,9 +8835,12 @@ def _compile_parity_residual_plot(
                 "plotted curves and residuals must share one X grid."
             )
         # Materialize implicit 1-based row indices when top curves omit X (matching origin_renderer & plotter!)
-        for s_top in top_series:
+        implicit_x_indices: set[int] = set()
+        for idx_top, s_top in enumerate(top_series):
             if s_top.x is None and s_top.y is not None and len(s_top.y) > 0:
                 s_top.x = [float(i_r + 1) for i_r in range(len(s_top.y))]
+                implicit_x_indices.add(idx_top)
+        used_implicit_row_x = (0 in implicit_x_indices) or (1 in implicit_x_indices)
         s0_x = list(top_series[0].x) if (top_series and top_series[0].x is not None) else None
         s1_x = list(top_series[1].x) if (len(top_series) >= 2 and top_series[1].x is not None) else None
         if len(top_series) >= 2:
@@ -8931,14 +8945,14 @@ def _compile_parity_residual_plot(
         if raw_mref not in ("auto", "y", "y_fit", "x"):
             raise ValueError(f"parity_residual_plot metrics_reference must be 'auto', 'y', 'y_fit', or 'x', got {raw_mref!r}.")
         is_identity_parity = False
-        if x_m_a is not None and x_m_a.size > 0:
+        if (not used_implicit_row_x) and x_m_a is not None and x_m_a.size > 0:
             x_span_p = float(_np.max(x_m_a) - _np.min(x_m_a))
             id_tol_p = 1e-9 * x_span_p if x_span_p > 0.0 else 0.0
             is_identity_parity = bool(float(_np.max(_np.abs(y_f_a - x_m_a))) <= id_tol_p)
         if raw_mref == "x":
-            if x_m_a is None or not is_identity_parity:
+            if used_implicit_row_x or x_m_a is None or not is_identity_parity:
                 raise ValueError(
-                    "parity_residual_plot metrics_reference='x' requires an identity parity curve (y_fit == x) "
+                    "parity_residual_plot metrics_reference='x' requires explicit X coordinates and an identity parity curve (y_fit == x) "
                     "so summary metrics stay consistent with plotted y - y_fit residuals; use 'y' or 'y_fit' for non-identity fits."
                 )
             y_ref_a = x_m_a
@@ -9255,6 +9269,7 @@ _ENERGY_PHYSICAL_UNITS: Tuple[str, ...] = (
     "Hartree",
     "kcal/mol",
     "kJ/mol",
+    "kcal",
     "meV",
     "keV",
     "MeV",
@@ -9265,7 +9280,13 @@ _ENERGY_PHYSICAL_UNITS: Tuple[str, ...] = (
     "eV",
     "Ry",
     "Ha",
+    "uJ",
+    "µJ",
+    "μJ",
     "mJ",
+    "kJ",
+    "MJ",
+    "GJ",
     "J",
 )
 _DISPERSION_PHYSICAL_UNITS: Tuple[str, ...] = (
@@ -9303,12 +9324,10 @@ _SUFFIX_UNIT_ALT_EXACT = "|".join(
 _PHYSICAL_UNIT_SUFFIX_RE = re.compile(
     rf"^(?P<base>.+?)[_\-\s]+(?P<unit>states/(?:{_SUFFIX_UNIT_ALT_EXACT})|(?:{_SUFFIX_UNIT_ALT_EXACT}))$"
 )
-_DOS_ENERGY_UNIT_ALT_CI = "|".join(
-    re.escape(u) for u in sorted(set(_ALL_PHYSICAL_SUFFIX_UNITS) | {"ef", "rel"}, key=len, reverse=True)
-)
+# Case-insensitive energy/dispersion label prefix + optional ef/rel qualifier, paired with the EXACT
+# case-sensitive `_SUFFIX_UNIT_ALT_EXACT` suffix so DOS column selection and unit parsing NEVER diverge.
 _DOS_ENERGY_COL_HDR_RE = re.compile(
-    rf"^(?:(?:e(?:nergy)?|freq(?:uency)?|omega|wavenumber)(?:[_\-\s]+(?:{_DOS_ENERGY_UNIT_ALT_CI}))?|e\s*-\s*e[_]?f|ν|ω)(?:\s*[\(\[（【［].*[\)\]）】］])?$",
-    re.I,
+    rf"^(?:(?i:e\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+(?i:ef|rel))?(?:[_\-\s]+(?:{_SUFFIX_UNIT_ALT_EXACT}))?)(?:\s*[\(\[（【［].*[\)\]）】］])?$"
 )
 
 

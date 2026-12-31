@@ -9,6 +9,7 @@ Strictly zero dependency on originpro or matplotlib.
 from __future__ import annotations
 
 import math
+import numbers
 import warnings
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -1425,18 +1426,50 @@ def compute_roc_pr_curves(
                 fpr_c = np.r_[fpr_c, 1.0]
                 tpr_c = np.r_[tpr_c, 1.0]
 
-            has_explicit_counts = (cfg.get("n_pos") is not None) and (cfg.get("n_neg") is not None)
-            n_pos = int(cfg.get("n_pos", 100))
-            n_neg = int(cfg.get("n_neg", 100))
+            raw_n_pos = cfg.get("n_pos")
+            raw_n_neg = cfg.get("n_neg")
+            if (raw_n_pos is None) != (raw_n_neg is None):
+                raise ValueError(
+                    f"Precomputed model {name!r} must provide both 'n_pos' and 'n_neg' together, or omit both."
+                )
+            has_explicit_counts = (raw_n_pos is not None) and (raw_n_neg is not None)
+            if has_explicit_counts:
+                if (
+                    isinstance(raw_n_pos, (bool, np.bool_))
+                    or not isinstance(raw_n_pos, numbers.Integral)
+                    or isinstance(raw_n_neg, (bool, np.bool_))
+                    or not isinstance(raw_n_neg, numbers.Integral)
+                ):
+                    raise ValueError(
+                        f"Precomputed model {name!r} 'n_pos' and 'n_neg' must be positive integers "
+                        f"(no bool or float), got n_pos={raw_n_pos!r}, n_neg={raw_n_neg!r}."
+                    )
+                n_pos = int(raw_n_pos)
+                n_neg = int(raw_n_neg)
+            else:
+                n_pos = 100
+                n_neg = 100
             if n_pos <= 0 or n_neg <= 0:
                 raise ValueError(f"Precomputed ROC model {name!r} requires positive n_pos and n_neg.")
             raw_pos_rate = cfg.get("pos_rate")
             if raw_pos_rate is not None:
-                if isinstance(raw_pos_rate, bool):
+                if isinstance(raw_pos_rate, (bool, np.bool_)):
                     raise ValueError(f"Precomputed model {name!r} 'pos_rate' must be numeric in [0, 1], got {raw_pos_rate!r}.")
-                pos_rate_val: Optional[float] = float(raw_pos_rate)
+                try:
+                    pos_rate_val: Optional[float] = float(raw_pos_rate)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Precomputed model {name!r} 'pos_rate' must be numeric in [0, 1], got {raw_pos_rate!r}."
+                    ) from exc
                 if not math.isfinite(pos_rate_val) or not (0.0 <= pos_rate_val <= 1.0):
                     raise ValueError(f"Precomputed model {name!r} 'pos_rate' must be in [0, 1], got {raw_pos_rate!r}.")
+                if has_explicit_counts:
+                    counts_pos_rate = float(n_pos / float(n_pos + n_neg))
+                    if abs(pos_rate_val - counts_pos_rate) > 1e-9:
+                        raise ValueError(
+                            f"Precomputed model {name!r} specifies conflicting pos_rate={pos_rate_val!r} "
+                            f"vs n_pos/(n_pos+n_neg)={counts_pos_rate:.9g} (n_pos={n_pos}, n_neg={n_neg})."
+                        )
             elif has_explicit_counts:
                 pos_rate_val = float(n_pos / float(n_pos + n_neg))
             else:

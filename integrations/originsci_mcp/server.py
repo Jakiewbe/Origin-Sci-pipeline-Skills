@@ -1347,7 +1347,7 @@ def _sanitize_style_or_paper_json_file(
     if pending_writes is not None:
         pending_writes.append((staged, serialized))
     else:
-        _write_file_exclusive_only(staged, serialized)
+        _write_file_exclusive_only(staged, serialized, allowed_root=job_dir.resolve())
     return staged
 
 
@@ -1619,34 +1619,211 @@ def _resolve_opju_from_run_payload(job_dir: Path, payload: Dict[str, Any]) -> Op
     return None
 
 
-def _write_file_exclusive_only(path: Path, text: str) -> None:
-    """Create a regular file strictly via `O_CREAT | O_EXCL` (never truncates a concurrently created file or symlink)."""
-    raw = text.encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+def _verify_win_handle_under_roots(handle: int, allowed_roots: Tuple[Path, ...], label: str) -> None:
+    """Verify an open Win32 kernel handle is NOT a reparse point and resolves strictly inside `allowed_roots`."""
+    if not allowed_roots:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = _get_win32_k32()
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", _FILETIME),
+            ("ftLastAccessTime", _FILETIME),
+            ("ftLastWriteTime", _FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    binfo = _BY_HANDLE_FILE_INFORMATION()
+    if not k32.GetFileInformationByHandle(ctypes.c_void_p(handle), ctypes.byref(binfo)):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot query kernel handle attributes for {label}")
+    FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+    if int(binfo.dwFileAttributes) & FILE_ATTRIBUTE_REPARSE_POINT:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} handle resolved to a forbidden symlink/junction")
+
+    needed = int(k32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), None, 0, 0))
+    if needed <= 0:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot verify opened handle path for {label}")
+    buf = ctypes.create_unicode_buffer(needed + 1)
+    written = int(k32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), buf, needed + 1, 0))
+    if written <= 0:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot resolve opened handle path for {label}")
+    raw_p = buf.value
+    if raw_p.startswith("\\\\?\\UNC\\"):
+        raw_p = "\\\\" + raw_p[8:]
+    elif raw_p.startswith("\\\\?\\"):
+        raw_p = raw_p[4:]
+    final_p = Path(raw_p).resolve()
+    if not any(_verify_real_under_root(final_p, r.resolve()) for r in allowed_roots):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} opened handle escapes authorized directory")
+
+
+@contextlib.contextmanager
+def _pin_verified_parent_dir(parent_dir: Path, allowed_root: Path, label: str) -> Iterator[Optional[int]]:
+    """Pin & verify every directory from `allowed_root` down to `parent_dir` against concurrent junction/symlink swap.
+    - Windows: opens each directory in the chain with `FILE_LIST_DIRECTORY`, `FILE_SHARE_READ | FILE_SHARE_WRITE`
+      (omitting `FILE_SHARE_DELETE` so no ancestor can be renamed/swapped), verifying non-reparse + final path inside `allowed_root`.
+    - POSIX: walks step-by-step from `allowed_root` using `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` and yields leaf `dir_fd`.
+    """
+    root_real = allowed_root.resolve()
+    _assert_no_symlink_components(parent_dir, label)
     try:
-        fd = os.open(str(path), flags, 0o600)
-    except FileExistsError as exc:
-        raise McpToolError("ERR_TARGET_EXISTS_PROTECTED", f"refusing to overwrite existing file '{path.name}'") from exc
+        rel_parts = parent_dir.resolve().relative_to(root_real).parts
+    except (OSError, ValueError) as exc:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} parent escapes authorized root") from exc
+
+    if os.name == "nt":
+        import ctypes
+
+        k32 = _get_win32_k32()
+        invalid_h = ctypes.c_void_p(-1).value
+        FILE_LIST_DIRECTORY = 0x0001
+        FILE_SHARE_READ = 0x00000001
+        FILE_SHARE_WRITE = 0x00000002
+        OPEN_EXISTING = 3
+        FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+        FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+        handles: List[int] = []
+        try:
+            cur = root_real
+            chain = [cur]
+            for seg in rel_parts:
+                cur = cur / seg
+                chain.append(cur)
+            for d_p in chain:
+                h_d = k32.CreateFileW(
+                    str(d_p),
+                    FILE_LIST_DIRECTORY,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    None,
+                )
+                if h_d == invalid_h or not h_d:
+                    raise McpToolError(
+                        "ERR_PATH_OUTSIDE_ROOT",
+                        f"cannot pin authorized parent directory for {label} (winerr={ctypes.get_last_error()})",
+                    )
+                handles.append(int(h_d))
+                _verify_win_handle_under_roots(int(h_d), (root_real,), label)
+            yield None
+        finally:
+            for h_d in reversed(handles):
+                k32.CloseHandle(h_d)
+        return
+
+    open_dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        mv = memoryview(raw)
-        written = 0
-        while written < len(mv):
-            n = os.write(fd, mv[written:])
-            if n <= 0:
-                raise OSError(f"short write while creating {path.name}")
-            written += n
+        cur_fd = os.open(str(root_real), open_dir_flags)
+    except OSError as exc:
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot pin authorized root for {label}: {exc}") from exc
+    try:
+        for seg in rel_parts:
+            try:
+                nxt_fd = os.open(seg, open_dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot pin authorized parent directory for {label}: {exc}") from exc
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        yield cur_fd
     finally:
-        os.close(fd)
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+
+
+def _write_file_exclusive_only(path: Path, text: str, *, allowed_root: Path) -> None:
+    """Create a regular file strictly via exclusive handle creation inside a pinned, root-verified parent directory."""
+    raw = text.encode("utf-8")
+    with _pin_verified_parent_dir(path.parent, allowed_root, path.name) as posix_dfd:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = _get_win32_k32()
+            invalid_h = ctypes.c_void_p(-1).value
+            GENERIC_READ = 0x80000000
+            GENERIC_WRITE = 0x40000000
+            FILE_SHARE_READ = 0x00000001
+            FILE_SHARE_WRITE = 0x00000002
+            CREATE_NEW = 1
+            FILE_ATTRIBUTE_NORMAL = 0x00000080
+            FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+            h_w = k32.CreateFileW(
+                str(path),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ,
+                None,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            if h_w == invalid_h or not h_w:
+                err = ctypes.get_last_error()
+                if err in (80, 183):
+                    raise McpToolError("ERR_TARGET_EXISTS_PROTECTED", f"refusing to overwrite existing file '{path.name}'")
+                raise OSError(f"CreateFileW failed for {path.name} (winerr={err})")
+            try:
+                _verify_win_handle_under_roots(int(h_w), (allowed_root.resolve(),), path.name)
+                mv = memoryview(raw)
+                pos = 0
+                while pos < len(mv):
+                    part = bytes(mv[pos:])
+                    nw = wintypes.DWORD(0)
+                    if not k32.WriteFile(h_w, part, len(part), ctypes.byref(nw), None):
+                        raise OSError(f"WriteFile failed for {path.name} (winerr={ctypes.get_last_error()})")
+                    if nw.value <= 0:
+                        raise OSError(f"short WriteFile for {path.name}")
+                    pos += int(nw.value)
+            except Exception:
+                h_m_err = k32.ReOpenFile(h_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
+                k32.CloseHandle(h_w)
+                if h_m_err != invalid_h and h_m_err:
+                    _win32_delete_pinned_handle(int(h_m_err))
+                raise
+            k32.CloseHandle(h_w)
+            return
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path.name, flags, 0o600, dir_fd=posix_dfd)
+        except FileExistsError as exc:
+            raise McpToolError("ERR_TARGET_EXISTS_PROTECTED", f"refusing to overwrite existing file '{path.name}'") from exc
+        try:
+            mv = memoryview(raw)
+            written = 0
+            while written < len(mv):
+                n = os.write(fd, mv[written:])
+                if n <= 0:
+                    raise OSError(f"short write while creating {path.name}")
+                written += n
+        finally:
+            os.close(fd)
 
 
 class _OwnedPinnedFile:
     """Kernel-handle-pinned exclusive file object with zero path-based unlink TOCTOU.
-    - On Windows: created via `CreateFileW(CREATE_NEW, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT)`,
-      stepped down to a read-only `FILE_SHARE_READ` handle blocking concurrent write/rename/delete
-      while readers read normally, and deleted strictly by handle via `ReOpenFile(DELETE)` +
-      `SetFileInformationByHandle(FileDispositionInfo)` without resolving the filesystem path again.
-    - On POSIX: created via `dir_fd` + `O_CREAT | O_EXCL | O_NOFOLLOW` and unlinked via `dir_fd` only
-      after verifying `(st_dev, st_ino)`.
+    - On Windows: created inside a pinned non-reparse parent chain via `CreateFileW(CREATE_NEW, FILE_SHARE_READ,
+      FILE_FLAG_OPEN_REPARSE_POINT)`, verified under `allowed_root` via `GetFinalPathNameByHandleW` BEFORE writing,
+      stepped down to a read-only `FILE_SHARE_READ` handle blocking concurrent write/rename/delete while readers
+      read normally, and deleted strictly by handle via `ReOpenFile(DELETE)` + `SetFileInformationByHandle(FileDispositionInfo)`.
+    - On POSIX: created exclusively via `O_NOFOLLOW` step-by-step `dir_fd`; never performs racy path-based `stat`+`unlink`
+      (OriginPro native staging is Windows-only; offline temp dirs rely on non-destructive empty-dir `rmdir` only).
     """
 
     def __init__(
@@ -1654,13 +1831,9 @@ class _OwnedPinnedFile:
         path: Path,
         *,
         win_handle: Optional[int] = None,
-        posix_dir_fd: Optional[int] = None,
-        posix_id: Optional[Tuple[int, int]] = None,
     ) -> None:
         self.path = path
         self._win_handle = win_handle
-        self._posix_dir_fd = posix_dir_fd
-        self._posix_id = posix_id
         self._closed = False
 
     def release_keep(self) -> None:
@@ -1672,15 +1845,9 @@ class _OwnedPinnedFile:
             k32 = _get_win32_k32()
             k32.CloseHandle(self._win_handle)
             self._win_handle = None
-        if self._posix_dir_fd is not None:
-            try:
-                os.close(self._posix_dir_fd)
-            except OSError:
-                pass
-            self._posix_dir_fd = None
 
     def delete_and_close(self) -> None:
-        """Atomically delete ONLY the exact kernel file object we created (zero path-based unlink on Windows)."""
+        """Atomically delete ONLY the exact Windows kernel file object we created (zero path-based unlink anywhere)."""
         if self._closed:
             return
         self._closed = True
@@ -1688,22 +1855,6 @@ class _OwnedPinnedFile:
             h_pin = self._win_handle
             self._win_handle = None
             _win32_delete_pinned_handle(h_pin)
-            return
-        if self._posix_dir_fd is not None:
-            dfd = self._posix_dir_fd
-            self._posix_dir_fd = None
-            try:
-                if self._posix_id is not None:
-                    st = os.stat(self.path.name, dir_fd=dfd, follow_symlinks=False)
-                    if stat.S_ISREG(st.st_mode) and (int(st.st_dev), int(st.st_ino)) == self._posix_id:
-                        os.unlink(self.path.name, dir_fd=dfd)
-            except OSError:
-                pass
-            finally:
-                try:
-                    os.close(dfd)
-                except OSError:
-                    pass
 
 
 _WIN32_K32_CACHE: Any = None
@@ -1730,6 +1881,15 @@ def _get_win32_k32() -> Any:
         k32.ReOpenFile.restype = wintypes.HANDLE
         k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD]
         k32.SetFileInformationByHandle.restype = wintypes.BOOL
+        k32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+        k32.GetFileInformationByHandle.restype = wintypes.BOOL
+        k32.GetFinalPathNameByHandleW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+        ]
+        k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
         k32.WriteFile.argtypes = [
             wintypes.HANDLE,
             wintypes.LPCVOID,
@@ -1760,92 +1920,102 @@ def _win32_delete_pinned_handle(h_pin: int) -> None:
         _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
 
     h_br = k32.ReOpenFile(h_pin, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0)
+    br_err = 0 if (h_br != invalid_h and h_br) else ctypes.get_last_error()
     k32.CloseHandle(h_pin)
     if h_br == invalid_h or not h_br:
+        sys.stderr.write(f"[originsci-mcp] warn: handle-delete bridge reopen failed (winerr={br_err})\n")
         return
     h_del = k32.ReOpenFile(h_br, DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, 0)
     if h_del != invalid_h and h_del:
         info = _FILE_DISPOSITION_INFO(True)
-        k32.SetFileInformationByHandle(h_del, FileDispositionInfo, ctypes.byref(info), ctypes.sizeof(info))
+        if not k32.SetFileInformationByHandle(h_del, FileDispositionInfo, ctypes.byref(info), ctypes.sizeof(info)):
+            sys.stderr.write(
+                f"[originsci-mcp] warn: handle-delete disposition failed (winerr={ctypes.get_last_error()})\n"
+            )
         k32.CloseHandle(h_del)
+    else:
+        sys.stderr.write(
+            f"[originsci-mcp] warn: handle-delete DELETE reopen failed (winerr={ctypes.get_last_error()})\n"
+        )
     k32.CloseHandle(h_br)
 
 
-def _create_pinned_exclusive_from_chunks(path: Path, chunks: Any) -> Tuple[_OwnedPinnedFile, str]:
-    """Create `path` exclusively, stream `chunks`, compute SHA-256, and return a kernel-pinned handle."""
+def _create_pinned_exclusive_from_chunks(
+    path: Path,
+    chunks: Any,
+    *,
+    allowed_root: Path,
+) -> Tuple[_OwnedPinnedFile, str]:
+    """Create `path` exclusively inside a pinned `allowed_root` parent chain, stream `chunks`, compute SHA-256, and return a kernel-pinned handle."""
     h = hashlib.sha256()
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
+    root_real = allowed_root.resolve()
+    with _pin_verified_parent_dir(path.parent, root_real, path.name) as posix_dfd:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
 
-        k32 = _get_win32_k32()
-        invalid_h = ctypes.c_void_p(-1).value
-        GENERIC_READ = 0x80000000
-        GENERIC_WRITE = 0x40000000
-        FILE_SHARE_READ = 0x00000001
-        FILE_SHARE_WRITE = 0x00000002
-        CREATE_NEW = 1
-        FILE_ATTRIBUTE_NORMAL = 0x00000080
-        FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+            k32 = _get_win32_k32()
+            invalid_h = ctypes.c_void_p(-1).value
+            GENERIC_READ = 0x80000000
+            GENERIC_WRITE = 0x40000000
+            FILE_SHARE_READ = 0x00000001
+            FILE_SHARE_WRITE = 0x00000002
+            CREATE_NEW = 1
+            FILE_ATTRIBUTE_NORMAL = 0x00000080
+            FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 
-        h_w = k32.CreateFileW(
-            str(path),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ,
-            None,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
-        if h_w == invalid_h or not h_w:
-            err = ctypes.get_last_error()
-            if err in (80, 183):
-                raise FileExistsError(f"file already exists: {path.name}")
-            raise OSError(f"CreateFileW failed for {path.name} (winerr={err})")
-        try:
-            for chunk in chunks:
-                if not chunk:
-                    continue
-                h.update(chunk)
-                mv = memoryview(chunk)
-                pos = 0
-                while pos < len(mv):
-                    part = bytes(mv[pos:])
-                    nw = wintypes.DWORD(0)
-                    if not k32.WriteFile(h_w, part, len(part), ctypes.byref(nw), None):
-                        raise OSError(f"WriteFile failed for {path.name} (winerr={ctypes.get_last_error()})")
-                    if nw.value <= 0:
-                        raise OSError(f"short WriteFile for {path.name}")
-                    pos += int(nw.value)
-            h_m1 = k32.ReOpenFile(h_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
-            if h_m1 == invalid_h or not h_m1:
-                raise OSError(f"ReOpenFile(step1) failed for {path.name} (winerr={ctypes.get_last_error()})")
-            k32.CloseHandle(h_w)
-            h_w = 0
-            h_pin = k32.ReOpenFile(h_m1, GENERIC_READ, FILE_SHARE_READ, 0)
-            if h_pin == invalid_h or not h_pin:
-                _win32_delete_pinned_handle(h_m1)
-                raise OSError(f"ReOpenFile(pin) failed for {path.name} (winerr={ctypes.get_last_error()})")
-            k32.CloseHandle(h_m1)
-            return _OwnedPinnedFile(path, win_handle=int(h_pin)), h.hexdigest().lower()
-        except Exception:
-            if h_w:
-                h_m_err = k32.ReOpenFile(h_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
+            h_w = k32.CreateFileW(
+                str(path),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ,
+                None,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            if h_w == invalid_h or not h_w:
+                err = ctypes.get_last_error()
+                if err in (80, 183):
+                    raise FileExistsError(f"file already exists: {path.name}")
+                raise OSError(f"CreateFileW failed for {path.name} (winerr={err})")
+            try:
+                _verify_win_handle_under_roots(int(h_w), (root_real,), path.name)
+                for chunk in chunks:
+                    if not chunk:
+                        continue
+                    h.update(chunk)
+                    mv = memoryview(chunk)
+                    pos = 0
+                    while pos < len(mv):
+                        part = bytes(mv[pos:])
+                        nw = wintypes.DWORD(0)
+                        if not k32.WriteFile(h_w, part, len(part), ctypes.byref(nw), None):
+                            raise OSError(f"WriteFile failed for {path.name} (winerr={ctypes.get_last_error()})")
+                        if nw.value <= 0:
+                            raise OSError(f"short WriteFile for {path.name}")
+                        pos += int(nw.value)
+                h_m1 = k32.ReOpenFile(h_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
+                if h_m1 == invalid_h or not h_m1:
+                    raise OSError(f"ReOpenFile(step1) failed for {path.name} (winerr={ctypes.get_last_error()})")
                 k32.CloseHandle(h_w)
-                if h_m_err != invalid_h and h_m_err:
-                    _win32_delete_pinned_handle(int(h_m_err))
-            raise
+                h_w = 0
+                h_pin = k32.ReOpenFile(h_m1, GENERIC_READ, FILE_SHARE_READ, 0)
+                if h_pin == invalid_h or not h_pin:
+                    _win32_delete_pinned_handle(h_m1)
+                    raise OSError(f"ReOpenFile(pin) failed for {path.name} (winerr={ctypes.get_last_error()})")
+                k32.CloseHandle(h_m1)
+                return _OwnedPinnedFile(path, win_handle=int(h_pin)), h.hexdigest().lower()
+            except Exception:
+                if h_w:
+                    h_m_err = k32.ReOpenFile(h_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
+                    k32.CloseHandle(h_w)
+                    if h_m_err != invalid_h and h_m_err:
+                        _win32_delete_pinned_handle(int(h_m_err))
+                raise
 
-    dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-    created = False
-    file_id: Optional[Tuple[int, int]] = None
-    try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path.name, flags, 0o600, dir_fd=dfd)
-        created = True
+        fd = os.open(path.name, flags, 0o600, dir_fd=posix_dfd)
         try:
-            st = os.fstat(fd)
-            file_id = (int(st.st_dev), int(st.st_ino))
             for chunk in chunks:
                 if not chunk:
                     continue
@@ -1859,24 +2029,11 @@ def _create_pinned_exclusive_from_chunks(path: Path, chunks: Any) -> Tuple[_Owne
                     written += n
         finally:
             os.close(fd)
-        return _OwnedPinnedFile(path, posix_dir_fd=dfd, posix_id=file_id), h.hexdigest().lower()
-    except Exception:
-        if created and file_id is not None:
-            try:
-                st_cur = os.stat(path.name, dir_fd=dfd, follow_symlinks=False)
-                if stat.S_ISREG(st_cur.st_mode) and (int(st_cur.st_dev), int(st_cur.st_ino)) == file_id:
-                    os.unlink(path.name, dir_fd=dfd)
-            except OSError:
-                pass
-        try:
-            os.close(dfd)
-        except OSError:
-            pass
-        raise
+        return _OwnedPinnedFile(path), h.hexdigest().lower()
 
 
-def _create_pinned_exclusive_text(path: Path, text: str) -> _OwnedPinnedFile:
-    pf, _ = _create_pinned_exclusive_from_chunks(path, (text.encode("utf-8"),))
+def _create_pinned_exclusive_text(path: Path, text: str, *, allowed_root: Path) -> _OwnedPinnedFile:
+    pf, _ = _create_pinned_exclusive_from_chunks(path, (text.encode("utf-8"),), allowed_root=allowed_root)
     return pf
 
 
@@ -2483,10 +2640,13 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
         sanitized_cfg = _sanitize_plot_config(config, job_dir=val_dir, pending_writes=pending_val_files)
         val_dir.mkdir(parents=True, exist_ok=False)
         val_dir_created = True
+        plots_root_real = plots_root.resolve()
         for p_dst, p_txt in pending_val_files:
-            val_pins.append(_create_pinned_exclusive_text(p_dst, p_txt))
+            val_pins.append(_create_pinned_exclusive_text(p_dst, p_txt, allowed_root=plots_root_real))
         cfg_path = val_dir / "task_config.json"
-        val_pins.append(_create_pinned_exclusive_text(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False)))
+        val_pins.append(
+            _create_pinned_exclusive_text(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), allowed_root=plots_root_real)
+        )
         cli_args = ["validate", str(cfg_path)]
         if js:
             cli_args.extend(["--journal-spec", js])
@@ -2568,11 +2728,14 @@ def render_plot(
             raise McpToolError("ERR_JOB_EXISTS", f"plot job {jid!r} already exists; use a new job_id or omit it") from None
 
         plot_pins: List[_OwnedPinnedFile] = []
+        plots_root_real = plots_root.resolve()
         try:
             for p_dst, p_txt in pending_plot_files:
-                plot_pins.append(_create_pinned_exclusive_text(p_dst, p_txt))
+                plot_pins.append(_create_pinned_exclusive_text(p_dst, p_txt, allowed_root=plots_root_real))
             cfg_path = job_dir / "task_config.json"
-            plot_pins.append(_create_pinned_exclusive_text(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False)))
+            plot_pins.append(
+                _create_pinned_exclusive_text(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), allowed_root=plots_root_real)
+            )
         except Exception:
             for pf in reversed(plot_pins):
                 pf.delete_and_close()
@@ -2581,20 +2744,23 @@ def render_plot(
             except OSError:
                 pass
             raise
-        for pf in plot_pins:
-            pf.release_keep()
 
-        cli_args = ["run", str(cfg_path), "--auto-heal", str(auto_heal)]
-        if js:
-            cli_args.extend(["--journal-spec", js])
-        if skip_origin:
-            cli_args.append("--skip-origin")
+        # Keep kernel read-only pins held across CLI consumption (blocks post-sanitization swap/tamper of task_config & theme JSONs).
+        try:
+            cli_args = ["run", str(cfg_path), "--auto-heal", str(auto_heal)]
+            if js:
+                cli_args.extend(["--journal-spec", js])
+            if skip_origin:
+                cli_args.append("--skip-origin")
 
-        if skip_origin:
-            payload = _run_cli(cli_args)
-        else:
-            with _native_lock(ws_root):
-                payload = _run_cli(cli_args, use_persistent_worker=True)
+            if skip_origin:
+                payload = _run_cli(cli_args)
+            else:
+                with _native_lock(ws_root):
+                    payload = _run_cli(cli_args, use_persistent_worker=True)
+        finally:
+            for pf in reversed(plot_pins):
+                pf.release_keep()
 
         status = str(payload.get("status") or "error")
         opju_abs = _resolve_opju_from_run_payload(job_dir, payload)
@@ -2619,7 +2785,11 @@ def render_plot(
             "previews_rel": previews_ws_rel,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        _write_file_exclusive_only(job_dir / "plot_manifest.json", json.dumps(manifest_rec, indent=2, ensure_ascii=False))
+        _write_file_exclusive_only(
+            job_dir / "plot_manifest.json",
+            json.dumps(manifest_rec, indent=2, ensure_ascii=False),
+            allowed_root=plots_root_real,
+        )
 
         payload["plot_job_id"] = jid
         payload["opju_rel"] = opju_rel
@@ -2665,12 +2835,33 @@ def render_plot(
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="render_plot", params=params, t0=t0)
 
 
-def _sha256_file_mcp(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def _sha256_file_mcp(
+    path: Path,
+    *,
+    allowed_roots: Tuple[Path, ...] = (),
+    label: str = "file",
+) -> str:
+    """Streaming SHA-256 over an `O_NOFOLLOW` regular-file handle (optional root containment check)."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{label} is not a regular file")
+        if allowed_roots:
+            _verify_open_fd_under_roots(fd, allowed_roots, label)
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _verify_open_fd_under_roots(fd: int, allowed_roots: Tuple[Path, ...], label: str) -> None:
@@ -2678,33 +2869,10 @@ def _verify_open_fd_under_roots(fd: int, allowed_roots: Tuple[Path, ...], label:
     if not allowed_roots:
         return
     if os.name == "nt":
-        import ctypes
         import msvcrt
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetFinalPathNameByHandleW.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_wchar_p,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-        ]
-        kernel32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
-        handle = msvcrt.get_osfhandle(fd)
-        needed = int(kernel32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), None, 0, 0))
-        if needed <= 0:
-            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot verify opened handle path for {label}")
-        buf = ctypes.create_unicode_buffer(needed + 1)
-        written = int(kernel32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), buf, needed + 1, 0))
-        if written <= 0:
-            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot resolve opened handle path for {label}")
-        raw_p = buf.value
-        if raw_p.startswith("\\\\?\\UNC\\"):
-            raw_p = "\\\\" + raw_p[8:]
-        elif raw_p.startswith("\\\\?\\"):
-            raw_p = raw_p[4:]
-        final_p = Path(raw_p).resolve()
-        if not any(_verify_real_under_root(final_p, r.resolve()) for r in allowed_roots):
-            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} opened handle escapes authorized directory")
+        handle = int(msvcrt.get_osfhandle(fd))
+        _verify_win_handle_under_roots(handle, allowed_roots, label)
 
 
 def _stage_verified_opju_copy(
@@ -2715,6 +2883,7 @@ def _stage_verified_opju_copy(
     allowed_roots: Tuple[Path, ...] = (),
     label: str = "source project",
     pins_out: Optional[List[_OwnedPinnedFile]] = None,
+    stage_root: Optional[Path] = None,
 ) -> Tuple[Path, str]:
     """Single-pass symlink-checked + handle-verified copy + SHA-256 verification into a kernel-pinned staging file."""
     _assert_no_symlink_components(src, label)
@@ -2726,6 +2895,7 @@ def _stage_verified_opju_copy(
     except OSError as exc:
         raise McpToolError("ERR_SOURCE_NOT_FOUND", f"cannot open {label}: {exc}") from exc
     pinned: Optional[_OwnedPinnedFile] = None
+    eff_stage_root = (stage_root if stage_root is not None else stage_dir.parent).resolve()
     try:
         st = os.fstat(fd_in)
         if not stat.S_ISREG(st.st_mode):
@@ -2735,7 +2905,9 @@ def _stage_verified_opju_copy(
         with os.fdopen(fd_in, "rb") as fin:
             fd_in = -1
             pinned, actual_sha = _create_pinned_exclusive_from_chunks(
-                staged_dst, iter(lambda: fin.read(262144), b"")
+                staged_dst,
+                iter(lambda: fin.read(262144), b""),
+                allowed_root=eff_stage_root,
             )
     except Exception:
         if fd_in >= 0:
@@ -2988,14 +3160,17 @@ def render_batch(
         cfg_paths: List[Path] = []
         batch_pins: List[_OwnedPinnedFile] = []
         item_dirs: List[Path] = []
+        plots_root_real = plots_root.resolve()
         try:
             for item_dir, sanitized_cfg, item_pending in prepared_items:
                 item_dir.mkdir(parents=False, exist_ok=False)
                 item_dirs.append(item_dir)
                 for p_dst, p_txt in item_pending:
-                    batch_pins.append(_create_pinned_exclusive_text(p_dst, p_txt))
+                    batch_pins.append(_create_pinned_exclusive_text(p_dst, p_txt, allowed_root=plots_root_real))
                 cfg_p = item_dir / "task_config.json"
-                batch_pins.append(_create_pinned_exclusive_text(cfg_p, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False)))
+                batch_pins.append(
+                    _create_pinned_exclusive_text(cfg_p, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), allowed_root=plots_root_real)
+                )
                 cfg_paths.append(cfg_p)
         except Exception:
             # Kernel-handle deletion of ONLY exact files we created + empty-dir rmdir (zero path-based unlink TOCTOU).
@@ -3011,22 +3186,25 @@ def render_batch(
             except OSError:
                 pass
             raise
-        for pf in batch_pins:
-            pf.release_keep()
 
-        cli_args = ["run-batch"] + [str(p) for p in cfg_paths] + ["--auto-heal", str(auto_heal)]
-        if js:
-            cli_args.extend(["--journal-spec", js])
-        if skip_origin:
-            cli_args.append("--skip-origin")
-        if continue_on_error:
-            cli_args.append("--continue-on-error")
+        # Keep kernel read-only pins held across CLI consumption (blocks post-sanitization swap/tamper of task_config & theme JSONs).
+        try:
+            cli_args = ["run-batch"] + [str(p) for p in cfg_paths] + ["--auto-heal", str(auto_heal)]
+            if js:
+                cli_args.extend(["--journal-spec", js])
+            if skip_origin:
+                cli_args.append("--skip-origin")
+            if continue_on_error:
+                cli_args.append("--continue-on-error")
 
-        if skip_origin:
-            payload = _run_cli(cli_args)
-        else:
-            with _native_lock(ws_root):
-                payload = _run_cli(cli_args, use_persistent_worker=True)
+            if skip_origin:
+                payload = _run_cli(cli_args)
+            else:
+                with _native_lock(ws_root):
+                    payload = _run_cli(cli_args, use_persistent_worker=True)
+        finally:
+            for pf in reversed(batch_pins):
+                pf.release_keep()
 
         ws_real = ws_root.resolve()
         raw_items = list(payload.get("items") or []) if isinstance(payload.get("items"), list) else []
@@ -3071,7 +3249,11 @@ def render_batch(
             "not_run": not_run,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        _write_file_exclusive_only(batch_dir / "batch_manifest.json", json.dumps(manifest_rec, indent=2, ensure_ascii=False))
+        _write_file_exclusive_only(
+            batch_dir / "batch_manifest.json",
+            json.dumps(manifest_rec, indent=2, ensure_ascii=False),
+            allowed_root=plots_root_real,
+        )
         return _tool_result(payload, tool="render_batch", params=params, t0=t0, relativize_roots=(ws_root, roots))
     except McpToolError as exc:
         return _tool_error(exc.code, exc.detail, tool="render_batch", params=params, t0=t0)
@@ -3252,7 +3434,14 @@ def export_compose(
             _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
-        if not (out_img.exists() and not out_img.is_symlink() and out_img.is_file() and out_img.stat().st_size > 0):
+        if str(payload.get("execution_mode") or "").strip().lower() != "origin_native":
+            non_nat_ec = dict(payload)
+            non_nat_ec["status"] = "error"
+            non_nat_ec["error_code"] = "ERR_EXPORT_NOT_NATIVE"
+            non_nat_ec["detail"] = "Refusing to accept export_compose success without execution_mode=='origin_native'."
+            non_nat_ec["export_id"] = eid
+            return _tool_result(non_nat_ec, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
+        if not (out_img.exists() and not _is_symlink_or_junction(out_img) and out_img.is_file() and out_img.stat().st_size > 0):
             miss_ec = dict(payload)
             miss_ec["status"] = "error"
             miss_ec["error_code"] = "ERR_EXPORT_MISSING_OUTPUT"
@@ -3260,19 +3449,28 @@ def export_compose(
             miss_ec["export_id"] = eid
             return _tool_result(miss_ec, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
         exp_ec_sha = str(payload.get("output_sha256") or "").strip().lower()
-        if exp_ec_sha:
+        if not exp_ec_sha:
+            nodig_ec = dict(payload)
+            nodig_ec["status"] = "error"
+            nodig_ec["error_code"] = "ERR_EXPORT_MISSING_DIGEST"
+            nodig_ec["detail"] = f"Native export_compose receipt missing mandatory output_sha256 for '{out_img.name}'."
+            nodig_ec["export_id"] = eid
+            return _tool_result(nodig_ec, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
+        ec_sha_ok = False
+        try:
+            ec_sha_ok = hmac.compare_digest(
+                _sha256_file_mcp(out_img, allowed_roots=(out_dir.resolve(),), label=out_img.name).lower(),
+                exp_ec_sha,
+            )
+        except (OSError, McpToolError):
             ec_sha_ok = False
-            try:
-                ec_sha_ok = hmac.compare_digest(hashlib.sha256(out_img.read_bytes()).hexdigest().lower(), exp_ec_sha)
-            except OSError:
-                ec_sha_ok = False
-            if not ec_sha_ok:
-                bad_ec = dict(payload)
-                bad_ec["status"] = "error"
-                bad_ec["error_code"] = "ERR_EXPORT_HASH_MISMATCH"
-                bad_ec["detail"] = f"Export output '{out_img.name}' failed SHA-256 verification against native receipt."
-                bad_ec["export_id"] = eid
-                return _tool_result(bad_ec, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
+        if not ec_sha_ok:
+            bad_ec = dict(payload)
+            bad_ec["status"] = "error"
+            bad_ec["error_code"] = "ERR_EXPORT_HASH_MISMATCH"
+            bad_ec["detail"] = f"Export output '{out_img.name}' failed SHA-256 verification against native receipt."
+            bad_ec["export_id"] = eid
+            return _tool_result(bad_ec, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         ws_real = ws_root.resolve()
         payload["export_id"] = eid
@@ -3395,7 +3593,7 @@ def sync_layout(
             return (
                 p_cand is not None
                 and p_cand.exists()
-                and not p_cand.is_symlink()
+                and not _is_symlink_or_junction(p_cand)
                 and p_cand.is_file()
                 and p_cand.stat().st_size > 0
             )
@@ -3407,8 +3605,21 @@ def sync_layout(
             opju_present = _is_committed_file(out_opju)
             tif_present = bool(export_tif) and _is_committed_file(out_tif)
 
-            # 2. Native ops explicitly claimed `opju_committed=True`: verify disk artifact & SHA-256 (never pass through unverified True!).
+            # 2. Native ops explicitly claimed `opju_committed=True`: require origin_native + mandatory output_sha256 + streaming disk match!
             if err_payload.get("opju_committed") is True:
+                if str(err_payload.get("execution_mode") or "").strip().lower() != "origin_native":
+                    non_nat_err = dict(err_payload)
+                    non_nat_err["status"] = "error"
+                    non_nat_err["original_error_code"] = err_payload.get("error_code")
+                    non_nat_err["error_code"] = "ERR_SYNC_LAYOUT_NOT_NATIVE"
+                    non_nat_err["opju_committed"] = False
+                    non_nat_err["tif_committed"] = False
+                    non_nat_err["commit_status"] = "unverified_non_native"
+                    non_nat_err["partial_success"] = False
+                    non_nat_err["export_id"] = eid
+                    non_nat_err.pop("output_opju_rel", None)
+                    non_nat_err.pop("export_tif_rel", None)
+                    return _tool_result(non_nat_err, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
                 if not opju_present or out_opju is None:
                     miss_pay = dict(err_payload)
                     miss_pay["status"] = "error"
@@ -3424,48 +3635,74 @@ def sync_layout(
                     return _tool_result(miss_pay, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
                 exp_sha_out = str(err_payload.get("output_sha256") or "").strip().lower()
-                if exp_sha_out:
+                if not exp_sha_out:
+                    nodig_pay = dict(err_payload)
+                    nodig_pay["status"] = "error"
+                    nodig_pay["original_error_code"] = err_payload.get("error_code")
+                    nodig_pay["error_code"] = "ERR_SYNC_LAYOUT_MISSING_DIGEST"
+                    nodig_pay["opju_committed"] = None
+                    nodig_pay["tif_committed"] = None if tif_present else False
+                    nodig_pay["commit_status"] = "unknown_artifact_present"
+                    nodig_pay["partial_success"] = False
+                    nodig_pay["export_id"] = eid
+                    nodig_pay["preserved_output_dir"] = True
+                    nodig_pay["output_opju_present"] = True
+                    nodig_pay["existing_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+                    nodig_pay.pop("output_opju_rel", None)
+                    nodig_pay.pop("export_tif_rel", None)
+                    if tif_present and out_tif is not None:
+                        nodig_pay["export_tif_present"] = True
+                        nodig_pay["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+                    return _tool_result(nodig_pay, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+                sha_ok = False
+                try:
+                    sha_ok = hmac.compare_digest(
+                        _sha256_file_mcp(out_opju, allowed_roots=(out_dir.resolve(),), label=out_opju.name).lower(),
+                        exp_sha_out,
+                    )
+                except (OSError, McpToolError):
                     sha_ok = False
-                    try:
-                        sha_ok = hashlib.sha256(out_opju.read_bytes()).hexdigest().lower() == exp_sha_out
-                    except OSError:
-                        sha_ok = False
-                    if not sha_ok:
-                        bad_pay = dict(err_payload)
-                        bad_pay["status"] = "error"
-                        bad_pay["original_error_code"] = err_payload.get("error_code")
-                        bad_pay["error_code"] = "ERR_SYNC_LAYOUT_HASH_MISMATCH"
-                        bad_pay["detail"] = (
-                            f"Synced output '{out_opju.name}' failed SHA-256 verification against native commit receipt; "
-                            "preserved untouched on disk without claiming commit."
-                        )
-                        bad_pay["opju_committed"] = False
-                        bad_pay["tif_committed"] = False
-                        bad_pay["commit_status"] = "hash_mismatch"
-                        bad_pay["partial_success"] = False
-                        bad_pay["export_id"] = eid
-                        bad_pay["preserved_output_dir"] = True
-                        bad_pay["existing_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
-                        bad_pay.pop("output_opju_rel", None)
-                        bad_pay.pop("export_tif_rel", None)
-                        if tif_present and out_tif is not None:
-                            bad_pay["export_tif_present"] = True
-                            bad_pay["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
-                        return _tool_result(bad_pay, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+                if not sha_ok:
+                    bad_pay = dict(err_payload)
+                    bad_pay["status"] = "error"
+                    bad_pay["original_error_code"] = err_payload.get("error_code")
+                    bad_pay["error_code"] = "ERR_SYNC_LAYOUT_HASH_MISMATCH"
+                    bad_pay["detail"] = (
+                        f"Synced output '{out_opju.name}' failed SHA-256 verification against native commit receipt; "
+                        "preserved untouched on disk without claiming commit."
+                    )
+                    bad_pay["opju_committed"] = False
+                    bad_pay["tif_committed"] = False
+                    bad_pay["commit_status"] = "hash_mismatch"
+                    bad_pay["partial_success"] = False
+                    bad_pay["export_id"] = eid
+                    bad_pay["preserved_output_dir"] = True
+                    bad_pay["existing_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+                    bad_pay.pop("output_opju_rel", None)
+                    bad_pay.pop("export_tif_rel", None)
+                    if tif_present and out_tif is not None:
+                        bad_pay["export_tif_present"] = True
+                        bad_pay["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+                    return _tool_result(bad_pay, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
                 exp_tif_sha = str(err_payload.get("export_sha256") or "").strip().lower()
                 if not exp_tif_sha and isinstance(err_payload.get("export"), dict):
                     exp_tif_sha = str(err_payload["export"].get("output_sha256") or "").strip().lower()
-                tif_hash_ok = True
+                tif_hash_ok = False
                 if tif_present and out_tif is not None and exp_tif_sha:
                     try:
-                        tif_hash_ok = hmac.compare_digest(hashlib.sha256(out_tif.read_bytes()).hexdigest().lower(), exp_tif_sha)
-                    except OSError:
+                        tif_hash_ok = hmac.compare_digest(
+                            _sha256_file_mcp(out_tif, allowed_roots=(out_dir.resolve(),), label=out_tif.name).lower(),
+                            exp_tif_sha,
+                        )
+                    except (OSError, McpToolError):
                         tif_hash_ok = False
-                # Require explicit native `tif_committed is True` (never attribute a concurrent TIFF on disk as committed!)
+                # Require explicit native `tif_committed is True` AND non-empty matching `export_sha256`!
                 tif_committed_ok = (
                     tif_present
                     and err_payload.get("tif_committed") is True
+                    and bool(exp_tif_sha)
                     and not bool(err_payload.get("export_failed"))
                     and err_payload.get("export_error_code") != "ERR_TARGET_EXISTS_PROTECTED"
                     and tif_hash_ok
@@ -3617,12 +3854,28 @@ def sync_layout(
             _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
-        # Unified final receipt verification on success path (never trust status="success" without verifying disk & hashes!)
-        if payload.get("opju_committed") is False or not _is_committed_file(out_opju):
+        # Unified final receipt verification on success path: require origin_native + mandatory OPJU/TIFF streaming digests!
+        if str(payload.get("execution_mode") or "").strip().lower() != "origin_native":
+            non_nat_ok = dict(payload)
+            non_nat_ok["status"] = "error"
+            non_nat_ok["error_code"] = "ERR_SYNC_LAYOUT_NOT_NATIVE"
+            non_nat_ok["detail"] = "Refusing to accept sync_layout success without execution_mode=='origin_native'."
+            non_nat_ok["opju_committed"] = False
+            non_nat_ok["tif_committed"] = False
+            non_nat_ok["commit_status"] = "unverified_non_native"
+            non_nat_ok["partial_success"] = False
+            non_nat_ok["export_id"] = eid
+            non_nat_ok.pop("output_opju_rel", None)
+            non_nat_ok.pop("export_tif_rel", None)
+            return _tool_result(non_nat_ok, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        if payload.get("opju_committed") is not True or not _is_committed_file(out_opju):
             miss_ok = dict(payload)
             miss_ok["status"] = "error"
-            miss_ok["error_code"] = "ERR_SYNC_LAYOUT_MISSING_OUTPUT"
-            miss_ok["detail"] = f"Synced output '{out_opju.name}' is missing or empty after CLI success."
+            miss_ok["error_code"] = (
+                "ERR_SYNC_LAYOUT_UNCOMMITTED" if payload.get("opju_committed") is not True else "ERR_SYNC_LAYOUT_MISSING_OUTPUT"
+            )
+            miss_ok["detail"] = f"Synced output '{out_opju.name}' is missing or unconfirmed after CLI success."
             miss_ok["opju_committed"] = False
             miss_ok["tif_committed"] = False
             miss_ok["commit_status"] = "missing_artifact"
@@ -3633,36 +3886,51 @@ def sync_layout(
             return _tool_result(miss_ok, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         exp_sha_ok = str(payload.get("output_sha256") or "").strip().lower()
-        if exp_sha_ok:
+        if not exp_sha_ok:
+            nodig_ok = dict(payload)
+            nodig_ok["status"] = "error"
+            nodig_ok["error_code"] = "ERR_SYNC_LAYOUT_MISSING_DIGEST"
+            nodig_ok["detail"] = f"Native sync_layout receipt missing mandatory output_sha256 for '{out_opju.name}'."
+            nodig_ok["opju_committed"] = False
+            nodig_ok["tif_committed"] = False
+            nodig_ok["commit_status"] = "missing_digest"
+            nodig_ok["partial_success"] = False
+            nodig_ok["export_id"] = eid
+            nodig_ok["existing_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+            nodig_ok.pop("output_opju_rel", None)
+            nodig_ok.pop("export_tif_rel", None)
+            return _tool_result(nodig_ok, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        ok_sha_match = False
+        try:
+            ok_sha_match = hmac.compare_digest(
+                _sha256_file_mcp(out_opju, allowed_roots=(out_dir.resolve(),), label=out_opju.name).lower(),
+                exp_sha_ok,
+            )
+        except (OSError, McpToolError):
             ok_sha_match = False
-            try:
-                ok_sha_match = hmac.compare_digest(hashlib.sha256(out_opju.read_bytes()).hexdigest().lower(), exp_sha_ok)
-            except OSError:
-                ok_sha_match = False
-            if not ok_sha_match:
-                bad_ok = dict(payload)
-                bad_ok["status"] = "error"
-                bad_ok["error_code"] = "ERR_SYNC_LAYOUT_HASH_MISMATCH"
-                bad_ok["detail"] = f"Synced output '{out_opju.name}' failed SHA-256 verification against native receipt."
-                bad_ok["opju_committed"] = False
-                bad_ok["tif_committed"] = False
-                bad_ok["commit_status"] = "hash_mismatch"
-                bad_ok["partial_success"] = False
-                bad_ok["export_id"] = eid
-                bad_ok["existing_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
-                bad_ok.pop("output_opju_rel", None)
-                bad_ok.pop("export_tif_rel", None)
-                return _tool_result(bad_ok, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+        if not ok_sha_match:
+            bad_ok = dict(payload)
+            bad_ok["status"] = "error"
+            bad_ok["error_code"] = "ERR_SYNC_LAYOUT_HASH_MISMATCH"
+            bad_ok["detail"] = f"Synced output '{out_opju.name}' failed SHA-256 verification against native receipt."
+            bad_ok["opju_committed"] = False
+            bad_ok["tif_committed"] = False
+            bad_ok["commit_status"] = "hash_mismatch"
+            bad_ok["partial_success"] = False
+            bad_ok["export_id"] = eid
+            bad_ok["existing_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+            bad_ok.pop("output_opju_rel", None)
+            bad_ok.pop("export_tif_rel", None)
+            return _tool_result(bad_ok, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         payload["export_id"] = eid
         payload["opju_committed"] = True
         payload["commit_status"] = "committed"
         payload["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
         if export_tif:
-            tif_ok_receipt = (
-                payload.get("tif_committed") is True
-                or (isinstance(payload.get("export"), dict) and payload["export"].get("status") == "success")
-            )
+            # Never allow nested export.status=='success' to override an explicit `tif_committed is False` or missing `tif_committed is True`!
+            tif_ok_receipt = (payload.get("tif_committed") is True) and not bool(payload.get("export_failed"))
             if not _is_committed_file(out_tif):
                 miss_tif = dict(payload)
                 miss_tif["status"] = "error"
@@ -3679,9 +3947,9 @@ def sync_layout(
                 unv_tif["status"] = "error"
                 unv_tif["error_code"] = "ERR_SYNC_LAYOUT_EXPORT_UNVERIFIED"
                 unv_tif["detail"] = (
-                    f"Synced .opju verified, but TIFF '{out_tif.name}' lacks explicit native commit confirmation."
+                    f"Synced .opju verified, but TIFF '{out_tif.name}' lacks explicit native tif_committed=True confirmation."
                 )
-                unv_tif["tif_committed"] = None
+                unv_tif["tif_committed"] = False if payload.get("tif_committed") is False else None
                 unv_tif["export_tif_present"] = True
                 unv_tif["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
                 unv_tif["partial_success"] = True
@@ -3690,25 +3958,38 @@ def sync_layout(
             exp_tif_sha_ok = str(payload.get("export_sha256") or "").strip().lower()
             if not exp_tif_sha_ok and isinstance(payload.get("export"), dict):
                 exp_tif_sha_ok = str(payload["export"].get("output_sha256") or "").strip().lower()
-            if exp_tif_sha_ok:
+            if not exp_tif_sha_ok:
+                nodig_tif = dict(payload)
+                nodig_tif["status"] = "error"
+                nodig_tif["error_code"] = "ERR_SYNC_LAYOUT_EXPORT_MISSING_DIGEST"
+                nodig_tif["detail"] = f"Synced .opju verified, but native TIFF receipt is missing mandatory export_sha256."
+                nodig_tif["tif_committed"] = False
+                nodig_tif["export_tif_present"] = True
+                nodig_tif["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+                nodig_tif["partial_success"] = True
+                nodig_tif.pop("export_tif_rel", None)
+                return _tool_result(nodig_tif, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+            tif_ok_sha = False
+            try:
+                tif_ok_sha = hmac.compare_digest(
+                    _sha256_file_mcp(out_tif, allowed_roots=(out_dir.resolve(),), label=out_tif.name).lower(),
+                    exp_tif_sha_ok,
+                )
+            except (OSError, McpToolError):
                 tif_ok_sha = False
-                try:
-                    tif_ok_sha = hmac.compare_digest(hashlib.sha256(out_tif.read_bytes()).hexdigest().lower(), exp_tif_sha_ok)
-                except OSError:
-                    tif_ok_sha = False
-                if not tif_ok_sha:
-                    bad_tif = dict(payload)
-                    bad_tif["status"] = "error"
-                    bad_tif["error_code"] = "ERR_SYNC_LAYOUT_EXPORT_HASH_MISMATCH"
-                    bad_tif["detail"] = (
-                        f"Synced .opju verified, but exported TIFF '{out_tif.name}' failed SHA-256 verification."
-                    )
-                    bad_tif["tif_committed"] = False
-                    bad_tif["export_tif_present"] = True
-                    bad_tif["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
-                    bad_tif["partial_success"] = True
-                    bad_tif.pop("export_tif_rel", None)
-                    return _tool_result(bad_tif, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+            if not tif_ok_sha:
+                bad_tif = dict(payload)
+                bad_tif["status"] = "error"
+                bad_tif["error_code"] = "ERR_SYNC_LAYOUT_EXPORT_HASH_MISMATCH"
+                bad_tif["detail"] = (
+                    f"Synced .opju verified, but exported TIFF '{out_tif.name}' failed SHA-256 verification."
+                )
+                bad_tif["tif_committed"] = False
+                bad_tif["export_tif_present"] = True
+                bad_tif["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+                bad_tif["partial_success"] = True
+                bad_tif.pop("export_tif_rel", None)
+                return _tool_result(bad_tif, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
             payload["tif_committed"] = True
             payload["export_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
         return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
@@ -3846,13 +4127,45 @@ def export_ppt(
             _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
-        if not (out_pptx.exists() and not out_pptx.is_symlink() and out_pptx.is_file() and out_pptx.stat().st_size > 0):
+        if str(payload.get("execution_mode") or "").strip().lower() != "origin_native":
+            non_nat_ppt = dict(payload)
+            non_nat_ppt["status"] = "error"
+            non_nat_ppt["error_code"] = "ERR_EXPORT_NOT_NATIVE"
+            non_nat_ppt["detail"] = "Refusing to accept export_ppt success without execution_mode=='origin_native'."
+            non_nat_ppt["export_id"] = eid
+            return _tool_result(non_nat_ppt, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        if not (out_pptx.exists() and not _is_symlink_or_junction(out_pptx) and out_pptx.is_file() and out_pptx.stat().st_size > 0):
             miss_ppt = dict(payload)
             miss_ppt["status"] = "error"
             miss_ppt["error_code"] = "ERR_EXPORT_MISSING_OUTPUT"
             miss_ppt["detail"] = f"Expected PPTX output '{out_pptx.name}' is missing or empty after CLI success."
             miss_ppt["export_id"] = eid
             return _tool_result(miss_ppt, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        exp_ppt_sha = str(payload.get("pptx_sha256") or "").strip().lower()
+        if not exp_ppt_sha:
+            nodig_ppt = dict(payload)
+            nodig_ppt["status"] = "error"
+            nodig_ppt["error_code"] = "ERR_EXPORT_MISSING_DIGEST"
+            nodig_ppt["detail"] = f"Native export_ppt receipt missing mandatory pptx_sha256 for '{out_pptx.name}'."
+            nodig_ppt["export_id"] = eid
+            return _tool_result(nodig_ppt, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
+        ppt_sha_ok = False
+        try:
+            ppt_sha_ok = hmac.compare_digest(
+                _sha256_file_mcp(out_pptx, allowed_roots=(out_dir.resolve(),), label=out_pptx.name).lower(),
+                exp_ppt_sha,
+            )
+        except (OSError, McpToolError):
+            ppt_sha_ok = False
+        if not ppt_sha_ok:
+            bad_ppt = dict(payload)
+            bad_ppt["status"] = "error"
+            bad_ppt["error_code"] = "ERR_EXPORT_HASH_MISMATCH"
+            bad_ppt["detail"] = f"Exported PPTX '{out_pptx.name}' failed SHA-256 verification against native receipt."
+            bad_ppt["export_id"] = eid
+            return _tool_result(bad_ppt, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         payload["export_id"] = eid
         if out_pptx.is_file():

@@ -2173,3 +2173,43 @@ def test_round8_invariants_unit_ssot_nested_xk_and_equal_aspect_tick_envelope(tm
     assert yb_a15[0] <= 0.0 and yb_a15[1] >= 1500.0
     assert xb_a15[0] <= 0.0 and xb_a15[1] >= 1.0
     assert abs(((xb_a15[1] - xb_a15[0]) / (yb_a15[1] - yb_a15[0])) - (4.0 / 3.0)) < 1e-6
+
+
+def test_round9_invariants_dos_energy_suffix_case_and_e_ef_units(tmp_path: Path):
+    # Blocker #5 [high]: E-EF_meV and Energy_MJ/Energy_kJ select energy col with exact case-sensitive physical unit & conflict against eV bands
+    p_b_ev9 = tmp_path / "b_ev9.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (eV)": [-1.0, -0.5, -1.0], "CB (eV)": [1.0, 0.8, 1.0]}).to_csv(p_b_ev9, index=False)
+
+    for col_hdr, exp_u in (
+        ("E-EF_meV", "meV"),
+        ("E-E_F_meV", "meV"),
+        ("Energy_MJ", "MJ"),
+        ("Energy_kJ", "kJ"),
+        ("Energy_MeV", "MeV"),
+        ("E_rel_meV", "meV"),
+    ):
+        p_d9 = tmp_path / f"dos_{col_hdr.replace('/', '_')}.csv"
+        pd.DataFrame({"Total": [5.0, 6.0, 7.0], col_hdr: [-1000.0, 0.0, 1000.0]}).to_csv(p_d9, index=False)
+        pre9, _, _, _ = rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / f"o_r9_{col_hdr.replace('/', '_')}"),
+                "input_file": str(p_b_ev9),
+                "dos": {"input_file": str(p_d9)},
+            },
+            [],
+        )
+        assert np.allclose(pre9["dos"]["energy"], [-1000.0, 0.0, 1000.0])
+        assert pre9["dos"]["series"][0]["name"] == "Total"
+        assert pre9["dos"]["energy_unit"] == exp_u
+        with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+            cg.compile_config_to_figure_spec(pre9)
+
+    # Zero case-sensitivity divergence between _DOS_ENERGY_COL_HDR_RE and _PHYSICAL_UNIT_SUFFIX_RE:
+    # Wrong-case `Energy_KJ` MUST NOT match _DOS_ENERGY_COL_HDR_RE (never silently selected as unitless eV!)
+    assert cg._DOS_ENERGY_COL_HDR_RE.match("Energy_KJ") is None
+    assert cg._DOS_ENERGY_COL_HDR_RE.match("Energy_MJ") is not None
+    assert cg._DOS_ENERGY_COL_HDR_RE.match("E-EF_meV") is not None
+    assert cg.parse_header_label_unit("Energy_MJ", allow_physical_suffix=True)[1] == "MJ"
+    assert cg.parse_header_label_unit("E-EF_meV", allow_physical_suffix=True)[1] == "meV"
+    assert cg.parse_header_label_unit("Energy_KJ", allow_physical_suffix=True)[1] is None

@@ -4289,10 +4289,19 @@ def _atomic_copy_verified_derived_file(
             else:
                 fd_out = os.open(str(staged_d), open_flags, 0o600)
             staged_created = True
+            class _HashingWriter:
+                __slots__ = ("_fh", "_h")
+
+                def __init__(self, fh: Any, h_obj: Any) -> None:
+                    self._fh = fh
+                    self._h = h_obj
+
+                def write(self, data: Any) -> int:
+                    self._h.update(data)
+                    return int(self._fh.write(data))
+
             with os.fdopen(fd_out, "wb") as f_out, open(src_file, "rb") as f_in:
-                for chunk in iter(lambda: f_in.read(1024 * 1024), b""):
-                    h_pre.update(chunk)
-                    f_out.write(chunk)
+                shutil.copyfileobj(f_in, _HashingWriter(f_out, h_pre), length=1024 * 1024)
                 f_out.flush()
                 try:
                     os.fsync(f_out.fileno())
@@ -6131,8 +6140,9 @@ def export_opju_to_ppt_ole(
                             out_p, b_dst_p, label="backup_pptx", overwrite=False, anchor_dir=out_p.parent
                         )
                     )
-                _atomic_copy_verified_derived_file(
-                    tmp_pptx, out_p, label="output_pptx", overwrite=overwrite, anchor_dir=out_p.parent
+                pptx_size_bytes = int(tmp_pptx.stat().st_size)
+                _, pptx_sha256 = _atomic_copy_verified_derived_file(
+                    tmp_pptx, out_p, label="output_pptx", overwrite=overwrite, anchor_dir=out_p.parent, return_sha256=True
                 )
             except FileExistsError as exc:
                 return {
@@ -6158,8 +6168,8 @@ def export_opju_to_ppt_ole(
             "execution_mode": "origin_native",
             "ppt_mode": eff_ppt_mode,
             "pptx": str(out_p),
-            "pptx_size_bytes": int(out_p.stat().st_size),
-            "pptx_sha256": tc.sha256_file(out_p),
+            "pptx_size_bytes": pptx_size_bytes,
+            "pptx_sha256": pptx_sha256,
             "backup_pptx": backup_pptx,
             "slide_size": norm_size if tpl_p is None else f"{round(slide_w_pt)}x{round(slide_h_pt)}pt",
             "slides_added": sum(1 for s in slides_receipt if not s.get("updated_existing_slide")),
