@@ -15,7 +15,7 @@ description: OriginPro plotting (v9.7): CSV/Excel to editable .opju/.opj, EMF-fr
 
 ## Playbooks, Modes & Presets
 - **Playbooks**: Read [prompt_playbook.md](references/prompt_playbook.md) first for new plot, 1:1 ref copy, `.opju` edit, template/compose, or batch rules.
-- **Modes & Presets**: 51 modes (`list-modes`/`list-packs`/`list-templates`); `init-template <mode> -o task.json` (`--data-contract`); 13 `style_*` presets (electrochem, spectroscopy, mechanics, photonics, ecology, pharmacology, geoscience, machine_learning, biomedicine, ai_classification, environment, chemical_engineering, semiconductor).
+- **Modes & Presets**: 52 modes (`list-modes`/`list-packs`/`list-templates`); `init-template <mode> -o task.json` (`--data-contract`); 13 `style_*` presets (electrochem, spectroscopy, mechanics, photonics, ecology, pharmacology, geoscience, machine_learning, biomedicine, ai_classification, environment, chemical_engineering, semiconductor).
 
 ## Workflows, Contracts & Guardrails
 - **Templates & Compose**: `list-templates` -> `inspect`; `extract-style <asset> -o style.json [--paper-style-out paper_style.json]`; `init-template render_template|update_existing --from <asset> [--data <csv>] -o task.json`. `compose_figure`: EMF-free `layout_backend="auto"`, live-linked `LayoutPage`, `align_mode="plot_frame"`; post-GUI `export-compose` / `sync-layout` (`--panel-map`).

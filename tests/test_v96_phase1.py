@@ -294,13 +294,16 @@ def test_pyproject_and_mcp_server_phase1_contracts():
     # Persistent worker defaults to enabled & logs stderr to worker.log instead of blind DEVNULL
     assert "def _persistent_worker_enabled()" in srv_src
     assert 'log_dir / "worker.log"' in srv_src
-    # All 4 new Phase 1 tools + Phase 2 export_ppt exist alongside original 10 (total 15 <= 15)
+    # All 18 MCP tools exist (10 original + 4 Phase 1 + export_ppt + export_compose + sync_layout + render_batch)
     for tool_name in (
         'name="propose_plot"',
         'name="extract_style"',
         'name="audit_opju"',
         'name="audit_paper"',
         'name="export_ppt"',
+        'name="export_compose"',
+        'name="sync_layout"',
+        'name="render_batch"',
     ):
         assert tool_name in srv_src
-    assert srv_src.count("@server.tool(") == 15
+    assert srv_src.count("@server.tool(") == 18

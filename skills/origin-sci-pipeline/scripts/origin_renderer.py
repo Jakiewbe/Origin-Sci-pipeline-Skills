@@ -64,6 +64,7 @@ _GRAPH_RENDER_META: Dict[str, Dict[str, Any]] = ob._GRAPH_RENDER_META
 
 def _clear_graph_render_meta() -> None:
     _GRAPH_RENDER_META.clear()
+    _CUSTOM_TICK_BINDINGS.clear()
 
 
 def _record_graph_render_meta(
@@ -155,8 +156,15 @@ def _format_origin_cat_tick_text(raw_text: str) -> str:
         return s
     s = ot.convert_unicode_scripts_to_origin(s)
     s = s.replace("$", "").replace("\\mathrm", "")
-    # Greek words / Unicode symbols
+    # Greek words / Unicode symbols (uppercase high-symmetry k-point symbols before lowercase)
     greek_map = (
+        (r"(?:\\Gamma|Γ|\bGamma\b)", r"\\g(G)"),
+        (r"(?:\\Sigma|Σ|\bSigma\b)", r"\\g(S)"),
+        (r"(?:\\Lambda|Λ|\bLambda\b)", r"\\g(L)"),
+        (r"(?:\\Pi|Π|\bPi\b)", r"\\g(P)"),
+        (r"(?:\\Phi|Φ|\bPhi\b)", r"\\g(F)"),
+        (r"(?:\\Psi|Ψ|\bPsi\b)", r"\\g(Y)"),
+        (r"(?:\\Theta|Θ|\bTheta\b)", r"\\g(Q)"),
         (r"(?:\\Delta|Δ|\bDelta\b)", r"\\g(D)"),
         (r"(?:\\tau|τ|\btau\b)", r"\\g(t)"),
         (r"(?:\\sigma|σ|\bsigma\b)", r"\\g(s)"),
@@ -1582,7 +1590,7 @@ def _plot_layer_into_glayer(
                     c_fill = ot.hex_to_origin_rgb_int(pb["fill_hex"])
                     c_bot_opt = None
                     sh_mode_use = 0
-                    c_bdr = ot.hex_to_origin_rgb_int(pb["border_hex"])
+                    c_bdr = c_fill if bdr_lw <= 0.01 else ot.hex_to_origin_rgb_int(pb["border_hex"])
 
                 c_lbl = (
                     _resolve_series_twopass_label_color_int(s0, layer, b_col_i, default_hex=pb["label_hex"])
@@ -1872,7 +1880,11 @@ def _plot_layer_into_glayer(
         plist_grp_after = gl.plot_list()
         for s_idx, bar_num in enumerate(bar_plot_nums):
             s_cur = layer.series[s_idx]
-            gl.lt_exec(f"range rb = !{bar_num}; set rb -pbc {bdr_grp_int}; set rb -pbw {bdr_lw};")
+            if bdr_lw <= 0.01:
+                fill_match_int = ot.hex_to_origin_rgb_int(pastel_fills[s_idx])
+                gl.lt_exec(f"range rb = !{bar_num}; set rb -pbc {fill_match_int}; set rb -pbw 0;")
+            else:
+                gl.lt_exec(f"range rb = !{bar_num}; set rb -pbc {bdr_grp_int}; set rb -pbw {bdr_lw};")
             if use_grp_grad and (bar_num - 1) < len(plist_grp_after):
                 gi_g = ot.compute_gradient_pair_and_label_color(s_colors[s_idx])
                 apply_origin_bar_gradient_and_label(
@@ -2024,8 +2036,12 @@ def _plot_layer_into_glayer(
         gl.set_int("plot1.cmap.stretchpal", 0)
         gl.set_int("plot1.colorinc", 1)
 
-        div_int = ot.hex_to_origin_rgb_int("#2B3440")
-        div_w = bdr_lw
+        if bdr_lw <= 0.01:
+            div_int = ot.hex_to_origin_rgb_int("#FFFFFF")
+            div_w = 0.65
+        else:
+            div_int = ot.hex_to_origin_rgb_int("#2B3440")
+            div_w = bdr_lw
         for k_i in range(1, K + 1):
             gl.lt_exec(f"range rr = !{k_i}; set rr -pbc {div_int}; set rr -pbw {div_w};")
             leg_entries.append((k_i, layer.series[k_i - 1].name, st_colors[k_i - 1], "bar"))
@@ -2033,12 +2049,14 @@ def _plot_layer_into_glayer(
         try:
             dp0 = gl.obj.DataPlots[0]
             tr = dp0.Theme
-            if tr.Pattern.Border is not None:
-                tr.Pattern.Border.SetIntValue(div_int, "Color")
-                tr.Pattern.Border.SetDoubleValue(div_w, "Width")
-            if tr.Spacing is not None:
+            pat_st = getattr(tr, "Pattern", None)
+            bdr_st = getattr(pat_st, "Border", None) if pat_st is not None else None
+            if bdr_st is not None:
+                bdr_st.SetIntValue(div_int, "Color")
+                bdr_st.SetDoubleValue(div_w, "Width")
+            if getattr(tr, "Spacing", None) is not None:
                 tr.Spacing.SetIntValue(26, "Gap")
-            if not want_st_labels and tr.Label is not None:
+            if not want_st_labels and getattr(tr, "Label", None) is not None:
                 tr.Label.SetIntValue(0, "Enable")
             dp0.Theme = tr
         except Exception:
@@ -3131,6 +3149,189 @@ def _plot_layer_into_glayer(
         return leg_entries
 
     # 4. Line / Scatter / Step-Line / Shaded Band / Waterfall (`line_scatter`, `scatter`, `step_line`, `waterfall`, `deconv_envelope`)
+    def _expand_cols_with_row_breaks(
+        cols: List[List[Any]],
+        raw_breaks: Optional[Sequence[int]],
+    ) -> List[List[Any]]:
+        if not raw_breaks or not cols:
+            return cols
+        n_len = len(cols[0])
+        brk_set = {int(r) for r in raw_breaks if 0 < int(r) < n_len}
+        if not brk_set:
+            return cols
+        out_cols: List[List[Any]] = [[] for _ in cols]
+        for row_i in range(n_len):
+            if row_i in brk_set:
+                for ci in range(len(cols)):
+                    out_cols[ci].append(float("nan"))
+            for ci, col_vals in enumerate(cols):
+                out_cols[ci].append(col_vals[row_i])
+        return out_cols
+
+    def _build_horizontal_fill_polygon(
+        xv_seq: Sequence[Any],
+        yv_seq: Sequence[Any],
+        x_base: float,
+    ) -> Tuple[List[float], List[float]]:
+        poly_x: List[float] = []
+        poly_y: List[float] = []
+        seg_x: List[float] = []
+        seg_y: List[float] = []
+
+        def _flush_seg() -> None:
+            if len(seg_x) >= 2:
+                if poly_x:
+                    poly_x.append(float("nan"))
+                    poly_y.append(float("nan"))
+                poly_x.append(x_base)
+                poly_y.append(seg_y[0])
+                poly_x.extend(seg_x)
+                poly_y.extend(seg_y)
+                poly_x.append(x_base)
+                poly_y.append(seg_y[-1])
+            seg_x.clear()
+            seg_y.clear()
+
+        for xv_i, yv_i in zip(xv_seq, yv_seq):
+            if (
+                isinstance(xv_i, (int, float))
+                and not isinstance(xv_i, bool)
+                and isinstance(yv_i, (int, float))
+                and not isinstance(yv_i, bool)
+                and math.isfinite(float(xv_i))
+                and math.isfinite(float(yv_i))
+            ):
+                seg_x.append(float(xv_i))
+                seg_y.append(float(yv_i))
+            else:
+                _flush_seg()
+        _flush_seg()
+        return poly_x, poly_y
+
+    # Restricted shared-X grouped `plotxy` fast path for dense pure-line multi-series (e.g., 10-80 electronic bands):
+    # writes 1+N columns (shared X + N Ys), issues 1 `plotxy` per style run, ungroups in descending index order,
+    # and applies uniform color/width/dash in ONE LabTalk command (5-15x faster than N serial COM `add_plot` loops).
+    def _can_use_shared_x_grouped_fast_path() -> bool:
+        if layer.mark != "line_scatter" or categorical_linked_x or len(layer.series) < 6:
+            return False
+        s0_fp = layer.series[0]
+        if s0_fp.x is None or len(s0_fp.x) != len(s0_fp.y or []) or len(s0_fp.x) < 2:
+            return False
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in s0_fp.x):
+            return False
+        ref_x_fp = [float(v) for v in s0_fp.x]
+        ref_brk_fp = tuple(int(r) for r in (getattr(s0_fp, "break_before_rows", None) or ()))
+        for s_fp in layer.series:
+            if s_fp.x is None or len(s_fp.x) != len(ref_x_fp) or len(s_fp.y or []) != len(ref_x_fp):
+                return False
+            if tuple(int(r) for r in (getattr(s_fp, "break_before_rows", None) or ())) != ref_brk_fp:
+                return False
+            if str(s_fp.role or "").strip().lower() == "baseline":
+                return False
+            if _marker_cmd_and_interior(s_fp.marker_style)[0] is not None:
+                return False
+            if str(s_fp.line_style or "solid").strip().lower() in ("none", "", "false"):
+                return False
+            lc_fp = str(s_fp.meta.get("line_connect") or s_fp.meta.get("connect") or "").strip().lower()
+            if lc_fp in ("step", "step_horz", "spline", "bspline"):
+                return False
+            if s_fp.y_err is not None or s_fp.y_low is not None or s_fp.y_high is not None:
+                return False
+            if bool(getattr(s_fp, "fill_to_baseline", False)) or (s_fp.fill_alpha is not None and float(s_fp.fill_alpha) > 0.0):
+                return False
+            if (
+                s_fp.show_value_labels
+                or layer.show_value_labels
+                or s_fp.label_placement is not None
+                or layer.label_placement is not None
+            ):
+                return False
+            if not all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(float(v))
+                and abs(float(v) - rx) <= 1e-12
+                for v, rx in zip(s_fp.x, ref_x_fp)
+            ):
+                return False
+        return True
+
+    if _can_use_shared_x_grouped_fast_path():
+        s0_fp = layer.series[0]
+        raw_brk_fp = getattr(s0_fp, "break_before_rows", None)
+        exp_cols_fp = _expand_cols_with_row_breaks(
+            [[float(v) for v in (s0_fp.x or [])]] + [[float(v) for v in (s.y or [])] for s in layer.series],
+            raw_brk_fp,
+        )
+        n_ser_fp = len(layer.series)
+        wks.cols = 1 + n_ser_fp
+        wks.from_list(0, exp_cols_fp[0], lname=str(s0_fp.meta.get("x_col_name") or "X"), axis="X")
+        for idx_fp, s_fp in enumerate(layer.series):
+            wks.from_list(idx_fp + 1, exp_cols_fp[idx_fp + 1], lname=s_fp.name, axis="Y")
+        wks.cols_axis("X" + "Y" * n_ser_fp)
+
+        style_keys_fp: List[Tuple[str, int, int]] = []
+        for s_fp in layer.series:
+            c_hex_fp = ot.normalize_hex(s_fp.color or "#3E86DE")
+            raw_lw_fp = float(s_fp.line_width_pt or spec["curve_lw_pt"])
+            if abs(raw_lw_fp - 2.8) < 0.25 or abs(raw_lw_fp - 3.0) < 0.15:
+                w_u_fp = int(spec["curve_w_units"])
+            else:
+                w_u_fp = max(250, int(round(raw_lw_fp * 500.0)))
+            d_c_fp = _line_style_code(s_fp.line_style)
+            style_keys_fp.append((c_hex_fp, w_u_fp, d_c_fp))
+
+        # Partition contiguous style runs: e.g. 60 bands -> 1 run, 30 spin-up + 30 spin-down -> 2 runs.
+        runs_fp: List[Tuple[int, int, str, int, int]] = []
+        r_start = 0
+        for idx_fp in range(1, n_ser_fp + 1):
+            if idx_fp == n_ser_fp or style_keys_fp[idx_fp] != style_keys_fp[r_start]:
+                c_h, w_u, d_c = style_keys_fp[r_start]
+                runs_fp.append((r_start, idx_fp - 1, c_h, w_u, d_c))
+                r_start = idx_fp
+
+        ob.activate_layer(op, gp, layer_num_1based)
+        before_total_fp = len(gl.plot_list())
+        wks_rng_fp = wks.lt_range(False)
+        plotted_runs_fp: List[Tuple[int, int, str, int, int]] = []
+        for s_i0, s_i1, c_h, w_u, d_c in runs_fp:
+            p_start_1 = len(gl.plot_list()) + 1
+            if s_i1 > s_i0:
+                op.lt_exec(
+                    f"plotxy iy:={wks_rng_fp}!(1,{s_i0 + 2}:{s_i1 + 2}) plot:=200 ogl:=[{gp.name}]{layer_num_1based}!;"
+                )
+            else:
+                gl.add_plot(wks, coly=s_i0 + 1, colx=0, type="l")
+            plotted_runs_fp.append((p_start_1, s_i1 - s_i0 + 1, c_h, w_u, d_c))
+
+        ob.activate_layer(op, gp, layer_num_1based)
+        after_total_fp = len(gl.plot_list())
+        if after_total_fp == before_total_fp + n_ser_fp:
+            lt_parts_fp: List[str] = []
+            # Ungroup in descending start-index order so every grouped run ungroups cleanly without shifting earlier indices
+            for p_start_1, r_len, _c_h, _w_u, _d_c in reversed(plotted_runs_fp):
+                if r_len >= 2:
+                    lt_parts_fp.append(f"layer -gu {p_start_1};")
+            for p_start_1, r_len, c_h, w_u, d_c in plotted_runs_fp:
+                p_end_1 = p_start_1 + r_len - 1
+                rgb_fp = ot.hex_to_origin_rgb_int(c_h)
+                lt_parts_fp.append(
+                    f"for(ii={p_start_1}; ii<={p_end_1}; ii++) {{ range rr = !$(ii); set rr -c {rgb_fp}; set rr -w {w_u}; set rr -d {d_c}; }};"
+                )
+            gl.lt_exec(" ".join(lt_parts_fp))
+            for idx_fp, s_fp in enumerate(layer.series):
+                if not s_fp.meta.get("skip_legend"):
+                    c_h, _w_u, d_c = style_keys_fp[idx_fp]
+                    sw_fp = "line_dashed" if d_c == 1 else "line"
+                    leg_entries.append((before_total_fp + idx_fp + 1, s_fp.name, c_h, sw_fp))
+            return leg_entries
+        # Unexpected plotxy count mismatch (e.g., legacy Origin): fall back safely by removing partial plots and running serial loop
+        for rm_idx in range(after_total_fp, before_total_fp, -1):
+            try:
+                gl.lt_exec(f"layer -e {rm_idx};")
+            except Exception:
+                pass
+
     col_specs: List[Tuple[str, str, List[Any]]] = []
     series_col_map: List[Dict[str, Optional[int]]] = []
 
@@ -3149,19 +3350,68 @@ def _plot_layer_into_glayer(
         else:
             xv = [float(i + 1) for i in range(n_pts)]
 
-        c_map: Dict[str, Optional[int]] = {"x": len(col_specs), "y": None, "err": None, "up": None, "lo": None}
+        has_err_s = s.y_err is not None and len(s.y_err) == n_pts and any(abs(v) > 0 for v in s.y_err)
+        has_band_s = s.y_low is not None and s.y_high is not None and len(s.y_low) == n_pts and len(s.y_high) == n_pts
+        s_breaks = getattr(s, "break_before_rows", None)
+        if s_breaks and not categorical_linked_x and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in xv):
+            pack_cols: List[List[Any]] = [xv, yv]
+            if has_err_s:
+                pack_cols.append(list(s.y_err or []))
+            if has_band_s:
+                pack_cols.append(list(s.y_high or []))
+                pack_cols.append(list(s.y_low or []))
+            exp_pack = _expand_cols_with_row_breaks(pack_cols, s_breaks)
+            xv, yv = exp_pack[0], exp_pack[1]
+            p_cur = 2
+            y_err_use = exp_pack[p_cur] if has_err_s else None
+            if has_err_s:
+                p_cur += 1
+            y_high_use = exp_pack[p_cur] if has_band_s else None
+            y_low_use = exp_pack[p_cur + 1] if has_band_s else None
+        else:
+            y_err_use = list(s.y_err) if has_err_s else None
+            y_high_use = list(s.y_high) if has_band_s else None
+            y_low_use = list(s.y_low) if has_band_s else None
+
+        c_map: Dict[str, Optional[int]] = {
+            "x": len(col_specs),
+            "y": None,
+            "err": None,
+            "up": None,
+            "lo": None,
+            "hfill_x": None,
+            "hfill_y": None,
+        }
         col_specs.append(("X", f"{s.name}_X", xv))
         c_map["y"] = len(col_specs)
         col_specs.append(("Y", s.name, yv))
 
-        if s.y_err is not None and len(s.y_err) == n_pts and any(abs(v) > 0 for v in s.y_err):
+        if y_err_use is not None:
             c_map["err"] = len(col_specs)
-            col_specs.append(("E", f"{s.name}_Err", list(s.y_err)))
-        if s.y_low is not None and s.y_high is not None and len(s.y_low) == n_pts and len(s.y_high) == n_pts:
+            col_specs.append(("E", f"{s.name}_Err", y_err_use))
+        if y_high_use is not None and y_low_use is not None:
             c_map["up"] = len(col_specs)
-            col_specs.append(("Y", f"{s.name}_Upper", list(s.y_high)))
+            col_specs.append(("Y", f"{s.name}_Upper", y_high_use))
             c_map["lo"] = len(col_specs)
-            col_specs.append(("Y", f"{s.name}_Lower", list(s.y_low)))
+            col_specs.append(("Y", f"{s.name}_Lower", y_low_use))
+
+        want_hfill = (
+            str(getattr(s, "fill_axis", "y") or "y").strip().lower() == "x"
+            and str(s.role or "").strip().lower() != "baseline"
+            and not has_band_s
+            and (
+                bool(getattr(s, "fill_to_baseline", False))
+                or (s.fill_alpha is not None and float(s.fill_alpha) > 0.0)
+            )
+        )
+        if want_hfill:
+            x0_hf = float(s.fill_baseline) if getattr(s, "fill_baseline", None) is not None else 0.0
+            px_hf, py_hf = _build_horizontal_fill_polygon(xv, yv, x0_hf)
+            if len(px_hf) >= 4:
+                c_map["hfill_x"] = len(col_specs)
+                col_specs.append(("X", f"{s.name}_FillX", px_hf))
+                c_map["hfill_y"] = len(col_specs)
+                col_specs.append(("Y", f"{s.name}_FillY", py_hf))
 
         series_col_map.append(c_map)
 
@@ -3202,8 +3452,15 @@ def _plot_layer_into_glayer(
         is_spline_conn = line_conn in ("spline", "bspline")
 
         if c_map["up"] is not None and c_map["lo"] is not None:
-            pb_band = ot.compute_pastel_fill_and_border(c_hex)
-            band_oc = ob._hex_to_origin_color(op, pb_band["fill_hex"])
+            if s.fill_alpha is not None:
+                band_oc = c_color
+                band_trans = int(round((1.0 - max(0.05, min(0.85, float(s.fill_alpha)))) * 100.0))
+                band_edge_w = 0
+            else:
+                pb_band = ot.compute_pastel_fill_and_border(c_hex)
+                band_oc = ob._hex_to_origin_color(op, pb_band["fill_hex"])
+                band_trans = 22
+                band_edge_w = 50
             p_up = gl.add_plot(wks, coly=int(c_map["up"]), colx=col_x, type="l")
             up_idx = len(gl.plot_list())
             p_lo = gl.add_plot(wks, coly=int(c_map["lo"]), colx=col_x, type="l")
@@ -3211,10 +3468,10 @@ def _plot_layer_into_glayer(
             p_up.color = band_oc
             p_lo.color = band_oc
             p_up.set_fill_area(above=band_oc, type=9, below=band_oc)
-            p_up.transparency = 22
+            p_up.transparency = band_trans
             p_lo.transparency = 100
             step_band_cmd = "set rup -l 11; set rlo -l 11; " if is_step_mark else ""
-            gl.lt_exec(f"range rup = !{up_idx}; range rlo = !{lo_idx}; {step_band_cmd}set rup -w 50; set rlo -w 50;")
+            gl.lt_exec(f"range rup = !{up_idx}; range rlo = !{lo_idx}; {step_band_cmd}set rup -w {band_edge_w}; set rlo -w {band_edge_w};")
 
         m_shape, m_int = _marker_cmd_and_interior(s.marker_style)
         is_scatter_mark = layer.mark == "scatter"
@@ -3231,6 +3488,17 @@ def _plot_layer_into_glayer(
             p_type = "s"
         else:
             p_type = "l"
+
+        has_hfill_s = c_map.get("hfill_x") is not None and c_map.get("hfill_y") is not None and has_line
+        if has_hfill_s:
+            p_hf = gl.add_plot(wks, coly=int(c_map["hfill_y"]), colx=int(c_map["hfill_x"]), type="l")
+            hf_idx = len(gl.plot_list())
+            p_hf.color = c_color
+            eff_alpha_hf = float(s.fill_alpha if s.fill_alpha is not None else 0.28)
+            trans_hf = int(round((1.0 - max(0.02, min(0.95, eff_alpha_hf))) * 100.0))
+            rgb_hf = ot.hex_to_origin_rgb_int(c_hex)
+            gl.lt_exec(f"range rpf = !{hf_idx}; set rpf -w 0; set rpf -pf 1; set rpf -pfb {rgb_hf};")
+            p_hf.transparency = trans_hf
 
         before_cnt = len(gl.plot_list())
         p_main = gl.add_plot(
@@ -3260,7 +3528,7 @@ def _plot_layer_into_glayer(
         if has_marker and m_shape == 20:
             cmd_parts.append("set rm -k 20;")
 
-        want_fill_base = bool(getattr(s, "fill_to_baseline", False)) and (not is_baseline_role) and has_line
+        want_fill_base = bool(getattr(s, "fill_to_baseline", False)) and (not is_baseline_role) and has_line and (not has_hfill_s)
         if c_map["up"] is None and want_fill_base:
             eff_alpha_b = float(s.fill_alpha if s.fill_alpha is not None else 0.28)
             trans_b = int(round((1.0 - max(0.02, min(0.95, eff_alpha_b))) * 100.0))
@@ -3283,7 +3551,7 @@ def _plot_layer_into_glayer(
             else:
                 p_main.set_fill_area(above=c_color, type=1, below=c_color)
             p_main.transparency = trans_b
-        elif c_map["up"] is None and s.fill_alpha is not None and s.fill_alpha > 0 and has_line:
+        elif c_map["up"] is None and (not has_hfill_s) and s.fill_alpha is not None and s.fill_alpha > 0 and has_line:
             p_main.set_fill_area(above=c_color, type=1, below=c_color)
             p_main.transparency = int(round((1.0 - float(s.fill_alpha)) * 100.0))
 
@@ -4400,7 +4668,7 @@ def _suppress_touching_seam_end_ticks(
     row_gap_in = float(getattr(layout_plan, "row_gap_in", 1.0))
     col_gap_in = float(getattr(layout_plan, "col_gap_in", 1.0))
 
-    if row_gap_in <= 1e-3 and _normalize_axis_label_mode(getattr(pl.y1_plan, "label_mode", "show")) == "show":
+    if row_gap_in <= 1e-3 and _normalize_axis_label_mode(getattr(pl.y1_plan, "label_mode", "show")) == "show" and not getattr(pl.y1_plan, "tick_positions", None):
         has_touching_above = any(
             o.panel_id != pl.panel_id
             and (int(o.row) + int(o.row_span)) == int(pl.row)
@@ -4437,7 +4705,7 @@ def _suppress_touching_seam_end_ticks(
                 hide_end=(not bool(y2_invert)),
             )
 
-    if col_gap_in <= 1e-3 and _normalize_axis_label_mode(getattr(pl.x_plan, "label_mode", "show")) == "show":
+    if col_gap_in <= 1e-3 and _normalize_axis_label_mode(getattr(pl.x_plan, "label_mode", "show")) == "show" and not getattr(pl.x_plan, "tick_positions", None):
         has_touching_left = any(
             o.panel_id != pl.panel_id
             and (int(o.col) + int(o.col_span)) == int(pl.col)
@@ -4563,6 +4831,132 @@ def _resolve_layout_font_pts(
     return ax_pt, tk_pt, leg_pt, tag_pt
 
 
+_CUSTOM_TICK_BINDINGS: Dict[Tuple[str, int, str], Tuple[str, Optional[str], str]] = {}
+
+
+def _apply_panel_major_grid_overrides(gl: Any, panel: cg.PanelSpec) -> None:
+    p_meta = getattr(panel, "meta", None) or {}
+    parts: List[str] = []
+    for ax_k, meta_k in (("x", "x_major_grid"), ("y", "y_major_grid")):
+        mg = p_meta.get(meta_k)
+        if not isinstance(mg, dict):
+            continue
+        if mg.get("show"):
+            c_int = ot.hex_to_origin_rgb_int(str(mg.get("color") or "#94A3B8"))
+            st_tok = str(mg.get("style") or "solid").strip().lower()
+            st_code = {"solid": 0, "dashed": 2, "dash": 2, "dotted": 3, "dot": 3}.get(st_tok, 0)
+            lw_val = max(0.25, float(mg.get("lw_pt") or 0.75))
+            parts.append(
+                f"layer.{ax_k}.grid.show=1; layer.{ax_k}.grid.majorColor={c_int}; "
+                f"layer.{ax_k}.grid.majorType={st_code}; layer.{ax_k}.grid.majorWidth={lw_val:.3f}; "
+                f"layer.{ax_k}.grid.minorShow=0; layer.{ax_k}.grid.opposite=0;"
+            )
+        else:
+            parts.append(f"layer.{ax_k}.grid.show=0; layer.{ax_k}.grid.minorShow=0;")
+    if parts:
+        gl.lt_exec(" ".join(parts))
+
+
+def _apply_custom_quantitative_ticks(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    layer_num_1based: int,
+    *,
+    axis: str,
+    tick_positions: Sequence[float],
+    tick_labels: Optional[Sequence[str]],
+    wb: Any,
+    used_sheets: set,
+    comp_tick_pt: float,
+    font_id: int,
+    bold_i: int,
+    ink_int: int,
+    show_labels: bool = True,
+    show_ticks: bool = True,
+    rotation_deg: Optional[float] = None,
+) -> Tuple[Any, set]:
+    """Bind native OriginPro non-uniform quantitative ticks (`Scale.MajorTicksFromDataset` + `label.type=2`)."""
+    ax_k = "x" if str(axis).strip().lower() == "x" else "y"
+    if wb is None:
+        wb = op.new_book("w", lname=f"{gp.name}_Ticks")
+    if used_sheets is None:
+        used_sheets = set()
+    sh_nm = ob.unique_origin_short_name(f"{ax_k.upper()}TkL{layer_num_1based}", used_sheets, default=f"{ax_k.upper()}Tk")
+    wks_tk = (
+        wb[0]
+        if (len(used_sheets) == 1 and int(wb.obj.Layers.Count) == 1 and int(wb[0].cols) == 0)
+        else wb.add_sheet(sh_nm)
+    )
+    wks_tk.name = sh_nm
+    pos_vals = [float(v) for v in tick_positions]
+    has_lbls = bool(tick_labels) and len(tick_labels) == len(pos_vals)
+    wks_tk.cols = 2 if has_lbls else 1
+    wks_tk.from_list(0, pos_vals, lname=f"{ax_k.upper()}TickPos", axis="X")
+    pos_rng = f"[{wb.name}]{wks_tk.name}!A"
+    lbl_rng: Optional[str] = None
+    if has_lbls:
+        fmt_lbls = [_format_origin_cat_tick_text(str(v)) for v in (tick_labels or [])]
+        wks_tk.from_list(1, fmt_lbls, lname=f"{ax_k.upper()}TickLabel", axis="N")
+        try:
+            wks_tk.obj[1].DataFormat = 1
+        except Exception:
+            pass
+        lbl_rng = f"[{wb.name}]{wks_tk.name}!B"
+
+    ob.activate_layer(op, gp, layer_num_1based)
+    oc.set_axis_ticks_dataset(op, gp.name, layer_num_1based - 1, axis=ax_k, dataset_range=pos_rng)
+
+    f_clause = f"layer.{ax_k}.label.font={font_id}; " if font_id > 0 else ""
+    rot_clause = (
+        f"layer.{ax_k}.label.rotate={float(rotation_deg):.1f}; "
+        if (rotation_deg is not None and math.isfinite(float(rotation_deg)))
+        else ""
+    )
+    tk_clause = "" if show_ticks else f"layer.{ax_k}.ticks=0; layer.{ax_k}2.ticks=0; "
+    if has_lbls and show_labels and lbl_rng:
+        post_lt = (
+            f"{tk_clause}layer.{ax_k}.minorTicks=0; layer.{ax_k}.showMinorTicks=0; "
+            f'layer.{ax_k}.showLabels=1; layer.{ax_k}.label.type=2; layer.{ax_k}.label.dataset$="{lbl_rng}"; '
+            f"{f_clause}{rot_clause}layer.{ax_k}.label.pt={comp_tick_pt:.4f}; "
+            f"layer.{ax_k}.label.bold={bold_i}; layer.{ax_k}.label.color={ink_int};"
+        )
+    else:
+        post_lt = (
+            f"{tk_clause}layer.{ax_k}.minorTicks=0; layer.{ax_k}.showMinorTicks=0; "
+            f"layer.{ax_k}.showLabels={1 if show_labels else 0}; "
+            f"{f_clause}{rot_clause}layer.{ax_k}.label.pt={comp_tick_pt:.4f}; "
+            f"layer.{ax_k}.label.bold={bold_i}; layer.{ax_k}.label.color={ink_int};"
+        )
+    gl.lt_exec(post_lt)
+    _CUSTOM_TICK_BINDINGS[(str(gp.name), int(layer_num_1based), ax_k)] = (pos_rng, lbl_rng, post_lt)
+    return wb, used_sheets
+
+
+def _rebind_custom_quantitative_ticks(
+    op: Any,
+    gp: Any,
+    gl: Any,
+    layer_num_1based: int,
+    panel: Optional[cg.PanelSpec] = None,
+) -> None:
+    gname = str(gp.name)
+    rebound = False
+    for ax_k in ("x", "y"):
+        rec = _CUSTOM_TICK_BINDINGS.get((gname, int(layer_num_1based), ax_k))
+        if rec is None:
+            continue
+        pos_rng, _lbl_rng, post_lt = rec
+        ob.activate_layer(op, gp, layer_num_1based)
+        oc.set_axis_ticks_dataset(op, gname, layer_num_1based - 1, axis=ax_k, dataset_range=pos_rng)
+        if post_lt:
+            gl.lt_exec(post_lt)
+        rebound = True
+    if panel is not None and (rebound or (getattr(panel, "meta", None) or {}).get("x_major_grid") or (getattr(panel, "meta", None) or {}).get("y_major_grid")):
+        ob.activate_layer(op, gp, layer_num_1based)
+        _apply_panel_major_grid_overrides(gl, panel)
+
+
 def _apply_single_axis_layer_style(
     op: Any,
     gp: Any,
@@ -4639,6 +5033,10 @@ def _apply_single_axis_layer_style(
     x_plan_step = getattr(x_plan, "major_step", None) if x_plan is not None else None
     y_plan_limits = getattr(y1_plan, "limits", None) if y1_plan is not None else None
     y_plan_step = getattr(y1_plan, "major_step", None) if y1_plan is not None else None
+    x_custom_tpos = (getattr(x_plan, "tick_positions", None) if x_plan is not None else None) or getattr(x_ax, "tick_positions", None)
+    x_custom_tlbl = (getattr(x_plan, "tick_labels", None) if x_plan is not None else None) or getattr(x_ax, "tick_labels", None)
+    y_custom_tpos = (getattr(y1_plan, "tick_positions", None) if y1_plan is not None else None) or getattr(y_ax, "tick_positions", None)
+    y_custom_tlbl = (getattr(y1_plan, "tick_labels", None) if y1_plan is not None else None) or getattr(y_ax, "tick_labels", None)
     x_invert = bool(getattr(x_plan, "invert", x_ax.invert)) if x_plan is not None else bool(x_ax.invert)
     y_invert = bool(getattr(y1_plan, "invert", y_ax.invert)) if y1_plan is not None else bool(y_ax.invert)
 
@@ -4656,6 +5054,8 @@ def _apply_single_axis_layer_style(
     has_forest = any(ly.mark in ("forest_ci", "dumbbell_slope") for ly in panel.layers)
     is_cat_x = ((x_ax.axis_kind == "categorical") or has_stat) and not has_2d_mat and not has_forest
     is_cat_y = (y_ax.axis_kind == "categorical" or has_forest) and not has_2d_mat
+    has_custom_x_ticks = bool(x_custom_tpos) and not is_cat_x and not has_2d_mat and not x_is_log
+    has_custom_y_ticks = bool(y_custom_tpos) and not is_cat_y and not has_2d_mat and not y_is_log
 
     minor_lin = max(0, int(spec.get("minor_ticks_linear", 1)))
     minor_log = max(0, int(spec.get("minor_ticks_log", 8)))
@@ -4697,8 +5097,13 @@ def _apply_single_axis_layer_style(
     x2_ticks = x_ticks if (mirror_ticks and x_show_axes == 3) else 0
     y2_ticks = y_ticks if (mirror_ticks and y_show_axes == 3 and (y_labels or y_ticks > 0)) else 0
 
+    grid_clause_main = ob.build_origin_grid_lt_clause(
+        spec,
+        allow_x=(not is_cat_x and not has_2d_mat),
+        allow_y=(not is_cat_y and not has_2d_mat),
+    )
     gl.lt_exec(
-        f"layer.x.grid.show=0; layer.y.grid.show=0; "
+        f"{grid_clause_main}"
         f"layer.x.type={x_type}; layer.y.type={y_type}; "
         f"layer.x.showAxes={x_show_axes}; layer.y.showAxes={y_show_axes}; "
         f"layer.x.thickness={bt}; layer.y.thickness={bt}; "
@@ -4767,6 +5172,8 @@ def _apply_single_axis_layer_style(
             if x0 > x1:
                 x_invert = True
             x_bounds = (min(x0, x1), max(x0, x1))
+        elif has_custom_x_ticks and x_custom_tpos:
+            x_bounds = (min(x_bounds[0], min(float(v) for v in x_custom_tpos)), max(x_bounds[1], max(float(v) for v in x_custom_tpos)))
         elif is_cat_x and cats:
             rc_x = ot.compute_nice_axis_range(1.0, float(len(cats)), axis_kind="categorical", n_categories=len(cats))
             x_bounds = (float(rc_x["from"]), float(rc_x["to"]))
@@ -4778,6 +5185,8 @@ def _apply_single_axis_layer_style(
             if y0 > y1:
                 y_invert = True
             y_bounds = (min(y0, y1), max(y0, y1))
+        elif has_custom_y_ticks and y_custom_tpos:
+            y_bounds = (min(y_bounds[0], min(float(v) for v in y_custom_tpos)), max(y_bounds[1], max(float(v) for v in y_custom_tpos)))
 
         max_auto_tks = (
             4
@@ -4786,7 +5195,9 @@ def _apply_single_axis_layer_style(
         )
         eff_x_tks = int(max_x_ticks_override) if max_x_ticks_override is not None else max_auto_tks
         step_x_val: Optional[float] = None
-        if x_plan_step is not None and abs(float(x_plan_step)) > 0 and not x_is_log:
+        if has_custom_x_ticks:
+            step_x_val = None
+        elif x_plan_step is not None and abs(float(x_plan_step)) > 0 and not x_is_log:
             step_x_val = abs(float(x_plan_step))
         elif x_ax.major_step is not None and abs(float(x_ax.major_step)) > 0:
             step_x_val = abs(float(x_ax.major_step))
@@ -4796,7 +5207,9 @@ def _apply_single_axis_layer_style(
                 step_x_val = abs(float(auto_xs))
 
         step_y_val: Optional[float] = None
-        if y_plan_step is not None and abs(float(y_plan_step)) > 0 and not y_is_log:
+        if has_custom_y_ticks:
+            step_y_val = None
+        elif y_plan_step is not None and abs(float(y_plan_step)) > 0 and not y_is_log:
             step_y_val = abs(float(y_plan_step))
         elif y_ax.major_step is not None and abs(float(y_ax.major_step)) > 0:
             step_y_val = abs(float(y_ax.major_step))
@@ -4843,6 +5256,47 @@ def _apply_single_axis_layer_style(
                 gl.lt_exec(f"layer.y.inc={step_y_val};")
 
     _apply_axis_breaks_if_any(gl, panel, x_bounds, y_bounds)
+
+    if has_custom_x_ticks and x_custom_tpos:
+        x_tp_rot = (x_ax.tick_policy or {}).get("rotation") if isinstance(x_ax.tick_policy, dict) else None
+        wb, used_sheets = _apply_custom_quantitative_ticks(
+            op,
+            gp,
+            gl,
+            layer_num_1based,
+            axis="x",
+            tick_positions=x_custom_tpos,
+            tick_labels=x_custom_tlbl,
+            wb=wb,
+            used_sheets=used_sheets,
+            comp_tick_pt=comp_tick_pt,
+            font_id=f_id,
+            bold_i=bold_i,
+            ink_int=ink_int,
+            show_labels=(x_mode == "show"),
+            show_ticks=(x_ticks != 0 and getattr(x_ax, "show_ticks", None) is not False),
+            rotation_deg=(float(x_tp_rot) if x_tp_rot is not None else None),
+        )
+    if has_custom_y_ticks and y_custom_tpos:
+        y_tp_rot = (y_ax.tick_policy or {}).get("rotation") if isinstance(y_ax.tick_policy, dict) else None
+        wb, used_sheets = _apply_custom_quantitative_ticks(
+            op,
+            gp,
+            gl,
+            layer_num_1based,
+            axis="y",
+            tick_positions=y_custom_tpos,
+            tick_labels=y_custom_tlbl,
+            wb=wb,
+            used_sheets=used_sheets,
+            comp_tick_pt=comp_tick_pt,
+            font_id=f_id,
+            bold_i=bold_i,
+            ink_int=ink_int,
+            show_labels=(y_mode == "show" and not hide_y_override),
+            show_ticks=(y_ticks != 0 and getattr(y_ax, "show_ticks", None) is not False),
+            rotation_deg=(float(y_tp_rot) if y_tp_rot is not None else None),
+        )
 
     def _alloc_cat_label_col(col_lname: str, labels_seq: Sequence[str]) -> str:
         nonlocal wb, used_sheets
@@ -5052,8 +5506,15 @@ def _apply_single_axis_layer_style(
         layer_num_1based=layer_num_1based,
     )
     ob.sanitize_layer_frames_and_grids(
-        gl, remove_default_legend=True, op=op, gp=gp, layer_num_1based=layer_num_1based
+        gl,
+        remove_default_legend=True,
+        op=op,
+        gp=gp,
+        layer_num_1based=layer_num_1based,
+        allow_grid_x=(not is_cat_x and not has_2d_mat),
+        allow_grid_y=(not is_cat_y and not has_2d_mat),
     )
+    _apply_panel_major_grid_overrides(gl, panel)
     return x_bounds, y_bounds
 
 
@@ -5536,9 +5997,14 @@ def _render_dual_y_panel_page(
                 f"layer.x.showAxes=0; layer.x.showLabels=0; layer.x.ticks=0; layer.x2.ticks=0;"
             )
 
+        dual_grid_clause = ob.build_origin_grid_lt_clause(
+            spec,
+            allow_x=(lay_num == 1 and not is_cat_x),
+            allow_y=(lay_num == 1),
+        )
         gl_target.lt_exec(
             f"layer.unit=2; layer.left={li}; layer.top={ti}; layer.width={wi}; layer.height={hi}; "
-            f"layer.x.grid.show=0; layer.y.grid.show=0; "
+            f"{dual_grid_clause}"
             f"{font_clause}"
             f"{x_clause} "
             f"layer.y.type={2 if y_log else 1}; "
@@ -5722,7 +6188,15 @@ def _render_dual_y_panel_page(
                 gl_target, "YR", cg.compose_axis_title_unit(ax_spec.label, ax_spec.unit), fontsize=ax_title_pt, color_int=c_y, op=op, gp=gp, layer_num_1based=lay_num
             )
 
-        ob.sanitize_layer_frames_and_grids(gl_target, remove_default_legend=True, op=op, gp=gp, layer_num_1based=lay_num)
+        ob.sanitize_layer_frames_and_grids(
+            gl_target,
+            remove_default_legend=True,
+            op=op,
+            gp=gp,
+            layer_num_1based=lay_num,
+            allow_grid_x=(lay_num == 1 and not is_cat_x),
+            allow_grid_y=(lay_num == 1),
+        )
 
     _style_dual_half(gl_bot, 1, bot_side, is_bottom_layer=True)
     _style_dual_half(gl_top, 2, top_side, is_bottom_layer=False)
@@ -7169,9 +7643,9 @@ def _render_polar_radar_page(
     ob.activate_layer(op, gp, 1)
 
     scale_min = min(pw / 10.4, ph / 7.8)
-    side_in = round(5.30 * scale_min, 4)
-    left_in = round(0.5 * (pw - side_in) - 0.85 * (pw / 10.4), 4)
-    top_in = round(1.22 * (ph / 7.8), 4)
+    side_in = round(5.55 * scale_min, 4)
+    left_in = round(0.5 * (pw - side_in) + 0.05 * (pw / 10.4), 4)
+    top_in = round(1.10 * (ph / 7.8), 4)
     rect_rad_pct = ot.rect_in_to_page_pct(left_in, top_in, side_in, side_in, pw, ph)
 
     cats = list(
@@ -7252,6 +7726,9 @@ def _render_polar_radar_page(
 
     for mp in mod_plan:
         fill_oc = ob._hex_to_origin_color(op, mp["c_hex"])
+        s_mp: cg.SeriesSpec = mp["s"]
+        eff_rad_alpha = float(s_mp.fill_alpha if s_mp.fill_alpha is not None else 0.24)
+        eff_rad_trans = int(round((1.0 - max(0.06, min(0.75, eff_rad_alpha))) * 100.0))
         p_up = gl.add_plot(wks_mod, coly=int(mp["bup"]), colx=int(mp["bx"]), type="l")
         up_i = len(gl.plot_list())
         p_lo = gl.add_plot(wks_mod, coly=int(mp["blo"]), colx=int(mp["bx"]), type="l")
@@ -7259,7 +7736,7 @@ def _render_polar_radar_page(
         p_up.color = fill_oc
         p_lo.color = fill_oc
         p_up.set_fill_area(above=fill_oc, type=9, below=fill_oc)
-        p_up.transparency = 84
+        p_up.transparency = eff_rad_trans
         p_lo.transparency = 100
         gl.lt_exec(f"range rup = !{up_i}; set rup -w 0; range rlo = !{lo_i}; set rlo -w 0;")
 
@@ -7341,10 +7818,10 @@ def _render_polar_radar_page(
         ob.configure_custom_legend(
             gl,
             leg_entries_rad,
-            fontsize=min(float(spec["legend_pt"]), 19.0 * (ph / 7.8)),
+            fontsize=min(float(spec["legend_pt"]), 19.5 * (ph / 7.8)),
             horizontal=False,
             pos_mode="page_upper_right",
-            layer_rect_pct=(68.5, 4.0, 30.0, 24.0),
+            layer_rect_pct=(72.0, 4.5, 26.5, 22.0),
             op=op,
             gp=gp,
             layer_num_1based=1,
@@ -7992,6 +8469,8 @@ def _render_single_panel_page(
     has_bub_cb = bool(panel.meta.get("has_bubble_colorbar"))
     tpl = "Heat_Map_With_Labels" if has_bub_cb else _resolve_clean_origin_template(panel.layers)
     gp = oc.safe_new_graph(op, lname=page_lname, template=tpl)
+    for _ck_k in [k for k in _CUSTOM_TICK_BINDINGS if k[0] == str(gp.name)]:
+        _CUSTOM_TICK_BINDINGS.pop(_ck_k, None)
 
     pw, ph = float(spec["page_rect_w_in"]), float(spec["page_rect_h_in"])
     sy_pg = ph / 7.80
@@ -8248,6 +8727,7 @@ def _render_single_panel_page(
             lt_relock.append(f"layer.y.from={yf0}; layer.y.to={yf1};")
         gl.lt_exec(" ".join(lt_relock))
         _apply_axis_breaks_if_any(gl, panel, x_bounds, y_bounds)
+        _rebind_custom_quantitative_ticks(op, gp, gl, 1, panel=panel)
         has_km_sp = any(ly.mark == "km_step" for ly in panel.layers)
         if has_km_sp and not panel.y1_axis.invert and panel.y1_axis.scale != "log10":
             km_cap = 100.0 if y_bounds[1] > 2.5 else 1.0
@@ -8486,6 +8966,8 @@ def _render_multi_panel_composite_page(
 ) -> Any:
     nr, nc = fig_spec.nrows, fig_spec.ncols
     gp = op.new_graph(lname=page_lname)
+    for _ck_k in [k for k in _CUSTOM_TICK_BINDINGS if k[0] == str(gp.name)]:
+        _CUSTOM_TICK_BINDINGS.pop(_ck_k, None)
     spec = ob.get_active_spec()
     layout_spec = getattr(fig_spec, "layout", None)
 
@@ -8709,11 +9191,13 @@ def _render_multi_panel_composite_page(
             y1_plan_eff = ls.AxisPlan(
                 share_group=y1_plan_eff.share_group,
                 limits=y_itop_b,
-                major_step=ob.compute_nice_linear_step(y_itop_b[0], y_itop_b[1], max_ticks=5),
+                major_step=(None if getattr(y1_plan_eff, "tick_positions", None) else ob.compute_nice_linear_step(y_itop_b[0], y_itop_b[1], max_ticks=5)),
                 invert=y1_plan_eff.invert,
                 scale=y1_plan_eff.scale,
                 label_mode=y1_plan_eff.label_mode,
                 show_title=y1_plan_eff.show_title,
+                tick_positions=getattr(y1_plan_eff, "tick_positions", None),
+                tick_labels=getattr(y1_plan_eff, "tick_labels", None),
             )
 
         y2_aligned_pre: Optional[Tuple[float, float]] = pre_aligned_y2.get(p_idx)
@@ -8728,11 +9212,13 @@ def _render_multi_panel_composite_page(
                 y1_plan_eff = ls.AxisPlan(
                     share_group=y1_plan_eff.share_group,
                     limits=_y1_pa,
-                    major_step=_y1_step_pa if _y1_step_pa is not None else y1_plan_eff.major_step,
+                    major_step=(None if getattr(y1_plan_eff, "tick_positions", None) else (_y1_step_pa if _y1_step_pa is not None else y1_plan_eff.major_step)),
                     invert=y1_plan_eff.invert,
                     scale=y1_plan_eff.scale,
                     label_mode=y1_plan_eff.label_mode,
                     show_title=y1_plan_eff.show_title,
+                    tick_positions=getattr(y1_plan_eff, "tick_positions", None),
+                    tick_labels=getattr(y1_plan_eff, "tick_labels", None),
                 )
             elif panel.y1_axis.limits is None or y2_aligned_pre is not None:
                 y1_plan_eff = ls.AxisPlan(
@@ -9100,6 +9586,17 @@ def _render_multi_panel_composite_page(
                 log_y=((pl.y1_plan.scale == "log10") if pl is not None else (panel.y1_axis.scale == "log10")),
             )
 
+        if g_y1_cell or (isinstance(pt_call_sub, list) and pt_call_sub):
+            ob.activate_layer(op, gp, cur_lay_num)
+            _xf_m0, _xf_m1 = (x_b[1], x_b[0]) if _cx_inv else (x_b[0], x_b[1])
+            _yf_m0, _yf_m1 = (y_b[1], y_b[0]) if _cy_inv else (y_b[0], y_b[1])
+            gl_p.set_xlim(_xf_m0, _xf_m1)
+            gl_p.set_ylim(_yf_m0, _yf_m1)
+            gl_p.lt_exec(f"layer.x.from={_xf_m0}; layer.x.to={_xf_m1}; layer.y.from={_yf_m0}; layer.y.to={_yf_m1};")
+            _rebind_custom_quantitative_ticks(op, gp, gl_p, cur_lay_num, panel=panel)
+        else:
+            _rebind_custom_quantitative_ticks(op, gp, gl_p, cur_lay_num, panel=panel)
+
         has_st = any(ly.mark in ("bar_stacked", "bar_stacked_100pct") for ly in y1_layers)
         if legend_mode in ("shared_top", "shared_bottom"):
             if panel.legend_style != "none" and leg_p:
@@ -9113,7 +9610,7 @@ def _render_multi_panel_composite_page(
             if auto_itop_mp:
                 pos_m = "interior_top"
                 horiz_mp = True
-            elif has_st:
+            elif has_st or str(panel.legend_style or "").strip().lower() in ("above_frame", "shared_band"):
                 pos_m = "above_frame"
                 horiz_mp = True
             else:

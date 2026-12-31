@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""OriginSci MCP adapter (optional standalone component, v0.3.0).
+"""OriginSci MCP adapter (optional standalone component, v0.4.0).
 
-Exposes 14 loopback tools over MCP stdio by invoking the existing OriginSci CLI
+Exposes 18 loopback tools over MCP stdio/streamable-http by invoking the existing OriginSci CLI
 (`skills/origin-sci-pipeline/scripts/run_pipeline.py`) via a lazily spawned persistent
 Origin worker (default ON, auto-restarts on fault, stderr logged to `_mcp_logs/worker.log`)
 or short-lived child processes. The adapter never touches OriginPro COM directly.
 
-Tools (14):
-  Plotting, style extraction & auditing (9):
+Tools (18):
+  Plotting, batch, compose & auditing (13):
     list_plot_catalog, inspect_data, propose_plot, scaffold_plot_config,
-    validate_plot_config, render_plot, extract_style, audit_opju, audit_paper
+    validate_plot_config, render_plot, render_batch, extract_style,
+    audit_opju, audit_paper, export_ppt, export_compose, sync_layout
   Interactive .opju editing (5):
     inspect_project, preview_graph, plan_edit, apply_edit, undo_edit
 
@@ -22,8 +23,9 @@ Environment:
 """
 from __future__ import annotations
 
-import contextlib
 import atexit
+import contextlib
+import copy
 import hashlib
 import hmac
 import json
@@ -141,14 +143,21 @@ _ALLOWED_STYLE_SOURCE_EXTS: FrozenSet[str] = frozenset({".otpu", ".otp", ".oth",
 _OFFLINE_STYLE_SOURCE_EXTS: FrozenSet[str] = frozenset({".pal", ".opu"})
 _PERSISTENT_WORKER_CMDS: FrozenSet[str] = frozenset({
     "run",
+    "run-batch",
     "inspect-project",
     "apply-edit",
     "undo-edit",
     "audit-opju",
     "extract-style",
     "export-ppt",
+    "export-compose",
+    "sync-layout",
 })
-_PERSISTENT_RETRY_READONLY_CMDS: FrozenSet[str] = frozenset({"inspect-project", "audit-opju"})
+_PERSISTENT_RETRY_READONLY_CMDS: FrozenSet[str] = frozenset({"inspect-project", "audit-opju", "export-compose"})
+_STATIC_CACHEABLE_CMDS: FrozenSet[str] = frozenset({"list-modes", "init-template"})
+_STATIC_CLI_CACHE: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+_STATIC_CACHE_LOCK = threading.Lock()
+_MAX_BATCH_CONFIGS = 16
 _ALLOWED_INSPECT_DATA_EXTS: FrozenSet[str] = frozenset({
     ".csv",
     ".tsv",
@@ -780,6 +789,17 @@ def _native_lock(ws_root: Path) -> Iterator[None]:
 
 
 def _run_cli(args: List[str], *, timeout_s: float = 900.0, use_persistent_worker: bool = False) -> Dict[str, Any]:
+    cache_key: Optional[Tuple[str, ...]] = None
+    if (
+        not use_persistent_worker
+        and args
+        and str(args[0]) in _STATIC_CACHEABLE_CMDS
+    ):
+        cache_key = (SERVER_VERSION, str(RUN_PIPELINE), *(str(a) for a in args))
+        with _STATIC_CACHE_LOCK:
+            hit = _STATIC_CLI_CACHE.get(cache_key)
+        if hit is not None:
+            return copy.deepcopy(hit)
     if (
         use_persistent_worker
         and _persistent_worker_enabled()
@@ -833,6 +853,9 @@ def _run_cli(args: List[str], *, timeout_s: float = 900.0, use_persistent_worker
         }
     payload = dict(payload)
     payload.setdefault("cli_exit_code", proc.returncode)
+    if cache_key is not None and proc.returncode == 0 and payload.get("status") != "error":
+        with _STATIC_CACHE_LOCK:
+            _STATIC_CLI_CACHE[cache_key] = copy.deepcopy(payload)
     return payload
 
 
@@ -1691,8 +1714,15 @@ def _rewrite_starter_data_paths(cfg_obj: Any, rel_dp: str) -> None:
     """Rewrite table paths inside a proposed starter_config (or alternative) to the authorized relative `data_path`."""
     if not isinstance(cfg_obj, dict):
         return
+    if "input_file" in cfg_obj and isinstance(cfg_obj.get("input_file"), str):
+        cfg_obj["input_file"] = rel_dp
     if isinstance(cfg_obj.get("data"), dict) and "source" in cfg_obj["data"]:
         cfg_obj["data"]["source"] = rel_dp
+    if isinstance(cfg_obj.get("dos"), dict) and isinstance(cfg_obj["dos"].get("input_file"), str):
+        cfg_obj["dos"]["input_file"] = rel_dp
+    for grp in cfg_obj.get("band_groups") or []:
+        if isinstance(grp, dict) and isinstance(grp.get("file"), str):
+            grp["file"] = rel_dp
     for panel in cfg_obj.get("panels") or []:
         if not isinstance(panel, dict):
             continue
@@ -2098,6 +2128,10 @@ def scaffold_plot_config(mode: str = "chart_grammar", data_path: str = "", data_
                             break
             elif "input_file" in cfg:
                 cfg["input_file"] = norm_dp
+            elif cfg.get("mode") == "band_structure":
+                cfg["input_file"] = norm_dp
+                cfg.pop("k", None)
+                cfg.pop("bands", None)
             elif "file_path" in cfg:
                 cfg["file_path"] = norm_dp
             elif isinstance(cfg.get("series"), list) and cfg["series"] and isinstance(cfg["series"][0], dict) and "file" in cfg["series"][0]:
@@ -2298,6 +2332,499 @@ def render_plot(
         return _tool_error(exc.code, exc.detail, tool="render_plot", params=params, t0=t0)
     except Exception as exc:  # pragma: no cover - defensive
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="render_plot", params=params, t0=t0)
+
+
+def _resolve_opju_source_arg(
+    ws_root: Path,
+    *,
+    project_path: str = "",
+    plot_job_id: str = "",
+    workspace_id: str = "",
+    revision: str = "",
+    label_prefix: str = "",
+) -> Tuple[Path, str]:
+    """Resolve exactly one of `project_path`, `plot_job_id`, or `workspace_id` (+ optional `revision`) to a confined `.opju/.opj`."""
+    pp = str(project_path or "").strip()
+    pjid = str(plot_job_id or "").strip()
+    wid_in = str(workspace_id or "").strip()
+    rev_in = str(revision or "").strip()
+    pfx = f"{label_prefix}_" if label_prefix else ""
+    sources_set = sum(1 for v in (pp, pjid, wid_in) if v)
+    if sources_set != 1:
+        raise McpToolError(
+            "ERR_INVALID_ARGUMENT",
+            f"provide exactly one of {pfx}project_path, {pfx}plot_job_id, or {pfx}workspace_id",
+        )
+    if pp:
+        src = _resolve_input_project(pp)
+        return src, Path(pp).stem
+    if pjid:
+        pjid = _validate_id(pjid, f"{pfx}plot_job_id")
+        job_dir = _plots_root(ws_root) / pjid
+        mpath = job_dir / "plot_manifest.json"
+        if not mpath.is_file():
+            raise McpToolError("ERR_JOB_NOT_FOUND", f"plot job {pjid!r} not found")
+        try:
+            pmeta = json.loads(mpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise McpToolError("ERR_JOB_CORRUPT", f"plot job {pjid!r} manifest is unreadable: {exc}") from exc
+        opju_rel = str(pmeta.get("opju_rel") or "").strip()
+        if not opju_rel:
+            raise McpToolError("ERR_NO_OPJU_OUTPUT", f"plot job {pjid!r} produced no .opju file")
+        _assert_no_symlink_components(ws_root / opju_rel, "plot job opju")
+        cand = (ws_root / opju_rel).resolve()
+        if not _verify_real_under_root(cand, job_dir.resolve()):
+            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"plot job opju escapes {pjid!r}")
+        src = _assert_under_input_roots(str(cand))
+        return src, pjid
+    wid = _validate_id(wid_in, f"{pfx}workspace_id")
+    ws_dir = _workspace_dir(wid, ws_root)
+    wjson = ws_dir / "workspace.json"
+    if not wjson.is_file():
+        raise McpToolError("ERR_WORKSPACE_MISSING", f"workspace {wid!r} does not exist")
+    try:
+        wmeta = json.loads(wjson.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise McpToolError("ERR_WORKSPACE_CORRUPT", f"workspace {wid!r} metadata is unreadable: {exc}") from exc
+    rev = _validate_rev(rev_in, f"{pfx}revision") if rev_in else str(wmeta.get("current_revision") or "").strip()
+    if not rev or rev not in (wmeta.get("revisions") or {}):
+        raise McpToolError("ERR_REVISION_MISSING", f"revision {rev!r} not found in workspace {wid!r}")
+    rev_dir = ws_dir / "revisions" / rev
+    opju_cands = sorted(rev_dir.glob("*.opju")) + sorted(rev_dir.glob("*.opj"))
+    if not opju_cands:
+        raise McpToolError("ERR_SOURCE_NOT_FOUND", f"no .opju/.opj file stored for {wid}/{rev}")
+    src = opju_cands[0].resolve()
+    if not _verify_real_under_root(src, ws_dir.resolve()):
+        raise McpToolError("ERR_PATH_OUTSIDE_ROOT", "revision project escapes workspace")
+    return src, f"{wid}_{rev}"
+
+
+@server.tool(
+    name="render_batch",
+    description=(
+        "Execute up to 16 plotting `configs` in ONE shared OriginPro session (copy-first, each item isolated under "
+        "workspace `_plots/<batch_id>/item_XX/`). Sanitizes every config before execution, supports `skip_origin=True` "
+        "for offline batch previews, and returns explicit `total`, `succeeded`, `failed`, `not_run` counts and per-item outputs."
+    ),
+)
+def render_batch(
+    configs: List[Dict[str, Any]],
+    batch_id: str = "",
+    journal_spec: str = "",
+    skip_origin: bool = False,
+    auto_heal: int = 1,
+    continue_on_error: bool = True,
+) -> CallToolResult:
+    t0 = time.time()
+    bid_in = str(batch_id or "").strip()
+    js = str(journal_spec or "").strip()
+    n_cfg = len(configs) if isinstance(configs, list) else -1
+    params = {
+        "batch_id": bid_in,
+        "count": n_cfg,
+        "journal_spec": js,
+        "skip_origin": bool(skip_origin),
+        "auto_heal": auto_heal,
+        "continue_on_error": bool(continue_on_error),
+    }
+    try:
+        ws_root = _workspace_root()
+        roots = _input_roots()
+        plots_root = _plots_root(ws_root)
+        if not isinstance(configs, list) or len(configs) == 0:
+            raise McpToolError("ERR_INVALID_ARGUMENT", "configs must be a non-empty list of config objects")
+        if len(configs) > _MAX_BATCH_CONFIGS:
+            raise McpToolError(
+                "ERR_INVALID_ARGUMENT",
+                f"configs length ({len(configs)}) exceeds maximum batch size ({_MAX_BATCH_CONFIGS})",
+            )
+        if js:
+            js = _validate_id(js, "journal_spec")
+        if type(auto_heal) is not int or auto_heal < 0:
+            raise McpToolError("ERR_INVALID_ARGUMENT", "auto_heal must be a non-negative integer")
+        bid = _validate_id(bid_in, "batch_id") if bid_in else f"batch-{uuid.uuid4().hex[:10]}"
+        params["batch_id"] = bid
+
+        batch_dir = plots_root / bid
+        if _is_symlink_or_junction(batch_dir):
+            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"batch {bid!r} is a symlink or junction")
+        try:
+            batch_dir.resolve().relative_to(plots_root.resolve())
+        except ValueError as exc:
+            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"batch {bid!r} escapes plots root") from exc
+
+        try:
+            batch_dir.mkdir(parents=False, exist_ok=False)
+        except FileExistsError:
+            raise McpToolError("ERR_JOB_EXISTS", f"batch {bid!r} already exists; use a new batch_id or omit it") from None
+
+        cfg_paths: List[Path] = []
+        item_dirs: List[Path] = []
+        try:
+            for idx, raw_cfg in enumerate(configs):
+                item_dir = batch_dir / f"item_{idx + 1:02d}"
+                item_dir.mkdir(parents=False, exist_ok=False)
+                sanitized_cfg = _sanitize_plot_config(raw_cfg, job_dir=item_dir)
+                cfg_p = item_dir / "task_config.json"
+                cfg_p.write_text(json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+                cfg_paths.append(cfg_p)
+                item_dirs.append(item_dir)
+        except Exception:
+            shutil.rmtree(batch_dir, ignore_errors=True)
+            raise
+
+        cli_args = ["run-batch"] + [str(p) for p in cfg_paths] + ["--auto-heal", str(auto_heal)]
+        if js:
+            cli_args.extend(["--journal-spec", js])
+        if skip_origin:
+            cli_args.append("--skip-origin")
+        if continue_on_error:
+            cli_args.append("--continue-on-error")
+
+        if skip_origin:
+            payload = _run_cli(cli_args)
+        else:
+            with _native_lock(ws_root):
+                payload = _run_cli(cli_args, use_persistent_worker=True)
+
+        ws_real = ws_root.resolve()
+        raw_items = list(payload.get("items") or []) if isinstance(payload.get("items"), list) else []
+        attempted = len(raw_items)
+        succeeded = sum(1 for it in raw_items if isinstance(it, dict) and str(it.get("status") or "").lower() == "success")
+        failed = attempted - succeeded
+        not_run = max(0, len(cfg_paths) - attempted)
+
+        cfg_to_idx = {str(p.resolve()): idx_c for idx_c, p in enumerate(cfg_paths)}
+        enriched_items: List[Dict[str, Any]] = []
+        for idx, it in enumerate(raw_items):
+            if not isinstance(it, dict):
+                continue
+            it_out = dict(it)
+            cfg_key = str(Path(str(it_out.get("config") or "")).resolve()) if it_out.get("config") else ""
+            matched_idx = cfg_to_idx.get(cfg_key, idx)
+            if 0 <= matched_idx < len(item_dirs):
+                idir = item_dirs[matched_idx]
+                opju_abs = _resolve_opju_from_run_payload(idir, it_out)
+                it_out["item_id"] = f"{bid}/item_{matched_idx + 1:02d}"
+                it_out["opju_rel"] = opju_abs.relative_to(ws_real).as_posix() if opju_abs is not None else None
+                _, prevs = _extract_primary_plot_preview(idir, it_out)
+                pref = idir.resolve().relative_to(ws_real).as_posix()
+                it_out["previews_rel"] = [f"{pref}/{rel}" for rel in prevs]
+            enriched_items.append(it_out)
+
+        payload["batch_id"] = bid
+        payload["total"] = len(cfg_paths)
+        payload["succeeded"] = succeeded
+        payload["failed"] = failed
+        payload["not_run"] = not_run
+        payload["items"] = enriched_items
+
+        manifest_rec = {
+            "schema_version": 1,
+            "batch_id": bid,
+            "status": payload.get("status"),
+            "execution_mode": payload.get("execution_mode"),
+            "total": len(cfg_paths),
+            "succeeded": succeeded,
+            "failed": failed,
+            "not_run": not_run,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        (batch_dir / "batch_manifest.json").write_text(json.dumps(manifest_rec, indent=2, ensure_ascii=False), encoding="utf-8")
+        return _tool_result(payload, tool="render_batch", params=params, t0=t0, relativize_roots=(ws_root, roots))
+    except McpToolError as exc:
+        return _tool_error(exc.code, exc.detail, tool="render_batch", params=params, t0=t0)
+    except Exception as exc:  # pragma: no cover - defensive
+        return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="render_batch", params=params, t0=t0)
+
+
+@server.tool(
+    name="export_compose",
+    description=(
+        "Read-only EMF-free WYSIWYG re-exporter for a live-linked OriginPro `compose_figure` `.opju` (preserves user "
+        "GUI layout edits). Accepts `project_path`, `plot_job_id`, or `workspace_id` (+ optional `revision`), writes "
+        "`.tif` or `.png` under workspace `_exports/<export_id>/`, and optionally attaches a QA preview image."
+    ),
+)
+def export_compose(
+    project_path: str = "",
+    plot_job_id: str = "",
+    workspace_id: str = "",
+    revision: str = "",
+    layout_name: str = "",
+    format: str = "tif",
+    dpi: int = 300,
+    crop: str = "tight_in_page",
+    trim_pad_px: int = 24,
+    width_mm: Optional[float] = None,
+    tag_size_pt: Optional[float] = None,
+    layout_backend: str = "auto",
+    include_preview: bool = True,
+    export_id: str = "",
+) -> CallToolResult:
+    t0 = time.time()
+    fmt = str(format or "tif").strip().lower().lstrip(".")
+    crop_m = str(crop or "tight_in_page").strip().lower()
+    backend = str(layout_backend or "auto").strip().lower()
+    ln = str(layout_name or "").strip()
+    eid_in = str(export_id or "").strip()
+    params = {
+        "project_path": str(project_path or "").strip(),
+        "plot_job_id": str(plot_job_id or "").strip(),
+        "workspace_id": str(workspace_id or "").strip(),
+        "revision": str(revision or "").strip(),
+        "layout_name": ln,
+        "format": fmt,
+        "dpi": dpi,
+        "crop": crop_m,
+        "trim_pad_px": trim_pad_px,
+        "width_mm": width_mm,
+        "tag_size_pt": tag_size_pt,
+        "layout_backend": backend,
+        "include_preview": bool(include_preview),
+        "export_id": eid_in,
+    }
+    try:
+        ws_root = _workspace_root()
+        roots = _input_roots()
+        eroot = _exports_root(ws_root)
+        if fmt not in ("tif", "png"):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "format must be 'tif' or 'png'")
+        if type(dpi) is not int or not (72 <= dpi <= 1200):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "dpi must be an integer between 72 and 1200")
+        if crop_m not in ("tight_in_page", "page", "tight"):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "crop must be 'tight_in_page', 'page', or 'tight'")
+        if type(trim_pad_px) is not int or not (0 <= trim_pad_px <= 400):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "trim_pad_px must be an integer between 0 and 400")
+        if backend not in ("auto", "emf_free_direct", "native_expgraph"):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "layout_backend must be 'auto', 'emf_free_direct', or 'native_expgraph'")
+        if ln and (len(ln) > 128 or "\x00" in ln):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "layout_name must be a bounded Origin LayoutPage name")
+        if width_mm is not None and (isinstance(width_mm, bool) or not (20.0 <= float(width_mm) <= 600.0)):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "width_mm must be between 20 and 600 mm")
+        if tag_size_pt is not None and (isinstance(tag_size_pt, bool) or not (4.0 <= float(tag_size_pt) <= 72.0)):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "tag_size_pt must be between 4 and 72 pt")
+
+        src, stem = _resolve_opju_source_arg(
+            ws_root,
+            project_path=project_path,
+            plot_job_id=plot_job_id,
+            workspace_id=workspace_id,
+            revision=revision,
+        )
+        eid = _validate_id(eid_in, "export_id") if eid_in else f"compose_{uuid.uuid4().hex[:10]}"
+        out_dir = eroot / eid
+        if out_dir.exists():
+            raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
+        _assert_no_symlink_components(out_dir, "export output directory")
+        out_dir.mkdir(parents=False, exist_ok=False)
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:48] or "composed_figure"
+        out_img = out_dir / f"{safe_stem}.{fmt}"
+
+        cli_args = [
+            "export-compose",
+            str(src),
+            "-o",
+            str(out_img),
+            "--dpi",
+            str(dpi),
+            "--crop",
+            crop_m,
+            "--trim-pad-px",
+            str(trim_pad_px),
+            "--layout-backend",
+            backend,
+        ]
+        if ln:
+            cli_args.extend(["--layout-name", ln])
+        if width_mm is not None:
+            cli_args.extend(["--width-mm", str(float(width_mm))])
+        if tag_size_pt is not None:
+            cli_args.extend(["--tag-size-pt", str(float(tag_size_pt))])
+        if include_preview:
+            cli_args.append("--qa-preview")
+
+        with _native_lock(ws_root):
+            payload = _run_cli(cli_args, use_persistent_worker=True)
+
+        if payload.get("status") != "success":
+            shutil.rmtree(out_dir, ignore_errors=True)
+            return _tool_result(payload, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        ws_real = ws_root.resolve()
+        payload["export_id"] = eid
+        if out_img.is_file():
+            payload["output_rel"] = out_img.resolve().relative_to(ws_real).as_posix()
+        prev_path: Optional[Path] = None
+        qa_raw = payload.get("qa_preview_jpg") or payload.get("qa_preview")
+        if isinstance(qa_raw, str) and qa_raw.strip():
+            cand_p = Path(qa_raw.strip()).resolve()
+            if cand_p.is_file() and _verify_real_under_root(cand_p, out_dir.resolve()):
+                prev_path = cand_p
+                payload["qa_preview_rel"] = cand_p.relative_to(ws_real).as_posix()
+        img_ok = bool(include_preview and prev_path is not None and prev_path.is_file())
+        payload["image_included"] = img_ok
+        clean_payload = _relativize_payload_paths(payload, ws_root=ws_root, input_roots=roots)
+        _record_call(
+            "export_compose",
+            params,
+            {"status": clean_payload.get("status"), "export_id": eid, "output_rel": clean_payload.get("output_rel"), "image_included": img_ok},
+            time.time() - t0,
+        )
+        content: List[Any] = [TextContent(type="text", text=json.dumps(clean_payload, ensure_ascii=False))]
+        if img_ok and prev_path is not None:
+            content.append(Image(path=str(prev_path)).to_image_content())
+        return CallToolResult(content=content, is_error=False)
+    except McpToolError as exc:
+        return _tool_error(exc.code, exc.detail, tool="export_compose", params=params, t0=t0)
+    except Exception as exc:  # pragma: no cover - defensive
+        return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="export_compose", params=params, t0=t0)
+
+
+@server.tool(
+    name="sync_layout",
+    description=(
+        "Copy-first 1:1 LayoutPage geometry & tag synchronizer from a hand-tuned reference compose `.opju` to a "
+        "target compose `.opju`. Always writes a new synced `.opju` under workspace `_exports/<export_id>/` (never "
+        "modifies reference or target). Optionally exports an EMF-free `.tif`."
+    ),
+)
+def sync_layout(
+    reference_project_path: str = "",
+    reference_plot_job_id: str = "",
+    reference_workspace_id: str = "",
+    reference_revision: str = "",
+    target_project_path: str = "",
+    target_plot_job_id: str = "",
+    target_workspace_id: str = "",
+    target_revision: str = "",
+    layout_name: str = "",
+    sync_tags: bool = True,
+    tag_size_pt: Optional[float] = None,
+    panel_map: Optional[Dict[str, str]] = None,
+    export_tif: bool = False,
+    dpi: int = 300,
+    crop: str = "tight_in_page",
+    export_id: str = "",
+) -> CallToolResult:
+    t0 = time.time()
+    ln = str(layout_name or "").strip()
+    crop_m = str(crop or "tight_in_page").strip().lower()
+    eid_in = str(export_id or "").strip()
+    params = {
+        "reference_project_path": str(reference_project_path or "").strip(),
+        "reference_plot_job_id": str(reference_plot_job_id or "").strip(),
+        "reference_workspace_id": str(reference_workspace_id or "").strip(),
+        "target_project_path": str(target_project_path or "").strip(),
+        "target_plot_job_id": str(target_plot_job_id or "").strip(),
+        "target_workspace_id": str(target_workspace_id or "").strip(),
+        "layout_name": ln,
+        "sync_tags": bool(sync_tags),
+        "tag_size_pt": tag_size_pt,
+        "panel_map": panel_map,
+        "export_tif": bool(export_tif),
+        "dpi": dpi,
+        "crop": crop_m,
+        "export_id": eid_in,
+    }
+    try:
+        ws_root = _workspace_root()
+        roots = _input_roots()
+        eroot = _exports_root(ws_root)
+        if type(dpi) is not int or not (72 <= dpi <= 1200):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "dpi must be an integer between 72 and 1200")
+        if crop_m not in ("tight_in_page", "page", "tight"):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "crop must be 'tight_in_page', 'page', or 'tight'")
+        if ln and (len(ln) > 128 or "\x00" in ln):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "layout_name must be a bounded Origin LayoutPage name")
+        if tag_size_pt is not None and (isinstance(tag_size_pt, bool) or not (4.0 <= float(tag_size_pt) <= 72.0)):
+            raise McpToolError("ERR_INVALID_ARGUMENT", "tag_size_pt must be between 4 and 72 pt")
+
+        clean_pmap: Optional[Dict[str, str]] = None
+        if panel_map is not None:
+            if not isinstance(panel_map, dict) or not panel_map or len(panel_map) > 64:
+                raise McpToolError("ERR_INVALID_ARGUMENT", "panel_map must be a non-empty dict of 1..64 target->reference panel names")
+            clean_pmap = {}
+            seen_vals: set[str] = set()
+            for pk, pv in panel_map.items():
+                sk = str(pk or "").strip()
+                sv = str(pv or "").strip()
+                if not sk or not sv or len(sk) > 128 or len(sv) > 128 or "\x00" in sk or "\x00" in sv:
+                    raise McpToolError("ERR_INVALID_ARGUMENT", "panel_map keys and values must be non-empty bounded panel names")
+                if sv in seen_vals:
+                    raise McpToolError("ERR_INVALID_ARGUMENT", f"panel_map must be 1:1; duplicate reference panel {sv!r}")
+                seen_vals.add(sv)
+                clean_pmap[sk] = sv
+
+        ref_src, _ = _resolve_opju_source_arg(
+            ws_root,
+            project_path=reference_project_path,
+            plot_job_id=reference_plot_job_id,
+            workspace_id=reference_workspace_id,
+            revision=reference_revision,
+            label_prefix="reference",
+        )
+        tgt_src, tgt_stem = _resolve_opju_source_arg(
+            ws_root,
+            project_path=target_project_path,
+            plot_job_id=target_plot_job_id,
+            workspace_id=target_workspace_id,
+            revision=target_revision,
+            label_prefix="target",
+        )
+
+        eid = _validate_id(eid_in, "export_id") if eid_in else f"sync_{uuid.uuid4().hex[:10]}"
+        out_dir = eroot / eid
+        if out_dir.exists():
+            raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
+        _assert_no_symlink_components(out_dir, "export output directory")
+        out_dir.mkdir(parents=False, exist_ok=False)
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tgt_stem).strip("._-")[:44] or "synced_layout"
+        out_opju = out_dir / f"{safe_stem}_synced.opju"
+        out_tif = out_dir / f"{safe_stem}_synced.tif"
+
+        cli_args = [
+            "sync-layout",
+            "--from",
+            str(ref_src),
+            "--to",
+            str(tgt_src),
+            "-o",
+            str(out_opju),
+            "--dpi",
+            str(dpi),
+            "--crop",
+            crop_m,
+        ]
+        if ln:
+            cli_args.extend(["--layout-name", ln])
+        if not sync_tags:
+            cli_args.append("--no-sync-tags")
+        if tag_size_pt is not None:
+            cli_args.extend(["--tag-size-pt", str(float(tag_size_pt))])
+        if clean_pmap is not None:
+            cli_args.extend(["--panel-map", json.dumps(clean_pmap, ensure_ascii=False)])
+        if export_tif:
+            cli_args.extend(["--export-tif", str(out_tif)])
+
+        with _native_lock(ws_root):
+            payload = _run_cli(cli_args, use_persistent_worker=True)
+
+        if payload.get("status") != "success":
+            shutil.rmtree(out_dir, ignore_errors=True)
+            return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        ws_real = ws_root.resolve()
+        payload["export_id"] = eid
+        if out_opju.is_file():
+            payload["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+        if export_tif and out_tif.is_file():
+            payload["export_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+        return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+    except McpToolError as exc:
+        return _tool_error(exc.code, exc.detail, tool="sync_layout", params=params, t0=t0)
+    except Exception as exc:  # pragma: no cover - defensive
+        return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="sync_layout", params=params, t0=t0)
 
 
 # ---------------------------------------------------------------------------

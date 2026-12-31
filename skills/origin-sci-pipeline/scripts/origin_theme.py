@@ -815,6 +815,11 @@ UNIFIED_SPEC: Dict[str, Any] = {
     "minor_ticks_linear": 1,
     "minor_ticks_log": 8,
     "ink_color": "#111111",
+    "grid_x": False,
+    "grid_y": False,
+    "grid_color": "#D8E0EA",
+    "grid_style": "dashed",
+    "grid_lw_pt": 0.8,
     "legend_box": False,
     "legend_layout": "auto",
     "fixed_layer_scale": False,
@@ -880,6 +885,31 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
         td_val = axes_ov.get("tick_direction", axes_ov.get("ticks"))
         if td_val is not None and str(td_val).strip():
             flat["tick_direction"] = normalize_tick_direction(td_val)
+        if axes_ov.get("show_grid") is not None:
+            sg_v = axes_ov["show_grid"]
+            if isinstance(sg_v, bool):
+                flat["grid_x"] = sg_v
+                flat["grid_y"] = sg_v
+            else:
+                sg_t = str(sg_v).strip().lower()
+                if sg_t in ("true", "1", "yes", "both", "xy"):
+                    flat["grid_x"], flat["grid_y"] = True, True
+                elif sg_t == "y":
+                    flat["grid_x"], flat["grid_y"] = False, True
+                elif sg_t == "x":
+                    flat["grid_x"], flat["grid_y"] = True, False
+                else:
+                    flat["grid_x"], flat["grid_y"] = False, False
+        if axes_ov.get("grid_x") is not None:
+            flat["grid_x"] = bool(axes_ov["grid_x"])
+        if axes_ov.get("grid_y") is not None:
+            flat["grid_y"] = bool(axes_ov["grid_y"])
+        if axes_ov.get("grid_color"):
+            flat["grid_color"] = str(axes_ov["grid_color"]).strip()
+        if axes_ov.get("grid_style"):
+            flat["grid_style"] = str(axes_ov["grid_style"]).strip().lower()
+        if axes_ov.get("grid_lw_pt") is not None:
+            flat["grid_lw_pt"] = float(axes_ov["grid_lw_pt"])
 
     leg_ov = style_overrides.get("legend")
     if isinstance(leg_ov, dict):
@@ -965,7 +995,7 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
 
     plots_ov = style_overrides.get("plots")
     if isinstance(plots_ov, dict):
-        for k in ("curve_lw_pt", "sub_lw_pt", "marker_size_pt", "inset_marker_size_pt", "bar_border_lw_pt"):
+        for k in ("curve_lw_pt", "sub_lw_pt", "marker_size_pt", "inset_marker_size_pt", "bar_border_lw_pt", "pastel_fill_weight"):
             if plots_ov.get(k) is not None:
                 flat[k] = float(plots_ov[k])
 
@@ -980,6 +1010,8 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
         "box_lw_pt",
         "inset_box_lw_pt",
         "bar_border_lw_pt",
+        "pastel_fill_weight",
+        "grid_lw_pt",
         "curve_lw_pt",
         "sub_lw_pt",
         "marker_size_pt",
@@ -1009,6 +1041,28 @@ def _extract_flat_style_overrides(style_overrides: Optional[Dict[str, Any]]) -> 
         flat["minor_ticks_linear"] = max(0, int(style_overrides["minor_ticks_linear"]))
     if style_overrides.get("minor_ticks_log") is not None:
         flat["minor_ticks_log"] = max(0, int(style_overrides["minor_ticks_log"]))
+    if style_overrides.get("show_grid") is not None:
+        sg_f = style_overrides["show_grid"]
+        if isinstance(sg_f, bool):
+            flat["grid_x"], flat["grid_y"] = sg_f, sg_f
+        else:
+            sg_ft = str(sg_f).strip().lower()
+            if sg_ft in ("true", "1", "yes", "both", "xy"):
+                flat["grid_x"], flat["grid_y"] = True, True
+            elif sg_ft == "y":
+                flat["grid_x"], flat["grid_y"] = False, True
+            elif sg_ft == "x":
+                flat["grid_x"], flat["grid_y"] = True, False
+            else:
+                flat["grid_x"], flat["grid_y"] = False, False
+    if style_overrides.get("grid_x") is not None:
+        flat["grid_x"] = bool(style_overrides["grid_x"])
+    if style_overrides.get("grid_y") is not None:
+        flat["grid_y"] = bool(style_overrides["grid_y"])
+    if style_overrides.get("grid_color"):
+        flat["grid_color"] = str(style_overrides["grid_color"]).strip()
+    if style_overrides.get("grid_style"):
+        flat["grid_style"] = str(style_overrides["grid_style"]).strip().lower()
     if style_overrides.get("legend_box") is not None:
         flat["legend_box"] = bool(style_overrides["legend_box"])
     if style_overrides.get("legend_layout") is not None and str(style_overrides["legend_layout"]).strip():
@@ -1080,6 +1134,8 @@ def _apply_flat_overrides_to_theme_inplace(
         on["guide_w"] = int(round(flat["sub_lw_pt"] * 500.0))
     if "bar_border_lw_pt" in flat:
         on["bar_border_linewidth_pt"] = flat["bar_border_lw_pt"]
+    if "pastel_fill_weight" in flat:
+        on["pastel_fill_mix"] = max(0.0, min(1.0, float(flat["pastel_fill_weight"])))
     if "axis_title_pt" in flat:
         out["axis_label_size"] = flat["axis_title_pt"]
         on["axis_title_pt"] = flat["axis_title_pt"]
@@ -1113,12 +1169,18 @@ def _apply_flat_overrides_to_theme_inplace(
         out["_color_scheme_override"] = flat["color_scheme"]
     if "ink_color" in flat:
         out["ink_color"] = normalize_hex(flat["ink_color"])
+    if "grid_color" in flat:
+        out["grid_color"] = normalize_hex(flat["grid_color"])
     for ax_k in (
         "axis_frame",
         "tick_direction",
         "mirror_ticks",
         "minor_ticks_linear",
         "minor_ticks_log",
+        "grid_x",
+        "grid_y",
+        "grid_style",
+        "grid_lw_pt",
         "legend_box",
         "legend_layout",
         "fixed_layer_scale",
@@ -1500,7 +1562,7 @@ def _extract_theme_runtime_snapshot(theme_dict: Dict[str, Any]) -> Dict[str, Any
         "marker_size_pt": float(on.get("marker_size_pt", UNIFIED_SPEC["marker_size_pt"])),
         "inset_marker_size_pt": float(on.get("inset_marker_size_pt", UNIFIED_SPEC["inset_marker_size_pt"])),
     }
-    for ax_k in ("axis_frame", "tick_direction", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color", "legend_box", "legend_layout"):
+    for ax_k in ("axis_frame", "tick_direction", "mirror_ticks", "minor_ticks_linear", "minor_ticks_log", "ink_color", "grid_x", "grid_y", "grid_color", "grid_style", "grid_lw_pt", "legend_box", "legend_layout"):
         if ax_k in theme_dict:
             snap[ax_k] = theme_dict[ax_k]
     if isinstance(theme_dict.get("series_palette"), list):
@@ -2037,6 +2099,27 @@ def resolve_runtime_spec(
             "minor_ticks_linear": int(th.get("minor_ticks_linear", spec["minor_ticks_linear"])),
             "minor_ticks_log": int(th.get("minor_ticks_log", spec["minor_ticks_log"])),
             "ink_color": str(th.get("ink_color") or spec["ink_color"]),
+            "grid_x": bool(
+                th.get("grid_x")
+                if th.get("grid_x") is not None
+                else (
+                    str(th.get("show_grid") or "").strip().lower() in ("true", "1", "yes", "both", "xy", "x")
+                    if th.get("show_grid") is not None
+                    else spec["grid_x"]
+                )
+            ),
+            "grid_y": bool(
+                th.get("grid_y")
+                if th.get("grid_y") is not None
+                else (
+                    str(th.get("show_grid") or "").strip().lower() in ("true", "1", "yes", "both", "xy", "y")
+                    if th.get("show_grid") is not None
+                    else spec["grid_y"]
+                )
+            ),
+            "grid_color": str(th.get("grid_color") or spec["grid_color"]),
+            "grid_style": str(th.get("grid_style") or spec["grid_style"]).strip().lower(),
+            "grid_lw_pt": float(th.get("grid_lw_pt", spec["grid_lw_pt"])),
             "legend_box": bool(th.get("legend_box", spec["legend_box"])),
             "legend_layout": str(th.get("legend_layout") or spec["legend_layout"]).strip().lower(),
             "fixed_layer_scale": bool(th.get("fixed_layer_scale", spec["fixed_layer_scale"])),
@@ -3463,7 +3546,6 @@ def _validate_style_overrides_dict(style_overrides: Any) -> None:
         "inset_title_pt",
         "box_lw_pt",
         "inset_box_lw_pt",
-        "bar_border_lw_pt",
         "curve_lw_pt",
         "sub_lw_pt",
         "marker_size_pt",
@@ -3480,11 +3562,15 @@ def _validate_style_overrides_dict(style_overrides: Any) -> None:
             val = float(flat[num_k])
             if not math.isfinite(val) or val <= 0.0:
                 raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.{num_k} must be finite and > 0, got {val!r}.")
-    for nonneg_k in ("box_rect_left_in", "box_rect_top_in", "box_sq_left_in", "box_sq_top_in"):
+    for nonneg_k in ("bar_border_lw_pt", "box_rect_left_in", "box_rect_top_in", "box_sq_left_in", "box_sq_top_in"):
         if nonneg_k in flat:
             val = float(flat[nonneg_k])
             if not math.isfinite(val) or val < 0.0:
                 raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.{nonneg_k} must be finite and >= 0, got {val!r}.")
+    if "pastel_fill_weight" in flat:
+        pfw = float(flat["pastel_fill_weight"])
+        if not math.isfinite(pfw) or pfw < 0.0 or pfw > 1.0:
+            raise ValueError(f"ERR_CONFIG_VALIDATION: style_overrides.pastel_fill_weight must be in [0, 1], got {pfw!r}.")
     if "legend_ncols" in flat and flat["legend_ncols"] is not None:
         nc_v = int(flat["legend_ncols"])
         if nc_v < 1 or nc_v > 12:

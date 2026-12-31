@@ -3557,8 +3557,12 @@ def _estimate_label_width_pt(label: Any, pt: float) -> float:
 def _is_categorical_axis(axis: Mapping[str, Any], labels: Sequence[str]) -> bool:
     if axis.get("categories"):
         return True
-    if str(axis.get("axis_kind") or "").strip().lower() == "categorical":
+    ax_kind = str(axis.get("axis_kind") or "").strip().lower()
+    if ax_kind == "categorical":
         return True
+    # Quantitative axis with explicit non-uniform custom tick_positions (e.g. band k-path Γ/M/K/Γ) is NOT categorical.
+    if axis.get("tick_positions") and ax_kind != "categorical":
+        return False
     non_empty = [str(v).strip() for v in labels if str(v).strip()]
     if len(non_empty) < 2:
         return False
@@ -3713,8 +3717,11 @@ def _audit_axis_space(axis, key, span_pt, bounds, region, warn, error=None, metr
     limits = _norm_limits_pair(axis.get("limits") or [axis.get("from"), axis.get("to")])
     policy = axis.get("tick_policy") or {}
     labels = [str(v) for v in (axis.get("categories") or axis.get("tick_labels") or [])]
+    raw_tpos_cnt = axis.get("tick_positions")
     step = axis.get("major_step")
-    count = axis.get("tick_count") or len(labels)
+    count = axis.get("tick_count") or len(labels) or (
+        len(raw_tpos_cnt) if isinstance(raw_tpos_cnt, (list, tuple)) else 0
+    )
     if not count and limits and step and step > 0 and axis.get("scale") == "linear":
         count = int(min(1e9, abs(limits[1] - limits[0]) / step + 1.001))
         labels = [f"{v:g}" for v in (*limits, step)]
@@ -3749,6 +3756,39 @@ def _audit_axis_space(axis, key, span_pt, bounds, region, warn, error=None, metr
             cat_span_ratio = (rot_ext * count) / span_pt
 
     eff_ratio = max(proj_ratio, cat_span_ratio) if (key == "x" and is_cat) else proj_ratio
+    # Local pairwise crowding check for non-uniform quantitative custom tick positions (e.g. closely spaced k-points).
+    raw_tpos = axis.get("tick_positions")
+    if (
+        isinstance(raw_tpos, (list, tuple))
+        and len(raw_tpos) >= 2
+        and limits is not None
+        and span_pt > 0
+        and abs(limits[1] - limits[0]) > 1e-12
+    ):
+        tpos_pairs = [
+            (float(v), labels[i_tp] if i_tp < len(labels) else f"{float(v):g}")
+            for i_tp, v in enumerate(raw_tpos)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+        ]
+        if len(tpos_pairs) >= 2:
+            tpos_pairs.sort(key=lambda item: item[0])
+            tot_lim_span = abs(float(limits[1]) - float(limits[0]))
+            local_max_r = 0.0
+            for idx_tp in range(len(tpos_pairs) - 1):
+                p_i, l_i = tpos_pairs[idx_tp]
+                p_j, l_j = tpos_pairs[idx_tp + 1]
+                d_pt = span_pt * (abs(p_j - p_i) / tot_lim_span)
+                if d_pt <= 1e-6:
+                    local_max_r = max(local_max_r, 10.0)
+                    continue
+                if key == "x":
+                    w_i = min(_estimate_label_width_pt(l_i, pt) / max(0.001, a), pt * 1.1 / max(0.001, b))
+                    w_j = min(_estimate_label_width_pt(l_j, pt) / max(0.001, a), pt * 1.1 / max(0.001, b))
+                    pair_r = (0.5 * (w_i + w_j)) / d_pt
+                else:
+                    pair_r = (pt * 1.12) / d_pt
+                local_max_r = max(local_max_r, pair_r)
+            eff_ratio = max(eff_ratio, local_max_r)
     if isinstance(metrics_out, dict):
         prev_r = float((metrics_out.get(key) or {}).get("ratio") or 0.0)
         if key not in metrics_out or eff_ratio >= prev_r:
@@ -3787,7 +3827,7 @@ def _audit_axis_space(axis, key, span_pt, bounds, region, warn, error=None, metr
                 tick_label_pt=pt,
                 superseded_by="ERR_VISUAL_TICK_OVERLAP",
             )
-        elif long_decimal or (count > 1 and span_pt > 0 and proj_ratio > 1.05):
+        elif long_decimal or (count > 1 and span_pt > 0 and eff_ratio > 1.05):
             warn(
                 "WARN_VISUAL_TICK_CROWDING",
                 f"{region}.{key}: {count} ticks at {pt:g} pt across {span_pt:.0f} pt"
@@ -6258,9 +6298,15 @@ def audit_rendered_deliverables(
         elif (max(w_px, h_px) / max(min(w_px, h_px), 1)) > 20.0:
             _add_warn("WARN_VISUAL_ASPECT", f"Extreme raster aspect ratio ({w_px}x{h_px} px > 20:1): {p.name}", file=p_str)
 
-        # Calibrated pixel-level visual QA
-        arr_full = np.asarray(rgb_im, dtype=np.int16)
-        chan_range = int((arr_full.max(axis=(0, 1)) - arr_full.min(axis=(0, 1))).max())
+        # Calibrated pixel-level visual QA (zero-copy PIL getextrema avoids ~144 MB full-frame int16 copy on 600 DPI plates)
+        extrema = rgb_im.getextrema()
+        if isinstance(extrema, tuple) and extrema and isinstance(extrema[0], tuple):
+            chan_range = max(int(hi) - int(lo) for lo, hi in extrema)
+        elif isinstance(extrema, tuple) and len(extrema) == 2:
+            chan_range = int(extrema[1]) - int(extrema[0])
+        else:
+            arr_full = np.asarray(rgb_im, dtype=np.int16)
+            chan_range = int((arr_full.max(axis=(0, 1)) - arr_full.min(axis=(0, 1))).max())
         f_info["rgb_channel_range"] = chan_range
         if chan_range <= 2:
             _add_err(

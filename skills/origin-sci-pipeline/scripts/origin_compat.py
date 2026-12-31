@@ -498,6 +498,9 @@ class OriginCapabilities:
     supports_layadd_userdef: bool
     supports_make_datarange: bool
     supports_layout_compose: bool = True
+    supports_custom_quantitative_ticks: bool = True
+    supports_grouped_line_plotxy: bool = True
+    supports_missing_row_line_break: bool = True
     originpro_version: str = ""
     originext_version: str = ""
     com_exe: str = ""
@@ -594,6 +597,9 @@ def build_capabilities(
         supports_layadd_userdef=sup_layadd,
         supports_make_datarange=bool(has_make_datarange),
         supports_layout_compose=(vf >= 9.5 or vf <= 0.0),
+        supports_custom_quantitative_ticks=(vf >= 9.6 or vf <= 0.0),
+        supports_grouped_line_plotxy=(vf >= 9.5 or vf <= 0.0),
+        supports_missing_row_line_break=(vf >= 9.5 or vf <= 0.0),
         originpro_version=str(originpro_version or ""),
         originext_version=str(originext_version or ""),
         com_exe=str(com_exe or ""),

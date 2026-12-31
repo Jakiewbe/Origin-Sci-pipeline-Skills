@@ -1,16 +1,16 @@
-# OriginSci MCP adapter (optional, v0.3.0)
+# OriginSci MCP adapter (optional, v0.4.0)
 
-Standalone loopback MCP stdio / Streamable HTTP server that exposes **15 high-level tools** covering **from-scratch scientific plotting**,
-**style extraction**, **legacy project & manuscript auditing**, **PowerPoint OLE export**, and **interactive `.opju` editing** to MCP clients
+Standalone loopback MCP stdio / Streamable HTTP server that exposes **18 high-level tools** covering **from-scratch & batch scientific plotting**,
+**style extraction**, **legacy project & manuscript auditing**, **EMF-free compose re-export & layout sync**, **PowerPoint OLE export**, and **interactive `.opju` editing** to MCP clients
 (OpenCode, Hermes, Claude Desktop/Code, Cursor, Codex, Antigravity).
 It is an **optional adapter**: the ordinary CLI (`skills/origin-sci-pipeline/scripts/run_pipeline.py`) works without
 `mcp` installed, and the adapter never imports `originpro` or touches OriginPro COM directly — every native step runs
 in a lazily spawned persistent Origin worker (default ON, auto-restarts on fault, stderr logged to
 `<WORKSPACE_ROOT>/_mcp_logs/worker.log`) or a short-lived CLI child process launched with the scientific Python.
 
-## Tools (15)
+## Tools (18)
 
-### Plotting, Style Extraction, Auditing & PPT OLE Export Tools (10)
+### Plotting, Batch, Compose, Auditing & Export Tools (13)
 
 | Tool | Inputs | Returns / limits | Lock |
 | --- | --- | --- | :---: |
@@ -20,10 +20,13 @@ in a lazily spawned persistent Origin worker (default ON, auto-restarts on fault
 | `scaffold_plot_config` | `mode` (default `chart_grammar`), optional `data_path`, `data_contract` | Clean starter `config` JSON dict with `data_path` pre-wired (forbidden keys omitted). | Lock-free |
 | `validate_plot_config` | `config` dict, optional `journal_spec` | Dry-run contract & schema validation without launching OriginPro; returns structured `error_code`, `field_path`, `valid_values`, and `fix_hint`. Accepts `_styles/<style_id>/*.json` from `extract_style`. | Lock-free |
 | `render_plot` | `config` dict, optional `job_id`, `journal_spec`, `skip_origin`, `include_preview`, `auto_heal` | Copy-first isolated execution under workspace `_plots/<job_id>/` (duplicate `job_id` rejected with `ERR_JOB_EXISTS`). Returns `plot_job_id`, `opju_rel`, `figures`, `quality_audit`, `visual_report`, `spatial_digest`, and attached QA preview image. | Native lock when `skip_origin=False` |
+| `render_batch` | `configs` (1..16 config dicts), optional `batch_id`, `journal_spec`, `skip_origin`, `auto_heal`, `continue_on_error` | Executes up to 16 sanitized configs in one shared OriginPro session under `_plots/<batch_id>/item_XX/`, returning explicit `total`, `succeeded`, `failed`, `not_run` counts and per-item `opju_rel` / `previews_rel`. | Native lock when `skip_origin=False` |
 | `extract_style` | `source_paths` (1..8 relative `.otpu`/`.otp`/`.oth`/`.pal`/`.opju`), optional `style_id`, `journal_spec`, `graph`, `skip_origin` | Extracts portable `style_preset.json` & `paper_style.json` under workspace `_styles/<style_id>/` and returns `_styles/...` relative refs directly usable in `render_plot`. | Native lock unless offline-only or `skip_origin=True` |
 | `audit_opju` | `target_path` (relative `.opju`/`.opj` file or directory), optional `skip_origin`, `strict` | Read-only triage & health audit (`native_clean`, `manual_preserve`, `surgical_update`, `safe_redraw`, `open_error`) plus 300 DPI RGB LZW TIFF checks. | Native lock when `skip_origin=False` |
 | `audit_paper` | `manifest_path` (relative `paper_manifest.json` under input root) | Read-only cross-figure consistency audit (fonts, sizes, column width, SHA-256 drift, canonical sample identity) with strict preflight path confinement on every referenced file. | Lock-free |
 | `export_ppt` | `project_path` **or** `plot_job_id` **or** `workspace_id` (+ optional `revision`), optional `pages`, `slide_size`, `template_path`, `export_id` | Copy-first export of OriginPro graph/layout pages into a `.pptx` deck as native editable OLE objects (`CopyPage(name, 4)` + `PasteSpecial(10)`). Writes to `_exports/<export_id>/` and verifies `ppt/embeddings/oleObject*.bin`. | Native lock |
+| `export_compose` | `project_path` **or** `plot_job_id` **or** `workspace_id` (+ optional `revision`), optional `layout_name`, `format`, `dpi`, `crop`, `width_mm`, `tag_size_pt`, `include_preview`, `export_id` | Read-only EMF-free WYSIWYG re-exporter for live-linked `compose_figure` `.opju` projects (preserves GUI edits). Writes `.tif`/`.png` under `_exports/<export_id>/` and attaches QA preview when requested. | Native lock |
+| `sync_layout` | `reference_*` & `target_*` (`project_path`/`plot_job_id`/`workspace_id`), optional `panel_map`, `sync_tags`, `tag_size_pt`, `export_tif`, `dpi`, `crop`, `export_id` | Copy-first 1:1 LayoutPage geometry & tag synchronizer from reference compose `.opju` to target compose `.opju`. Always writes a fresh synced `.opju` under `_exports/<export_id>/` (never overwrites sources). | Native lock |
 
 ### Interactive `.opju` Editing Tools (5) — Copy-First Revisions & Undo
 

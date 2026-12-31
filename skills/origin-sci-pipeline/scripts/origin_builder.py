@@ -1111,6 +1111,36 @@ def set_graph_page_inches(gp: Any, width_in: float = 8.0, height_in: float = 6.0
         pass
 
 
+def build_origin_grid_lt_clause(
+    spec: Optional[Dict[str, Any]] = None,
+    *,
+    allow_x: bool = True,
+    allow_y: bool = True,
+) -> str:
+    """Return OriginPro LabTalk major gridline configuration honoring active spec opt-in settings."""
+    sp = spec if isinstance(spec, dict) else get_active_spec()
+    gx = bool(allow_x and sp.get("grid_x", False))
+    gy = bool(allow_y and sp.get("grid_y", False))
+    if not gx and not gy:
+        return "layer.x.grid.show=0; layer.y.grid.show=0; "
+    g_col = ot.hex_to_origin_rgb_int(str(sp.get("grid_color") or "#D8E0EA"))
+    g_st_tok = str(sp.get("grid_style") or "dashed").strip().lower()
+    g_type = 0 if g_st_tok == "solid" else (3 if g_st_tok == "dotted" else 2)
+    g_w = max(0.3, float(sp.get("grid_lw_pt", 0.8)))
+    parts: List[str] = [f"layer.x.grid.show={1 if gx else 0}; layer.y.grid.show={1 if gy else 0}; "]
+    if gx:
+        parts.append(
+            f"layer.x.grid.majorColor={g_col}; layer.x.grid.majorType={g_type}; "
+            f"layer.x.grid.majorWidth={g_w}; layer.x.grid.minorShow=0; layer.x.grid.opposite=0; "
+        )
+    if gy:
+        parts.append(
+            f"layer.y.grid.majorColor={g_col}; layer.y.grid.majorType={g_type}; "
+            f"layer.y.grid.majorWidth={g_w}; layer.y.grid.minorShow=0; layer.y.grid.opposite=0; "
+        )
+    return "".join(parts)
+
+
 def sanitize_layer_frames_and_grids(
     gl: Any,
     remove_default_legend: bool = True,
@@ -1118,17 +1148,20 @@ def sanitize_layer_frames_and_grids(
     op: Optional[Any] = None,
     gp: Optional[Any] = None,
     layer_num_1based: Optional[int] = None,
+    allow_grid_x: bool = False,
+    allow_grid_y: bool = False,
 ) -> None:
     """
-    Suppress `Light Grids` system theme box/grid clutter while preserving active native axis titles & legends:
-    - Turn off X/Y grid lines
+    Suppress `Light Grids` system theme box/grid clutter while preserving active native axis titles,
+    legends, and opt-in modern gridlines (`allow_grid_x` / `allow_grid_y`):
+    - Apply active spec's gridline state (default off)
     - Clear box/background on native axis titles (`XB`, `YL`, `YR`, `XT`, `ZF`, `ZB`), hiding only unconfigured ones
     - Remove default `Legend` only when no native legend has been configured on `(gp.name, layer_num_1based)`
     """
     lay_n = int(layer_num_1based or 1)
     if op is not None and gp is not None and layer_num_1based is not None:
         activate_layer(op, gp, lay_n)
-    gl.lt_exec("layer.x.grid.show=0; layer.y.grid.show=0;")
+    gl.lt_exec(build_origin_grid_lt_clause(allow_x=allow_grid_x, allow_y=allow_grid_y))
 
     active_ax_on_layer: set[str] = set()
     has_cfg_legend = False
@@ -3425,8 +3458,10 @@ def apply_origin_bar_gradient_and_label(
 
             bdr = getattr(pat, "Border", None) if pat is not None else None
             if bdr is not None:
-                bdr.SetIntValue(int(border_color), "Color")
-                bdr.SetDoubleValue(float(border_width), "Width")
+                eff_bw = max(0.0, float(border_width))
+                eff_bc = int(c_prim) if eff_bw <= 0.01 else int(border_color)
+                bdr.SetIntValue(eff_bc, "Color")
+                bdr.SetDoubleValue(eff_bw, "Width")
             if getattr(tr, "Spacing", None) is not None:
                 tr.Spacing.SetIntValue(int(gap), "Gap")
 

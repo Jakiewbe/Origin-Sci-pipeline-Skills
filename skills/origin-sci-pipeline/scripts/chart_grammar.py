@@ -172,6 +172,7 @@ SUPPORTED_GRAMMAR_MODES = (
     "bubble_4d_scatter",
     "parity_residual_plot",
     "dumbbell_slope_plot",
+    "band_structure",
 )
 CHART_MODES = SUPPORTED_GRAMMAR_MODES
 
@@ -444,6 +445,9 @@ class SeriesSpec:
     marker_every: Optional[int] = None
     fill_alpha: Optional[float] = None
     fill_to_baseline: bool = False
+    fill_axis: Optional[str] = None
+    fill_baseline: Optional[float] = None
+    break_before_rows: Optional[List[int]] = None
     baseline_ref: Optional[str] = None
     stack_group: Optional[str] = None
     show_value_labels: bool = False
@@ -468,6 +472,23 @@ class SeriesSpec:
         self.matrix_y = _as_any_list(self.matrix_y)
         self.matrix_z = _as_2d_float_matrix(self.matrix_z)
         self.fill_to_baseline = bool(self.fill_to_baseline)
+        if self.fill_axis is not None:
+            fa_tok = str(self.fill_axis).strip().lower()
+            if fa_tok not in ("x", "y"):
+                raise ValueError(f"Series '{self.name}'.fill_axis must be 'x' or 'y', got {self.fill_axis!r}")
+            self.fill_axis = fa_tok
+        if self.fill_baseline is not None:
+            fb_v = float(self.fill_baseline)
+            if not math.isfinite(fb_v):
+                raise ValueError(f"Series '{self.name}'.fill_baseline must be finite, got {self.fill_baseline!r}")
+            self.fill_baseline = fb_v
+        if self.break_before_rows is not None:
+            clean_br: List[int] = []
+            for br in self.break_before_rows:
+                if isinstance(br, bool) or not isinstance(br, (int, float)) or int(br) != br or int(br) < 0:
+                    raise ValueError(f"Series '{self.name}'.break_before_rows requires non-negative integer indices, got {br!r}")
+                clean_br.append(int(br))
+            self.break_before_rows = sorted(set(clean_br))
         if self.fill_to_baseline and self.fill_alpha is None:
             self.fill_alpha = 0.28
         self.marker_every = _validate_marker_every(self.marker_every, field_name=f"Series '{self.name}'.marker_every")
@@ -554,6 +575,11 @@ class SeriesSpec:
 def _normalize_axis_breaks(raw_breaks: Optional[Sequence[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     if not raw_breaks:
         return []
+    if len(raw_breaks) > 1:
+        raise ValueError(
+            f"AxisSpec.breaks currently supports at most 1 break per axis (got {len(raw_breaks)}); "
+            "split into separate panels or keep a single break."
+        )
     out: List[Dict[str, Any]] = []
     for idx, b in enumerate(raw_breaks):
         if not isinstance(b, dict):
@@ -622,6 +648,8 @@ class AxisSpec:
     limits: Optional[Tuple[float, float]] = None
     invert: bool = False
     categories: Optional[List[str]] = None
+    tick_positions: Optional[List[float]] = None
+    tick_labels: Optional[List[str]] = None
     color: str = "#111111"
     align_zero: bool = False
     major_step: Optional[float] = None
@@ -651,6 +679,33 @@ class AxisSpec:
             self.limits = (lim0, lim1)
         if self.categories is not None:
             self.categories = [str(c) for c in self.categories]
+        if self.tick_positions is not None:
+            if not isinstance(self.tick_positions, (list, tuple)) or not self.tick_positions:
+                raise ValueError(f"AxisSpec({self.which}).tick_positions must be a non-empty list of numbers.")
+            pos_clean: List[float] = []
+            for idx_p, pv in enumerate(self.tick_positions):
+                if isinstance(pv, bool) or not isinstance(pv, (int, float)):
+                    raise ValueError(f"AxisSpec({self.which}).tick_positions[{idx_p}] must be numeric, got {pv!r}")
+                fv = float(pv)
+                if not math.isfinite(fv):
+                    raise ValueError(f"AxisSpec({self.which}).tick_positions[{idx_p}] must be finite, got {pv!r}")
+                pos_clean.append(fv)
+            for idx_p in range(len(pos_clean) - 1):
+                if pos_clean[idx_p + 1] <= pos_clean[idx_p]:
+                    raise ValueError(
+                        f"AxisSpec({self.which}).tick_positions must be strictly increasing without duplicates, "
+                        f"got {pos_clean[idx_p]!r} followed by {pos_clean[idx_p + 1]!r}."
+                    )
+            self.tick_positions = pos_clean
+        if self.tick_labels is not None:
+            if self.tick_positions is None:
+                raise ValueError(f"AxisSpec({self.which}).tick_labels requires tick_positions.")
+            if not isinstance(self.tick_labels, (list, tuple)) or len(self.tick_labels) != len(self.tick_positions):
+                raise ValueError(
+                    f"AxisSpec({self.which}).tick_labels length ({len(self.tick_labels) if isinstance(self.tick_labels, (list, tuple)) else 'invalid'}) "
+                    f"must match tick_positions length ({len(self.tick_positions)})."
+                )
+            self.tick_labels = [str(lbl) for lbl in self.tick_labels]
         if self.major_step is not None:
             self.major_step = float(self.major_step)
         self.y_headroom_pct = _validate_y_headroom_pct(self.y_headroom_pct, field_name=f"AxisSpec({self.which}).y_headroom_pct")
@@ -692,6 +747,27 @@ class AxisSpec:
                 raise ValueError(f"AxisSpec.breaks[{idx}] requires 'from' != 'to'.")
         if self.linked_top is not None and self.which != "x":
             raise ValueError(f"AxisSpec.linked_top is only supported on 'x' axis, got {self.which!r}")
+        if self.tick_positions is not None:
+            if self.axis_kind == "categorical":
+                raise ValueError(f"AxisSpec({self.which}): tick_positions cannot be combined with axis_kind='categorical'.")
+            if self.categories is not None:
+                raise ValueError(f"AxisSpec({self.which}): tick_positions cannot coexist with categories.")
+            if self.major_step is not None:
+                raise ValueError(f"AxisSpec({self.which}): tick_positions cannot coexist with major_step.")
+            if self.breaks:
+                raise ValueError(f"AxisSpec({self.which}): tick_positions cannot coexist with axis breaks.")
+            if self.linked_top is not None:
+                raise ValueError(f"AxisSpec({self.which}): tick_positions cannot coexist with linked_top.")
+            if self.scale != "linear":
+                raise ValueError(f"AxisSpec({self.which}): tick_positions requires scale='linear', got {self.scale!r}.")
+            if self.limits is not None:
+                lo_lim, hi_lim = min(self.limits[0], self.limits[1]), max(self.limits[0], self.limits[1])
+                tol_lim = max(1e-9, 1e-7 * max(abs(hi_lim - lo_lim), 1.0))
+                for idx_p, pv in enumerate(self.tick_positions):
+                    if pv < lo_lim - tol_lim or pv > hi_lim + tol_lim:
+                        raise ValueError(
+                            f"AxisSpec({self.which}).tick_positions[{idx_p}]={pv} lies outside limits [{lo_lim}, {hi_lim}]."
+                        )
 
     def to_dict(self) -> Dict[str, Any]:
         return _to_jsonable(self.__dict__)
@@ -3778,6 +3854,8 @@ def _compile_universal_chart_grammar(
             limits=tuple(x_cfg["limits"]) if x_cfg.get("limits") is not None else None,
             invert=bool(x_cfg.get("invert", False)),
             categories=x_cfg.get("categories", cats_found),
+            tick_positions=x_cfg.get("tick_positions"),
+            tick_labels=x_cfg.get("tick_labels"),
             major_step=float(x_cfg["major_step"]) if x_cfg.get("major_step") is not None else None,
             tick_policy=x_tp_cfg,
             breaks=x_cfg.get("breaks", p_cfg.get("x_breaks", [])),
@@ -3826,6 +3904,8 @@ def _compile_universal_chart_grammar(
             limits=y1_lims_val,
             invert=y1_inv_val,
             categories=y1_cats,
+            tick_positions=y1_cfg.get("tick_positions"),
+            tick_labels=y1_cfg.get("tick_labels"),
             color=y1_cfg.get("color", "#111111"),
             major_step=float(y1_cfg["major_step"]) if y1_cfg.get("major_step") is not None else None,
             tick_policy=y1_tp_cfg,
@@ -6454,16 +6534,35 @@ def _compile_roc_pr_curve(
                     best_auc = auroc
                     best_opt = (float(opt_d["fpr"]), float(opt_d["tpr"]), c_hex, m_nm)
 
+        fill_flag = bool(
+            norm_models[idx].get("fill_to_baseline")
+            or (idx == 0 and bool(cfg.get("fill_top_model", False)))
+        )
+        raw_fa = norm_models[idx].get("fill_alpha", cfg.get("fill_alpha") if fill_flag else None)
+        eff_fa = float(raw_fa) if raw_fa is not None else (0.14 if fill_flag else None)
+        shade_lo: Optional[List[float]] = None
+        shade_hi: Optional[List[float]] = None
+        if fill_flag and len(xv) == len(yv) and len(xv) >= 2:
+            if curve_kind == "roc":
+                shade_lo = [round(min(float(yi), float(xi)), 6) for xi, yi in zip(xv, yv)]
+            else:
+                pos_r_b = float(c_rec.get("pos_rate") or 0.5)
+                shade_lo = [round(min(float(yi), pos_r_b), 6) for yi in yv]
+            shade_hi = [float(yi) for yi in yv]
         series_specs.append(
             SeriesSpec(
                 name=disp_nm,
                 x=xv,
                 y=yv,
+                y_low=shade_lo,
+                y_high=shade_hi,
                 color=c_hex,
                 role=norm_models[idx].get("role"),
                 line_style=str(norm_models[idx].get("line_style") or "solid"),
                 line_width_pt=base_lw,
                 marker_style="none",
+                fill_to_baseline=False,
+                fill_alpha=eff_fa,
                 meta={
                     "model_name": m_nm,
                     "curve_kind": curve_kind,
@@ -8498,6 +8597,7 @@ def _compile_parity_residual_plot(
                 )
             )
     elif x_main is not None and y_main is not None:
+        theme_mk_pt = float((theme.get("origin_native") or {}).get("marker_size_pt", 5.8))
         top_series.append(
             SeriesSpec(
                 name=str(cfg.get("obs_name", "Measured")),
@@ -8507,7 +8607,7 @@ def _compile_parity_residual_plot(
                 line_style=("solid" if cfg.get("connect_obs", False) else "none"),
                 line_width_pt=1.8,
                 marker_style=str(cfg.get("marker_style", "circle_solid")),
-                marker_size_pt=float(cfg.get("marker_size_pt", 5.8)),
+                marker_size_pt=float(cfg.get("marker_size_pt", theme_mk_pt)),
             )
         )
         if y_fit is not None:
@@ -8549,6 +8649,7 @@ def _compile_parity_residual_plot(
 
     res_kind = str(cfg.get("residual_kind", "scatter")).strip().lower()
     res_col = ot.normalize_hex(cfg.get("residual_color", "#3E86DE"))
+    theme_res_mk = float((theme.get("origin_native") or {}).get("marker_size_pt", 5.8)) * 0.86
     res_series = SeriesSpec(
         name=str(cfg.get("residual_label", "Residual")),
         x=res_x,
@@ -8557,7 +8658,7 @@ def _compile_parity_residual_plot(
         line_style=("solid" if res_kind == "line" else "none"),
         line_width_pt=1.8,
         marker_style=("circle_solid" if res_kind == "scatter" else "none"),
-        marker_size_pt=float(cfg.get("residual_marker_pt", 5.0)),
+        marker_size_pt=float(cfg.get("residual_marker_pt", max(4.5, round(theme_res_mk, 2)))),
         fill_to_baseline=(res_kind == "line" and bool(cfg.get("residual_fill", False))),
         meta={"skip_legend": True},
     )
@@ -8577,6 +8678,39 @@ def _compile_parity_residual_plot(
     x_sc = "log10" if cfg.get("log_x") else str(cfg.get("x_scale", "linear"))
     y_sc = "log10" if cfg.get("log_y") else str(cfg.get("y_scale", "linear"))
     y_lims_top = (float(cfg["y_limits"][0]), float(cfg["y_limits"][1])) if cfg.get("y_limits") is not None else None
+    top_guides = _build_guides_from_cfg(cfg.get("guides", []), theme)
+    rmse_val = float(_np.sqrt(_np.mean(res_arr * res_arr))) if res_arr.size > 0 else 0.0
+    mae_val = float(_np.mean(_np.abs(res_arr))) if res_arr.size > 0 else 0.0
+    r2_val: Optional[float] = None
+    if y_main is not None and y_fit is not None and len(y_main) == len(y_fit) and len(y_main) > 1:
+        y_obs_a = _np.asarray(y_main, dtype=float)
+        ss_tot = float(_np.sum((y_obs_a - float(_np.mean(y_obs_a))) ** 2))
+        ss_res = float(_np.sum(res_arr * res_arr))
+        if ss_tot > 1e-12:
+            r2_val = 1.0 - (ss_res / ss_tot)
+    if bool(cfg.get("show_metrics", False)) and len(all_xs) >= 2:
+        all_ys_top = [float(v) for s in top_series for v in (s.y or []) if isinstance(v, (int, float))]
+        if all_ys_top:
+            ylo_m = float(y_lims_top[0]) if y_lims_top is not None else min(all_ys_top)
+            yhi_m = float(y_lims_top[1]) if y_lims_top is not None else max(all_ys_top)
+            x_txt = float(x_lim[0]) + 0.78 * (float(x_lim[1]) - float(x_lim[0]))
+            y_txt = ylo_m + 0.16 * max(yhi_m - ylo_m, 1e-6)
+            m_lines: List[str] = []
+            if r2_val is not None:
+                m_lines.append(f"R^2 = {r2_val:.3f}")
+            m_lines.append(f"RMSE = {rmse_val:.2f}")
+            m_lines.append(f"MAE = {mae_val:.2f}")
+            top_guides.append(
+                GuideSpec(
+                    kind="text",
+                    x=x_txt,
+                    y=y_txt,
+                    label="\n".join(m_lines),
+                    color=str(theme.get("ink_color") or "#1E293B"),
+                    font_size_pt=float(theme.get("callout_font_size", 16.0)),
+                )
+            )
+
     panel_top = PanelSpec(
         panel_id="panel_top",
         row=0,
@@ -8584,7 +8718,7 @@ def _compile_parity_residual_plot(
         x_axis=AxisSpec(which="x", label="", scale=x_sc, limits=x_lim, tick_policy={"show_labels": False, "tick_in": True, "minor_ticks": (x_sc == "log10")}),
         y1_axis=AxisSpec(which="y1", label=str(cfg.get("y_label", "Value")), unit=cfg.get("y_unit"), scale=y_sc, limits=y_lims_top),
         layers=[LayerSpec(layer_id="main_fit", mark=("line_band" if y_low and y_high else "line_scatter"), series=top_series)],
-        guides=_build_guides_from_cfg(cfg.get("guides", []), theme),
+        guides=top_guides,
         legend_style=str(cfg.get("legend_style", "corner_upper_left")),
         box_linewidth_pt=bt,
         meta={"stacked_role": "top", "explicit_rect_pct": [19.5, 8.5, 72.5, 49.0], "locale": locale},
@@ -8779,9 +8913,619 @@ def _compile_dumbbell_slope_plot(
     )
 
 
+def _compile_band_structure(
+    cfg: Dict[str, Any],
+    theme: Dict[str, Any],
+    loaded_tables: Dict[str, Any],
+) -> FigureSpec:
+    """
+    Compile electronic/phonon band structure (optional spin-polarized groups, discontinuous X|U
+    path breaks, explicit VBM/CBM bandgap highlight, and optional coupled right-hand DOS/PDOS panel)
+    into a native 1-panel or 1x2 shared-Y FigureSpec.
+    """
+    _ = loaded_tables
+    locale = str(cfg.get("locale") or "en")
+    palette = list(theme.get("series_palette") or ot.DEFAULT_PALETTE)
+
+    # 1. Strict energy reference & Fermi-shift contract (zero silent double-subtraction)
+    raw_ref = str(cfg.get("energy_reference", "fermi_relative")).strip().lower()
+    if raw_ref not in ("fermi_relative", "absolute", "as_provided"):
+        raise ValueError(
+            f"band_structure energy_reference must be 'fermi_relative', 'absolute', or 'as_provided', got {raw_ref!r}."
+        )
+    raw_ef = cfg.get("fermi_energy")
+    fermi_shift = 0.0
+    if raw_ref == "absolute":
+        if raw_ef is None or isinstance(raw_ef, bool):
+            raise ValueError("band_structure with energy_reference='absolute' requires numeric 'fermi_energy'.")
+        fermi_shift = float(raw_ef)
+        if not math.isfinite(fermi_shift):
+            raise ValueError(f"band_structure fermi_energy must be finite, got {raw_ef!r}.")
+    elif raw_ref == "fermi_relative":
+        if raw_ef is not None and not isinstance(raw_ef, bool):
+            ef_chk = float(raw_ef)
+            if not math.isfinite(ef_chk) or abs(ef_chk) > 1e-12:
+                raise ValueError(
+                    f"Ambiguous energy reference: energy_reference='fermi_relative' cannot be combined with "
+                    f"non-zero fermi_energy={raw_ef!r}. Use energy_reference='absolute' to subtract E_F once, or omit fermi_energy."
+                )
+
+    energy_unit = str(cfg.get("energy_unit", "eV")).strip()
+    raw_y_lbl = cfg.get("y_label")
+    if raw_y_lbl is not None and str(raw_y_lbl).strip():
+        y_label_str = str(raw_y_lbl).strip()
+        y_unit_str = cfg.get("y_unit")
+    else:
+        y_label_str = "E - E_F" if raw_ref in ("fermi_relative", "absolute") else "Energy"
+        y_unit_str = energy_unit or None
+
+    # 2. Extract shared k-path coordinates & band groups
+    raw_k = cfg.get("k") if cfg.get("k") is not None else cfg.get("x")
+    k_vals: List[float] = []
+    if raw_k is not None:
+        k_vals = [float(v) for v in raw_k]
+    elif isinstance(cfg.get("series"), list) and cfg["series"] and isinstance(cfg["series"][0], dict) and cfg["series"][0].get("x") is not None:
+        k_vals = [float(v) for v in cfg["series"][0]["x"]]
+    if len(k_vals) < 2 or not all(math.isfinite(v) for v in k_vals):
+        raise ValueError("band_structure requires a finite numeric 'k' (or 'x') array of length >= 2.")
+    for idx_k in range(len(k_vals) - 1):
+        if k_vals[idx_k + 1] < k_vals[idx_k] - 1e-9:
+            raise ValueError(
+                f"band_structure 'k' coordinates must be monotonic non-decreasing (k[{idx_k}]={k_vals[idx_k]} > k[{idx_k+1}]={k_vals[idx_k+1]})."
+            )
+    k_min, k_max = float(k_vals[0]), float(k_vals[-1])
+    if k_max <= k_min:
+        raise ValueError(f"band_structure 'k' span must be positive, got [{k_min}, {k_max}].")
+
+    def _normalize_band_matrix(raw_bands: Any, grp_label: str) -> List[Tuple[str, List[float]]]:
+        out_b: List[Tuple[str, List[float]]] = []
+        if isinstance(raw_bands, dict):
+            for b_name, b_vals in raw_bands.items():
+                arr = [float(v) - fermi_shift for v in b_vals]
+                if len(arr) != len(k_vals):
+                    raise ValueError(
+                        f"band_structure band '{b_name}' in '{grp_label}' length ({len(arr)}) != len(k) ({len(k_vals)})."
+                    )
+                if not all(math.isfinite(v) for v in arr):
+                    raise ValueError(f"band_structure band '{b_name}' in '{grp_label}' contains non-finite values.")
+                out_b.append((str(b_name), arr))
+        elif isinstance(raw_bands, list) and raw_bands:
+            if isinstance(raw_bands[0], dict):
+                for b_i, b_it in enumerate(raw_bands):
+                    arr = [float(v) - fermi_shift for v in (b_it.get("y") or b_it.get("energies") or [])]
+                    if len(arr) != len(k_vals):
+                        raise ValueError(
+                            f"band_structure band[{b_i}] in '{grp_label}' length ({len(arr)}) != len(k) ({len(k_vals)})."
+                        )
+                    if not all(math.isfinite(v) for v in arr):
+                        raise ValueError(f"band_structure band[{b_i}] in '{grp_label}' contains non-finite values.")
+                    out_b.append((str(b_it.get("name") or f"{grp_label}_{b_i+1}"), arr))
+            else:
+                for b_i, b_seq in enumerate(raw_bands):
+                    arr = [float(v) - fermi_shift for v in b_seq]
+                    if len(arr) != len(k_vals):
+                        raise ValueError(
+                            f"band_structure band[{b_i}] in '{grp_label}' length ({len(arr)}) != len(k) ({len(k_vals)})."
+                        )
+                    if not all(math.isfinite(v) for v in arr):
+                        raise ValueError(f"band_structure band[{b_i}] in '{grp_label}' contains non-finite values.")
+                    out_b.append((f"{grp_label}_{b_i+1}", arr))
+        return out_b
+
+    raw_groups = cfg.get("band_groups")
+    norm_groups: List[Dict[str, Any]] = []
+    if isinstance(raw_groups, list) and raw_groups:
+        default_group_styles = [
+            ("#1D4ED8", "solid", 1.30),
+            ("#DC2626", "dashed", 1.15),
+            ("#0F766E", "solid", 1.20),
+            ("#7C3AED", "dotted", 1.15),
+        ]
+        for g_i, g_it in enumerate(raw_groups):
+            if not isinstance(g_it, dict):
+                raise TypeError(f"band_structure band_groups[{g_i}] must be a dict.")
+            g_name = str(g_it.get("name") or f"Group {g_i + 1}").strip()
+            g_bands = _normalize_band_matrix(g_it.get("bands"), g_name)
+            if not g_bands:
+                raise ValueError(f"band_structure band_groups[{g_i}] ('{g_name}') has no band curves.")
+            def_c, def_ls, def_lw = (
+                default_group_styles[g_i]
+                if g_i < len(default_group_styles)
+                else (palette[g_i % len(palette)], "solid", 1.20)
+            )
+            norm_groups.append(
+                {
+                    "name": g_name,
+                    "bands": g_bands,
+                    "color": ot.normalize_hex(str(g_it.get("color") or def_c)),
+                    "line_style": str(g_it.get("line_style") or def_ls),
+                    "line_width_pt": float(g_it.get("line_width_pt") or cfg.get("line_width_pt") or def_lw),
+                }
+            )
+    elif cfg.get("bands") is not None:
+        g_name = str(cfg.get("band_group_name") or "Bands").strip()
+        g_bands = _normalize_band_matrix(cfg.get("bands"), g_name)
+        if not g_bands:
+            raise ValueError("band_structure 'bands' must contain at least one band curve.")
+        norm_groups.append(
+            {
+                "name": g_name,
+                "bands": g_bands,
+                "color": ot.normalize_hex(str(cfg.get("color") or "#1D4ED8")),
+                "line_style": str(cfg.get("line_style") or "solid"),
+                "line_width_pt": float(cfg.get("line_width_pt") or 1.25),
+            }
+        )
+    elif isinstance(cfg.get("series"), list) and cfg["series"]:
+        g_bands = _normalize_band_matrix(cfg["series"], "Bands")
+        if not g_bands:
+            raise ValueError("band_structure 'series' must contain at least one band curve.")
+        norm_groups.append(
+            {
+                "name": str(cfg.get("band_group_name") or "Bands"),
+                "bands": g_bands,
+                "color": ot.normalize_hex(str(cfg.get("color") or "#1D4ED8")),
+                "line_style": str(cfg.get("line_style") or "solid"),
+                "line_width_pt": float(cfg.get("line_width_pt") or 1.25),
+            }
+        )
+    else:
+        raise ValueError("band_structure requires 'bands', 'band_groups', or 'input_file'.")
+
+    # 3. K-path high-symmetry ticks & discontinuous path breaks (e.g. X|U)
+    kp_cfg = cfg.get("k_path") if isinstance(cfg.get("k_path"), dict) else {}
+    raw_tpos = kp_cfg.get("tick_positions", cfg.get("tick_positions"))
+    raw_tlbl = kp_cfg.get("tick_labels", cfg.get("tick_labels"))
+    tick_positions: Optional[List[float]] = [float(v) for v in raw_tpos] if raw_tpos is not None else None
+    tick_labels: Optional[List[str]] = [str(v) for v in raw_tlbl] if raw_tlbl is not None else None
+    raw_breaks = kp_cfg.get("break_before_rows", cfg.get("break_before_rows"))
+    break_rows: Optional[List[int]] = None
+    if raw_breaks is not None:
+        break_rows = sorted({int(r) for r in raw_breaks})
+        for br in break_rows:
+            if br <= 0 or br >= len(k_vals):
+                raise ValueError(
+                    f"band_structure k_path.break_before_rows entry {br} out of valid range (0, {len(k_vals)})."
+                )
+
+    raw_x_lim = cfg.get("x_limits")
+    if raw_x_lim is not None and len(raw_x_lim) == 2:
+        x_limits = (float(raw_x_lim[0]), float(raw_x_lim[1]))
+    else:
+        x_limits = (k_min, k_max)
+
+    # Energy Y limits
+    all_e_vals = [ev for g in norm_groups for _bn, b_arr in g["bands"] for ev in b_arr]
+    raw_y_lim = cfg.get("y_limits") if cfg.get("y_limits") is not None else cfg.get("energy_limits")
+    if raw_y_lim is not None and len(raw_y_lim) == 2:
+        y_limits = (float(raw_y_lim[0]), float(raw_y_lim[1]))
+    else:
+        e_lo, e_hi = min(all_e_vals), max(all_e_vals)
+        e_span = max(e_hi - e_lo, 0.5)
+        y_limits = (round(e_lo - 0.05 * e_span, 4), round(e_hi + 0.05 * e_span, 4))
+
+    # 4. Build band SeriesSpecs (single group -> no legend; multi-group -> 1 legend entry per group)
+    multi_group = len(norm_groups) >= 2
+    band_series: List[SeriesSpec] = []
+    for g in norm_groups:
+        for b_i, (b_nm, b_arr) in enumerate(g["bands"]):
+            show_in_leg = multi_group and (b_i == 0)
+            s_name = g["name"] if show_in_leg else b_nm
+            band_series.append(
+                SeriesSpec(
+                    name=s_name,
+                    x=list(k_vals),
+                    y=b_arr,
+                    color=g["color"],
+                    line_style=g["line_style"],
+                    line_width_pt=g["line_width_pt"],
+                    marker_style="none",
+                    break_before_rows=break_rows,
+                    meta={
+                        "skip_legend": not show_in_leg,
+                        "x_col_name": "k_path",
+                        "band_group": g["name"],
+                        "_keep_source_color": True,
+                    },
+                )
+            )
+
+    band_layers: List[LayerSpec] = [
+        LayerSpec(
+            layer_id="band_layer",
+            mark="line_scatter",
+            series=band_series,
+        )
+    ]
+
+    # 5. Fermi level guide & optional explicit VBM/CBM bandgap highlight
+    band_guides: List[GuideSpec] = []
+    band_point_callouts: List[Dict[str, Any]] = []
+    fermi_default = raw_ref in ("fermi_relative", "absolute")
+    show_fermi = bool(cfg.get("fermi_line", fermi_default))
+    if show_fermi and min(y_limits) <= 0.0 <= max(y_limits):
+        band_guides.append(
+            GuideSpec(
+                kind="hline",
+                axis="y1",
+                value=0.0,
+                color=ot.normalize_hex(str(cfg.get("fermi_line_color") or "#475569")),
+                line_style=str(cfg.get("fermi_line_style") or "dashed"),
+                line_width_pt=float(cfg.get("fermi_line_width_pt") or 1.0),
+                label=str(cfg.get("fermi_label") or ""),
+                font_size_pt=14.0,
+            )
+        )
+
+    gap_summary: Dict[str, Any] = {}
+    gap_cfg = cfg.get("gap")
+    if isinstance(gap_cfg, dict):
+        gap_mode = str(gap_cfg.get("mode", "off")).strip().lower()
+        if gap_mode not in ("off", "none", "explicit"):
+            raise ValueError(
+                f"band_structure gap.mode must be 'off' or 'explicit' (never unverified auto-guessing), got {gap_mode!r}."
+            )
+        if gap_mode == "explicit":
+            def _resolve_band_extremum(ref_obj: Any, tag: str) -> Tuple[float, float, int]:
+                if not isinstance(ref_obj, dict):
+                    raise ValueError(f"band_structure gap.{tag} must be a dict with 'band' and 'row' (optional 'group').")
+                g_idx = int(ref_obj.get("group", 0))
+                if g_idx < 0 or g_idx >= len(norm_groups):
+                    raise ValueError(f"band_structure gap.{tag}.group={g_idx} out of range (0..{len(norm_groups)-1}).")
+                b_idx = int(ref_obj["band"])
+                grp_bands = norm_groups[g_idx]["bands"]
+                if b_idx < 0 or b_idx >= len(grp_bands):
+                    raise ValueError(f"band_structure gap.{tag}.band={b_idx} out of range (0..{len(grp_bands)-1}).")
+                r_idx = int(ref_obj["row"])
+                if r_idx < 0 or r_idx >= len(k_vals):
+                    raise ValueError(f"band_structure gap.{tag}.row={r_idx} out of range (0..{len(k_vals)-1}).")
+                return float(k_vals[r_idx]), float(grp_bands[b_idx][1][r_idx]), r_idx
+
+            kv, ev, rv = _resolve_band_extremum(gap_cfg.get("vbm"), "vbm")
+            kc, ec, rc = _resolve_band_extremum(gap_cfg.get("cbm"), "cbm")
+            if ec <= ev:
+                raise ValueError(
+                    f"band_structure explicit gap requires CBM energy ({ec:.4f}) > VBM energy ({ev:.4f})."
+                )
+            eg_val = ec - ev
+            r_lo, r_hi = min(rv, rc), max(rv, rc)
+            crossed_break = bool(break_rows and any(r_lo < br <= r_hi for br in break_rows))
+            is_direct = (abs(kv - kc) <= 1e-6) and (not crossed_break)
+            gap_col = ot.normalize_hex(str(gap_cfg.get("color") or "#0F766E"))
+            gap_lbl = str(gap_cfg.get("label") or f"E_g = {eg_val:.2f} {energy_unit}".strip())
+            gap_summary = {
+                "eg": round(eg_val, 4),
+                "is_direct": is_direct,
+                "vbm": {"k": kv, "energy": round(ev, 4), "row": rv},
+                "cbm": {"k": kc, "energy": round(ec, 4), "row": rc},
+            }
+
+            if bool(gap_cfg.get("show_markers", True)):
+                band_layers.append(
+                    LayerSpec(
+                        layer_id="band_gap_extrema",
+                        mark="scatter",
+                        series=[
+                            SeriesSpec(
+                                name="VBM",
+                                x=[kv],
+                                y=[ev],
+                                color=ot.normalize_hex(str(gap_cfg.get("vbm_color") or "#1D4ED8")),
+                                line_style="none",
+                                marker_style="circle",
+                                marker_size_pt=float(gap_cfg.get("marker_size_pt") or 6.5),
+                                meta={"skip_legend": True, "_keep_source_color": True},
+                            ),
+                            SeriesSpec(
+                                name="CBM",
+                                x=[kc],
+                                y=[ec],
+                                color=ot.normalize_hex(str(gap_cfg.get("cbm_color") or "#DC2626")),
+                                line_style="none",
+                                marker_style="circle",
+                                marker_size_pt=float(gap_cfg.get("marker_size_pt") or 6.5),
+                                meta={"skip_legend": True, "_keep_source_color": True},
+                            ),
+                        ],
+                    )
+                )
+            if bool(gap_cfg.get("show_arrow", True)):
+                if is_direct:
+                    band_guides.append(
+                        GuideSpec(
+                            kind="span_v",
+                            axis="y1",
+                            anchor_pos=kv,
+                            start=ev,
+                            end=ec,
+                            color=gap_col,
+                            line_width_pt=1.35,
+                            label=gap_lbl,
+                            font_size_pt=float(gap_cfg.get("font_size_pt") or 14.0),
+                        )
+                    )
+                else:
+                    band_layers.append(
+                        LayerSpec(
+                            layer_id="band_gap_connector",
+                            mark="line_scatter",
+                            series=[
+                                SeriesSpec(
+                                    name="BandgapConnector",
+                                    x=[kv, kc],
+                                    y=[ev, ec],
+                                    color=gap_col,
+                                    line_style="dashed",
+                                    line_width_pt=1.35,
+                                    marker_style="none",
+                                    meta={"skip_legend": True, "_keep_source_color": True},
+                                )
+                            ],
+                        )
+                    )
+                    band_point_callouts.append(
+                        {
+                            "x": 0.5 * (kv + kc),
+                            "y": 0.5 * (ev + ec),
+                            "text": gap_lbl,
+                            "color": gap_col,
+                            "font_size_pt": float(gap_cfg.get("font_size_pt") or 14.0),
+                        }
+                    )
+
+    # Vertical high-symmetry dividers via native X major gridlines (aligned 1:1 with custom tick_positions, zero legend collisions)
+    show_dividers = bool(kp_cfg.get("dividers", cfg.get("k_dividers", True))) and bool(tick_positions)
+    band_panel_meta: Dict[str, Any] = {"locale": locale, "band_structure": True}
+    if show_dividers:
+        band_panel_meta["x_major_grid"] = {
+            "show": True,
+            "color": ot.normalize_hex(str(kp_cfg.get("divider_color") or cfg.get("divider_color") or "#94A3B8")),
+            "style": str(kp_cfg.get("divider_style") or cfg.get("divider_style") or "solid"),
+            "lw_pt": float(kp_cfg.get("divider_lw_pt") or cfg.get("divider_lw_pt") or 0.75),
+        }
+    if band_point_callouts:
+        band_panel_meta["point_callouts"] = band_point_callouts
+
+    x_show_ticks_val = cfg.get("x_show_ticks", False if tick_positions else None)
+    band_x_axis = AxisSpec(
+        which="x",
+        label=str(cfg.get("x_label") or ""),
+        axis_kind="quantitative",
+        limits=x_limits,
+        tick_positions=tick_positions,
+        tick_labels=tick_labels,
+        show_ticks=(bool(x_show_ticks_val) if x_show_ticks_val is not None else None),
+    )
+    band_y_axis = AxisSpec(
+        which="y1",
+        label=y_label_str,
+        unit=y_unit_str,
+        axis_kind="quantitative",
+        limits=y_limits,
+        major_step=(float(cfg["y_major_step"]) if cfg.get("y_major_step") is not None else None),
+    )
+
+    default_band_leg = "above_frame" if multi_group else "none"
+    band_leg_style = str(cfg.get("legend_style") or default_band_leg)
+
+    band_panel = PanelSpec(
+        panel_id="band_panel",
+        row=0,
+        col=0,
+        x_axis=band_x_axis,
+        y1_axis=band_y_axis,
+        layers=band_layers,
+        guides=band_guides,
+        legend_style=band_leg_style,
+        box_linewidth_pt=float(theme.get("figure_box_linewidth", 2.0)),
+        meta=band_panel_meta,
+    )
+
+    panels_out: List[PanelSpec] = [band_panel]
+    layout_out: Optional[LayoutSpec] = None
+    nrows_out, ncols_out = 1, 1
+    w_ratios_out: Optional[List[float]] = None
+
+    # 6. Optional coupled right-hand DOS / PDOS panel sharing energy Y-axis
+    dos_cfg = cfg.get("dos")
+    if isinstance(dos_cfg, dict) and (dos_cfg.get("series") or dos_cfg.get("energy")):
+        dos_unit = str(dos_cfg.get("energy_unit", energy_unit)).strip()
+        if dos_unit and energy_unit and dos_unit.casefold() != energy_unit.casefold():
+            raise ValueError(
+                f"ERR_SHARED_AXIS_CONFLICT: DOS energy_unit ({dos_unit!r}) != band_structure energy_unit ({energy_unit!r})."
+            )
+        dos_ref = str(dos_cfg.get("energy_reference", raw_ref)).strip().lower()
+        if dos_ref not in ("fermi_relative", "absolute", "as_provided"):
+            raise ValueError(f"band_structure dos.energy_reference invalid: {dos_ref!r}.")
+        if (raw_ref == "as_provided") != (dos_ref == "as_provided"):
+            raise ValueError(
+                f"ERR_SHARED_AXIS_CONFLICT: band energy_reference={raw_ref!r} incompatible with dos energy_reference={dos_ref!r}."
+            )
+        dos_ef_shift = 0.0
+        if dos_ref == "absolute":
+            d_ef_raw = dos_cfg.get("fermi_energy", raw_ef if raw_ref == "absolute" else None)
+            if d_ef_raw is None or isinstance(d_ef_raw, bool):
+                raise ValueError("band_structure dos with energy_reference='absolute' requires numeric 'fermi_energy'.")
+            dos_ef_shift = float(d_ef_raw)
+        elif dos_ref == "fermi_relative":
+            d_ef_raw = dos_cfg.get("fermi_energy")
+            if d_ef_raw is not None and not isinstance(d_ef_raw, bool) and abs(float(d_ef_raw)) > 1e-12:
+                raise ValueError(
+                    f"Ambiguous DOS energy reference: dos.energy_reference='fermi_relative' with non-zero fermi_energy={d_ef_raw!r}."
+                )
+
+        raw_dos_e = dos_cfg.get("energy")
+        if not raw_dos_e or len(raw_dos_e) < 2:
+            raise ValueError("band_structure dos requires numeric 'energy' array of length >= 2.")
+        dos_e = [float(v) - dos_ef_shift for v in raw_dos_e]
+        if not all(math.isfinite(v) for v in dos_e):
+            raise ValueError("band_structure dos.energy contains non-finite values.")
+
+        raw_dos_ser = dos_cfg.get("series") or []
+        if not isinstance(raw_dos_ser, list) or not raw_dos_ser:
+            raise ValueError("band_structure dos requires non-empty 'series' list.")
+        dos_palette = ["#1E293B", "#2563EB", "#DC2626", "#059669", "#D97706", "#7C3AED"]
+        dos_series_list: List[SeriesSpec] = []
+        all_dos_x: List[float] = []
+        for ds_i, ds_it in enumerate(raw_dos_ser):
+            if not isinstance(ds_it, dict):
+                raise TypeError(f"band_structure dos.series[{ds_i}] must be a dict.")
+            ds_name = str(ds_it.get("name") or f"DOS {ds_i + 1}").strip()
+            raw_dv = ds_it.get("values") if ds_it.get("values") is not None else ds_it.get("dos")
+            if raw_dv is None or len(raw_dv) != len(dos_e):
+                raise ValueError(
+                    f"band_structure dos.series[{ds_i}] ('{ds_name}') length must match len(dos.energy)={len(dos_e)}."
+                )
+            dv = [float(v) for v in raw_dv]
+            if not all(math.isfinite(v) for v in dv):
+                raise ValueError(f"band_structure dos.series[{ds_i}] ('{ds_name}') contains non-finite values.")
+            all_dos_x.extend(dv)
+            ds_col = ot.normalize_hex(str(ds_it.get("color") or dos_palette[ds_i % len(dos_palette)]))
+            is_tot = ds_i == 0 and ("tot" in ds_name.lower() or "total" in ds_name.lower())
+            want_fill = bool(ds_it.get("fill", not is_tot))
+            fill_a = float(ds_it.get("fill_alpha", 0.28)) if want_fill else None
+            dos_series_list.append(
+                SeriesSpec(
+                    name=ds_name,
+                    x=dv,
+                    y=list(dos_e),
+                    color=ds_col,
+                    line_style=str(ds_it.get("line_style") or "solid"),
+                    line_width_pt=float(ds_it.get("line_width_pt") or (1.35 if is_tot else 1.10)),
+                    marker_style="none",
+                    fill_to_baseline=want_fill,
+                    fill_axis="x",
+                    fill_baseline=float(ds_it.get("fill_baseline", 0.0)),
+                    fill_alpha=fill_a,
+                    meta={"skip_legend": bool(ds_it.get("skip_legend", False)), "_keep_source_color": True},
+                )
+            )
+
+        raw_dx_lim = dos_cfg.get("x_limits")
+        if raw_dx_lim is not None and len(raw_dx_lim) == 2:
+            dos_x_limits = (float(raw_dx_lim[0]), float(raw_dx_lim[1]))
+        else:
+            dx_lo = min(0.0, min(all_dos_x))
+            dx_hi = max(all_dos_x)
+            if dx_hi <= dx_lo:
+                dx_hi = dx_lo + 1.0
+            pad_hi = dx_hi * 1.22 if dx_hi > 0 else 0.0
+            pad_lo = dx_lo * 1.22 if dx_lo < 0 else 0.0
+            dos_x_limits = (round(pad_lo, 4), round(pad_hi, 4))
+
+        dos_guides: List[GuideSpec] = []
+        if show_fermi and min(y_limits) <= 0.0 <= max(y_limits):
+            dos_guides.append(
+                GuideSpec(
+                    kind="hline",
+                    axis="y1",
+                    value=0.0,
+                    color=ot.normalize_hex(str(cfg.get("fermi_line_color") or "#475569")),
+                    line_style=str(cfg.get("fermi_line_style") or "dashed"),
+                    line_width_pt=float(cfg.get("fermi_line_width_pt") or 1.0),
+                    label="",
+                )
+            )
+        if dos_x_limits[0] < 0.0 < dos_x_limits[1]:
+            dos_guides.append(
+                GuideSpec(
+                    kind="vline",
+                    axis="y1",
+                    value=0.0,
+                    color="#94A3B8",
+                    line_style="solid",
+                    line_width_pt=0.75,
+                    label="",
+                )
+            )
+
+        dos_x_lbl = str(dos_cfg.get("x_label") or "DOS")
+        dos_x_unit = dos_cfg.get("x_unit")
+        dos_panel = PanelSpec(
+            panel_id="dos_panel",
+            row=0,
+            col=1,
+            x_axis=AxisSpec(
+                which="x",
+                label=dos_x_lbl,
+                unit=(str(dos_x_unit) if dos_x_unit else None),
+                axis_kind="quantitative",
+                limits=dos_x_limits,
+                major_step=(float(dos_cfg["x_major_step"]) if dos_cfg.get("x_major_step") is not None else None),
+            ),
+            y1_axis=AxisSpec(
+                which="y1",
+                label=y_label_str,
+                unit=y_unit_str,
+                axis_kind="quantitative",
+                limits=y_limits,
+                major_step=(float(cfg["y_major_step"]) if cfg.get("y_major_step") is not None else None),
+            ),
+            layers=[LayerSpec(layer_id="dos_layer", mark="line_scatter", series=dos_series_list)],
+            guides=dos_guides,
+            legend_style=str(dos_cfg.get("legend_style") or ("auto" if len(dos_series_list) >= 2 else "none")),
+            box_linewidth_pt=float(theme.get("figure_box_linewidth", 2.0)),
+            meta={"locale": locale, "dos_panel": True, "x_major_grid": {"show": False}},
+        )
+        panels_out.append(dos_panel)
+        nrows_out, ncols_out = 1, 2
+        w_rats = list(cfg.get("width_ratios") or [2.6, 1.0])
+        if len(w_rats) != 2:
+            w_rats = [2.6, 1.0]
+        w_ratios_out = [float(v) for v in w_rats]
+        layout_out = LayoutSpec(
+            type="grid",
+            nrows=1,
+            ncols=2,
+            width_ratios=tuple(w_ratios_out),
+            share_y="all",
+            inner_y_labels=str(cfg.get("inner_y_labels") or "ticks_only"),
+            gap_mm=(1.5, float(cfg.get("dos_gap_mm", 3.6))),
+            panel_tags=str(cfg.get("panel_tags") or "none"),
+            legend="per_panel",
+            export_standalone_panels=False,
+        )
+
+    fig_meta = dict(cfg.get("meta") or {})
+    fig_meta["locale"] = locale
+    fig_meta["energy_reference"] = raw_ref
+    if gap_summary:
+        fig_meta["bandgap"] = gap_summary
+
+    return FigureSpec(
+        title=str(cfg.get("title", "Electronic_Band_Structure")),
+        mode="band_structure",
+        subtype=("band_dos" if len(panels_out) == 2 else ("spin_polarized" if multi_group else "single")),
+        style_preset=str(cfg.get("style_preset", ot.DEFAULT_STYLE_PRESET)),
+        journal_spec=cfg.get("journal_spec"),
+        theme=theme,
+        nrows=nrows_out,
+        ncols=ncols_out,
+        width_ratios=(w_ratios_out if w_ratios_out is not None else [1.0]),
+        panels=panels_out,
+        layout=layout_out,
+        output_dir=cfg.get("output_dir"),
+        build_opju=bool(cfg.get("build_opju", True)),
+        summary_metrics={
+            "n_bands": len(band_series),
+            "n_groups": len(norm_groups),
+            "n_kpoints": len(k_vals),
+            "has_dos": len(panels_out) == 2,
+            "energy_reference": raw_ref,
+            **({"bandgap_ev": gap_summary["eg"], "direct_gap": gap_summary["is_direct"]} if gap_summary else {}),
+        },
+        meta=fig_meta,
+    )
+
+
 GRAMMAR_MODE_ALIASES: Dict[str, Tuple[str, Optional[str]]] = {
     **{m: (m, None) for m in SUPPORTED_GRAMMAR_MODES},
     # Short mode aliases
+    "band": ("band_structure", None),
+    "bands": ("band_structure", None),
+    "band_dos": ("band_structure", None),
+    "band_pdos": ("band_structure", None),
+    "electronic_band": ("band_structure", None),
     "fit_band": ("xy_fit_and_band", None),
     "bode": ("bode_dual_panel", None),
     "stat_dist": ("stat_distribution", None),
@@ -9484,6 +10228,8 @@ def compile_config_to_figure_spec(
         fig_spec = _compile_parity_residual_plot(work_cfg, theme, loaded_tables)
     elif mode == "dumbbell_slope_plot":
         fig_spec = _compile_dumbbell_slope_plot(work_cfg, theme, loaded_tables)
+    elif mode == "band_structure":
+        fig_spec = _compile_band_structure(work_cfg, theme, loaded_tables)
 
     if fig_spec is None:
         raise ValueError(
@@ -10562,6 +11308,31 @@ _MODE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "after_label": "500 Cycles",
         "x_before": [1.8, 3.2, 6.4, 4.1],
         "x_after": [2.4, 5.8, 11.2, 5.3],
+        "locale": "en",
+    },
+    "band_structure": {
+        "mode": "band_structure",
+        "style_preset": "style_semiconductor",
+        "journal_spec": "nature_single_89mm",
+        "title": "Electronic_Band_Structure",
+        "output_dir": "path/to/new_output_folder",
+        "energy_reference": "fermi_relative",
+        "energy_unit": "eV",
+        "y_limits": [-4.0, 4.0],
+        "fermi_line": True,
+        "k_path": {
+            "tick_positions": [0.0, 0.58, 1.0, 1.67],
+            "tick_labels": ["Γ", "M", "K", "Γ"],
+            "dividers": True,
+        },
+        "k": [0.0, 0.29, 0.58, 0.79, 1.0, 1.335, 1.67],
+        "bands": [
+            [-2.4, -1.9, -1.2, -0.9, -0.6, -1.5, -2.4],
+            [-1.1, -0.8, -0.4, -0.2, -0.1, -0.6, -1.1],
+            [1.6, 1.3, 1.1, 1.0, 0.9, 1.25, 1.6],
+            [2.8, 2.5, 2.2, 2.1, 2.0, 2.4, 2.8],
+        ],
+        "gap": {"mode": "off"},
         "locale": "en",
     },
 }

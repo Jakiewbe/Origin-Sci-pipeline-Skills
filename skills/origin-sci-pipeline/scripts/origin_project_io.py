@@ -1055,6 +1055,12 @@ def snapshot_graph_bindings(op: Any, gp: Any, *, visual_qa: bool = False) -> Dic
                     value = oc.lt_float_safe(op, f"layer.{key}.{prop}")
                     if value is not None and math.isfinite(value) and (field == "rotation" or value > 0):
                         axes_map[key][field] = value * scale_k if field == "tick_label_pt" else value
+                ltype_v = oc.lt_float_safe(op, f"layer.{key}.label.type")
+                if ltype_v is not None and math.isfinite(ltype_v):
+                    axes_map[key]["label_type"] = int(round(ltype_v))
+                lds_v = oc.get_lt_str_safe(op, f"layer.{key}.label.dataset$").strip()
+                if lds_v:
+                    axes_map[key]["label_dataset"] = lds_v
         ax_x = axes_map["x"]
         ax_y = axes_map["y"]
         xf_s, xt_s = ax_x.get("from"), ax_x.get("to")
@@ -1560,6 +1566,25 @@ def snapshot_graph_bindings(op: Any, gp: Any, *, visual_qa: bool = False) -> Dic
 
         plots_out: List[Dict[str, Any]] = []
         plist = gl.plot_list()
+        # Single-snapshot column-slice cache to avoid re-fetching shared X columns across N bands.
+        _snap_num_cache: Dict[Tuple[str, str, int, Any], List[Optional[float]]] = {}
+        _snap_raw_cache: Dict[Tuple[str, str, int, Any], List[Any]] = {}
+
+        def _cached_numeric_slice(wks_obj: Any, bk_k: str, sh_k: str, col_i: int, rwin: Any) -> List[Optional[float]]:
+            ck = (bk_k, sh_k, int(col_i), tuple(rwin) if isinstance(rwin, (list, tuple)) else rwin)
+            if ck in _snap_num_cache:
+                return _snap_num_cache[ck]
+            vals_c = _extract_numeric_slice(wks_obj, col_i, rwin)
+            _snap_num_cache[ck] = vals_c
+            return vals_c
+
+        def _cached_raw_slice(wks_obj: Any, bk_k: str, sh_k: str, col_i: int, rwin: Any) -> List[Any]:
+            ck = (bk_k, sh_k, int(col_i), tuple(rwin) if isinstance(rwin, (list, tuple)) else rwin)
+            if ck in _snap_raw_cache:
+                return _snap_raw_cache[ck]
+            vals_c = _extract_raw_slice(wks_obj, col_i, rwin)
+            _snap_raw_cache[ck] = vals_c
+            return vals_c
         # OriginExt can expose Count but no iterable DataPlots on a freshly rendered page.
         # Recover bindings by indexed Origin C ranges, without indexing the failing COM collection.
         n_plots = len(plist)
@@ -1644,9 +1669,11 @@ def snapshot_graph_bindings(op: Any, gp: Any, *, visual_qa: bool = False) -> Dic
                     except Exception:
                         pass
 
-                y_vals = _extract_numeric_slice(wks, y_ci, parsed["fixed_row_window"])
+                bk_cache_k = str(actual_book or "")
+                sh_cache_k = str(actual_sheet or "")
+                y_vals = _cached_numeric_slice(wks, bk_cache_k, sh_cache_k, y_ci, parsed["fixed_row_window"])
                 if x_ci >= 0:
-                    x_vals = _extract_numeric_slice(wks, x_ci, parsed["fixed_row_window"])
+                    x_vals = _cached_numeric_slice(wks, bk_cache_k, sh_cache_k, x_ci, parsed["fixed_row_window"])
                 elif y_vals:
                     r_off = int(parsed["fixed_row_window"][0]) if parsed["fixed_row_window"] else 1
                     x_vals = [float(r_off + k) for k in range(len(y_vals))]
@@ -1674,7 +1701,7 @@ def snapshot_graph_bindings(op: Any, gp: Any, *, visual_qa: bool = False) -> Dic
                     and not any(v is not None for v in x_vals)
                     and any(v is not None for v in y_vals)
                 ):
-                    raw_x = _extract_raw_slice(wks, x_ci, parsed["fixed_row_window"])
+                    raw_x = _cached_raw_slice(wks, bk_cache_k, sh_cache_k, x_ci, parsed["fixed_row_window"])
                     n_cat_x = min(len(raw_x), len(y_vals))
                     for k in range(n_cat_x):
                         rx, yv = raw_x[k], y_vals[k]
@@ -1688,7 +1715,7 @@ def snapshot_graph_bindings(op: Any, gp: Any, *, visual_qa: bool = False) -> Dic
                     and not any(v is not None for v in y_vals)
                     and any(v is not None for v in x_vals)
                 ):
-                    raw_y = _extract_raw_slice(wks, y_ci, parsed["fixed_row_window"])
+                    raw_y = _cached_raw_slice(wks, bk_cache_k, sh_cache_k, y_ci, parsed["fixed_row_window"])
                     n_cat_y = min(len(x_vals), len(raw_y))
                     for k in range(n_cat_y):
                         xv, ry = x_vals[k], raw_y[k]

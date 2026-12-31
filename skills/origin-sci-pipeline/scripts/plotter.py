@@ -1784,14 +1784,19 @@ def render_figure_spec_offline_preview(
         rc_override["legend.fontsize"] = float(typography["legend_pt"])
     with plt.rc_context(rc_override):
         fig = plt.figure(figsize=(fig_w_in, fig_h_in), facecolor="white", constrained_layout=True)
-        w_rats = getattr(fig_spec, "width_ratios", None)
-        h_rats = getattr(fig_spec, "height_ratios", None)
+        lay_obj = getattr(fig_spec, "layout", None)
+        w_rats = getattr(fig_spec, "width_ratios", None) or (getattr(lay_obj, "width_ratios", None) if lay_obj is not None else None)
+        h_rats = getattr(fig_spec, "height_ratios", None) or (getattr(lay_obj, "height_ratios", None) if lay_obj is not None else None)
         gs_kw: Dict[str, Any] = {}
         if w_rats and len(w_rats) == ncols:
             gs_kw["width_ratios"] = list(w_rats)
         if h_rats and len(h_rats) == nrows:
             gs_kw["height_ratios"] = list(h_rats)
         gs = fig.add_gridspec(nrows=nrows, ncols=ncols, **gs_kw)
+        placements_by_pid = {
+            str(pl_i.panel_id): pl_i
+            for pl_i in (getattr(layout_plan, "placements", None) or [])
+        } if layout_plan is not None else {}
 
         qa_axes = []
         for p_idx, panel in enumerate(panels):
@@ -2185,13 +2190,51 @@ def render_figure_spec_offline_preview(
                             except Exception:
                                 im = target_ax.imshow(z_arr, aspect="auto", origin="lower", cmap="viridis")
                         else:
-                            im = target_ax.imshow(z_arr, aspect="auto", origin="upper", cmap="viridis")
+                            from matplotlib.colors import LinearSegmentedColormap
+                            hm_stops = list(getattr(ly, "palette_colors", None) or [])
+                            if not hm_stops and getattr(ly, "color_scheme", None):
+                                try:
+                                    hm_stops = ot.get_scheme_color_stops(str(ly.color_scheme))
+                                except Exception:
+                                    hm_stops = []
+                            hm_cmap = (
+                                LinearSegmentedColormap.from_list("so_hm", hm_stops, N=256)
+                                if len(hm_stops) >= 2
+                                else "viridis"
+                            )
+                            z_ax_hm = getattr(panel, "z_axis", None)
+                            z_lim_hm = getattr(z_ax_hm, "limits", None) if z_ax_hm is not None else None
+                            vmin_hm = float(min(z_lim_hm)) if z_lim_hm is not None else None
+                            vmax_hm = float(max(z_lim_hm)) if z_lim_hm is not None else None
+                            im = target_ax.imshow(
+                                z_arr, aspect="auto", origin="upper", cmap=hm_cmap, vmin=vmin_hm, vmax=vmax_hm
+                            )
                             if mx is not None and len(mx) == z_arr.shape[1]:
                                 target_ax.set_xticks(range(len(mx)))
-                                target_ax.set_xticklabels([str(v) for v in mx], rotation=30, ha="right")
+                                target_ax.set_xticklabels([_clean_mpl_text(str(v)) for v in mx], rotation=30, ha="right")
                             if my is not None and len(my) == z_arr.shape[0]:
                                 target_ax.set_yticks(range(len(my)))
-                                target_ax.set_yticklabels([str(v) for v in my])
+                                target_ax.set_yticklabels([_clean_mpl_text(str(v)) for v in my])
+                            if bool(getattr(ly, "show_value_labels", False) or getattr(s0, "show_value_labels", False)):
+                                vfmt_hm = str(getattr(s0, "label_format", None) or getattr(ly, "label_format", None) or getattr(s0, "value_format", None) or "{:.2f}")
+                                if not vfmt_hm.startswith("{"):
+                                    vfmt_hm = "{:" + vfmt_hm + "}"
+                                norm_hm = im.norm
+                                cmap_obj = im.cmap
+                                cell_fs = max(6.5, min(11.0, 48.0 / max(z_arr.shape[0], z_arr.shape[1], 4)))
+                                for r_i in range(z_arr.shape[0]):
+                                    for c_i in range(z_arr.shape[1]):
+                                        zv_c = float(z_arr[r_i, c_i])
+                                        if not math.isfinite(zv_c):
+                                            continue
+                                        rgba_c = cmap_obj(norm_hm(zv_c))
+                                        lum_c = 0.2126 * rgba_c[0] + 0.7152 * rgba_c[1] + 0.0722 * rgba_c[2]
+                                        txt_c = "#FFFFFF" if lum_c < 0.45 else "#111111"
+                                        try:
+                                            txt_s = vfmt_hm.format(zv_c)
+                                        except Exception:
+                                            txt_s = f"{zv_c:.2f}"
+                                        target_ax.text(c_i, r_i, txt_s, ha="center", va="center", color=txt_c, fontsize=cell_fs)
                         cb = fig.colorbar(im, ax=target_ax, pad=0.02, fraction=0.048)
                         z_lbl = _fmt_axis_label(getattr(panel, "z_axis", None))
                         if z_lbl:
@@ -2217,6 +2260,9 @@ def render_figure_spec_offline_preview(
                         if mark == "bar_stacked_100pct" and y_mat.size > 0:
                             totals = np.where(np.sum(np.abs(y_mat), axis=0) > 0, np.sum(y_mat, axis=0), 1.0)
                             y_mat = 100.0 * y_mat / totals
+                        bdr_lw_mpl = float((st.get("origin_native") or {}).get("bar_border_linewidth_pt", 1.2))
+                        st_ec = "#FFFFFF" if bdr_lw_mpl <= 0.01 else "#1F2937"
+                        st_lw = 0.6 if bdr_lw_mpl <= 0.01 else 0.7
                         bottom = np.zeros(n_cats, dtype=float)
                         for s_i, s in enumerate(ly_series):
                             c_hex = s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
@@ -2228,14 +2274,17 @@ def render_figure_spec_offline_preview(
                                 width=min(0.75, float(getattr(ly, "bar_width_ratio", 0.62) or 0.62)),
                                 bottom=bottom,
                                 color=c_hex,
-                                edgecolor="#1F2937",
-                                linewidth=0.7,
+                                edgecolor=st_ec,
+                                linewidth=st_lw,
                                 label=s.name,
                             )
                             bottom = bottom + yv
                             legend_handles.append(bar_c)
                             legend_labels.append(s.name)
                     else:
+                        bdr_lw_mpl = float((st.get("origin_native") or {}).get("bar_border_linewidth_pt", 1.2))
+                        grp_ec = "none" if bdr_lw_mpl <= 0.01 else "#1F2937"
+                        grp_lw = 0.0 if bdr_lw_mpl <= 0.01 else 0.7
                         total_w = min(0.82, float(getattr(ly, "bar_width_ratio", 0.68) or 0.68))
                         bar_w = total_w / n_s
                         for s_i, s in enumerate(ly_series):
@@ -2252,8 +2301,8 @@ def render_figure_spec_offline_preview(
                                 yerr=yerr,
                                 capsize=2.5 if yerr is not None else 0.0,
                                 color=c_hex,
-                                edgecolor="#1F2937",
-                                linewidth=0.7,
+                                edgecolor=grp_ec,
+                                linewidth=grp_lw,
                                 error_kw={"elinewidth": 0.9, "ecolor": "#1F2937"},
                                 label=s.name,
                             )
@@ -2334,16 +2383,6 @@ def render_figure_spec_offline_preview(
                     lw = max(0.9, min(2.4, float(getattr(s, "line_width_pt", 2.0) or 2.0) * 0.65))
                     ms = max(3.0, min(6.5, float(getattr(s, "marker_size_pt", 5.0) or 5.0) * 0.72))
 
-                    if getattr(s, "y_low", None) is not None and getattr(s, "y_high", None) is not None:
-                        target_ax.fill_between(
-                            xv,
-                            np.asarray(s.y_low, dtype=float),
-                            np.asarray(s.y_high, dtype=float),
-                            color=c_hex,
-                            alpha=float(getattr(s, "fill_alpha", None) or 0.18),
-                            linewidth=0.0,
-                        )
-
                     raw_stride = getattr(s, "marker_every", None)
                     if raw_stride is None:
                         raw_stride = getattr(ly, "marker_every", None)
@@ -2352,6 +2391,53 @@ def render_figure_spec_offline_preview(
                         if isinstance(raw_stride, int) and not isinstance(raw_stride, bool) and raw_stride > 1
                         else None
                     )
+
+                    y_err_arr = np.asarray(s.y_err, dtype=float) if getattr(s, "y_err", None) is not None else None
+                    y_low_arr = np.asarray(s.y_low, dtype=float) if getattr(s, "y_low", None) is not None else None
+                    y_high_arr = np.asarray(s.y_high, dtype=float) if getattr(s, "y_high", None) is not None else None
+
+                    raw_bbr = getattr(s, "break_before_rows", None)
+                    if raw_bbr and len(xv) == len(yv) and len(xv) >= 2:
+                        bset = {int(b) for b in raw_bbr if 0 < int(b) < len(xv)}
+                        if bset:
+                            def _ins_nan(arr_in: np.ndarray) -> np.ndarray:
+                                out_seg: List[float] = []
+                                for idx_pt in range(len(arr_in)):
+                                    if idx_pt in bset:
+                                        out_seg.append(float("nan"))
+                                    out_seg.append(float(arr_in[idx_pt]))
+                                return np.asarray(out_seg, dtype=float)
+
+                            orig_n = len(xv)
+                            xv = _ins_nan(xv)
+                            yv = _ins_nan(yv)
+                            if y_err_arr is not None and len(y_err_arr) == orig_n:
+                                y_err_arr = _ins_nan(y_err_arr)
+                            if y_low_arr is not None and len(y_low_arr) == orig_n:
+                                y_low_arr = _ins_nan(y_low_arr)
+                            if y_high_arr is not None and len(y_high_arr) == orig_n:
+                                y_high_arr = _ins_nan(y_high_arr)
+
+                    if y_low_arr is not None and y_high_arr is not None:
+                        target_ax.fill_between(
+                            xv,
+                            y_low_arr,
+                            y_high_arr,
+                            color=c_hex,
+                            alpha=float(getattr(s, "fill_alpha", None) or 0.18),
+                            linewidth=0.0,
+                        )
+
+                    if bool(getattr(s, "fill_to_baseline", False)) and str(getattr(s, "fill_axis", None) or "y") == "x":
+                        fb_x = float(getattr(s, "fill_baseline", None) if getattr(s, "fill_baseline", None) is not None else 0.0)
+                        target_ax.fill_betweenx(
+                            yv,
+                            fb_x,
+                            xv,
+                            color=c_hex,
+                            alpha=float(getattr(s, "fill_alpha", None) or 0.22),
+                            linewidth=0.0,
+                        )
 
                     if mark == "scatter":
                         xv_s = xv[::stride] if stride else xv
@@ -2366,18 +2452,17 @@ def render_figure_spec_offline_preview(
                             label=s.name,
                             zorder=4,
                         )
-                        if getattr(s, "y_err", None) is not None:
-                            ye_arr = np.asarray(s.y_err, dtype=float)
-                            ye_s = ye_arr[::stride] if stride else ye_arr
+                        if y_err_arr is not None:
+                            ye_s = y_err_arr[::stride] if stride else y_err_arr
                             target_ax.errorbar(
                                 xv_s, yv_s, yerr=ye_s, fmt="none", ecolor=c_hex, elinewidth=0.9, capsize=2.5, zorder=3
                             )
                     elif mark in ("step_line", "km_step", "energy_step"):
                         (h,) = target_ax.step(xv, yv, where="post", color=c_hex, linestyle=ls, linewidth=lw, label=s.name)
-                    elif getattr(s, "y_err", None) is not None:
+                    elif y_err_arr is not None:
                         use_mk = mk_s or ("o" if len(xv) <= 25 or ls == "None" else None)
                         eb_kw: Dict[str, Any] = {
-                            "yerr": np.asarray(s.y_err, dtype=float),
+                            "yerr": y_err_arr,
                             "color": c_hex,
                             "linestyle": ls,
                             "linewidth": lw,
@@ -2395,7 +2480,8 @@ def render_figure_spec_offline_preview(
                         h = target_ax.errorbar(xv, yv, **eb_kw)
                     else:
                         use_mk = mk_s
-                        if use_mk is None and (ls == "None" or (mark == "line_scatter" and len(xv) <= 20)):
+                        explicit_no_mk = str(getattr(s, "marker_style", "") or "").strip().lower() == "none"
+                        if use_mk is None and (ls == "None" or (mark == "line_scatter" and not explicit_no_mk and len(xv) <= 20)):
                             use_mk = "o"
                         pl_kw: Dict[str, Any] = {
                             "color": c_hex,
@@ -2412,7 +2498,10 @@ def render_figure_spec_offline_preview(
                     if qa_snapshot is not None and target_ax is ax and mark not in ("step_line", "km_step", "energy_step"):
                         qa_plots.append({"name": s.name, "x": xv, "y": yv,
                                          "connect": mark != "scatter" and ls != "None"})
-                    if str(getattr(s, "role", "") or "").lower() not in ("band", "ci", "helper"):
+                    if (
+                        str(getattr(s, "role", "") or "").lower() not in ("band", "ci", "helper")
+                        and not bool((getattr(s, "meta", None) or {}).get("skip_legend", False))
+                    ):
                         legend_handles.append(h)
                         legend_labels.append(s.name)
 
@@ -2435,6 +2524,36 @@ def render_figure_spec_offline_preview(
                     ax.axhline(float(gd.value), color=gc, linestyle=gls, linewidth=0.9, alpha=0.8)
                     for ab in extra_brk_axes:
                         ab.axhline(float(gd.value), color=gc, linestyle=gls, linewidth=0.9, alpha=0.8)
+                elif gk == "span_v" and getattr(gd, "start", None) is not None and getattr(gd, "end", None) is not None:
+                    xp_sv = float(
+                        gd.anchor_pos
+                        if getattr(gd, "anchor_pos", None) is not None
+                        else (gd.x if getattr(gd, "x", None) is not None else 0.5 * sum(ax.get_xlim()))
+                    )
+                    ys0_sv, ys1_sv = float(gd.start), float(gd.end)
+                    ax.annotate(
+                        "",
+                        xy=(xp_sv, ys1_sv),
+                        xytext=(xp_sv, ys0_sv),
+                        arrowprops={"arrowstyle": "<->", "color": gc, "lw": 1.15},
+                        zorder=6,
+                    )
+                    lbl_sv = _clean_mpl_text(getattr(gd, "label", "") or "").strip()
+                    if lbl_sv:
+                        xlo_sv, xhi_sv = ax.get_xlim()
+                        x_rel_sv = (xp_sv - min(xlo_sv, xhi_sv)) / max(abs(xhi_sv - xlo_sv), 1e-6)
+                        dx_sv = (-0.03 if x_rel_sv > 0.55 else 0.03) * abs(xhi_sv - xlo_sv)
+                        ax.text(
+                            xp_sv + dx_sv,
+                            0.5 * (ys0_sv + ys1_sv),
+                            lbl_sv,
+                            color=gc,
+                            ha=("right" if x_rel_sv > 0.55 else "left"),
+                            va="center",
+                            fontsize=8.5 * font_scale,
+                            fontweight="bold",
+                            zorder=7,
+                        )
                 elif gk == "sig_bracket" and getattr(gd, "x", None) is not None and getattr(gd, "x2", None) is not None and getattr(gd, "value", None) is not None:
                     x1_b = float(gd.x)
                     x2_b = float(gd.x2)
@@ -2545,23 +2664,56 @@ def render_figure_spec_offline_preview(
                             else:
                                 axis_obj.set_ylim(a_eff, b_eff)
 
+                pl_cur = placements_by_pid.get(str(getattr(panel, "panel_id", "") or ""))
+                x_plan_cur = getattr(pl_cur, "x_plan", None) if pl_cur is not None else None
+                y_plan_cur = getattr(pl_cur, "y1_plan", None) if pl_cur is not None else None
+                x_lbl_mode_cur = str(getattr(x_plan_cur, "label_mode", "show") or "show")
+                y_lbl_mode_cur = str(getattr(y_plan_cur, "label_mode", "show") or "show")
+                show_x_title_cur = bool(getattr(x_plan_cur, "show_title", True)) and x_lbl_mode_cur == "show"
+                show_y_title_cur = bool(getattr(y_plan_cur, "show_title", True)) and y_lbl_mode_cur == "show"
+
                 if x_spec is not None:
-                    ax.set_xlabel(_fmt_axis_label(x_spec, use_shared_unit_composer=is_general_cart))
+                    if show_x_title_cur:
+                        ax.set_xlabel(_fmt_axis_label(x_spec, use_shared_unit_composer=is_general_cart))
                     if str(getattr(x_spec, "scale", "linear")).startswith("log"):
                         ax.set_xscale("log")
                     if brk_axis not in ("x", "xy"):
+                        x_tpos = (getattr(x_plan_cur, "tick_positions", None) if x_plan_cur is not None else None) or getattr(x_spec, "tick_positions", None)
+                        x_tlbl = (getattr(x_plan_cur, "tick_labels", None) if x_plan_cur is not None else None) or getattr(x_spec, "tick_labels", None)
+                        if x_tpos:
+                            from matplotlib.ticker import FixedFormatter, FixedLocator
+                            ax.xaxis.set_major_locator(FixedLocator(list(x_tpos)))
+                            if x_tlbl:
+                                ax.xaxis.set_major_formatter(FixedFormatter([_clean_mpl_text(str(lbl)) for lbl in x_tlbl]))
+                        x_lim_eff = (getattr(x_plan_cur, "limits", None) if x_plan_cur is not None else None) or getattr(x_spec, "limits", None)
                         _apply_mpl_axis_limits_and_invert(
-                            ax, "x", getattr(x_spec, "limits", None), bool(x_inv)
+                            ax, "x", x_lim_eff, bool(x_inv)
                         )
+                    if x_lbl_mode_cur == "ticks_only":
+                        ax.tick_params(axis="x", labelbottom=False)
+                    elif x_lbl_mode_cur == "hide":
+                        ax.tick_params(axis="x", bottom=False, top=False, labelbottom=False)
+                    if getattr(x_spec, "show_ticks", None) is False:
+                        # Hide tick protrusions while preserving custom high-symmetry tick_labels (e.g. Γ/M/K/Γ)
+                        ax.tick_params(axis="x", bottom=False, top=False)
                 if y1_spec is not None:
-                    ax.set_ylabel(_fmt_axis_label(y1_spec, use_shared_unit_composer=is_general_cart))
+                    if show_y_title_cur:
+                        ax.set_ylabel(_fmt_axis_label(y1_spec, use_shared_unit_composer=is_general_cart))
                     if str(getattr(y1_spec, "scale", "linear")).startswith("log"):
                         ax.set_yscale("log")
                     if brk_axis not in ("y", "xy"):
+                        y_tpos = (getattr(y_plan_cur, "tick_positions", None) if y_plan_cur is not None else None) or getattr(y1_spec, "tick_positions", None)
+                        y_tlbl = (getattr(y_plan_cur, "tick_labels", None) if y_plan_cur is not None else None) or getattr(y1_spec, "tick_labels", None)
+                        if y_tpos:
+                            from matplotlib.ticker import FixedFormatter, FixedLocator
+                            ax.yaxis.set_major_locator(FixedLocator(list(y_tpos)))
+                            if y_tlbl:
+                                ax.yaxis.set_major_formatter(FixedFormatter([_clean_mpl_text(str(lbl)) for lbl in y_tlbl]))
+                        y_lim_eff = (getattr(y_plan_cur, "limits", None) if y_plan_cur is not None else None) or getattr(y1_spec, "limits", None)
                         _apply_mpl_axis_limits_and_invert(
                             ax,
                             "y",
-                            getattr(y1_spec, "limits", None),
+                            y_lim_eff,
                             bool(y_inv),
                             min_upper=sig_max_y,
                         )
@@ -2569,10 +2721,32 @@ def render_figure_spec_offline_preview(
                         ylo, yhi = ax.get_ylim()
                         if sig_max_y > yhi:
                             ax.set_ylim(ylo, sig_max_y)
+                    if y_lbl_mode_cur == "ticks_only":
+                        ax.tick_params(axis="y", labelleft=False)
+                    elif y_lbl_mode_cur == "hide":
+                        ax.tick_params(axis="y", left=False, right=False, labelleft=False)
+                    if getattr(y1_spec, "show_ticks", None) is False:
+                        ax.tick_params(axis="y", left=False, right=False)
                 elif sig_max_y is not None:
                     ylo, yhi = ax.get_ylim()
                     if sig_max_y > yhi:
                         ax.set_ylim(ylo, sig_max_y)
+
+                p_meta_g = getattr(panel, "meta", None) or {}
+                for ax_g_key, meta_g_key in (("x", "x_major_grid"), ("y", "y_major_grid")):
+                    mg = p_meta_g.get(meta_g_key)
+                    if isinstance(mg, dict) and mg.get("show"):
+                        mg_ls = {"solid": "-", "dashed": "--", "dotted": ":"}.get(str(mg.get("style", "solid")).lower(), "-")
+                        ax.grid(
+                            True,
+                            axis=ax_g_key,
+                            which="major",
+                            color=str(mg.get("color", "#94A3B8")),
+                            linestyle=mg_ls,
+                            linewidth=float(mg.get("lw_pt", 0.75)),
+                            alpha=float(mg.get("alpha", 0.85)),
+                            zorder=0,
+                        )
                 if ax2 is not None and y2_spec is not None:
                     ax2.set_ylabel(_fmt_axis_label(y2_spec), color=getattr(y2_spec, "color", "#111111"))
                     ax2.tick_params(axis="y", colors=getattr(y2_spec, "color", "#111111"), direction=prev_tdir, length=prev_maj)
@@ -2752,6 +2926,17 @@ def render_figure_spec_offline_preview(
                             and ax2 is None
                         ),
                     )
+                    _is_cat_x_m = bool(getattr(panel.x_axis, "axis_kind", "") == "categorical")
+                    _has_2d_mat_m = any(ly.mark in ("contour_pseudocolor", "matrix_heatmap") for ly in (panel.layers or []))
+                    gx_m = bool(st.get("grid_x", False)) and not _is_cat_x_m and not _has_2d_mat_m
+                    gy_m = bool(st.get("grid_y", False)) and not _has_2d_mat_m
+                    if gx_m or gy_m:
+                        g_ax = "both" if (gx_m and gy_m) else ("x" if gx_m else "y")
+                        g_col_m = str(st.get("grid_color") or "#D8E0EA")
+                        g_st_m = str(st.get("grid_style") or "dashed").strip().lower()
+                        g_ls_m = "-" if g_st_m == "solid" else (":" if g_st_m == "dotted" else "--")
+                        ax.set_axisbelow(True)
+                        ax.grid(True, which="major", axis=g_ax, color=g_col_m, linestyle=g_ls_m, linewidth=float(st.get("grid_lw_pt", 0.8)), alpha=0.9)
 
                 # Insets (`curve_with_inset`: zoom or independent subchart)
                 for ins in getattr(panel, "insets", []) or []:
@@ -2830,7 +3015,7 @@ def render_figure_spec_offline_preview(
                 qa_axes.append((ax, panel, qa_plots))
             if len(legend_labels) >= 2 and str(getattr(panel, "legend_style", "") or "").lower() != "none":
                 clean_leg_labels = [_clean_mpl_text(lb) for lb in legend_labels]
-                if has_bar_layer or panel.meta.get("lshape_role"):
+                if has_bar_layer or panel.meta.get("lshape_role") or str(getattr(panel, "legend_style", "") or "").lower() in ("above_frame", "shared_band"):
                     ax.legend(
                         legend_handles,
                         clean_leg_labels,

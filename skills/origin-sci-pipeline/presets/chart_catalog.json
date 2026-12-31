@@ -481,6 +481,17 @@
       },
       "required_fields": ["mode", "output_dir", "categories"],
       "optional_fields": ["variant", "x_before", "x_after", "values", "before_label", "after_label", "show_delta", "x_label", "journal_spec", "locale"]
+    },
+    {
+      "mode": "band_structure",
+      "category": "Condensed_Matter_Electronic_Band_and_DOS",
+      "summary": "Electronic/phonon band dispersion with native non-uniform high-symmetry k-point ticks (Γ-M-K-Γ, X|U), NaN path breaks, spin-polarized groups, explicit VBM/CBM bandgap highlight, and optional coupled right-hand DOS/PDOS panel.",
+      "subtypes": ["single", "spin_polarized", "band_dos"],
+      "origin_native_recipe": {
+        "band_structure": "Shared-X grouped plotxy (plot:=200 + layer -gu) + Scale.MajorTicksFromDataset + layer.x.label.type=2 + native vertical k-dividers + optional 1x2 shared-Y DOS horizontal closed-polygon fill."
+      },
+      "required_fields": ["mode", "output_dir"],
+      "optional_fields": ["input_file", "k_col", "k", "bands", "band_groups", "k_path", "energy_reference", "fermi_energy", "energy_unit", "y_limits", "fermi_line", "gap", "dos", "width_ratios", "journal_spec", "style_preset", "locale"]
     }
   ]
 }

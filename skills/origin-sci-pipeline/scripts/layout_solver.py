@@ -306,6 +306,8 @@ class AxisPlan:
     scale: str
     label_mode: str
     show_title: bool
+    tick_positions: Optional[Tuple[float, ...]] = None
+    tick_labels: Optional[Tuple[str, ...]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return _to_jsonable(self.__dict__)
@@ -1013,7 +1015,7 @@ def solve_figure_layout_inches(
         members: List[int],
         *,
         is_x: bool,
-    ) -> Tuple[Tuple[float, float], Optional[float], bool, str]:
+    ) -> Tuple[Tuple[float, float], Optional[float], bool, str, Optional[Tuple[float, ...]], Optional[Tuple[str, ...]]]:
         ax_list = [panels[m].x_axis if is_x else panels[m].y1_axis for m in members]
         ax_label = "X" if is_x else "Y1"
         p_ids = [panels[m].panel_id for m in members]
@@ -1053,6 +1055,30 @@ def solve_figure_layout_inches(
                     f"ERR_SHARED_AXIS_CONFLICT: Shared categorical {ax_label} group {p_ids} has mismatched categories."
                 )
 
+        custom_pos_list = [
+            tuple(float(v) for v in ax.tick_positions)
+            for ax in ax_list
+            if getattr(ax, "tick_positions", None)
+        ]
+        custom_lbl_list = [
+            tuple(str(v) for v in ax.tick_labels)
+            for ax in ax_list
+            if getattr(ax, "tick_labels", None)
+        ]
+        if len(custom_pos_list) >= 2:
+            ref_tp = custom_pos_list[0]
+            for tp_other in custom_pos_list[1:]:
+                if len(tp_other) != len(ref_tp) or any(abs(a - b) > 1e-9 for a, b in zip(ref_tp, tp_other)):
+                    raise ValueError(
+                        f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has mismatched tick_positions."
+                    )
+        if len(custom_lbl_list) >= 2 and len(set(custom_lbl_list)) > 1:
+            raise ValueError(
+                f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} has mismatched tick_labels."
+            )
+        grp_tpos: Optional[Tuple[float, ...]] = custom_pos_list[0] if custom_pos_list else None
+        grp_tlbl: Optional[Tuple[str, ...]] = custom_lbl_list[0] if custom_lbl_list else None
+
         explicit_lims: List[Tuple[float, float]] = []
         for ax in ax_list:
             if ax.limits is not None:
@@ -1071,13 +1097,15 @@ def solve_figure_layout_inches(
                     )
 
         explicit_step = next((float(ax.major_step) for ax in ax_list if ax.major_step is not None), None)
+        if grp_tpos is not None:
+            explicit_step = None
         if explicit_lims:
             lo_f, hi_f = explicit_lims[0]
             step_out = explicit_step
-            if step_out is None and scale == "linear" and kind != "categorical":
+            if step_out is None and grp_tpos is None and scale == "linear" and kind != "categorical":
                 rng = ot.compute_nice_axis_range(lo_f, hi_f, axis_kind="quantitative")
                 step_out = abs(float(rng["inc"]))
-            return (lo_f, hi_f), step_out, invert, scale
+            return (lo_f, hi_f), step_out, invert, scale, grp_tpos, grp_tlbl
 
         # Compute unified data range across all members
         lo_vals = [panel_bounds[m][0][0] if is_x else panel_bounds[m][1][0] for m in members]
@@ -1089,7 +1117,7 @@ def solve_figure_layout_inches(
             if n_cat <= 0:
                 n_cat = max(1, int(round(g_hi)))
             rng_c = ot.compute_nice_axis_range(1.0, float(n_cat), axis_kind="categorical", n_categories=n_cat)
-            return (float(rng_c["from"]), float(rng_c["to"])), float(rng_c["inc"]), invert, scale
+            return (float(rng_c["from"]), float(rng_c["to"])), float(rng_c["inc"]), invert, scale, grp_tpos, grp_tlbl
 
         if scale == "log10":
             if g_lo <= 0.0 or g_hi <= 0.0:
@@ -1100,7 +1128,12 @@ def solve_figure_layout_inches(
             dec_hi = 10.0 ** math.ceil(math.log10(g_hi))
             if dec_hi <= dec_lo:
                 dec_hi = dec_lo * 10.0
-            return (dec_lo, dec_hi), None, invert, scale
+            return (dec_lo, dec_hi), None, invert, scale, grp_tpos, grp_tlbl
+
+        if grp_tpos is not None:
+            flush_lo = min(g_lo, min(grp_tpos))
+            flush_hi = max(g_hi, max(grp_tpos))
+            return (flush_lo, flush_hi), None, invert, scale, grp_tpos, grp_tlbl
 
         rng = ot.compute_nice_axis_range(
             g_lo,
@@ -1114,14 +1147,16 @@ def solve_figure_layout_inches(
             abs(float(explicit_step if explicit_step is not None else rng["inc"])),
             invert,
             scale,
+            grp_tpos,
+            grp_tlbl,
         )
 
-    x_group_resolved: Dict[int, Tuple[Tuple[float, float], Optional[float], bool, str]] = {}
+    x_group_resolved: Dict[int, Tuple[Tuple[float, float], Optional[float], bool, str, Optional[Tuple[float, ...]], Optional[Tuple[str, ...]]]] = {}
     for root, members in x_groups.items():
         x_group_resolved[root] = _resolve_group_axis_limits(members, is_x=True)
-    y_group_resolved: Dict[int, Tuple[Tuple[float, float], Optional[float], bool, str]] = {}
+    y_group_resolved: Dict[int, Tuple[Tuple[float, float], Optional[float], bool, str, Optional[Tuple[float, ...]], Optional[Tuple[str, ...]]]] = {}
     for root, members in y_groups.items():
-        y_lims_g, y_step_g, y_inv_g, y_sc_g = _resolve_group_axis_limits(members, is_x=False)
+        y_lims_g, y_step_g, y_inv_g, y_sc_g, y_tpos_g, y_tlbl_g = _resolve_group_axis_limits(members, is_x=False)
         if y_sc_g != "log10":
             y2_align_targets: List[Tuple[float, float]] = []
             for m_idx in members:
@@ -1157,10 +1192,10 @@ def solve_figure_layout_inches(
                         (float(panels[m_i].y1_axis.major_step) for m_i in members if panels[m_i].y1_axis.major_step is not None),
                         None,
                     )
-                    if explicit_step_g is None:
+                    if explicit_step_g is None and y_tpos_g is None:
                         rng_ag = ot.compute_nice_axis_range(y_lims_g[0], y_lims_g[1], axis_kind="quantitative")
                         y_step_g = abs(float(rng_ag["inc"]))
-        y_group_resolved[root] = (y_lims_g, y_step_g, y_inv_g, y_sc_g)
+        y_group_resolved[root] = (y_lims_g, y_step_g, y_inv_g, y_sc_g, y_tpos_g, y_tlbl_g)
 
     # Map panel index -> its group root for fast lookup
     x_root_by_idx = {m: root for root, members in x_groups.items() for m in members}
@@ -1193,8 +1228,8 @@ def solve_figure_layout_inches(
 
         x_grp_name, x_members = panel_x_group[i]
         y_grp_name, y_members = panel_y_group[i]
-        x_lims, x_step, x_inv, x_sc = x_group_resolved[x_root_by_idx[i]]
-        y_lims, y_step, y_inv, y_sc = y_group_resolved[y_root_by_idx[i]]
+        x_lims, x_step, x_inv, x_sc, x_tpos, x_tlbl = x_group_resolved[x_root_by_idx[i]]
+        y_lims, y_step, y_inv, y_sc, y_tpos, y_tlbl = y_group_resolved[y_root_by_idx[i]]
 
         is_inner_x = len(x_members) >= 2 and any(
             m != i
@@ -1232,6 +1267,8 @@ def solve_figure_layout_inches(
             scale=x_sc,
             label_mode=x_lbl_mode,
             show_title=show_x_title,
+            tick_positions=x_tpos,
+            tick_labels=x_tlbl,
         )
         y1_plan = AxisPlan(
             share_group=y_grp_name,
@@ -1241,6 +1278,8 @@ def solve_figure_layout_inches(
             scale=y_sc,
             label_mode=y_lbl_mode,
             show_title=show_y_title,
+            tick_positions=y_tpos,
+            tick_labels=y_tlbl,
         )
 
         if layout.panel_tags == "top_left":
