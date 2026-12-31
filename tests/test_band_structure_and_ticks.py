@@ -1192,3 +1192,241 @@ def test_round3_invariants_external_k_phonon_units_mono_shared_merge_and_offline
     prev_ind = plotter.render_figure_spec_offline_preview(fig_ind, tmp_path / "off_ind")
     assert Path(prev_ind["qa_preview_jpg"]).is_file()
     assert any("1.10 eV" in t for t in drawn_texts)
+
+
+def test_round4_invariants_index_cols_header_units_deconv_baseline_and_dual_y_autorange(tmp_path: Path, monkeypatch):
+    import matplotlib.axes
+    import origin_renderer as ornd
+    import plotter
+
+    # 1. Blocker #1: propose on `row_idx, k_dist, Band1..6` selects `k_dist` & excludes `row_idx`
+    k_vec = np.linspace(0.0, 2.0, 20)
+    p_idx_k = tmp_path / "idx_k_bands.csv"
+    pd.DataFrame(
+        {
+            "row_idx": np.arange(len(k_vec), dtype=float),
+            "k_dist": k_vec,
+            **{f"Band{i}": -1.5 + 0.5 * i + 0.2 * np.sin(k_vec) for i in range(1, 7)},
+        }
+    ).to_csv(p_idx_k, index=False)
+    ns_ik = type("Args", (), {"target": str(p_idx_k), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    rec_ik = rp.cmd_propose(ns_ik)["chart_recommendation"]
+    assert rec_ik["mode"] == "band_structure"
+    st_ik = rec_ik["starter_config"]
+    assert st_ik["k_col"] == "k_dist"
+    assert "row_idx" not in st_ik["band_cols"]
+    assert "k_dist" not in st_ik["band_cols"]
+    assert len(st_ik["band_cols"]) == 6
+
+    # External group CSV with `row_idx, k_dist, dn_1` (even matching k_dist!) + omitted cols MUST reject row_idx
+    p_m4 = tmp_path / "m4.csv"
+    p_ext_idx = tmp_path / "ext_idx_match.csv"
+    p_ext_dup_k = tmp_path / "ext_dup_k_mismatch.csv"
+    pd.DataFrame({"k": [0.0, 1.0, 2.0], "up_1": [-1.0, 0.0, 1.0]}).to_csv(p_m4, index=False)
+    pd.DataFrame({"row_idx": [0, 1, 2], "k_dist": [0.0, 1.0, 2.0], "dn_1": [-1.1, 0.1, 1.1]}).to_csv(p_ext_idx, index=False)
+    pd.DataFrame({"k": [0.0, 1.0, 2.0], "k_dist": [0.0, 1.9, 2.0], "dn_1": [-1.1, 0.1, 1.1]}).to_csv(p_ext_dup_k, index=False)
+
+    with pytest.raises(ValueError, match="non-band index/coordinate"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r4_idx"),
+                "input_file": str(p_m4),
+                "k_col": "k",
+                "band_groups": [{"name": "Up", "cols": ["up_1"]}, {"name": "Dn", "file": str(p_ext_idx)}],
+            },
+            [],
+        )
+    with pytest.raises(ValueError, match="multiple candidate k-coordinate columns"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r4_dupk"),
+                "input_file": str(p_m4),
+                "k_col": "k",
+                "band_groups": [{"name": "Up", "cols": ["up_1"]}, {"name": "Dn", "file": str(p_ext_dup_k), "cols": ["dn_1"]}],
+            },
+            [],
+        )
+
+    # 2. Blocker #2: CSV header units auto-propagate to energy_unit & bandgap_ev; THz defaults to Frequency (THz)
+    p_mev = tmp_path / "bands_mev.csv"
+    pd.DataFrame(
+        {"k": [0.0, 0.5, 1.0], "VB (meV)": [-100.0, -100.0, -150.0], "CB (meV)": [200.0, 200.0, 250.0]}
+    ).to_csv(p_mev, index=False)
+    pre_mev, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_mev"),
+            "input_file": str(p_mev),
+            "k_col": "k",
+            "band_cols": ["VB (meV)", "CB (meV)"],
+            "energy_reference": "fermi_relative",
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 1}, "cbm": {"band": 1, "row": 1}},
+        },
+        [],
+    )
+    assert pre_mev["energy_unit"] == "meV"
+    fig_mev = cg.compile_config_to_figure_spec(pre_mev)
+    assert abs(fig_mev.summary_metrics["bandgap"] - 300.0) < 1e-9
+    assert abs(fig_mev.summary_metrics["bandgap_ev"] - 0.3) < 1e-12
+    assert fig_mev.panels[0].y1_axis.unit == "meV"
+
+    # Mixed header units across loaded CSV columns rejected
+    p_mix_csv = tmp_path / "bands_mix_u.csv"
+    pd.DataFrame({"k": [0.0, 1.0], "VB (eV)": [-1.0, -1.0], "CB (meV)": [200.0, 200.0]}).to_csv(p_mix_csv, index=False)
+    with pytest.raises(ValueError, match="mixed or incompatible physical units"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_mix"),
+                "input_file": str(p_mix_csv),
+                "k_col": "k",
+                "band_cols": ["VB (eV)", "CB (meV)"],
+                "energy_reference": "fermi_relative",
+            },
+            [],
+        )
+
+    # Direct energy_unit="THz" with no energy_reference/y_label -> Frequency (THz), no Fermi line
+    fig_thz_dir = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "energy_unit": "THz",
+            "k": [0.0, 0.5, 1.0],
+            "bands": [[0.0, 2.5, 4.0], [3.0, 5.2, 6.1]],
+        }
+    )
+    assert fig_thz_dir.panels[0].y1_axis.label == "Frequency"
+    assert fig_thz_dir.panels[0].y1_axis.unit == "THz"
+    assert "E_F" not in str(fig_thz_dir.panels[0].y1_axis.label)
+    assert not any(g.kind == "hline" and g.y == 0.0 for g in fig_thz_dir.panels[0].guides)
+
+    with pytest.raises(ValueError, match="non-energy dispersion unit"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "energy_unit": "THz",
+                "energy_reference": "fermi_relative",
+                "k": [0.0, 0.5, 1.0],
+                "bands": [[0.0, 2.5, 4.0]],
+            }
+        )
+
+    # Suggestion #1: propose uses shared validate_monotonic_k_coords SSOT (rejects tiny non-monotonic [0, 2e-10, 1e-10])
+    p_tiny_nm = tmp_path / "tiny_nm.csv"
+    k_nm = np.concatenate([[0.0, 2e-10, 1e-10], np.linspace(1e-9, 1e-8, 17)])
+    pd.DataFrame({"k_dist": k_nm, **{f"B{i}": i + 0.1 * np.arange(len(k_nm)) for i in range(1, 5)}}).to_csv(p_tiny_nm, index=False)
+    ns_tnm = type("Args", (), {"target": str(p_tiny_nm), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    assert rp.cmd_propose(ns_tnm)["chart_recommendation"]["mode"] != "band_structure"
+
+    # Suggestion #2: layout_solver rejects shared major_step + tick_positions
+    p_st1 = cg.PanelSpec(
+        panel_id="s1",
+        row=0,
+        col=0,
+        x_axis=cg.AxisSpec(which="x", limits=(0.0, 1.0), major_step=0.5),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 1.0)),
+        layers=[cg.LayerSpec(layer_id="ls1", mark="line_scatter", series=[cg.SeriesSpec(name="a", x=[0.0, 1.0], y=[0.1, 0.9])])],
+    )
+    p_st2 = cg.PanelSpec(
+        panel_id="s2",
+        row=1,
+        col=0,
+        x_axis=cg.AxisSpec(which="x", limits=(0.0, 1.0), tick_positions=[0.0, 0.5, 1.0], tick_labels=["A", "B", "C"]),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 1.0)),
+        layers=[cg.LayerSpec(layer_id="ls2", mark="line_scatter", series=[cg.SeriesSpec(name="b", x=[0.0, 1.0], y=[0.2, 0.8])])],
+    )
+    with pytest.raises(ValueError, match="cannot combine explicit major_step"):
+        ls.solve_figure_layout_inches(
+            cg.FigureSpec(
+                title="SharedStepTickConflict",
+                mode="chart_grammar",
+                nrows=2,
+                ncols=1,
+                panels=[p_st1, p_st2],
+                layout=cg.LayoutSpec(type="grid", nrows=2, ncols=1, share_x="all"),
+            ),
+            ot.resolve_runtime_spec("style_publication_minimal"),
+        )
+
+    # 3. Blocker #5: offline deconv_envelope fills to background baseline curve [10, 11, 12], NOT scalar 0
+    fig_dec = cg.compile_config_to_figure_spec(
+        {
+            "mode": "chart_grammar",
+            "title": "Deconv_Offline_Base",
+            "panels": [
+                {
+                    "panel_id": "p_dec",
+                    "layers": [
+                        {
+                            "layer_id": "l_dec",
+                            "mark": "deconv_envelope",
+                            "series": [
+                                {"name": "BG", "role": "baseline", "x": [0.0, 1.0, 2.0], "y": [10.0, 11.0, 12.0]},
+                                {
+                                    "name": "Peak1",
+                                    "x": [0.0, 1.0, 2.0],
+                                    "y": [10.0, 20.0, 12.0],
+                                    "fill_to_baseline": True,
+                                    "fill_alpha": 0.35,
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    dec_fills: list[tuple[Any, Any]] = []
+    orig_fb_dec = matplotlib.axes.Axes.fill_between
+
+    def _spy_fb_dec(self, x, y1, y2=0, *a, **kw):
+        dec_fills.append((np.asarray(y1, dtype=float), np.asarray(y2, dtype=float)))
+        return orig_fb_dec(self, x, y1, y2, *a, **kw)
+
+    monkeypatch.setattr(matplotlib.axes.Axes, "fill_between", _spy_fb_dec)
+    prev_dec = plotter.render_figure_spec_offline_preview(fig_dec, tmp_path / "off_dec")
+    assert Path(prev_dec["qa_preview_jpg"]).is_file()
+    assert dec_fills and any(np.allclose(y_lo, [10.0, 11.0, 12.0]) for y_lo, _ in dec_fills)
+
+    # 4. Blocker #6: dual-Y custom tick_positions with limits=None expands BOTH native _infer_panel_xy_bounds & offline ax2 ylim
+    fig_dy_auto = cg.compile_config_to_figure_spec(
+        {
+            "mode": "chart_grammar",
+            "title": "DualY_AutoRange_Ticks",
+            "panels": [
+                {
+                    "panel_id": "p_dy",
+                    "align_zero": False,
+                    "x_axis": {"label": "X", "limits": [0.0, 2.0]},
+                    "y_axis": {"label": "Y1", "limits": [0.0, 10.0]},
+                    "y2_axis": {
+                        "label": "Accuracy",
+                        "unit": "%",
+                        "tick_positions": [0.0, 50.0, 100.0],
+                        "tick_labels": ["Low", "Mid", "High"],
+                    },
+                    "layers": [
+                        {"mark": "line_scatter", "y_axis": "y1", "series": [{"name": "L", "x": [0.0, 2.0], "y": [2.0, 8.0]}]},
+                        {"mark": "line_scatter", "y_axis": "y2", "series": [{"name": "R", "x": [0.0, 2.0], "y": [48.0, 52.0]}]},
+                    ],
+                }
+            ],
+        }
+    )
+    _, y2_auto_bounds = ornd._infer_panel_xy_bounds(fig_dy_auto.panels[0], y_axis_filter="y2")
+    assert y2_auto_bounds[0] <= 0.0 and y2_auto_bounds[1] >= 100.0
+
+    captured_y2_lims: list[tuple[float, float]] = []
+    orig_set_ylim = matplotlib.axes.Axes.set_ylim
+
+    def _spy_set_ylim(self, *a, **kw):
+        res = orig_set_ylim(self, *a, **kw)
+        captured_y2_lims.append(tuple(float(v) for v in self.get_ylim()))
+        return res
+
+    monkeypatch.setattr(matplotlib.axes.Axes, "set_ylim", _spy_set_ylim)
+    prev_dy = plotter.render_figure_spec_offline_preview(fig_dy_auto, tmp_path / "off_dy_auto")
+    assert Path(prev_dy["qa_preview_jpg"]).is_file()
+    assert any(min(lo, hi) <= 0.0 and max(lo, hi) >= 100.0 for lo, hi in captured_y2_lims)

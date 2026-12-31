@@ -175,24 +175,38 @@ def test_roc_fill_top_model_and_parity_show_metrics():
     assert pr_mixed_spec.panels[0].layers[0].series[0].y_low is not None
     assert pr_mixed_spec.panels[0].layers[0].series[1].y_low is None
 
-    # PR manual fill_to_baseline=True on ROC-only fallback model MUST fail fast (refuse fake PR shading)
-    with pytest.raises(ValueError, match="no precision-recall curve data"):
-        cg.compile_config_to_figure_spec(
-            {
-                "mode": "roc_pr_curve",
-                "curve_kind": "pr",
-                "models": [
-                    {
-                        "name": "RealPR",
-                        "fpr": [0.0, 0.2, 1.0],
-                        "tpr": [0.0, 0.75, 1.0],
-                        "recall": [0.0, 0.5, 1.0],
-                        "precision": [1.0, 0.8, 0.6],
-                    },
-                    {"name": "RocOnly", "fpr": [0.0, 0.05, 1.0], "tpr": [0.0, 0.95, 1.0], "fill_to_baseline": True},
-                ],
-            }
-        )
+    # PR manual fill_to_baseline=True OR positive fill_alpha on ROC-only fallback model MUST fail fast (refuse fake PR shading)
+    for bad_fill_kw in ({"fill_to_baseline": True}, {"fill_alpha": 0.3}):
+        with pytest.raises(ValueError, match="no precision-recall curve data"):
+            cg.compile_config_to_figure_spec(
+                {
+                    "mode": "roc_pr_curve",
+                    "curve_kind": "pr",
+                    "models": [
+                        {
+                            "name": "RealPR",
+                            "fpr": [0.0, 0.2, 1.0],
+                            "tpr": [0.0, 0.75, 1.0],
+                            "recall": [0.0, 0.5, 1.0],
+                            "precision": [1.0, 0.8, 0.6],
+                        },
+                        {"name": "RocOnly", "fpr": [0.0, 0.05, 1.0], "tpr": [0.0, 0.95, 1.0], **bad_fill_kw},
+                    ],
+                }
+            )
+
+    # Constant y=[0.1, 0.1, 0.1] must omit r2 (avoid IEEE-754 mean-rounding ss_tot=1e-33 -> r2=-5.19e31 blowup!)
+    const_par = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "x": [0.1, 0.1, 0.1],
+            "y": [0.1, 0.1, 0.1],
+            "y_fit": [0.2, 0.2, 0.2],
+        }
+    )
+    assert "r2" not in const_par.summary_metrics
+    assert abs(const_par.summary_metrics["rmse"] - 0.1) < 1e-12
 
     # Parity scale invariance: offset x=1e9 rejects y_fit = x + 0.75 under metrics_reference='x'
     with pytest.raises(ValueError, match="metrics_reference='x'"):
@@ -239,3 +253,38 @@ def test_part8_cs_modern_specs_compile_cleanly(item):
     spec = cg.compile_config_to_figure_spec(item["config"])
     assert spec.panels, f"{item['jpg']} compiled with no panels"
     assert spec.mode == item["config"]["mode"]
+
+
+def test_part8_cs_modern_rng_isolation_and_exact_unclipped_ci():
+    import numpy as np
+    from examples.gallery_part8_cs_modern import build_part8_entries
+
+    entries = {e["id"]: e for e in build_part8_entries()}
+
+    # Blocker #8: isolated RNG for CI bands preserves exact committed p12_b R^2 and p12_d AUCs
+    p12b_x = np.asarray(entries["p12_b"]["data"]["x"], dtype=float)
+    p12b_y = np.asarray(entries["p12_b"]["data"]["y"], dtype=float)
+    sl, ic = np.polyfit(p12b_x, p12b_y, 1)
+    r2_12b = 1.0 - float(np.sum((p12b_y - (sl * p12b_x + ic)) ** 2)) / float(np.sum((p12b_y - float(p12b_y.mean())) ** 2))
+    assert f"{r2_12b:.4f}" == "0.9856"
+
+    spec_12d = cg.compile_config_to_figure_spec({**entries["p12_d"]["data"], **entries["p12_d"]["cfg"]})
+    names_12d = [s.name for s in spec_12d.panels[0].layers[0].series[:3]]
+    assert names_12d == [
+        "CalibProbe (AUC = 0.952)",
+        "SelfCheck (AUC = 0.861)",
+        "Perplexity (AUC = 0.743)",
+    ]
+
+    # Blocker #7: p12_a and p13_c use exact unclipped symmetric Student-t 95% CIs (zero clamping)
+    for pid, ulp_tol in (("p12_a", 1.1e-4), ("p13_c", 0.11)):
+        ylim = entries[pid]["cfg"]["y_limits"]
+        for s in entries[pid]["data"]["layers"][0]["series"]:
+            ym = np.asarray(s["y"], dtype=float)
+            yl = np.asarray(s["y_low"], dtype=float)
+            yh = np.asarray(s["y_high"], dtype=float)
+            assert bool(np.all(yl < ym) and np.all(ym < yh))
+            assert float(np.max(np.abs((yh - ym) - (ym - yl)))) <= ulp_tol
+            assert float(np.min(yl)) >= float(ylim[0]) and float(np.max(yh)) <= float(ylim[1])
+            if pid == "p13_c":
+                assert float(np.min(yl)) > 0.0

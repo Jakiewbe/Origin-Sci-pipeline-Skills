@@ -898,6 +898,26 @@ def _infer_panel_xy_bounds(
             d_max=max(ys),
         )
 
+    # Ensure auto-computed bounds cover explicit custom tick_positions when limits is omitted
+    x_tp_auto = getattr(panel.x_axis, "tick_positions", None)
+    if panel.x_axis.limits is None and x_tp_auto:
+        xt_fin = [
+            float(v)
+            for v in x_tp_auto
+            if v is not None and math.isfinite(float(v)) and (panel.x_axis.scale != "log10" or float(v) > 0.0)
+        ]
+        if xt_fin:
+            x_bounds = (min(float(x_bounds[0]), min(xt_fin)), max(float(x_bounds[1]), max(xt_fin)))
+    y_tp_auto = getattr(target_ax, "tick_positions", None)
+    if target_ax.limits is None and y_tp_auto:
+        yt_fin = [
+            float(v)
+            for v in y_tp_auto
+            if v is not None and math.isfinite(float(v)) and (target_ax.scale != "log10" or float(v) > 0.0)
+        ]
+        if yt_fin:
+            y_bounds = (min(float(y_bounds[0]), min(yt_fin)), max(float(y_bounds[1]), max(yt_fin)))
+
     return x_bounds, y_bounds
 
 
@@ -6090,7 +6110,13 @@ def _render_dual_y_panel_page(
         if is_cat_x and n_cats > 0:
             gl_target.lt_exec("layer.x.inc=1;")
 
-        if any(ly.mark == "bar_stacked_100pct" for ly in side_layers) and not ax_spec.invert and float(y_lim_use[0]) >= 0.0:
+        has_custom_y_dual_spec = bool(getattr(ax_spec, "tick_positions", None)) and not y_log
+        if (
+            any(ly.mark == "bar_stacked_100pct" for ly in side_layers)
+            and not ax_spec.invert
+            and not has_custom_y_dual_spec
+            and float(y_lim_use[0]) >= 0.0
+        ):
             eff_t100 = ob.apply_clamped_0_100_y_ticks(
                 op,
                 gp,
@@ -6111,7 +6137,14 @@ def _render_dual_y_panel_page(
                 y1_bounds = (0.0, eff_t100)
             else:
                 y2_bounds = (0.0, eff_t100)
-        elif has_100_any_panel and has_leg_any and not y_log and not ax_spec.invert and float(y_lim_use[0]) >= 0.0:
+        elif (
+            has_100_any_panel
+            and has_leg_any
+            and not y_log
+            and not ax_spec.invert
+            and not has_custom_y_dual_spec
+            and float(y_lim_use[0]) >= 0.0
+        ):
             raw_data_ys = [float(v) for ly in side_layers for s in ly.series for v in (s.y or [])]
             raw_max_v = max(raw_data_ys) if raw_data_ys else float(y_lim_use[1])
             step_c2 = ob.compute_nice_linear_step(0.0, max(raw_max_v * 1.06, 1.0), max_ticks=6) or 10.0
@@ -6159,6 +6192,7 @@ def _render_dual_y_panel_page(
             if (
                 not y_log
                 and not ax_spec.invert
+                and not has_custom_y_dual_spec
                 and not has_bar_side
                 and is_pct_axis
                 and ax_spec.limits is None
@@ -8740,7 +8774,11 @@ def _render_single_panel_page(
         used_sheets=used_sheets,
     )
 
-    use_clamped_100_ticks = bool(has_stacked_100 and not panel.y1_axis.invert)
+    use_clamped_100_ticks = bool(
+        has_stacked_100
+        and not panel.y1_axis.invert
+        and not bool(getattr(panel.y1_axis, "tick_positions", None))
+    )
     if use_clamped_100_ticks:
         top_100 = (
             float(max(panel.y1_axis.limits))

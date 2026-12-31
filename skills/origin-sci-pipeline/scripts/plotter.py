@@ -2362,6 +2362,32 @@ def render_figure_spec_offline_preview(
                         target_ax.set_xticklabels(g_names)
                     continue
 
+                baseline_default_xy: Optional[Tuple[np.ndarray, np.ndarray]] = None
+                baseline_by_name: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+                baseline_by_group: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+                for _sb in ly_series:
+                    if str(getattr(_sb, "role", "") or "").strip().lower() == "baseline" and getattr(_sb, "y", None) is not None:
+                        _by = np.asarray(_sb.y, dtype=float)
+                        _rx = getattr(_sb, "x", None)
+                        if _rx is None:
+                            _bx = np.arange(len(_by), dtype=float)
+                        else:
+                            try:
+                                _bx = np.asarray(_rx, dtype=float)
+                            except (TypeError, ValueError):
+                                _bx = np.arange(len(_rx), dtype=float)
+                        if len(_bx) == len(_by) and len(_bx) > 0:
+                            _bxy = (_bx, _by)
+                            if baseline_default_xy is None:
+                                baseline_default_xy = _bxy
+                            _bnm = str(getattr(_sb, "name", "") or "").strip().casefold()
+                            if _bnm:
+                                baseline_by_name[_bnm] = _bxy
+                            _bgrp = str(getattr(_sb, "stack_group", None) or "").strip().casefold()
+                            if _bgrp:
+                                baseline_by_group[_bgrp] = _bxy
+                active_baseline_xy: Optional[Tuple[np.ndarray, np.ndarray]] = baseline_default_xy
+
                 for s_i, s in enumerate(ly_series):
                     c_hex = s.color or (ly_palette[s_i % len(ly_palette)] if ly_palette else palette[color_idx % len(palette)])
                     color_idx += 1
@@ -2378,6 +2404,9 @@ def render_figure_spec_offline_preview(
                         except (TypeError, ValueError):
                             x_cat_labels = [str(v) for v in raw_x]
                             xv = np.arange(len(raw_x), dtype=float)
+                    is_baseline_role = str(getattr(s, "role", "") or "").strip().lower() == "baseline"
+                    if is_baseline_role and len(xv) == len(yv) and len(xv) > 0:
+                        active_baseline_xy = (xv, yv)
                     ls = _OFFLINE_LINESTYLE_MAP.get(str(getattr(s, "line_style", "solid")).lower(), "-")
                     mk_s, is_open = _resolve_offline_marker(getattr(s, "marker_style", "none"))
                     lw = max(0.9, min(2.4, float(getattr(s, "line_width_pt", 2.0) or 2.0) * 0.65))
@@ -2428,26 +2457,72 @@ def render_figure_spec_offline_preview(
                             linewidth=0.0,
                         )
 
-                    if bool(getattr(s, "fill_to_baseline", False)) and str(getattr(s, "fill_axis", None) or "y") == "x":
-                        fb_x = float(getattr(s, "fill_baseline", None) if getattr(s, "fill_baseline", None) is not None else 0.0)
-                        target_ax.fill_betweenx(
-                            yv,
-                            fb_x,
-                            xv,
-                            color=c_hex,
-                            alpha=float(getattr(s, "fill_alpha", None) or 0.22),
-                            linewidth=0.0,
-                        )
-                    elif bool(getattr(s, "fill_to_baseline", False)) and not (y_low_arr is not None and y_high_arr is not None):
-                        fb_y = float(getattr(s, "fill_baseline", None) if getattr(s, "fill_baseline", None) is not None else 0.0)
-                        target_ax.fill_between(
-                            xv,
-                            fb_y,
-                            yv,
-                            color=c_hex,
-                            alpha=float(getattr(s, "fill_alpha", None) or 0.22),
-                            linewidth=0.0,
-                        )
+                    has_line_offline = (mark != "scatter") and (ls != "None")
+                    raw_fill_alpha_s = getattr(s, "fill_alpha", None)
+                    has_pos_fill_alpha = raw_fill_alpha_s is not None and float(raw_fill_alpha_s) > 0.0
+                    want_fill_base_s = bool(getattr(s, "fill_to_baseline", False))
+                    if (
+                        (want_fill_base_s or has_pos_fill_alpha)
+                        and (not is_baseline_role)
+                        and has_line_offline
+                        and not (y_low_arr is not None and y_high_arr is not None)
+                    ):
+                        fill_ax_s = str(getattr(s, "fill_axis", None) or "y").strip().lower()
+                        eff_fa_s = float(raw_fill_alpha_s) if has_pos_fill_alpha else 0.22
+                        if fill_ax_s == "x":
+                            fb_x = float(getattr(s, "fill_baseline", None) if getattr(s, "fill_baseline", None) is not None else 0.0)
+                            target_ax.fill_betweenx(
+                                yv,
+                                fb_x,
+                                xv,
+                                color=c_hex,
+                                alpha=eff_fa_s,
+                                linewidth=0.0,
+                            )
+                        else:
+                            # Mirror origin_renderer.py baseline priority:
+                            # baseline_ref -> explicit fill_baseline scalar -> stack_group -> active_baseline -> 0.0
+                            y_base_arg: Any = 0.0
+                            eff_base_curve: Optional[Tuple[np.ndarray, np.ndarray]] = None
+                            if want_fill_base_s:
+                                b_ref_tok = str(getattr(s, "baseline_ref", None) or "").strip().casefold()
+                                s_grp_tok = str(getattr(s, "stack_group", None) or "").strip().casefold()
+                                if b_ref_tok and b_ref_tok in baseline_by_name:
+                                    eff_base_curve = baseline_by_name[b_ref_tok]
+                                elif getattr(s, "fill_baseline", None) is not None:
+                                    y_base_arg = float(getattr(s, "fill_baseline"))
+                                elif s_grp_tok and s_grp_tok in baseline_by_group:
+                                    eff_base_curve = baseline_by_group[s_grp_tok]
+                                elif active_baseline_xy is not None:
+                                    eff_base_curve = active_baseline_xy
+                            elif getattr(s, "fill_baseline", None) is not None:
+                                y_base_arg = float(getattr(s, "fill_baseline"))
+
+                            if eff_base_curve is not None:
+                                bx_c, by_c = eff_base_curve
+                                if len(bx_c) == len(xv) and np.allclose(bx_c, xv, equal_nan=True):
+                                    y_base_arg = by_c
+                                else:
+                                    fin_m = np.isfinite(bx_c) & np.isfinite(by_c)
+                                    if np.any(fin_m):
+                                        bx_f = bx_c[fin_m]
+                                        by_f = by_c[fin_m]
+                                        ord_b = np.argsort(bx_f)
+                                        bx_s = bx_f[ord_b]
+                                        by_s = by_f[ord_b]
+                                        fin_x = np.isfinite(xv)
+                                        interp_b = np.full_like(xv, np.nan, dtype=float)
+                                        if np.any(fin_x):
+                                            interp_b[fin_x] = np.interp(xv[fin_x], bx_s, by_s)
+                                        y_base_arg = interp_b
+                            target_ax.fill_between(
+                                xv,
+                                y_base_arg,
+                                yv,
+                                color=c_hex,
+                                alpha=eff_fa_s,
+                                linewidth=0.0,
+                            )
 
                     if mark == "scatter":
                         xv_s = xv[::stride] if stride else xv
@@ -2671,6 +2746,7 @@ def render_figure_spec_offline_preview(
                     invert: bool,
                     *,
                     min_upper: Optional[float] = None,
+                    tick_positions: Optional[Sequence[float]] = None,
                 ) -> None:
                     if limits is not None:
                         lo_v = min(float(limits[0]), float(limits[1]))
@@ -2685,10 +2761,24 @@ def render_figure_spec_offline_preview(
                     else:
                         c0, c1 = axis_obj.get_xlim() if which_dim == "x" else axis_obj.get_ylim()
                         lo_v, hi_v = min(float(c0), float(c1)), max(float(c0), float(c1))
-                        orig_hi = hi_v
+                        orig_lo, orig_hi = lo_v, hi_v
+                        if tick_positions:
+                            is_log_ax = (
+                                (axis_obj.get_xscale() == "log")
+                                if which_dim == "x"
+                                else (axis_obj.get_yscale() == "log")
+                            )
+                            tp_fin = [
+                                float(v)
+                                for v in tick_positions
+                                if v is not None and math.isfinite(float(v)) and (not is_log_ax or float(v) > 0.0)
+                            ]
+                            if tp_fin:
+                                lo_v = min(lo_v, min(tp_fin))
+                                hi_v = max(hi_v, max(tp_fin))
                         if min_upper is not None and min_upper > hi_v:
                             hi_v = float(min_upper)
-                        if invert or hi_v > orig_hi:
+                        if invert or lo_v < orig_lo or hi_v > orig_hi:
                             a_eff, b_eff = (hi_v, lo_v) if invert else (lo_v, hi_v)
                             if which_dim == "x":
                                 axis_obj.set_xlim(a_eff, b_eff)
@@ -2718,7 +2808,7 @@ def render_figure_spec_offline_preview(
                                 ax.xaxis.set_major_formatter(FixedFormatter([_clean_mpl_text(str(lbl)) for lbl in x_tlbl]))
                         x_lim_eff = (getattr(x_plan_cur, "limits", None) if x_plan_cur is not None else None) or getattr(x_spec, "limits", None)
                         _apply_mpl_axis_limits_and_invert(
-                            ax, "x", x_lim_eff, bool(x_inv)
+                            ax, "x", x_lim_eff, bool(x_inv), tick_positions=x_tpos
                         )
                     if x_lbl_mode_cur == "ticks_only":
                         ax.tick_params(axis="x", labelbottom=False)
@@ -2747,6 +2837,7 @@ def render_figure_spec_offline_preview(
                             y_lim_eff,
                             bool(y_inv),
                             min_upper=sig_max_y,
+                            tick_positions=y_tpos,
                         )
                     elif sig_max_y is not None:
                         ylo, yhi = ax.get_ylim()
@@ -2794,7 +2885,11 @@ def render_figure_spec_offline_preview(
                     if getattr(y2_spec, "show_ticks", None) is False:
                         ax2.tick_params(axis="y", right=False)
                     _apply_mpl_axis_limits_and_invert(
-                        ax2, "y", getattr(y2_spec, "limits", None), bool(getattr(y2_spec, "invert", False))
+                        ax2,
+                        "y",
+                        getattr(y2_spec, "limits", None),
+                        bool(getattr(y2_spec, "invert", False)),
+                        tick_positions=y2_tpos,
                     )
 
                 # Broken-axis split rendering (`x`, `y`, or simultaneous `xy` with diagonal '//' break slash marks)

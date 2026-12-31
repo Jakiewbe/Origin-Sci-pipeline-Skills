@@ -1234,130 +1234,163 @@ def _recommend_table_chart(
     # Wide electronic/phonon band-structure table heuristic:
     # Monotonic numeric k-coordinate + >=4 band columns (or >=6 band-like columns) with compatible units
     # and no paired error columns -> propose first-class `band_structure`.
+    _BAND_INDEX_COL_RE = re.compile(
+        r"^(?:row[_\-\s]?(?:idx|id|num|no)|index|idx|id|unnamed:\s*\d+|序号|编号)$",
+        re.I,
+    )
+    _BAND_K_COL_RE = re.compile(
+        r"^(?:k(?:[_\-\s]?(?:dist|path|coord|point|vec|val))?|kpt|wave[_\-\s]?vector|x|coord)(?:\s*[\(\[].*[\)\]])?$",
+        re.I,
+    )
     if (
         (not category)
         and (not group)
-        and (not incompatible_units)
-        and (not mixed_unit_presence)
         and (not paired_err_records)
+        and x is not None
         and len(ys) >= 4
         and len(df) >= 15
     ):
-        _x_hdr_clean = str(x_name).strip()
-        _k_explicit_hdr = bool(
-            re.match(r"^(?:k_?dist|k_?path|k_?coord|k_?point|kpt|wave_?vector)\b", _x_hdr_clean, re.I)
-        )
-        _k_bare_hdr = bool(re.match(r"^k(?:\s*\(|$)", _x_hdr_clean, re.I))
-        _band_col_re = re.compile(
-            r"^(?:band|e_?band|eig|eigen|cb|vb|spin_?up|spin_?dn|spin_?down|up|dn|down)[_\-\s]?\d+$",
-            re.I,
-        )
-        _band_col_hits = sum(1 for c in ys if _band_col_re.match(str(c["name"]).strip()))
-        _stem_band_hint = bool(re.search(r"(?:^|[_\-\s])(band|bands|bandstructure|dispersion|ek)(?:$|[_\-\s])", path.stem, re.I))
-        _spans_zero_e = min(c["min"] for c in ys) < 0.0 < max(c["max"] for c in ys)
-        _is_band_table = (
-            (_k_explicit_hdr and len(ys) >= 4)
-            or (_k_bare_hdr and len(ys) >= 4 and (_band_col_hits / max(1, len(ys)) >= 0.50 or _stem_band_hint or (len(ys) >= 8 and _spans_zero_e)))
-            or (len(ys) >= 6 and (_band_col_hits / max(1, len(ys)) >= 0.70 or (_stem_band_hint and _band_col_hits >= 4)))
-        )
-        if _is_band_table:
-            try:
-                import pandas as _pd
-                _k_ser = _pd.to_numeric(df[tc.resolve_column(df, x_name)], errors="coerce").dropna().to_numpy(dtype=float)
-                _k_span_p = float(np.max(_k_ser) - np.min(_k_ser)) if _k_ser.size else 0.0
-                _k_mag_p = float(np.max(np.abs(_k_ser))) if _k_ser.size else 0.0
-                _k_mono_tol = 1e-12 * max(_k_span_p, 1e-14 * _k_mag_p)
-                _k_mono = (
-                    len(_k_ser) >= 15
-                    and bool(np.all(np.isfinite(_k_ser)))
-                    and _k_span_p > 0.0
-                    and bool((_k_ser[1:] >= _k_ser[:-1] - _k_mono_tol).all())
-                )
-            except Exception:
-                _k_mono = False
-            if _k_mono:
-                _up_cols = [c["name"] for c in ys if re.match(r"^(?:spin_?up|up)[_\-\s]?\d*$", str(c["name"]).strip(), re.I)]
-                _dn_cols = [c["name"] for c in ys if re.match(r"^(?:spin_?dn|spin_?down|dn|down)[_\-\s]?\d*$", str(c["name"]).strip(), re.I)]
-                _band_preset = style_preset or "style_semiconductor"
-                _band_js = js_norm or "nature_single_89mm"
-                _inferred_y_lbl, _inferred_y_unit = _derive_group_y_axis(ys)
-                _alt_y1_ax: Dict[str, Any] = {"label": _inferred_y_lbl}
-                if _inferred_y_unit:
-                    _alt_y1_ax["unit"] = _inferred_y_unit
-                _band_cfg: Dict[str, Any] = {
-                    "mode": "band_structure",
-                    "title": path.stem,
-                    "output_dir": output_dir,
-                    "style_preset": _band_preset,
-                    "journal_spec": _band_js,
-                    "input_file": eff_data_ref,
-                    "k_col": x_name,
-                    "energy_reference": "as_provided",
-                    "energy_unit": str(_inferred_y_unit or ""),
-                    **({"y_label": _inferred_y_lbl} if (_inferred_y_lbl and _inferred_y_lbl != "Value") else {}),
-                    "fermi_line": False,
-                    "gap": {"mode": "off"},
-                    "export": {"formats": ["tif", "pdf"], "dpi": 300, "compression": "lzw", "crop": "tight_in_page", "build_opju": True},
-                }
-                if sheet not in (None, 0, "0"):
-                    _band_cfg["sheet"] = sheet
-                if _up_cols and _dn_cols and (len(_up_cols) + len(_dn_cols)) == len(ys):
-                    _band_cfg["band_groups"] = [
-                        {"name": "Spin up", "cols": _up_cols, "color": "#1D4ED8", "line_style": "solid", "line_width_pt": 1.3},
-                        {"name": "Spin down", "cols": _dn_cols, "color": "#DC2626", "line_style": "dashed", "line_width_pt": 1.15},
-                    ]
+        _all_num_bc = [x] + list(ys)
+        _k_hdr_cands_bc = [c for c in _all_num_bc if _BAND_K_COL_RE.match(str(c["name"]).strip())]
+        _band_k_col: Optional[Dict[str, Any]] = None
+        _band_ys_cand: List[Dict[str, Any]] = []
+        if _BAND_INDEX_COL_RE.match(str(x_name).strip()):
+            # Leading index column (`row_idx`, `index`, etc.) must NEVER be treated as k-axis or plotted as a band!
+            if len(_k_hdr_cands_bc) == 1:
+                _band_k_col = _k_hdr_cands_bc[0]
+                _band_ys_cand = [
+                    c
+                    for c in _all_num_bc
+                    if c["name"] != _band_k_col["name"]
+                    and not _BAND_INDEX_COL_RE.match(str(c["name"]).strip())
+                    and not _BAND_K_COL_RE.match(str(c["name"]).strip())
+                ]
+        elif len(_k_hdr_cands_bc) <= 1 and (not _k_hdr_cands_bc or _k_hdr_cands_bc[0]["name"] == x_name):
+            _band_k_col = x
+            _band_ys_cand = [
+                c
+                for c in ys
+                if not _BAND_INDEX_COL_RE.match(str(c["name"]).strip())
+                and not _BAND_K_COL_RE.match(str(c["name"]).strip())
+            ]
+        # Re-evaluate physical unit compatibility strictly on the actual candidate band columns `_band_ys_cand`
+        _by_ukeys = [_parse_header_label_unit(c["name"])[2] for c in _band_ys_cand]
+        _by_nonempty_u = {uk for uk in _by_ukeys if uk}
+        _by_incompat = len(_by_nonempty_u) >= 2 or (bool(_by_nonempty_u) and ("" in _by_ukeys))
+
+        if _band_k_col is not None and len(_band_ys_cand) >= 4 and not _by_incompat:
+            _bk_name = str(_band_k_col["name"])
+            _, _bk_unit, _ = _parse_header_label_unit(_bk_name)
+            _x_hdr_clean = _bk_name.strip()
+            _k_explicit_hdr = bool(
+                re.match(r"^(?:k_?dist|k_?path|k_?coord|k_?point|kpt|wave_?vector)\b", _x_hdr_clean, re.I)
+            )
+            _k_bare_hdr = bool(re.match(r"^k(?:\s*\(|$)", _x_hdr_clean, re.I))
+            _band_col_re = re.compile(
+                r"^(?:band|e_?band|eig|eigen|cb|vb|spin_?up|spin_?dn|spin_?down|up|dn|down)[_\-\s]?\d+$",
+                re.I,
+            )
+            _band_col_hits = sum(1 for c in _band_ys_cand if _band_col_re.match(str(c["name"]).strip()))
+            _stem_band_hint = bool(re.search(r"(?:^|[_\-\s])(band|bands|bandstructure|dispersion|ek)(?:$|[_\-\s])", path.stem, re.I))
+            _spans_zero_e = min(c["min"] for c in _band_ys_cand) < 0.0 < max(c["max"] for c in _band_ys_cand)
+            _is_band_table = (
+                (_k_explicit_hdr and len(_band_ys_cand) >= 4)
+                or (_k_bare_hdr and len(_band_ys_cand) >= 4 and (_band_col_hits / max(1, len(_band_ys_cand)) >= 0.50 or _stem_band_hint or (len(_band_ys_cand) >= 8 and _spans_zero_e)))
+                or (len(_band_ys_cand) >= 6 and (_band_col_hits / max(1, len(_band_ys_cand)) >= 0.70 or (_stem_band_hint and _band_col_hits >= 4)))
+            )
+            if _is_band_table:
+                try:
+                    import pandas as _pd
+                    _k_raw_ser = _pd.to_numeric(df[tc.resolve_column(df, _bk_name)], errors="coerce")
+                    _k_mono = False
+                    if not _k_raw_ser.isna().any() and len(_k_raw_ser) >= 15:
+                        chart_grammar.validate_monotonic_k_coords(_k_raw_ser.to_numpy(dtype=float).tolist())
+                        _k_mono = True
+                except Exception:
+                    _k_mono = False
+                if _k_mono:
+                    _up_cols = [c["name"] for c in _band_ys_cand if re.match(r"^(?:spin_?up|up)[_\-\s]?\d*$", str(c["name"]).strip(), re.I)]
+                    _dn_cols = [c["name"] for c in _band_ys_cand if re.match(r"^(?:spin_?dn|spin_?down|dn|down)[_\-\s]?\d*$", str(c["name"]).strip(), re.I)]
+                    _band_preset = style_preset or "style_semiconductor"
+                    _band_js = js_norm or "nature_single_89mm"
+                    _inferred_y_lbl, _inferred_y_unit = _derive_group_y_axis(_band_ys_cand)
+                    _alt_y1_ax: Dict[str, Any] = {"label": _inferred_y_lbl}
+                    if _inferred_y_unit:
+                        _alt_y1_ax["unit"] = _inferred_y_unit
+                    _band_cfg: Dict[str, Any] = {
+                        "mode": "band_structure",
+                        "title": path.stem,
+                        "output_dir": output_dir,
+                        "style_preset": _band_preset,
+                        "journal_spec": _band_js,
+                        "input_file": eff_data_ref,
+                        "k_col": _bk_name,
+                        "energy_reference": "as_provided",
+                        "energy_unit": str(_inferred_y_unit or ""),
+                        **({"y_label": _inferred_y_lbl} if (_inferred_y_lbl and _inferred_y_lbl != "Value") else {}),
+                        "fermi_line": False,
+                        "gap": {"mode": "off"},
+                        "export": {"formats": ["tif", "pdf"], "dpi": 300, "compression": "lzw", "crop": "tight_in_page", "build_opju": True},
+                    }
+                    if sheet not in (None, 0, "0"):
+                        _band_cfg["sheet"] = sheet
+                    if _up_cols and _dn_cols and (len(_up_cols) + len(_dn_cols)) == len(_band_ys_cand):
+                        _band_cfg["band_groups"] = [
+                            {"name": "Spin up", "cols": _up_cols, "color": "#1D4ED8", "line_style": "solid", "line_width_pt": 1.3},
+                            {"name": "Spin down", "cols": _dn_cols, "color": "#DC2626", "line_style": "dashed", "line_width_pt": 1.15},
+                        ]
+                        assumptions.append(
+                            f"Detected spin-polarized band table ({len(_up_cols)} Spin up + {len(_dn_cols)} Spin down columns); routed to native mode='band_structure'."
+                        )
+                    else:
+                        _band_cfg["band_cols"] = [c["name"] for c in _band_ys_cand]
+                        assumptions.append(
+                            f"Detected wide band-structure table ({len(_band_ys_cand)} bands along monotonic '{_bk_name}'); routed to native mode='band_structure' with uniform color and suppressed legend."
+                        )
                     assumptions.append(
-                        f"Detected spin-polarized band table ({len(_up_cols)} Spin up + {len(_dn_cols)} Spin down columns); routed to native mode='band_structure'."
+                        "Preserved energy_reference='as_provided' (no fabricated Fermi shift or Γ-point labels). Add explicit k_path.tick_positions/tick_labels and energy_reference='fermi_relative' or 'absolute'+fermi_energy once verified."
                     )
-                else:
-                    _band_cfg["band_cols"] = [c["name"] for c in ys]
-                    assumptions.append(
-                        f"Detected wide band-structure table ({len(ys)} bands along monotonic '{x_name}'); routed to native mode='band_structure' with uniform color and suppressed legend."
-                    )
-                assumptions.append(
-                    "Preserved energy_reference='as_provided' (no fabricated Fermi shift or Γ-point labels). Add explicit k_path.tick_positions/tick_labels and energy_reference='fermi_relative' or 'absolute'+fermi_energy once verified."
-                )
-                return {
-                    "mode": "band_structure",
-                    "style_preset": _band_preset,
-                    "journal_spec": _band_js,
-                    "assumptions": assumptions,
-                    "alternatives": [
-                        {
-                            "label": "Multi-curve line_scatter (chart_grammar fallback)",
-                            "reason": "Use if columns are independent curves rather than electronic/phonon bands.",
-                            "starter_config": {
-                                "mode": "chart_grammar",
-                                "title": path.stem,
-                                "output_dir": output_dir,
-                                "style_preset": preset,
-                                "journal_spec": _band_js,
-                                "panels": [
-                                    {
-                                        "panel_id": "panel_a",
-                                        "x_axis": {"label": x_name, **({"unit": x_unit} if x_unit else {})},
-                                        "y1_axis": _alt_y1_ax,
-                                        "layers": [
-                                            {
-                                                "mark": "line_scatter",
-                                                "input_file": eff_data_ref,
-                                                **({"sheet": sheet} if sheet not in (None, 0, "0") else {}),
-                                                "x_col": x_name,
-                                                "marker_style": "none",
-                                                "series": [{"name": c["name"], "y_col": c["name"]} for c in ys[:12]],
-                                            }
-                                        ],
-                                    }
-                                ],
-                            },
-                        }
-                    ],
-                    "starter_config": _band_cfg,
-                    "advice": [
-                        "Fill k_path.tick_positions & tick_labels with exact high-symmetry k-coordinates; add k_path.break_before_rows for discontinuous X|U segments.",
-                        "Optionally add a 'dos' block (energy + PDOS series or dos.input_file) for a coupled Band+PDOS figure.",
-                    ],
-                }
+                    return {
+                        "mode": "band_structure",
+                        "style_preset": _band_preset,
+                        "journal_spec": _band_js,
+                        "assumptions": assumptions,
+                        "alternatives": [
+                            {
+                                "label": "Multi-curve line_scatter (chart_grammar fallback)",
+                                "reason": "Use if columns are independent curves rather than electronic/phonon bands.",
+                                "starter_config": {
+                                    "mode": "chart_grammar",
+                                    "title": path.stem,
+                                    "output_dir": output_dir,
+                                    "style_preset": preset,
+                                    "journal_spec": _band_js,
+                                    "panels": [
+                                        {
+                                            "panel_id": "panel_a",
+                                            "x_axis": {"label": _bk_name, **({"unit": _bk_unit} if _bk_unit else {})},
+                                            "y1_axis": _alt_y1_ax,
+                                            "layers": [
+                                                {
+                                                    "mark": "line_scatter",
+                                                    "input_file": eff_data_ref,
+                                                    **({"sheet": sheet} if sheet not in (None, 0, "0") else {}),
+                                                    "x_col": _bk_name,
+                                                    "marker_style": "none",
+                                                    "series": [{"name": c["name"], "y_col": c["name"]} for c in _band_ys_cand[:12]],
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                },
+                            }
+                        ],
+                        "starter_config": _band_cfg,
+                        "advice": [
+                            "Fill k_path.tick_positions & tick_labels with exact high-symmetry k-coordinates; add k_path.break_before_rows for discontinuous X|U segments.",
+                            "Optionally add a 'dos' block (energy + PDOS series or dos.input_file) for a coupled Band+PDOS figure.",
+                        ],
+                    }
 
     def _build_series_items(cols_subset: List[Dict[str, Any]], strip_unit_from_name: bool) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
@@ -2920,6 +2953,16 @@ def _preload_grammar_config_data_impl(
                         "band_structure specifies both inline 'k' and 'input_file' with mismatched k-coordinates."
                     )
 
+            _k_col_hdr_re = re.compile(
+                r"^(?:k(?:[_\-\s]?(?:dist|path|coord|point|vec|val))?|kpt|wave[_\-\s]?vector|x|coord)(?:\s*[\(\[].*[\)\]])?$",
+                re.I,
+            )
+            _idx_col_hdr_re = re.compile(
+                r"^(?:row[_\-\s]?(?:idx|id|num|no)|index|idx|id|unnamed:\s*\d+|序号|编号)$",
+                re.I,
+            )
+            loaded_band_col_names: List[str] = []
+
             raw_grps_b = work_cfg.get("band_groups")
             if isinstance(raw_grps_b, list) and raw_grps_b:
                 for g_it in raw_grps_b:
@@ -2952,26 +2995,24 @@ def _preload_grammar_config_data_impl(
                             if col_specs_g is not None
                             else None
                         )
-                        _k_col_hdr_re = re.compile(
-                            r"^(?:k(?:[_\-\s]?(?:dist|path|coord|point|vec|val))?|kpt|wave[_\-\s]?vector|x|coord)(?:\s*[\(\[].*[\)\]])?$",
-                            re.I,
-                        )
                         g_k_spec = g_it.get("k_col")
-                        if g_k_spec is None and k_col_name in g_df.columns:
-                            g_k_spec = k_col_name
                         if g_k_spec is None:
                             cand_pool_g = (
                                 [c for c in g_df.columns if c not in resolved_explicit_g]
                                 if resolved_explicit_g is not None
                                 else list(g_df.columns)
                             )
-                            k_named_g = [c for c in cand_pool_g if _k_col_hdr_re.match(str(c).strip())]
+                            k_named_g = [
+                                c
+                                for c in cand_pool_g
+                                if (c == k_col_name or _k_col_hdr_re.match(str(c).strip()))
+                            ]
                             if len(k_named_g) == 1:
                                 g_k_spec = k_named_g[0]
                             elif len(k_named_g) > 1:
                                 raise ValueError(
                                     f"band_structure external group file {g_it['file']!r} has multiple candidate "
-                                    f"k-coordinate columns {k_named_g}; specify 'k_col' explicitly."
+                                    f"k-coordinate columns {k_named_g}; specify 'k_col' (and 'cols') explicitly."
                                 )
                         if g_k_spec is None:
                             if not assume_same_k_g:
@@ -2996,20 +3037,69 @@ def _preload_grammar_config_data_impl(
                                 )
                             g_k_col_exclude = g_k_nm
                     if col_specs_g is None:
-                        col_specs_g = [c for c in g_df.columns if c != g_k_col_exclude]
+                        rem_g = [c for c in g_df.columns if c != g_k_col_exclude]
+                        bad_non_band_g = [
+                            str(c)
+                            for c in rem_g
+                            if _idx_col_hdr_re.match(str(c).strip()) or _k_col_hdr_re.match(str(c).strip())
+                        ]
+                        if bad_non_band_g:
+                            raise ValueError(
+                                f"band_structure group table contains non-band index/coordinate column(s) {bad_non_band_g} "
+                                "while 'cols' was omitted; specify explicit 'cols' so index/coordinate columns are never plotted as bands."
+                            )
+                        col_specs_g = rem_g
                     g_dict: Dict[str, List[float]] = {}
                     for cs in col_specs_g:
                         rc_nm = tc.resolve_column(g_df, cs)
+                        loaded_band_col_names.append(str(rc_nm))
                         g_dict[str(rc_nm)] = pd.to_numeric(g_df[rc_nm], errors="coerce").astype(float).tolist()
                     g_it["bands"] = g_dict
             elif work_cfg.get("bands") is None:
-                b_cols_spec = work_cfg.get("band_cols") if work_cfg.get("band_cols") is not None else [c for c in df_bv.columns if c != k_col_name]
+                if work_cfg.get("band_cols") is not None:
+                    b_cols_spec = work_cfg["band_cols"]
+                else:
+                    rem_p = [c for c in df_bv.columns if c != k_col_name]
+                    bad_non_band_p = [
+                        str(c)
+                        for c in rem_p
+                        if _idx_col_hdr_re.match(str(c).strip()) or _k_col_hdr_re.match(str(c).strip())
+                    ]
+                    if bad_non_band_p:
+                        raise ValueError(
+                            f"band_structure primary table contains non-band index/coordinate column(s) {bad_non_band_p} "
+                            "while 'band_cols' was omitted; specify explicit 'band_cols' so index/coordinate columns are never plotted as bands."
+                        )
+                    b_cols_spec = rem_p
                 b_dict: Dict[str, List[float]] = {}
                 for cs in b_cols_spec:
                     rc_nm = tc.resolve_column(df_bv, cs)
+                    loaded_band_col_names.append(str(rc_nm))
                     vals_c = pd.to_numeric(df_bv[rc_nm], errors="coerce")
                     b_dict[str(rc_nm)] = vals_c.astype(float).tolist()
                 work_cfg["bands"] = b_dict
+
+            # Enforce/infer physical unit consistency from loaded band column headers (e.g. `VB (meV)`, `CB (meV)`)
+            if loaded_band_col_names:
+                _parsed_bu = [_parse_header_label_unit(nm) for nm in loaded_band_col_names]
+                _raw_bu = [p[1] for p in _parsed_bu if p[1]]
+                _keys_bu = [p[2] for p in _parsed_bu]
+                _nonempty_bu = {uk for uk in _keys_bu if uk}
+                if len(_nonempty_bu) >= 2 or (bool(_nonempty_bu) and ("" in _keys_bu)):
+                    raise ValueError(
+                        f"band_structure source band columns have mixed or incompatible physical units: {loaded_band_col_names}."
+                    )
+                if len(_raw_bu) == len(loaded_band_col_names) and len(_nonempty_bu) == 1:
+                    _hdr_u_b = _raw_bu[0]
+                    _hdr_uk_b = next(iter(_nonempty_bu))
+                    if work_cfg.get("energy_unit") is None and work_cfg.get("y_unit") is None:
+                        work_cfg["energy_unit"] = _hdr_u_b
+                    else:
+                        _cfg_eu_s = str(work_cfg.get("energy_unit") or work_cfg.get("y_unit") or "").strip()
+                        if _cfg_eu_s and _canonicalize_unit_key(_cfg_eu_s) != _hdr_uk_b:
+                            raise ValueError(
+                                f"band_structure config unit ({_cfg_eu_s!r}) conflicts with source band column unit ({_hdr_u_b!r})."
+                            )
 
         dos_blk = work_cfg.get("dos")
         if isinstance(dos_blk, dict) and dos_blk.get("input_file"):
@@ -3021,6 +3111,16 @@ def _preload_grammar_config_data_impl(
             loaded_tables[str(dos_blk["input_file"])] = df_d
             e_col_spec = dos_blk.get("energy_col") if dos_blk.get("energy_col") is not None else 0
             e_col_nm = tc.resolve_column(df_d, e_col_spec)
+            _, _dos_hdr_u, _dos_hdr_uk = _parse_header_label_unit(str(e_col_nm))
+            if _dos_hdr_u:
+                if dos_blk.get("energy_unit") is None:
+                    dos_blk["energy_unit"] = _dos_hdr_u
+                else:
+                    _cfg_du_s = str(dos_blk.get("energy_unit") or "").strip()
+                    if _cfg_du_s and _canonicalize_unit_key(_cfg_du_s) != _dos_hdr_uk:
+                        raise ValueError(
+                            f"band_structure dos.energy_unit ({_cfg_du_s!r}) conflicts with DOS energy column unit ({_dos_hdr_u!r})."
+                        )
             e_num = pd.to_numeric(df_d[e_col_nm], errors="coerce")
             if e_num.isna().any():
                 bad_rows_e = [int(i) for i in e_num.index[e_num.isna()].tolist()[:5]]

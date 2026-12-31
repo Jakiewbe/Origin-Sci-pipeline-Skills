@@ -514,3 +514,28 @@ def test_revision_toctou_manifest_validation_and_native_hash_guards(tmp_path: Pa
     pay_rb = _json.loads(res_rb.content[0].text)
     assert "item_id" not in pay_rb["items"][0]
     assert "opju_rel" not in pay_rb["items"][0]
+
+    # 7. sync_layout recovers committed .opju even if _run_cli raises McpToolError post-commit
+    ref_sync = in_root / "ref_s.opju"
+    tgt_sync = in_root / "tgt_s.opju"
+    ref_sync.write_bytes(b"REF_SYNC_OPJU")
+    tgt_sync.write_bytes(b"TGT_SYNC_OPJU")
+
+    def _commit_then_mcp_err(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        out_p.write_bytes(b"COMMITTED_SYNCED_OPJU")
+        raise srv.McpToolError("ERR_CLI_TIMEOUT", "post-commit timeout after opju save")
+
+    monkeypatch.setattr(srv, "_run_cli", _commit_then_mcp_err)
+    res_rec = srv.sync_layout(
+        reference_project_path="ref_s.opju",
+        target_project_path="tgt_s.opju",
+        export_id="sync-postcommit-mcperr",
+        export_tif=False,
+    )
+    assert res_rec.is_error is True
+    pay_rec = _json.loads(res_rec.content[0].text)
+    assert pay_rec["opju_committed"] is True
+    assert pay_rec["partial_success"] is True
+    assert pay_rec["error_code"] == "ERR_CLI_TIMEOUT"
+    assert (ws_root / pay_rec["output_opju_rel"]).is_file()

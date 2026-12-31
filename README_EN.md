@@ -485,7 +485,7 @@ Twelve plates were assembled via `compose_figure` on Origin `LayoutPage` with fr
 | [Plate 7 · Ultrafast Physics &amp; Font Comparison](#plate-7) | Arial Bold · A–D | `2×2` · `183.0 × 124.1` | Broken-axis TAS, polar radiation pattern, plus Arial counterparts of Nyquist and dual-Y bars |
 | [Plate 10 · AI4S Open-L, Flow &amp; Attribution](#plate-10) | Arial Bold · A–I | `3×3` · `183.0 × 137.4` | 2D PDE quiver, 4D Pareto bubble, strong-scaling residuals, confusion matrix, shaded PR curves, SHAP lollipop, ablation forest, translucent radar, borderless stacked bars |
 | [Plate 11 · Biomed &amp; Climate Open-L Set](#plate-11) | Arial Bold · A–I | `3×3` · `183.0 × 130.9` | 3-arm KM + risk table, 4PL IC<sub>50</sub>, single-cell violin, bar-dot significance, volcano, Bland-Altman, CTD 3-track, monsoon polar, SSP warming bands |
-| [Plate 12 · CS / LLM Modern Sans-Serif](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 142.0` | LLM loss + 95% CI, Scaling Law fit, borderless grouped bars, shaded ROC, CKA heatmap, hyperparameter 2D contour, serving-latency violin, quantization dumbbell, 6-axis radar |
+| [Plate 12 · CS / LLM Modern Sans-Serif](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 141.7` | LLM loss + 95% CI, Scaling Law fit, borderless grouped bars, shaded ROC, CKA heatmap, hyperparameter 2D contour, serving-latency violin, quantization dumbbell, 6-axis radar |
 | [Plate 13 · Systems, RL &amp; Algorithms Modern Set](#plate-13) | Arial Bold · A–I | `3×3` · `183.0 × 143.2` | Throughput–P99 inset, 100% borderless step breakdown, multi-seed RL CI bands, ANN 4D Pareto bubble, compiler speedup forest, embedding L-shape KDE, GPU box+jitter, broken-X RPC tail, activation ridge |
 
 ### Times New Roman Plates (`style_publication_minimal` · bold `(a), (b), ...`)
@@ -617,7 +617,7 @@ Twelve plates were assembled via `compose_figure` on Origin `LayoutPage` with fr
 <a id="plate-12"></a>
 
 #### Plate 12 · CS / LLM / Deep Learning Modern Style (NeurIPS / ICLR Aesthetic · OriginPro 2024 Live Renders)
-<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 142.0 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless flat bars + 95% CI &amp; shaded ROC gain; showcase plates composite rendered figures for repo size—set <code>build_opju: true</code> per figure for curve-editable `.opju` projects)</sub>
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 141.7 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless flat bars + 95% CI &amp; shaded ROC gain; showcase plates composite rendered figures for repo size—set <code>build_opju: true</code> per figure for curve-editable `.opju` projects)</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_cs_neurips.jpg" alt="Arial modern NeurIPS/ICLR CS and LLM 9-panel composite plate A-I" width="96%" />

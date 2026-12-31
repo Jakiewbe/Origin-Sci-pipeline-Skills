@@ -3078,8 +3078,17 @@ def sync_layout(
                     cli_args.extend(["--export-tif", str(out_tif)])
 
                 payload = _run_cli(cli_args, use_persistent_worker=True)
-        except McpToolError:
-            if out_dir_created and not _is_committed_file(out_opju):
+        except McpToolError as exc:
+            if out_dir_created:
+                recovered = _recover_committed_sync_payload(
+                    {
+                        "status": "error",
+                        "error_code": exc.code,
+                        "detail": exc.detail,
+                    }
+                )
+                if recovered is not None:
+                    return recovered
                 shutil.rmtree(out_dir, ignore_errors=True)
             raise
         except Exception as exc:

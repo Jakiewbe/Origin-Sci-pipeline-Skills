@@ -6595,17 +6595,25 @@ def _compile_roc_pr_curve(
             and c_rec.get("precision") is not None
         )
         manual_fill_req = bool(norm_models[idx].get("fill_to_baseline"))
-        if curve_kind == "pr" and manual_fill_req and not has_real_pr:
+        raw_model_fa = norm_models[idx].get("fill_alpha")
+        has_pos_model_fa = (
+            raw_model_fa is not None
+            and not isinstance(raw_model_fa, bool)
+            and float(raw_model_fa) > 0.0
+        )
+        if curve_kind == "pr" and (manual_fill_req or has_pos_model_fa) and not has_real_pr:
             raise ValueError(
-                f"roc_pr_curve(curve_kind='pr'): model {m_nm!r} sets fill_to_baseline=True "
+                f"roc_pr_curve(curve_kind='pr'): model {m_nm!r} requests area shading (fill_to_baseline/fill_alpha) "
                 "but has no precision-recall curve data (only ROC fpr/tpr); refusing to shade ROC fallback as PR."
             )
         fill_flag = bool(
             manual_fill_req
             or (best_fill_idx is not None and idx == best_fill_idx)
         )
-        raw_fa = norm_models[idx].get("fill_alpha", cfg.get("fill_alpha") if fill_flag else None)
-        eff_fa = float(raw_fa) if raw_fa is not None else (0.14 if fill_flag else None)
+        raw_fa = raw_model_fa if fill_flag else None
+        if raw_fa is None and fill_flag:
+            raw_fa = cfg.get("fill_alpha")
+        eff_fa = float(raw_fa) if (fill_flag and raw_fa is not None) else (0.14 if fill_flag else None)
         shade_lo: Optional[List[float]] = None
         shade_hi: Optional[List[float]] = None
         if fill_flag and len(xv) == len(yv) and len(xv) >= 2:
@@ -8796,10 +8804,12 @@ def _compile_parity_residual_plot(
             )
         )
         if ext_res_consistent:
-            ss_tot = float(_np.sum((y_ref_a - float(_np.mean(y_ref_a))) ** 2))
-            ss_res = float(_np.sum(res_arr * res_arr))
-            if ss_tot > 0.0:
-                r2_val = 1.0 - (ss_res / ss_tot)
+            y_ref_span = float(_np.max(y_ref_a) - _np.min(y_ref_a)) if y_ref_a.size else 0.0
+            if y_ref_span > 0.0:
+                ss_tot = float(_np.sum((y_ref_a - float(_np.mean(y_ref_a))) ** 2))
+                ss_res = float(_np.sum(res_arr * res_arr))
+                if ss_tot > 0.0:
+                    r2_val = 1.0 - (ss_res / ss_tot)
     if bool(cfg.get("show_metrics", False)) and len(all_xs) >= 2:
         all_ys_top = [float(v) for s in top_series for v in (s.y or []) if isinstance(v, (int, float))]
         if all_ys_top:
@@ -9038,6 +9048,29 @@ def _compile_dumbbell_slope_plot(
     )
 
 
+_NON_ENERGY_DISPERSION_UNITS = frozenset({"THz", "GHz", "MHz", "kHz", "Hz", "cm^-1", "cm-1", "cm⁻¹"})
+
+
+def validate_monotonic_k_coords(k_vals: Sequence[float]) -> Tuple[float, float]:
+    """Single source of truth for band-structure monotonic k-path validation (shared by `propose` and compiler)."""
+    vals = [float(v) for v in k_vals]
+    if len(vals) < 2 or not all(math.isfinite(v) for v in vals):
+        raise ValueError("band_structure requires a finite numeric 'k' (or 'x') array of length >= 2.")
+    k_min, k_max = float(min(vals)), float(max(vals))
+    k_span = k_max - k_min
+    if k_span <= 0.0:
+        raise ValueError(f"band_structure 'k' span must be positive, got [{k_min}, {k_max}].")
+    k_mag = max(abs(k_min), abs(k_max))
+    k_mono_tol = max(1e-12 * k_span, 1e-14 * k_mag)
+    for idx_k in range(len(vals) - 1):
+        if vals[idx_k + 1] < vals[idx_k] - k_mono_tol:
+            raise ValueError(
+                f"band_structure 'k' coordinates must be monotonic non-decreasing "
+                f"(k[{idx_k}]={vals[idx_k]} > k[{idx_k+1}]={vals[idx_k+1]})."
+            )
+    return k_min, k_max
+
+
 def _compile_band_structure(
     cfg: Dict[str, Any],
     theme: Dict[str, Any],
@@ -9052,11 +9085,35 @@ def _compile_band_structure(
     locale = str(cfg.get("locale") or "en")
     palette = list(theme.get("series_palette") or ot.DEFAULT_PALETTE)
 
-    # 1. Strict energy reference & Fermi-shift contract (zero silent double-subtraction)
-    raw_ref = str(cfg.get("energy_reference", "fermi_relative")).strip().lower()
+    # 1. Resolve physical unit BEFORE energy_reference so phonon/dispersion units (THz, cm^-1) never default to E - E_F
+    raw_energy_unit = cfg.get("energy_unit")
+    raw_y_unit = cfg.get("y_unit")
+    y_unit_explicit = str(raw_y_unit).strip() if (raw_y_unit is not None and str(raw_y_unit).strip()) else ""
+    if raw_energy_unit is not None:
+        energy_unit = str(raw_energy_unit).strip()
+    elif y_unit_explicit:
+        energy_unit = y_unit_explicit
+    else:
+        energy_unit = "eV"
+    if y_unit_explicit and energy_unit and y_unit_explicit != energy_unit:
+        raise ValueError(
+            f"band_structure conflicting y_unit ({y_unit_explicit!r}) and energy_unit ({energy_unit!r}); units must match exactly."
+        )
+    is_non_energy_disp = energy_unit in _NON_ENERGY_DISPERSION_UNITS
+
+    # Strict energy reference & Fermi-shift contract (zero silent double-subtraction)
+    raw_ref_in = cfg.get("energy_reference")
+    if raw_ref_in is None:
+        raw_ref = "as_provided" if is_non_energy_disp else "fermi_relative"
+    else:
+        raw_ref = str(raw_ref_in).strip().lower()
     if raw_ref not in ("fermi_relative", "absolute", "as_provided"):
         raise ValueError(
             f"band_structure energy_reference must be 'fermi_relative', 'absolute', or 'as_provided', got {raw_ref!r}."
+        )
+    if is_non_energy_disp and raw_ref in ("fermi_relative", "absolute"):
+        raise ValueError(
+            f"band_structure non-energy dispersion unit {energy_unit!r} cannot use energy_reference={raw_ref!r}; use 'as_provided'."
         )
     raw_ef = cfg.get("fermi_energy")
     fermi_shift = 0.0
@@ -9075,19 +9132,6 @@ def _compile_band_structure(
                     f"non-zero fermi_energy={raw_ef!r}. Use energy_reference='absolute' to subtract E_F once, or omit fermi_energy."
                 )
 
-    raw_energy_unit = cfg.get("energy_unit")
-    raw_y_unit = cfg.get("y_unit")
-    y_unit_explicit = str(raw_y_unit).strip() if (raw_y_unit is not None and str(raw_y_unit).strip()) else ""
-    if raw_energy_unit is not None:
-        energy_unit = str(raw_energy_unit).strip()
-    elif y_unit_explicit:
-        energy_unit = y_unit_explicit
-    else:
-        energy_unit = "eV"
-    if y_unit_explicit and energy_unit and y_unit_explicit != energy_unit:
-        raise ValueError(
-            f"band_structure conflicting y_unit ({y_unit_explicit!r}) and energy_unit ({energy_unit!r}); units must match exactly."
-        )
     raw_y_lbl = cfg.get("y_label")
     if raw_y_lbl is not None and str(raw_y_lbl).strip():
         y_label_str = str(raw_y_lbl).strip()
@@ -9114,19 +9158,7 @@ def _compile_band_structure(
         k_vals = [float(v) for v in raw_k]
     elif isinstance(cfg.get("series"), list) and cfg["series"] and isinstance(cfg["series"][0], dict) and cfg["series"][0].get("x") is not None:
         k_vals = [float(v) for v in cfg["series"][0]["x"]]
-    if len(k_vals) < 2 or not all(math.isfinite(v) for v in k_vals):
-        raise ValueError("band_structure requires a finite numeric 'k' (or 'x') array of length >= 2.")
-    k_min, k_max = float(min(k_vals)), float(max(k_vals))
-    k_span_raw = k_max - k_min
-    if k_span_raw <= 0.0:
-        raise ValueError(f"band_structure 'k' span must be positive, got [{k_min}, {k_max}].")
-    k_mag_raw = max(abs(k_min), abs(k_max))
-    k_mono_tol = max(1e-12 * k_span_raw, 1e-14 * k_mag_raw)
-    for idx_k in range(len(k_vals) - 1):
-        if k_vals[idx_k + 1] < k_vals[idx_k] - k_mono_tol:
-            raise ValueError(
-                f"band_structure 'k' coordinates must be monotonic non-decreasing (k[{idx_k}]={k_vals[idx_k]} > k[{idx_k+1}]={k_vals[idx_k+1]})."
-            )
+    k_min, k_max = validate_monotonic_k_coords(k_vals)
 
     def _normalize_band_matrix(raw_bands: Any, grp_label: str) -> List[Tuple[str, List[float]]]:
         out_b: List[Tuple[str, List[float]]] = []
