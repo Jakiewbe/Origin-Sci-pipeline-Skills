@@ -2900,10 +2900,7 @@ def _preload_grammar_config_data_impl(
             r"^(?:(?:row|pt|point|step|sample|item|seq)[_\-\s]?(?:index|idx|id|num|no)|index|idx|id|unnamed:\s*\d+|序号|编号)$",
             re.I,
         )
-        _dos_e_col_hdr_re = re.compile(
-            r"^(?:(?:e(?:nergy)?|freq(?:uency)?|omega|wavenumber)(?:[_\-\s]?(?:ev|mev|kev|uev|µev|μev|thz|ghz|mhz|khz|hz|ry|ha|cm\^-1|cm-1|cm⁻¹|ef|rel))?|e\s*-\s*e[_]?f|ν|ω)(?:\s*[\(\[（【［].*[\)\]）】］])?$",
-            re.I,
-        )
+        _dos_e_col_hdr_re = chart_grammar._DOS_ENERGY_COL_HDR_RE
         inp_b = work_cfg.get("input_file")
         if inp_b:
             df_b = _load_plain_tabular_sheet_cached(
@@ -2993,9 +2990,23 @@ def _preload_grammar_config_data_impl(
             if has_inline_series_b:
                 for s_idx_b, s_it_b in enumerate(work_cfg["series"]):
                     if isinstance(s_it_b, dict):
-                        sx_b = s_it_b.get("x") if s_it_b.get("x") is not None else s_it_b.get("k")
-                        if sx_b is not None:
-                            _check_inline_k_matches(sx_b, f"series[{s_idx_b}].x")
+                        for s_lbl_b, s_val_b in (("x", s_it_b.get("x")), ("k", s_it_b.get("k"))):
+                            if s_val_b is not None:
+                                _check_inline_k_matches(s_val_b, f"series[{s_idx_b}].{s_lbl_b}")
+            if isinstance(work_cfg.get("bands"), list):
+                for b_idx_b, b_it_b in enumerate(work_cfg["bands"]):
+                    if isinstance(b_it_b, dict):
+                        for b_lbl_b, b_val_b in (("x", b_it_b.get("x")), ("k", b_it_b.get("k"))):
+                            if b_val_b is not None:
+                                _check_inline_k_matches(b_val_b, f"bands[{b_idx_b}].{b_lbl_b}")
+            if isinstance(work_cfg.get("band_groups"), list):
+                for g_idx_b, g_it_b in enumerate(work_cfg["band_groups"]):
+                    if isinstance(g_it_b, dict) and isinstance(g_it_b.get("bands"), list):
+                        for b_idx_b, b_it_b in enumerate(g_it_b["bands"]):
+                            if isinstance(b_it_b, dict):
+                                for b_lbl_b, b_val_b in (("x", b_it_b.get("x")), ("k", b_it_b.get("k"))):
+                                    if b_val_b is not None:
+                                        _check_inline_k_matches(b_val_b, f"band_groups[{g_idx_b}].bands[{b_idx_b}].{b_lbl_b}")
 
             loaded_band_col_names: List[str] = []
 

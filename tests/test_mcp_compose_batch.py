@@ -726,21 +726,17 @@ def test_round7_mcp_zero_unowned_unlink_receipt_hash_and_native_opju_guards(tmp_
     assert (spw_d / ".unrelated.98765.aabbccdd.tmp.opju").read_bytes() == b"OTHER_PROC_TEMP"
     assert (spw_d / ".sciorigin_delivery.lock").read_bytes() == b"LOCK"
 
-    # 2. Blocker #1 [critical]: render_batch uses O_EXCL + inode/SHA verified cleanup (never deletes concurrently replaced config)
+    # 2. Blocker #1 [critical]: render_batch validates ALL configs in memory BEFORE creating any directory or file!
     orig_sanitize = srv._sanitize_plot_config
     call_count = {"n": 0}
 
-    def _sanitize_replace_first_then_fail(raw_cfg, *, job_dir):
+    def _sanitize_fail_second(raw_cfg, *, job_dir, pending_writes=None):
         call_count["n"] += 1
         if call_count["n"] == 2:
-            # Concurrently replace item_01/task_config.json with different content before item_02 fails
-            p1 = job_dir.parent / "item_01" / "task_config.json"
-            p1.unlink()
-            p1.write_text('{"concurrently_replaced": true}', encoding="utf-8")
             raise srv.McpToolError("ERR_FORBIDDEN_CONFIG_KEY", "simulated item_02 failure")
-        return orig_sanitize(raw_cfg, job_dir=job_dir)
+        return orig_sanitize(raw_cfg, job_dir=job_dir, pending_writes=pending_writes)
 
-    monkeypatch.setattr(srv, "_sanitize_plot_config", _sanitize_replace_first_then_fail)
+    monkeypatch.setattr(srv, "_sanitize_plot_config", _sanitize_fail_second)
     res_rb_race = srv.render_batch(
         configs=[
             {"mode": "line_scatter", "title": "A", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]},
@@ -751,8 +747,7 @@ def test_round7_mcp_zero_unowned_unlink_receipt_hash_and_native_opju_guards(tmp_
         auto_heal=0,
     )
     assert res_rb_race.is_error is True
-    replaced_p = ws_root / "_plots" / "r7-batch-race" / "item_01" / "task_config.json"
-    assert replaced_p.is_file() and replaced_p.read_text(encoding="utf-8") == '{"concurrently_replaced": true}'
+    assert not (ws_root / "_plots" / "r7-batch-race").exists()
     monkeypatch.setattr(srv, "_sanitize_plot_config", orig_sanitize)
 
     # 3. Blocker #2a [high]: opju_committed=True with MISMATCHED output_sha256 MUST return opju_committed=False + ERR_SYNC_LAYOUT_HASH_MISMATCH
@@ -928,3 +923,180 @@ def test_round7_mcp_zero_unowned_unlink_receipt_hash_and_native_opju_guards(tmp_
     )
     pay_pnat_ok = _json.loads(res_pnat_ok.content[0].text)
     assert pay_pnat_ok["opju_rel"] == "_plots/r7-plot-native-ok/NatExact.opju"
+
+
+def test_round8_mcp_kernel_pinned_staging_o_excl_manifests_and_receipt_verification(tmp_path: Path, monkeypatch):
+    import hashlib
+    import json as _json
+
+    scripts_dir = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import origin_native_ops as ono
+
+    srv = _import_server_module_for_offline_tests()
+    in_root = tmp_path / "inputs"
+    ws_root = tmp_path / "ws"
+    in_root.mkdir()
+    ws_root.mkdir()
+    (in_root / "ref.opju").write_bytes(b"R8_REF_OPJU_BYTES")
+    (in_root / "tgt.opju").write_bytes(b"R8_TGT_OPJU_BYTES")
+    (in_root / "custom_theme.json").write_text('{"font_family": "Arial"}', encoding="utf-8")
+    monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
+
+    # 1. Blocker #1 + Suggestion #1: validate_plot_config cleans up BOTH task_config.json AND *_sanitized_*.json via handle!
+    seen_val_dir: dict[str, Any] = {}
+
+    def _inspect_validate_cli(cli_args, **kw):
+        cfg_p = Path(cli_args[1])
+        seen_val_dir["dir"] = cfg_p.parent
+        seen_val_dir["files"] = sorted(p.name for p in cfg_p.parent.iterdir())
+        return {"status": "success", "valid": True}
+
+    monkeypatch.setattr(srv, "_run_cli", _inspect_validate_cli)
+    res_val = srv.validate_plot_config(
+        config={
+            "mode": "line_scatter",
+            "title": "ValClean",
+            "theme_file": "custom_theme.json",
+            "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}],
+        }
+    )
+    assert res_val.is_error is False
+    assert any("_sanitized_" in nm for nm in seen_val_dir["files"])
+    assert not seen_val_dir["dir"].exists()
+
+    # 2. Blocker #1 [critical]: export_compose/sync_layout/export_ppt pin staged copies in kernel (no rmtree -> preserves concurrent file in stage_dir!)
+    stage_checks: dict[str, Any] = {}
+
+    def _probe_stage_pin_and_concurrent(cli_args, **kw):
+        staged_p = Path(cli_args[1])
+        # Drop a concurrent file into stage_dir (MUST NOT be deleted on exit!)
+        concur = staged_p.parent / "concurrent_in_stage.keep"
+        concur.write_bytes(b"CONCURRENT_STAGE_FILE")
+        stage_checks["concur"] = concur
+        stage_checks["staged_p"] = staged_p
+        if os.name == "nt":
+            # Kernel handle blocks concurrent overwrite/unlink/rename of staged file while CLI is running!
+            stage_checks["blocked_write"] = False
+            try:
+                staged_p.write_bytes(b"TAMPER")
+            except PermissionError:
+                stage_checks["blocked_write"] = True
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        out_bytes = b"OK_EXPORT_TIF_BYTES"
+        out_p.write_bytes(out_bytes)
+        return {"status": "success", "output_sha256": hashlib.sha256(out_bytes).hexdigest()}
+
+    monkeypatch.setattr(srv, "_run_cli", _probe_stage_pin_and_concurrent)
+    res_ec_pin = srv.export_compose(project_path="ref.opju", export_id="r8-ec-stage-pin", include_preview=False)
+    assert res_ec_pin.is_error is False
+    assert not stage_checks["staged_p"].exists()
+    assert stage_checks["concur"].read_bytes() == b"CONCURRENT_STAGE_FILE"
+    if os.name == "nt":
+        assert stage_checks["blocked_write"] is True
+
+    # 3. Blocker #1 [critical]: render_batch Phase-1 fails before mkdir (zero *_sanitized_*.json residue) & batch_manifest.json uses O_EXCL!
+    res_b_p1 = srv.render_batch(
+        configs=[
+            {"mode": "line_scatter", "title": "A", "theme_file": "custom_theme.json", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]},
+            {"mode": "line_scatter", "title": "B", "writeback": {"enabled": True}},
+        ],
+        batch_id="r8-batch-phase1-fail",
+        skip_origin=True,
+        auto_heal=0,
+    )
+    assert res_b_p1.is_error is True
+    assert not (ws_root / "_plots" / "r8-batch-phase1-fail").exists()
+
+    def _race_create_batch_manifest(cli_args, **kw):
+        cfg_p = Path(cli_args[1])
+        bdir = cfg_p.parent.parent
+        (bdir / "batch_manifest.json").write_text('{"other_owner": true}', encoding="utf-8")
+        return {"status": "success", "execution_mode": "offline_preview", "items": [{"config": str(cfg_p), "status": "success"}]}
+
+    monkeypatch.setattr(srv, "_run_cli", _race_create_batch_manifest)
+    res_bm_race = srv.render_batch(
+        configs=[{"mode": "line_scatter", "title": "A", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]}],
+        batch_id="r8-batch-manifest-race",
+        skip_origin=True,
+        auto_heal=0,
+    )
+    assert res_bm_race.is_error is True
+    assert _json.loads(res_bm_race.content[0].text)["error_code"] == "ERR_TARGET_EXISTS_PROTECTED"
+    assert (ws_root / "_plots" / "r8-batch-manifest-race" / "batch_manifest.json").read_text(encoding="utf-8") == '{"other_owner": true}'
+
+    # 4. Blocker #2 [high]: sync_layout success path MUST fail if OPJU missing (even without output_sha256), TIFF removed, or TIFF hash tampered!
+    opju_b = b"R8_SYNCED_OPJU_OK"
+    opju_h = hashlib.sha256(opju_b).hexdigest()
+    tif_b = b"R8_SYNCED_TIF_OK"
+    tif_h = hashlib.sha256(tif_b).hexdigest()
+
+    # 4a: Missing OPJU without output_sha256
+    monkeypatch.setattr(srv, "_run_cli", lambda args, **kw: {"status": "success", "opju_committed": True})
+    r_miss_opju = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_id="r8-ok-miss-opju",
+        export_tif=False,
+    )
+    assert r_miss_opju.is_error is True
+    p_mo = _json.loads(r_miss_opju.content[0].text)
+    assert p_mo["error_code"] == "ERR_SYNC_LAYOUT_MISSING_OUTPUT" and p_mo["opju_committed"] is False
+
+    # 4b: Success receipt claims tif_committed=True, but TIFF was removed from disk
+    def _ok_then_tif_missing(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        out_p.write_bytes(opju_b)
+        return {"status": "success", "opju_committed": True, "output_sha256": opju_h, "tif_committed": True, "export_sha256": tif_h}
+
+    monkeypatch.setattr(srv, "_run_cli", _ok_then_tif_missing)
+    r_miss_tif = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_id="r8-ok-miss-tif",
+        export_tif=True,
+    )
+    assert r_miss_tif.is_error is True
+    p_mt = _json.loads(r_miss_tif.content[0].text)
+    assert p_mt["error_code"] == "ERR_SYNC_LAYOUT_MISSING_EXPORT" and p_mt["tif_committed"] is False
+
+    # 4c: Success receipt claims tif_committed=True, but TIFF bytes were replaced (hash mismatch)
+    def _ok_then_tif_tampered(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        tif_p = Path(cli_args[cli_args.index("--export-tif") + 1])
+        out_p.write_bytes(opju_b)
+        tif_p.write_bytes(b"TAMPERED_TIF_BYTES")
+        return {"status": "success", "opju_committed": True, "output_sha256": opju_h, "tif_committed": True, "export_sha256": tif_h}
+
+    monkeypatch.setattr(srv, "_run_cli", _ok_then_tif_tampered)
+    r_bad_tif = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_id="r8-ok-bad-tif",
+        export_tif=True,
+    )
+    assert r_bad_tif.is_error is True
+    p_bt = _json.loads(r_bad_tif.content[0].text)
+    assert p_bt["error_code"] == "ERR_SYNC_LAYOUT_EXPORT_HASH_MISMATCH" and p_bt["tif_committed"] is False
+
+    # 5. Blocker #2 (native pre-commit SHA): _atomic_copy_verified_derived_file returns pre-commit source SHA
+    src_f = tmp_path / "src_atom.bin"
+    dst_f = tmp_path / "dst_atom.bin"
+    src_bytes = b"EXACT_PRECOMMIT_STREAM_BYTES"
+    src_f.write_bytes(src_bytes)
+    dst_ret, pre_sha = ono._atomic_copy_verified_derived_file(src_f, dst_f, label="test_atom", overwrite=False, return_sha256=True)
+    assert dst_ret == dst_f and pre_sha == hashlib.sha256(src_bytes).hexdigest()
+
+    # 6. Blocker #3 [medium]: sync_compose_layout pre-copy PermissionError returns structured error (NO UnboundLocalError!)
+    ref_n = tmp_path / "ref_perm.opju"
+    tgt_n = tmp_path / "tgt_perm.opju"
+    ref_n.write_bytes(b"REF")
+    tgt_n.write_bytes(b"TGT")
+    monkeypatch.setattr(ono, "_copy_verified_source_to_work", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("sharing violation")))
+    r_perm = ono.sync_compose_layout(ref_n, tgt_n, output_opju=tmp_path / "out_perm.opju")
+    assert r_perm["status"] == "error"
+    assert r_perm["opju_committed"] is False
+    assert r_perm["tif_committed"] is False
+    assert "sharing violation" in r_perm["detail"]

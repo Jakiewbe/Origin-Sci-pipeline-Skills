@@ -4257,16 +4257,21 @@ def _atomic_copy_verified_derived_file(
     label: str,
     overwrite: bool = True,
     anchor_dir: Optional[Path] = None,
-) -> Path:
+    return_sha256: bool = False,
+) -> Any:
     """
     Pin the full verified directory chain (blocking concurrent junction swaps in kernel),
-    stage bytes via `O_CREAT | O_EXCL` (never following symlinks), and commit atomically:
+    stage bytes via `O_CREAT | O_EXCL` (never following symlinks) while computing pre-commit
+    SHA-256 directly from the exact written byte stream, and commit atomically:
     - `overwrite=False`: OS-atomic no-overwrite move (`MoveFileExW(..., 0)` / `os.link`) raising `FileExistsError`.
     - `overwrite=True`: rejects leaf reparse point/symlink, then atomically `os.replace`s inside the pinned dir.
     Temp cleanup executes while the directory handles remain pinned.
     """
+    import hashlib as _hashlib
+
     dst_checked = pio.assert_no_symlink_lineage(dst_file, label=label)
     eff_anchor = anchor_dir if anchor_dir is not None else dst_checked.parent
+    h_pre = _hashlib.sha256()
     with _pin_verified_directory_chain(dst_checked.parent, label=label, anchor_dir=eff_anchor) as (
         pinned_dir,
         posix_fd,
@@ -4285,7 +4290,9 @@ def _atomic_copy_verified_derived_file(
                 fd_out = os.open(str(staged_d), open_flags, 0o600)
             staged_created = True
             with os.fdopen(fd_out, "wb") as f_out, open(src_file, "rb") as f_in:
-                shutil.copyfileobj(f_in, f_out, length=1024 * 1024)
+                for chunk in iter(lambda: f_in.read(1024 * 1024), b""):
+                    h_pre.update(chunk)
+                    f_out.write(chunk)
                 f_out.flush()
                 try:
                     os.fsync(f_out.fileno())
@@ -4328,6 +4335,8 @@ def _atomic_copy_verified_derived_file(
                         os.unlink(str(staged_d))
                 except OSError:
                     pass
+    if return_sha256:
+        return dst_checked, h_pre.hexdigest().lower()
     return dst_checked
 
 
@@ -4652,8 +4661,16 @@ def export_compose_opju(
                             out_p, b_dst_i, label="backup_output", overwrite=False, anchor_dir=out_p.parent
                         )
                     )
-                _atomic_copy_verified_derived_file(
-                    produced, out_p, label="output_path", overwrite=overwrite, anchor_dir=out_p.parent
+                if size_px is None:
+                    try:
+                        from PIL import Image as _PILImCheck
+
+                        with _PILImCheck.open(produced) as im_c:
+                            size_px = [int(im_c.width), int(im_c.height)]
+                    except Exception:
+                        size_px = None
+                _, out_sha256 = _atomic_copy_verified_derived_file(
+                    produced, out_p, label="output_path", overwrite=overwrite, anchor_dir=out_p.parent, return_sha256=True
                 )
                 if qa_src_p is not None:
                     qa_target = out_p.parent / "_qa_previews" / f"{out_p.stem}_preview.jpg"
@@ -4679,15 +4696,6 @@ def export_compose_opju(
                     "uff_hygiene_guard": oc.get_last_uff_guard_report(),
                 }
 
-        if size_px is None:
-            try:
-                from PIL import Image as _PILImCheck
-
-                with _PILImCheck.open(out_p) as im_c:
-                    size_px = [int(im_c.width), int(im_c.height)]
-            except Exception:
-                size_px = None
-
         src_sha_after = tc.sha256_file(src_p)
         return {
             "status": "success",
@@ -4698,7 +4706,7 @@ def export_compose_opju(
             "source_opju": str(src_p),
             "source_unchanged": bool(src_sha_after == src_sha_before),
             "output": str(out_p),
-            "output_sha256": tc.sha256_file(out_p),
+            "output_sha256": out_sha256,
             "backup_output": backup_img,
             "dpi": dpi_eff,
             "crop": crop_norm,
@@ -4962,6 +4970,9 @@ def sync_compose_layout(
         out_sha_before = None
     s_state: Dict[str, bool] = {"entered": False}
     opju_committed = False
+    output_sha256: Optional[str] = None
+    tif_committed = False
+    export_sha256: Optional[str] = None
     tmp_dir = Path(tempfile.mkdtemp(prefix="sciorigin_sync_layout_"))
     try:
         work_ref = tmp_dir / f"ref_{ref_p.name}"
@@ -4990,9 +5001,6 @@ def sync_compose_layout(
         tag_mapping_mode = "skipped"
         ref_lay_nm = ""
         tgt_lay_nm = ""
-        output_sha256: Optional[str] = None
-        tif_committed = False
-        export_sha256: Optional[str] = None
 
         with _tracked_origin_session(s_state) as op:
             # 1. Inspect reference LayoutPage read-only
@@ -5306,8 +5314,8 @@ def sync_compose_layout(
                             out_p, b_dst, label="backup_opju", overwrite=False, anchor_dir=out_p.parent
                         )
                     )
-                _atomic_copy_verified_derived_file(
-                    saved_tmp, out_p, label="output_opju", overwrite=overwrite, anchor_dir=out_p.parent
+                _, output_sha256 = _atomic_copy_verified_derived_file(
+                    saved_tmp, out_p, label="output_opju", overwrite=overwrite, anchor_dir=out_p.parent, return_sha256=True
                 )
                 opju_committed = True
             except FileExistsError as exc:
@@ -5328,7 +5336,6 @@ def sync_compose_layout(
                     "opju_committed": bool(opju_committed),
                     "uff_hygiene_guard": uff_guard_sync,
                 }
-            output_sha256 = tc.sha256_file(out_p)
 
         export_res: Optional[Dict[str, Any]] = None
         if export_output is not None and str(export_output).strip():
@@ -5345,6 +5352,7 @@ def sync_compose_layout(
                     tag_size_pt=tag_size_pt,
                     layout_backend="auto",
                     overwrite=overwrite,
+                    expected_src_sha256=output_sha256,
                 )
             except Exception as exp_exc:
                 export_res = {

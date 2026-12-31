@@ -1152,6 +1152,7 @@ def _sanitize_style_json_dict(
     label: str,
     visited: FrozenSet[str],
     depth: int,
+    pending_writes: Optional[List[Tuple[Path, str]]] = None,
 ) -> Dict[str, Any]:
     """Recursively validate and confine nested path/theme/paper_style references inside a style/theme JSON."""
     out: Dict[str, Any] = {}
@@ -1179,6 +1180,7 @@ def _sanitize_style_json_dict(
                             require_dict=(k != "preset_file"),
                             visited=visited,
                             depth=depth + 1,
+                            pending_writes=pending_writes,
                         )
                     )
                 else:
@@ -1200,6 +1202,7 @@ def _sanitize_style_json_dict(
                     label=f"{label}.theme",
                     visited=visited,
                     depth=depth + 1,
+                    pending_writes=pending_writes,
                 )
             else:
                 raise McpToolError("ERR_INVALID_ARGUMENT", f"{label}.{k} must be a non-empty preset or relative path")
@@ -1216,6 +1219,7 @@ def _sanitize_style_json_dict(
                     label=f"{label}.paper_style",
                     visited=visited,
                     depth=depth + 1,
+                    pending_writes=pending_writes,
                 )
             elif isinstance(val, str) and val.strip():
                 sv = val.strip()
@@ -1231,6 +1235,7 @@ def _sanitize_style_json_dict(
                             require_dict=True,
                             visited=visited,
                             depth=depth + 1,
+                            pending_writes=pending_writes,
                         )
                     )
             else:
@@ -1260,6 +1265,7 @@ def _sanitize_style_json_dict(
                     label=f"{label}.{k}",
                     visited=visited,
                     depth=depth + 1,
+                    pending_writes=pending_writes,
                 )
             else:
                 raise McpToolError("ERR_INVALID_ARGUMENT", f"{label}.{k} must be a relative path string")
@@ -1273,6 +1279,7 @@ def _sanitize_style_json_dict(
                 label=f"{label}.{k}",
                 visited=visited,
                 depth=depth,
+                pending_writes=pending_writes,
             )
         else:
             out[k] = val
@@ -1288,6 +1295,7 @@ def _sanitize_style_or_paper_json_file(
     require_dict: bool = True,
     visited: Optional[FrozenSet[str]] = None,
     depth: int = 0,
+    pending_writes: Optional[List[Tuple[Path, str]]] = None,
 ) -> Path:
     """Validate an authorized theme/paper_style JSON file recursively (UTF-8-SIG, cycle/depth bounded) and stage it."""
     if depth >= _MAX_STYLE_JSON_DEPTH:
@@ -1331,10 +1339,15 @@ def _sanitize_style_or_paper_json_file(
         label=label,
         visited=seen | {norm_key},
         depth=depth,
+        pending_writes=pending_writes,
     )
     safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("._-") or "style"
     staged = job_dir / f"{safe_stem}_sanitized_{uuid.uuid4().hex[:8]}.json"
-    staged.write_text(json.dumps(sanitized_obj, indent=2, ensure_ascii=False), encoding="utf-8")
+    serialized = json.dumps(sanitized_obj, indent=2, ensure_ascii=False)
+    if pending_writes is not None:
+        pending_writes.append((staged, serialized))
+    else:
+        _write_file_exclusive_only(staged, serialized)
     return staged
 
 
@@ -1344,6 +1357,7 @@ def _sanitize_plot_config_node(
     job_dir: Path,
     parent_key: str = "",
     grandparent_key: str = "",
+    pending_writes: Optional[List[Tuple[Path, str]]] = None,
 ) -> Any:
     if isinstance(node, dict):
         out: Dict[str, Any] = {}
@@ -1374,6 +1388,7 @@ def _sanitize_plot_config_node(
                                 job_dir=job_dir,
                                 label=k,
                                 require_dict=(k != "preset_file"),
+                                pending_writes=pending_writes,
                             )
                         )
                     else:
@@ -1386,7 +1401,9 @@ def _sanitize_plot_config_node(
 
             if k == "paper_style":
                 if isinstance(val, dict):
-                    out[k] = _sanitize_plot_config_node(val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key)
+                    out[k] = _sanitize_plot_config_node(
+                        val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+                    )
                 elif isinstance(val, str) and val.strip():
                     sv = val.strip()
                     if _is_builtin_preset_name(sv):
@@ -1399,6 +1416,7 @@ def _sanitize_plot_config_node(
                                 job_dir=job_dir,
                                 label="paper_style",
                                 require_dict=True,
+                                pending_writes=pending_writes,
                             )
                         )
                 elif val is None:
@@ -1409,7 +1427,9 @@ def _sanitize_plot_config_node(
 
             if k in ("template", "theme"):
                 if isinstance(val, dict):
-                    out[k] = _sanitize_plot_config_node(val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key)
+                    out[k] = _sanitize_plot_config_node(
+                        val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+                    )
                 elif isinstance(val, str) and val.strip():
                     sv = val.strip()
                     if k == "theme" and _is_builtin_preset_name(sv):
@@ -1422,6 +1442,7 @@ def _sanitize_plot_config_node(
                                 job_dir=job_dir,
                                 label="theme",
                                 require_dict=True,
+                                pending_writes=pending_writes,
                             )
                         )
                     else:
@@ -1477,24 +1498,37 @@ def _sanitize_plot_config_node(
                             )
                         else:
                             mixed_items.append(
-                                _sanitize_plot_config_node(item, job_dir=job_dir, parent_key=k, grandparent_key=parent_key)
+                                _sanitize_plot_config_node(
+                                    item, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+                                )
                             )
                     out[k] = mixed_items
                 else:
-                    out[k] = _sanitize_plot_config_node(val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key)
+                    out[k] = _sanitize_plot_config_node(
+                        val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+                    )
                 continue
 
-            out[k] = _sanitize_plot_config_node(val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key)
+            out[k] = _sanitize_plot_config_node(
+                val, job_dir=job_dir, parent_key=k, grandparent_key=parent_key, pending_writes=pending_writes
+            )
         return out
     if isinstance(node, list):
         return [
-            _sanitize_plot_config_node(it, job_dir=job_dir, parent_key=parent_key, grandparent_key=grandparent_key)
+            _sanitize_plot_config_node(
+                it, job_dir=job_dir, parent_key=parent_key, grandparent_key=grandparent_key, pending_writes=pending_writes
+            )
             for it in node
         ]
     return node
 
 
-def _sanitize_plot_config(cfg: Any, *, job_dir: Path) -> Dict[str, Any]:
+def _sanitize_plot_config(
+    cfg: Any,
+    *,
+    job_dir: Path,
+    pending_writes: Optional[List[Tuple[Path, str]]] = None,
+) -> Dict[str, Any]:
     if not isinstance(cfg, dict) or not cfg:
         raise McpToolError("ERR_INVALID_ARGUMENT", "config must be a non-empty JSON object")
     try:
@@ -1503,7 +1537,7 @@ def _sanitize_plot_config(cfg: Any, *, job_dir: Path) -> Dict[str, Any]:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"config is not JSON-serialisable: {exc}") from exc
     if raw_bytes > _MAX_CONFIG_BYTES:
         raise McpToolError("ERR_INVALID_ARGUMENT", f"config exceeds maximum size ({_MAX_CONFIG_BYTES} bytes)")
-    sanitized = _sanitize_plot_config_node(cfg, job_dir=job_dir)
+    sanitized = _sanitize_plot_config_node(cfg, job_dir=job_dir, pending_writes=pending_writes)
     sanitized["output_dir"] = str(job_dir)
     return sanitized
 
@@ -1585,15 +1619,15 @@ def _resolve_opju_from_run_payload(job_dir: Path, payload: Dict[str, Any]) -> Op
     return None
 
 
-def _write_file_exclusive_tracked(path: Path, text: str) -> Tuple[Path, int, int, str]:
-    """Create a regular file exclusively via `O_CREAT | O_EXCL` and return `(path, st_dev, st_ino, sha256)`."""
+def _write_file_exclusive_only(path: Path, text: str) -> None:
+    """Create a regular file strictly via `O_CREAT | O_EXCL` (never truncates a concurrently created file or symlink)."""
     raw = text.encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_BINARY"):
-        flags |= os.O_BINARY
-    fd = os.open(str(path), flags, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = os.fstat(fd)
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError as exc:
+        raise McpToolError("ERR_TARGET_EXISTS_PROTECTED", f"refusing to overwrite existing file '{path.name}'") from exc
+    try:
         mv = memoryview(raw)
         written = 0
         while written < len(mv):
@@ -1603,25 +1637,247 @@ def _write_file_exclusive_tracked(path: Path, text: str) -> Tuple[Path, int, int
             written += n
     finally:
         os.close(fd)
-    return path, int(st.st_dev), int(st.st_ino), hashlib.sha256(raw).hexdigest()
 
 
-def _unlink_owned_tracked_file(rec: Optional[Tuple[Path, int, int, str]]) -> None:
-    """Unlink a file ONLY if `lstat` proves it is the exact regular file `(st_dev, st_ino)` + SHA-256 we created."""
-    if rec is None:
+class _OwnedPinnedFile:
+    """Kernel-handle-pinned exclusive file object with zero path-based unlink TOCTOU.
+    - On Windows: created via `CreateFileW(CREATE_NEW, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT)`,
+      stepped down to a read-only `FILE_SHARE_READ` handle blocking concurrent write/rename/delete
+      while readers read normally, and deleted strictly by handle via `ReOpenFile(DELETE)` +
+      `SetFileInformationByHandle(FileDispositionInfo)` without resolving the filesystem path again.
+    - On POSIX: created via `dir_fd` + `O_CREAT | O_EXCL | O_NOFOLLOW` and unlinked via `dir_fd` only
+      after verifying `(st_dev, st_ino)`.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        win_handle: Optional[int] = None,
+        posix_dir_fd: Optional[int] = None,
+        posix_id: Optional[Tuple[int, int]] = None,
+    ) -> None:
+        self.path = path
+        self._win_handle = win_handle
+        self._posix_dir_fd = posix_dir_fd
+        self._posix_id = posix_id
+        self._closed = False
+
+    def release_keep(self) -> None:
+        """Close the pinning handle while keeping the committed file on disk."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._win_handle is not None:
+            k32 = _get_win32_k32()
+            k32.CloseHandle(self._win_handle)
+            self._win_handle = None
+        if self._posix_dir_fd is not None:
+            try:
+                os.close(self._posix_dir_fd)
+            except OSError:
+                pass
+            self._posix_dir_fd = None
+
+    def delete_and_close(self) -> None:
+        """Atomically delete ONLY the exact kernel file object we created (zero path-based unlink on Windows)."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._win_handle is not None:
+            h_pin = self._win_handle
+            self._win_handle = None
+            _win32_delete_pinned_handle(h_pin)
+            return
+        if self._posix_dir_fd is not None:
+            dfd = self._posix_dir_fd
+            self._posix_dir_fd = None
+            try:
+                if self._posix_id is not None:
+                    st = os.stat(self.path.name, dir_fd=dfd, follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode) and (int(st.st_dev), int(st.st_ino)) == self._posix_id:
+                        os.unlink(self.path.name, dir_fd=dfd)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+
+
+_WIN32_K32_CACHE: Any = None
+
+
+def _get_win32_k32() -> Any:
+    global _WIN32_K32_CACHE
+    if _WIN32_K32_CACHE is None:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.ReOpenFile.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+        k32.ReOpenFile.restype = wintypes.HANDLE
+        k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, wintypes.INT, wintypes.LPVOID, wintypes.DWORD]
+        k32.SetFileInformationByHandle.restype = wintypes.BOOL
+        k32.WriteFile.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPCVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        k32.WriteFile.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        _WIN32_K32_CACHE = k32
+    return _WIN32_K32_CACHE
+
+
+def _win32_delete_pinned_handle(h_pin: int) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = _get_win32_k32()
+    invalid_h = ctypes.c_void_p(-1).value
+    GENERIC_READ = 0x80000000
+    DELETE = 0x00010000
+    FILE_SHARE_READ = 0x00000001
+    FILE_SHARE_DELETE = 0x00000004
+    FileDispositionInfo = 4
+
+    class _FILE_DISPOSITION_INFO(ctypes.Structure):
+        _fields_ = [("DeleteFile", wintypes.BOOLEAN)]
+
+    h_br = k32.ReOpenFile(h_pin, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0)
+    k32.CloseHandle(h_pin)
+    if h_br == invalid_h or not h_br:
         return
-    path, exp_dev, exp_ino, exp_sha = rec
+    h_del = k32.ReOpenFile(h_br, DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, 0)
+    if h_del != invalid_h and h_del:
+        info = _FILE_DISPOSITION_INFO(True)
+        k32.SetFileInformationByHandle(h_del, FileDispositionInfo, ctypes.byref(info), ctypes.sizeof(info))
+        k32.CloseHandle(h_del)
+    k32.CloseHandle(h_br)
+
+
+def _create_pinned_exclusive_from_chunks(path: Path, chunks: Any) -> Tuple[_OwnedPinnedFile, str]:
+    """Create `path` exclusively, stream `chunks`, compute SHA-256, and return a kernel-pinned handle."""
+    h = hashlib.sha256()
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = _get_win32_k32()
+        invalid_h = ctypes.c_void_p(-1).value
+        GENERIC_READ = 0x80000000
+        GENERIC_WRITE = 0x40000000
+        FILE_SHARE_READ = 0x00000001
+        FILE_SHARE_WRITE = 0x00000002
+        CREATE_NEW = 1
+        FILE_ATTRIBUTE_NORMAL = 0x00000080
+        FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+        h_w = k32.CreateFileW(
+            str(path),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ,
+            None,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        if h_w == invalid_h or not h_w:
+            err = ctypes.get_last_error()
+            if err in (80, 183):
+                raise FileExistsError(f"file already exists: {path.name}")
+            raise OSError(f"CreateFileW failed for {path.name} (winerr={err})")
+        try:
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                h.update(chunk)
+                mv = memoryview(chunk)
+                pos = 0
+                while pos < len(mv):
+                    part = bytes(mv[pos:])
+                    nw = wintypes.DWORD(0)
+                    if not k32.WriteFile(h_w, part, len(part), ctypes.byref(nw), None):
+                        raise OSError(f"WriteFile failed for {path.name} (winerr={ctypes.get_last_error()})")
+                    if nw.value <= 0:
+                        raise OSError(f"short WriteFile for {path.name}")
+                    pos += int(nw.value)
+            h_m1 = k32.ReOpenFile(h_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
+            if h_m1 == invalid_h or not h_m1:
+                raise OSError(f"ReOpenFile(step1) failed for {path.name} (winerr={ctypes.get_last_error()})")
+            k32.CloseHandle(h_w)
+            h_w = 0
+            h_pin = k32.ReOpenFile(h_m1, GENERIC_READ, FILE_SHARE_READ, 0)
+            if h_pin == invalid_h or not h_pin:
+                _win32_delete_pinned_handle(h_m1)
+                raise OSError(f"ReOpenFile(pin) failed for {path.name} (winerr={ctypes.get_last_error()})")
+            k32.CloseHandle(h_m1)
+            return _OwnedPinnedFile(path, win_handle=int(h_pin)), h.hexdigest().lower()
+        except Exception:
+            if h_w:
+                h_m_err = k32.ReOpenFile(h_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
+                k32.CloseHandle(h_w)
+                if h_m_err != invalid_h and h_m_err:
+                    _win32_delete_pinned_handle(int(h_m_err))
+            raise
+
+    dfd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    created = False
+    file_id: Optional[Tuple[int, int]] = None
     try:
-        st = os.lstat(str(path))
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return
-        if int(st.st_dev) != exp_dev or int(st.st_ino) != exp_ino:
-            return
-        if hashlib.sha256(path.read_bytes()).hexdigest() != exp_sha:
-            return
-        path.unlink()
-    except OSError:
-        pass
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path.name, flags, 0o600, dir_fd=dfd)
+        created = True
+        try:
+            st = os.fstat(fd)
+            file_id = (int(st.st_dev), int(st.st_ino))
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                h.update(chunk)
+                mv = memoryview(chunk)
+                written = 0
+                while written < len(mv):
+                    n = os.write(fd, mv[written:])
+                    if n <= 0:
+                        raise OSError(f"short write for {path.name}")
+                    written += n
+        finally:
+            os.close(fd)
+        return _OwnedPinnedFile(path, posix_dir_fd=dfd, posix_id=file_id), h.hexdigest().lower()
+    except Exception:
+        if created and file_id is not None:
+            try:
+                st_cur = os.stat(path.name, dir_fd=dfd, follow_symlinks=False)
+                if stat.S_ISREG(st_cur.st_mode) and (int(st_cur.st_dev), int(st_cur.st_ino)) == file_id:
+                    os.unlink(path.name, dir_fd=dfd)
+            except OSError:
+                pass
+        try:
+            os.close(dfd)
+        except OSError:
+            pass
+        raise
+
+
+def _create_pinned_exclusive_text(path: Path, text: str) -> _OwnedPinnedFile:
+    pf, _ = _create_pinned_exclusive_from_chunks(path, (text.encode("utf-8"),))
+    return pf
 
 
 class StrictMCPServer(MCPServer):
@@ -2215,7 +2471,7 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
     params = {"journal_spec": js, "mode": config.get("mode") if isinstance(config, dict) else None}
     val_dir: Optional[Path] = None
     val_dir_created = False
-    val_cfg_rec: Optional[Tuple[Path, int, int, str]] = None
+    val_pins: List[_OwnedPinnedFile] = []
     try:
         ws_root = _workspace_root()
         roots = _input_roots()
@@ -2223,11 +2479,14 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
         if js:
             js = _validate_id(js, "journal_spec")
         val_dir = plots_root / f"_val_{uuid.uuid4().hex[:10]}"
+        pending_val_files: List[Tuple[Path, str]] = []
+        sanitized_cfg = _sanitize_plot_config(config, job_dir=val_dir, pending_writes=pending_val_files)
         val_dir.mkdir(parents=True, exist_ok=False)
         val_dir_created = True
-        sanitized_cfg = _sanitize_plot_config(config, job_dir=val_dir)
+        for p_dst, p_txt in pending_val_files:
+            val_pins.append(_create_pinned_exclusive_text(p_dst, p_txt))
         cfg_path = val_dir / "task_config.json"
-        val_cfg_rec = _write_file_exclusive_tracked(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False))
+        val_pins.append(_create_pinned_exclusive_text(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False)))
         cli_args = ["validate", str(cfg_path)]
         if js:
             cli_args.extend(["--journal-spec", js])
@@ -2238,7 +2497,8 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
     except Exception as exc:  # pragma: no cover - defensive
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="validate_plot_config", params=params, t0=t0)
     finally:
-        _unlink_owned_tracked_file(val_cfg_rec)
+        for pf in reversed(val_pins):
+            pf.delete_and_close()
         if val_dir_created and val_dir is not None:
             try:
                 val_dir.rmdir()
@@ -2298,23 +2558,31 @@ def render_plot(
         except ValueError as exc:
             raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"plot job {jid!r} escapes plots root") from exc
 
+        # Phase 1: Validate & sanitize 100% in memory BEFORE creating job_dir or writing any file.
+        pending_plot_files: List[Tuple[Path, str]] = []
+        sanitized_cfg = _sanitize_plot_config(config, job_dir=job_dir, pending_writes=pending_plot_files)
+
         try:
             job_dir.mkdir(parents=False, exist_ok=False)
         except FileExistsError:
             raise McpToolError("ERR_JOB_EXISTS", f"plot job {jid!r} already exists; use a new job_id or omit it") from None
 
-        cfg_rec: Optional[Tuple[Path, int, int, str]] = None
+        plot_pins: List[_OwnedPinnedFile] = []
         try:
-            sanitized_cfg = _sanitize_plot_config(config, job_dir=job_dir)
+            for p_dst, p_txt in pending_plot_files:
+                plot_pins.append(_create_pinned_exclusive_text(p_dst, p_txt))
             cfg_path = job_dir / "task_config.json"
-            cfg_rec = _write_file_exclusive_tracked(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False))
+            plot_pins.append(_create_pinned_exclusive_text(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False)))
         except Exception:
-            _unlink_owned_tracked_file(cfg_rec)
+            for pf in reversed(plot_pins):
+                pf.delete_and_close()
             try:
                 job_dir.rmdir()
             except OSError:
                 pass
             raise
+        for pf in plot_pins:
+            pf.release_keep()
 
         cli_args = ["run", str(cfg_path), "--auto-heal", str(auto_heal)]
         if js:
@@ -2351,7 +2619,7 @@ def render_plot(
             "previews_rel": previews_ws_rel,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        (job_dir / "plot_manifest.json").write_text(json.dumps(manifest_rec, indent=2, ensure_ascii=False), encoding="utf-8")
+        _write_file_exclusive_only(job_dir / "plot_manifest.json", json.dumps(manifest_rec, indent=2, ensure_ascii=False))
 
         payload["plot_job_id"] = jid
         payload["opju_rel"] = opju_rel
@@ -2446,56 +2714,50 @@ def _stage_verified_opju_copy(
     expected_sha256: Optional[str] = None,
     allowed_roots: Tuple[Path, ...] = (),
     label: str = "source project",
+    pins_out: Optional[List[_OwnedPinnedFile]] = None,
 ) -> Tuple[Path, str]:
-    """Single-pass symlink-checked + handle-verified copy + SHA-256 verification into a private per-call staging file."""
+    """Single-pass symlink-checked + handle-verified copy + SHA-256 verification into a kernel-pinned staging file."""
     _assert_no_symlink_components(src, label)
     safe_lbl = re.sub(r"[^A-Za-z0-9_]+", "_", label).strip("_")[:24] or "src"
     staged_dst = stage_dir / f"{safe_lbl}_{uuid.uuid4().hex[:8]}{src.suffix.lower()}"
     in_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    out_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    h = hashlib.sha256()
     try:
         fd_in = os.open(str(src), in_flags)
     except OSError as exc:
         raise McpToolError("ERR_SOURCE_NOT_FOUND", f"cannot open {label}: {exc}") from exc
-    staged_created = False
+    pinned: Optional[_OwnedPinnedFile] = None
     try:
         st = os.fstat(fd_in)
         if not stat.S_ISREG(st.st_mode):
             raise McpToolError("ERR_SOURCE_NOT_FOUND", f"{label} is not a regular file")
         if allowed_roots:
             _verify_open_fd_under_roots(fd_in, allowed_roots, label)
-        fd_out = os.open(str(staged_dst), out_flags, 0o600)
-        staged_created = True
-        with os.fdopen(fd_in, "rb") as fin, os.fdopen(fd_out, "wb") as fout:
+        with os.fdopen(fd_in, "rb") as fin:
             fd_in = -1
-            for chunk in iter(lambda: fin.read(262144), b""):
-                h.update(chunk)
-                fout.write(chunk)
+            pinned, actual_sha = _create_pinned_exclusive_from_chunks(
+                staged_dst, iter(lambda: fin.read(262144), b"")
+            )
     except Exception:
         if fd_in >= 0:
             try:
                 os.close(fd_in)
             except OSError:
                 pass
-        if staged_created:
-            try:
-                staged_dst.unlink()
-            except OSError:
-                pass
+        if pinned is not None:
+            pinned.delete_and_close()
         raise
-    actual_sha = h.hexdigest().lower()
     if expected_sha256 is not None:
         exp_sha = str(expected_sha256).strip().lower()
         if not exp_sha or not hmac.compare_digest(actual_sha, exp_sha):
-            try:
-                staged_dst.unlink()
-            except OSError:
-                pass
+            pinned.delete_and_close()
             raise McpToolError(
                 "ERR_REVISION_TAMPERED",
                 f"{label} hash mismatch ({actual_sha[:12]} != {exp_sha[:12]})",
             )
+    if pins_out is not None:
+        pins_out.append(pinned)
+    else:
+        pinned.release_keep()
     return staged_dst, actual_sha
 
 
@@ -2508,6 +2770,7 @@ def _resolve_opju_source_arg(
     revision: str = "",
     label_prefix: str = "",
     stage_dir: Optional[Path] = None,
+    pins_out: Optional[List[_OwnedPinnedFile]] = None,
 ) -> Tuple[Path, str]:
     staged_src, stem, _sha = _resolve_opju_source_staged(
         ws_root,
@@ -2517,6 +2780,7 @@ def _resolve_opju_source_arg(
         revision=revision,
         label_prefix=label_prefix,
         stage_dir=stage_dir,
+        pins_out=pins_out,
     )
     return staged_src, stem
 
@@ -2530,8 +2794,9 @@ def _resolve_opju_source_staged(
     revision: str = "",
     label_prefix: str = "",
     stage_dir: Optional[Path] = None,
+    pins_out: Optional[List[_OwnedPinnedFile]] = None,
 ) -> Tuple[Path, str, Optional[str]]:
-    """Resolve exactly one of `project_path`, `plot_job_id`, or `workspace_id` (+ optional `revision`) to a confined, ledger-verified `.opju/.opj`, optionally snapshotting via single-pass copy+hash into `stage_dir`."""
+    """Resolve exactly one of `project_path`, `plot_job_id`, or `workspace_id` (+ optional `revision`) to a confined, ledger-verified `.opju/.opj`, optionally snapshotting via single-pass kernel-pinned copy+hash into `stage_dir`."""
     pp = str(project_path or "").strip()
     pjid = str(plot_job_id or "").strip()
     wid_in = str(workspace_id or "").strip()
@@ -2547,7 +2812,7 @@ def _resolve_opju_source_staged(
         src = _resolve_input_project(pp)
         if stage_dir is not None:
             staged, actual_sha = _stage_verified_opju_copy(
-                src, stage_dir, allowed_roots=tuple(_input_roots()), label=f"{pfx}project"
+                src, stage_dir, allowed_roots=tuple(_input_roots()), label=f"{pfx}project", pins_out=pins_out
             )
             return staged, Path(pp).stem, actual_sha
         return src, Path(pp).stem, None
@@ -2579,7 +2844,7 @@ def _resolve_opju_source_staged(
         src = _assert_under_input_roots(str(cand))
         if stage_dir is not None:
             staged, actual_sha = _stage_verified_opju_copy(
-                src, stage_dir, allowed_roots=(job_dir.resolve(),), label=f"{pfx}plot_job"
+                src, stage_dir, allowed_roots=(job_dir.resolve(),), label=f"{pfx}plot_job", pins_out=pins_out
             )
             return staged, pjid, actual_sha
         return src, pjid, None
@@ -2641,6 +2906,7 @@ def _resolve_opju_source_staged(
             expected_sha256=recorded_sha,
             allowed_roots=(rev_dir.resolve(),),
             label=f"{pfx}revision_{rev}",
+            pins_out=pins_out,
         )
         return staged, f"{wid}_{rev}", actual_sha
     actual_sha = _sha256_file_mcp(src).lower()
@@ -2706,27 +2972,35 @@ def render_batch(
         except ValueError as exc:
             raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"batch {bid!r} escapes plots root") from exc
 
+        # Phase 1: Validate & sanitize ALL batch configs 100% in memory BEFORE creating any directory or file.
+        prepared_items: List[Tuple[Path, Dict[str, Any], List[Tuple[Path, str]]]] = []
+        for idx, raw_cfg in enumerate(configs):
+            item_dir = batch_dir / f"item_{idx + 1:02d}"
+            item_pending: List[Tuple[Path, str]] = []
+            sanitized_cfg = _sanitize_plot_config(raw_cfg, job_dir=item_dir, pending_writes=item_pending)
+            prepared_items.append((item_dir, sanitized_cfg, item_pending))
+
         try:
             batch_dir.mkdir(parents=False, exist_ok=False)
         except FileExistsError:
             raise McpToolError("ERR_JOB_EXISTS", f"batch {bid!r} already exists; use a new batch_id or omit it") from None
 
         cfg_paths: List[Path] = []
-        cfg_recs: List[Tuple[Path, int, int, str]] = []
+        batch_pins: List[_OwnedPinnedFile] = []
         item_dirs: List[Path] = []
         try:
-            for idx, raw_cfg in enumerate(configs):
-                item_dir = batch_dir / f"item_{idx + 1:02d}"
+            for item_dir, sanitized_cfg, item_pending in prepared_items:
                 item_dir.mkdir(parents=False, exist_ok=False)
                 item_dirs.append(item_dir)
-                sanitized_cfg = _sanitize_plot_config(raw_cfg, job_dir=item_dir)
+                for p_dst, p_txt in item_pending:
+                    batch_pins.append(_create_pinned_exclusive_text(p_dst, p_txt))
                 cfg_p = item_dir / "task_config.json"
-                cfg_recs.append(_write_file_exclusive_tracked(cfg_p, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False)))
+                batch_pins.append(_create_pinned_exclusive_text(cfg_p, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False)))
                 cfg_paths.append(cfg_p)
         except Exception:
-            # Remove ONLY exact O_EXCL+inode+SHA verified files and empty directories created by this call.
-            for created_rec in reversed(cfg_recs):
-                _unlink_owned_tracked_file(created_rec)
+            # Kernel-handle deletion of ONLY exact files we created + empty-dir rmdir (zero path-based unlink TOCTOU).
+            for pf in reversed(batch_pins):
+                pf.delete_and_close()
             for created_dir in reversed(item_dirs):
                 try:
                     created_dir.rmdir()
@@ -2737,6 +3011,8 @@ def render_batch(
             except OSError:
                 pass
             raise
+        for pf in batch_pins:
+            pf.release_keep()
 
         cli_args = ["run-batch"] + [str(p) for p in cfg_paths] + ["--auto-heal", str(auto_heal)]
         if js:
@@ -2795,7 +3071,7 @@ def render_batch(
             "not_run": not_run,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        (batch_dir / "batch_manifest.json").write_text(json.dumps(manifest_rec, indent=2, ensure_ascii=False), encoding="utf-8")
+        _write_file_exclusive_only(batch_dir / "batch_manifest.json", json.dumps(manifest_rec, indent=2, ensure_ascii=False))
         return _tool_result(payload, tool="render_batch", params=params, t0=t0, relativize_roots=(ws_root, roots))
     except McpToolError as exc:
         return _tool_error(exc.code, exc.detail, tool="render_batch", params=params, t0=t0)
@@ -2907,6 +3183,7 @@ def export_compose(
         out_dir = eroot / eid
         stage_dir = eroot / f".stage_compose_{uuid.uuid4().hex[:10]}"
         stage_dir_created = False
+        stage_pins: List[_OwnedPinnedFile] = []
         out_dir_created = False
         out_img: Optional[Path] = None
         try:
@@ -2923,6 +3200,7 @@ def export_compose(
                     workspace_id=workspace_id,
                     revision=revision,
                     stage_dir=stage_dir,
+                    pins_out=stage_pins,
                 )
                 out_dir.mkdir(parents=False, exist_ok=False)
                 out_dir_created = True
@@ -2960,14 +3238,41 @@ def export_compose(
                 _cleanup_export_dir_safe(out_dir)
             raise
         finally:
+            for pf in reversed(stage_pins):
+                pf.delete_and_close()
             if stage_dir_created:
-                shutil.rmtree(stage_dir, ignore_errors=True)
+                try:
+                    stage_dir.rmdir()
+                except OSError:
+                    pass
 
         assert out_img is not None
 
         if payload.get("status") != "success":
             _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        if not (out_img.exists() and not out_img.is_symlink() and out_img.is_file() and out_img.stat().st_size > 0):
+            miss_ec = dict(payload)
+            miss_ec["status"] = "error"
+            miss_ec["error_code"] = "ERR_EXPORT_MISSING_OUTPUT"
+            miss_ec["detail"] = f"Expected export output '{out_img.name}' is missing or empty after CLI success."
+            miss_ec["export_id"] = eid
+            return _tool_result(miss_ec, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
+        exp_ec_sha = str(payload.get("output_sha256") or "").strip().lower()
+        if exp_ec_sha:
+            ec_sha_ok = False
+            try:
+                ec_sha_ok = hmac.compare_digest(hashlib.sha256(out_img.read_bytes()).hexdigest().lower(), exp_ec_sha)
+            except OSError:
+                ec_sha_ok = False
+            if not ec_sha_ok:
+                bad_ec = dict(payload)
+                bad_ec["status"] = "error"
+                bad_ec["error_code"] = "ERR_EXPORT_HASH_MISMATCH"
+                bad_ec["detail"] = f"Export output '{out_img.name}' failed SHA-256 verification against native receipt."
+                bad_ec["export_id"] = eid
+                return _tool_result(bad_ec, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         ws_real = ws_root.resolve()
         payload["export_id"] = eid
@@ -3080,6 +3385,7 @@ def sync_layout(
         out_dir = eroot / eid
         stage_dir = eroot / f".stage_sync_{uuid.uuid4().hex[:10]}"
         stage_dir_created = False
+        stage_pins: List[_OwnedPinnedFile] = []
         out_dir_created = False
         out_opju: Optional[Path] = None
         out_tif: Optional[Path] = None
@@ -3148,10 +3454,12 @@ def sync_layout(
                         return _tool_result(bad_pay, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
                 exp_tif_sha = str(err_payload.get("export_sha256") or "").strip().lower()
+                if not exp_tif_sha and isinstance(err_payload.get("export"), dict):
+                    exp_tif_sha = str(err_payload["export"].get("output_sha256") or "").strip().lower()
                 tif_hash_ok = True
                 if tif_present and out_tif is not None and exp_tif_sha:
                     try:
-                        tif_hash_ok = hashlib.sha256(out_tif.read_bytes()).hexdigest().lower() == exp_tif_sha
+                        tif_hash_ok = hmac.compare_digest(hashlib.sha256(out_tif.read_bytes()).hexdigest().lower(), exp_tif_sha)
                     except OSError:
                         tif_hash_ok = False
                 # Require explicit native `tif_committed is True` (never attribute a concurrent TIFF on disk as committed!)
@@ -3219,6 +3527,7 @@ def sync_layout(
                     revision=reference_revision,
                     label_prefix="reference",
                     stage_dir=stage_dir,
+                    pins_out=stage_pins,
                 )
                 tgt_src, tgt_stem, tgt_sha = _resolve_opju_source_staged(
                     ws_root,
@@ -3228,6 +3537,7 @@ def sync_layout(
                     revision=target_revision,
                     label_prefix="target",
                     stage_dir=stage_dir,
+                    pins_out=stage_pins,
                 )
                 out_dir.mkdir(parents=False, exist_ok=False)
                 out_dir_created = True
@@ -3291,8 +3601,13 @@ def sync_layout(
                 _cleanup_export_dir_safe(out_dir)
             raise
         finally:
+            for pf in reversed(stage_pins):
+                pf.delete_and_close()
             if stage_dir_created:
-                shutil.rmtree(stage_dir, ignore_errors=True)
+                try:
+                    stage_dir.rmdir()
+                except OSError:
+                    pass
 
         assert out_opju is not None and out_tif is not None
         if payload.get("status") != "success":
@@ -3302,44 +3617,100 @@ def sync_layout(
             _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
+        # Unified final receipt verification on success path (never trust status="success" without verifying disk & hashes!)
+        if payload.get("opju_committed") is False or not _is_committed_file(out_opju):
+            miss_ok = dict(payload)
+            miss_ok["status"] = "error"
+            miss_ok["error_code"] = "ERR_SYNC_LAYOUT_MISSING_OUTPUT"
+            miss_ok["detail"] = f"Synced output '{out_opju.name}' is missing or empty after CLI success."
+            miss_ok["opju_committed"] = False
+            miss_ok["tif_committed"] = False
+            miss_ok["commit_status"] = "missing_artifact"
+            miss_ok["partial_success"] = False
+            miss_ok["export_id"] = eid
+            miss_ok.pop("output_opju_rel", None)
+            miss_ok.pop("export_tif_rel", None)
+            return _tool_result(miss_ok, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
         exp_sha_ok = str(payload.get("output_sha256") or "").strip().lower()
         if exp_sha_ok:
             ok_sha_match = False
-            if _is_committed_file(out_opju):
-                try:
-                    ok_sha_match = hashlib.sha256(out_opju.read_bytes()).hexdigest().lower() == exp_sha_ok
-                except OSError:
-                    ok_sha_match = False
+            try:
+                ok_sha_match = hmac.compare_digest(hashlib.sha256(out_opju.read_bytes()).hexdigest().lower(), exp_sha_ok)
+            except OSError:
+                ok_sha_match = False
             if not ok_sha_match:
                 bad_ok = dict(payload)
                 bad_ok["status"] = "error"
                 bad_ok["error_code"] = "ERR_SYNC_LAYOUT_HASH_MISMATCH"
+                bad_ok["detail"] = f"Synced output '{out_opju.name}' failed SHA-256 verification against native receipt."
                 bad_ok["opju_committed"] = False
                 bad_ok["tif_committed"] = False
                 bad_ok["commit_status"] = "hash_mismatch"
                 bad_ok["partial_success"] = False
                 bad_ok["export_id"] = eid
+                bad_ok["existing_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+                bad_ok.pop("output_opju_rel", None)
+                bad_ok.pop("export_tif_rel", None)
                 return _tool_result(bad_ok, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         payload["export_id"] = eid
-        if _is_committed_file(out_opju):
-            payload["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
-        tif_ok_receipt = (
-            payload.get("tif_committed") is True
-            or (isinstance(payload.get("export"), dict) and payload["export"].get("status") == "success")
-        )
-        if export_tif and _is_committed_file(out_tif) and tif_ok_receipt:
+        payload["opju_committed"] = True
+        payload["commit_status"] = "committed"
+        payload["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+        if export_tif:
+            tif_ok_receipt = (
+                payload.get("tif_committed") is True
+                or (isinstance(payload.get("export"), dict) and payload["export"].get("status") == "success")
+            )
+            if not _is_committed_file(out_tif):
+                miss_tif = dict(payload)
+                miss_tif["status"] = "error"
+                miss_tif["error_code"] = "ERR_SYNC_LAYOUT_MISSING_EXPORT"
+                miss_tif["detail"] = (
+                    f"Synced .opju verified, but requested TIFF '{out_tif.name}' is missing or empty on disk."
+                )
+                miss_tif["tif_committed"] = False
+                miss_tif["partial_success"] = True
+                miss_tif.pop("export_tif_rel", None)
+                return _tool_result(miss_tif, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+            if not tif_ok_receipt:
+                unv_tif = dict(payload)
+                unv_tif["status"] = "error"
+                unv_tif["error_code"] = "ERR_SYNC_LAYOUT_EXPORT_UNVERIFIED"
+                unv_tif["detail"] = (
+                    f"Synced .opju verified, but TIFF '{out_tif.name}' lacks explicit native commit confirmation."
+                )
+                unv_tif["tif_committed"] = None
+                unv_tif["export_tif_present"] = True
+                unv_tif["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+                unv_tif["partial_success"] = True
+                unv_tif.pop("export_tif_rel", None)
+                return _tool_result(unv_tif, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
             exp_tif_sha_ok = str(payload.get("export_sha256") or "").strip().lower()
-            tif_ok_sha = True
+            if not exp_tif_sha_ok and isinstance(payload.get("export"), dict):
+                exp_tif_sha_ok = str(payload["export"].get("output_sha256") or "").strip().lower()
             if exp_tif_sha_ok:
+                tif_ok_sha = False
                 try:
-                    tif_ok_sha = hashlib.sha256(out_tif.read_bytes()).hexdigest().lower() == exp_tif_sha_ok
+                    tif_ok_sha = hmac.compare_digest(hashlib.sha256(out_tif.read_bytes()).hexdigest().lower(), exp_tif_sha_ok)
                 except OSError:
                     tif_ok_sha = False
-            if tif_ok_sha:
-                payload["export_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
-            else:
-                payload["tif_committed"] = False
+                if not tif_ok_sha:
+                    bad_tif = dict(payload)
+                    bad_tif["status"] = "error"
+                    bad_tif["error_code"] = "ERR_SYNC_LAYOUT_EXPORT_HASH_MISMATCH"
+                    bad_tif["detail"] = (
+                        f"Synced .opju verified, but exported TIFF '{out_tif.name}' failed SHA-256 verification."
+                    )
+                    bad_tif["tif_committed"] = False
+                    bad_tif["export_tif_present"] = True
+                    bad_tif["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+                    bad_tif["partial_success"] = True
+                    bad_tif.pop("export_tif_rel", None)
+                    return _tool_result(bad_tif, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+            payload["tif_committed"] = True
+            payload["export_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
         return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
     except McpToolError as exc:
         return _tool_error(exc.code, exc.detail, tool="sync_layout", params=params, t0=t0)
@@ -3414,6 +3785,7 @@ def export_ppt(
         out_dir = eroot / eid
         stage_dir = eroot / f".stage_ppt_{uuid.uuid4().hex[:10]}"
         stage_dir_created = False
+        stage_pins: List[_OwnedPinnedFile] = []
         out_dir_created = False
         out_pptx: Optional[Path] = None
         try:
@@ -3430,6 +3802,7 @@ def export_ppt(
                     workspace_id=wid_in,
                     revision=rev_in,
                     stage_dir=stage_dir,
+                    pins_out=stage_pins,
                 )
                 tpl_resolved: Optional[Path] = None
                 if tpl_in:
@@ -3459,14 +3832,27 @@ def export_ppt(
                 _cleanup_export_dir_safe(out_dir)
             raise
         finally:
+            for pf in reversed(stage_pins):
+                pf.delete_and_close()
             if stage_dir_created:
-                shutil.rmtree(stage_dir, ignore_errors=True)
+                try:
+                    stage_dir.rmdir()
+                except OSError:
+                    pass
 
         assert out_pptx is not None
 
         if payload.get("status") != "success":
             _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+        if not (out_pptx.exists() and not out_pptx.is_symlink() and out_pptx.is_file() and out_pptx.stat().st_size > 0):
+            miss_ppt = dict(payload)
+            miss_ppt["status"] = "error"
+            miss_ppt["error_code"] = "ERR_EXPORT_MISSING_OUTPUT"
+            miss_ppt["detail"] = f"Expected PPTX output '{out_pptx.name}' is missing or empty after CLI success."
+            miss_ppt["export_id"] = eid
+            return _tool_result(miss_ppt, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         payload["export_id"] = eid
         if out_pptx.is_file():

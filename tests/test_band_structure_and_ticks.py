@@ -2093,3 +2093,83 @@ def test_round7_invariants_unified_units_coord_inference_inline_precedence_and_e
     )
     xb_sq, yb_sq, _ = ornd._resolve_1d_equal_aspect_bounds_and_step(p_eq_sq, [10.0, 80.0], [10.0, 40.0], target_ratio=4.0 / 3.0)
     assert xb_sq == (0.0, 100.0) and yb_sq == (0.0, 75.0)
+
+
+def test_round8_invariants_unit_ssot_nested_xk_and_equal_aspect_tick_envelope(tmp_path: Path):
+    import origin_renderer as ornd
+
+    # 1. Blocker #4a: DOS tables with Hartree, kJ/mol, GeV suffixes pick Energy col (never swap with Total!) & detect unit conflict
+    p_b_ev8 = tmp_path / "b_ev8.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (eV)": [-1.0, -0.5, -1.0], "CB (eV)": [1.0, 0.8, 1.0]}).to_csv(p_b_ev8, index=False)
+    for col_hdr, exp_u in (("Energy_Hartree", "Hartree"), ("Energy_kJ/mol", "kJ/mol"), ("Energy_GeV", "GeV")):
+        p_d_u = tmp_path / f"dos_{exp_u.replace('/', '_')}.csv"
+        pd.DataFrame({"Total": [3.0, 4.0, 5.0], col_hdr: [-1.0, 0.0, 1.0]}).to_csv(p_d_u, index=False)
+        pre_u, _, _, _ = rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / f"o_r8_{exp_u.replace('/', '_')}"),
+                "input_file": str(p_b_ev8),
+                "dos": {"input_file": str(p_d_u)},
+            },
+            [],
+        )
+        assert np.allclose(pre_u["dos"]["energy"], [-1.0, 0.0, 1.0])
+        assert pre_u["dos"]["series"][0]["name"] == "Total"
+        assert np.allclose(pre_u["dos"]["series"][0]["values"], [3.0, 4.0, 5.0])
+        assert pre_u["dos"]["energy_unit"] == exp_u
+        with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+            cg.compile_config_to_figure_spec(pre_u)
+
+    # 2. Blocker #4b: VB_J/CB_J and VB_mJ/CB_mJ infer 'J'/'mJ' and MUST NOT report bogus bandgap_ev=300
+    for u_s in ("J", "mJ"):
+        fig_j = cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "k": [0.0, 0.5, 1.0],
+                "bands": {f"VB_{u_s}": [-100.0, -100.0, -150.0], f"CB_{u_s}": [200.0, 200.0, 250.0]},
+                "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 0}, "cbm": {"band": 1, "row": 0}},
+            }
+        )
+        assert fig_j.panels[0].y1_axis.unit == u_s
+        assert abs(fig_j.summary_metrics["bandgap"] - 300.0) < 1e-12
+        assert fig_j.meta["bandgap"]["unit"] == u_s
+        assert "bandgap_ev" not in fig_j.summary_metrics
+
+    # 3. Blocker #5: Nested band curve specifying conflicting x=[0, 1] and k=[1, 0] rejected in series, bands, and band_groups!
+    for bad_nested in (
+        {"mode": "band_structure", "k": [0.0, 1.0], "series": [{"name": "S", "x": [0.0, 1.0], "k": [1.0, 0.0], "y": [2.0, 3.0]}]},
+        {"mode": "band_structure", "k": [0.0, 1.0], "bands": [{"name": "B", "x": [0.0, 1.0], "k": [1.0, 0.0], "y": [2.0, 3.0]}]},
+        {
+            "mode": "band_structure",
+            "k": [0.0, 1.0],
+            "band_groups": [{"name": "Up", "bands": [{"name": "G", "x": [0.0, 1.0], "k": [1.0, 0.0], "y": [2.0, 3.0]}]}],
+        },
+    ):
+        with pytest.raises(ValueError, match="do not match shared k-path"):
+            cg.compile_config_to_figure_spec(bad_nested)
+
+    p_b2 = tmp_path / "b2_k.csv"
+    pd.DataFrame({"k": [0.0, 1.0], "VB": [-1.0, -0.5]}).to_csv(p_b2, index=False)
+    with pytest.raises(ValueError, match="mismatched k-coordinates"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r8_nxk"),
+                "input_file": str(p_b2),
+                "series": [{"name": "S", "x": [0.0, 1.0], "k": [1.0, 0.0], "y": [2.0, 3.0]}],
+            },
+            [],
+        )
+
+    # 4. Blocker #8: equal_aspect auto-range (limits=None) MUST NOT clip explicit y_ticks=[0, 500, 1500] to 900!
+    p_eq_auto_tk = cg.PanelSpec(
+        panel_id="eq_auto_1500",
+        equal_aspect=True,
+        x_axis=cg.AxisSpec(which="x"),
+        y1_axis=cg.AxisSpec(which="y1", tick_positions=[0.0, 500.0, 1500.0], tick_labels=["0", "500", "1500"]),
+        layers=[cg.LayerSpec(layer_id="l_a15", mark="line_scatter", series=[cg.SeriesSpec(name="s", x=[0.0, 1.0], y=[0.0, 1.0])])],
+    )
+    xb_a15, yb_a15, _ = ornd._resolve_1d_equal_aspect_bounds_and_step(p_eq_auto_tk, [0.0, 1.0], [0.0, 1.0], target_ratio=4.0 / 3.0)
+    assert yb_a15[0] <= 0.0 and yb_a15[1] >= 1500.0
+    assert xb_a15[0] <= 0.0 and xb_a15[1] >= 1.0
+    assert abs(((xb_a15[1] - xb_a15[0]) / (yb_a15[1] - yb_a15[0])) - (4.0 / 3.0)) < 1e-6

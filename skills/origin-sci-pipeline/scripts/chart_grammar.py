@@ -6564,13 +6564,27 @@ def _compile_roc_pr_curve(
             and len(rec_seq) == len(prec_seq)
         )
 
-    def _curve_pos_rate(rec_m: Dict[str, Any]) -> float:
+    def _curve_pos_rate(rec_m: Dict[str, Any]) -> Optional[float]:
         raw_pr = rec_m.get("pos_rate")
-        return float(raw_pr) if (raw_pr is not None and math.isfinite(float(raw_pr))) else 0.5
+        if raw_pr is None or isinstance(raw_pr, bool):
+            return None
+        val_pr = float(raw_pr)
+        return val_pr if math.isfinite(val_pr) else None
 
-    all_pr_rates = [_curve_pos_rate(rec_m) for rec_m in curves_list] if curves_list else [0.5]
+    known_pr_items = [
+        (i_b, rec_b, pr_b)
+        for i_b, rec_b in enumerate(curves_list)
+        for pr_b in (_curve_pos_rate(rec_b),)
+        if pr_b is not None
+    ]
+    known_pr_rates = [pr_b for _, _, pr_b in known_pr_items]
     has_heterogeneous_pr_rates = bool(
-        curve_kind == "pr" and len(all_pr_rates) >= 2 and (max(all_pr_rates) - min(all_pr_rates)) > 1e-12
+        curve_kind == "pr"
+        and known_pr_items
+        and (
+            len(known_pr_items) < len(curves_list)
+            or (len(known_pr_rates) >= 2 and (max(known_pr_rates) - min(known_pr_rates)) > 1e-12)
+        )
     )
 
     # Select highest-performing model by AUROC (for ROC) or genuine AUPRC (for PR; never mix ROC-only fallback AUROC into PR ranking).
@@ -6668,6 +6682,12 @@ def _compile_roc_pr_curve(
                 xv, yv, shade_lo, shade_hi = _insert_baseline_crossings(xv, yv, lambda x_v: x_v)
             else:
                 pos_r_b = _curve_pos_rate(c_rec)
+                if pos_r_b is None:
+                    raise ValueError(
+                        f"roc_pr_curve(curve_kind='pr'): precomputed PR model {m_nm!r} requires explicit "
+                        "'pos_rate' or both 'n_pos' and 'n_neg' (or raw 'y_true'+'y_score') to compute gain shading "
+                        "above prevalence baseline; refusing to fabricate 0.5."
+                    )
                 xv, yv, shade_lo, shade_hi = _insert_baseline_crossings(xv, yv, lambda _x_v, _pr=pos_r_b: _pr)
         series_specs.append(
             SeriesSpec(
@@ -6725,8 +6745,7 @@ def _compile_roc_pr_curve(
             )
     else:
         if has_heterogeneous_pr_rates:
-            for idx_b, c_rec_b in enumerate(curves_list):
-                m_pr = _curve_pos_rate(c_rec_b)
+            for idx_b, c_rec_b, m_pr in known_pr_items:
                 m_nm_b = str(c_rec_b.get("name", norm_models[idx_b]["name"]))
                 m_col_b = ot.normalize_hex(str(c_rec_b.get("color") or norm_models[idx_b]["color"]))
                 series_specs.append(
@@ -6741,8 +6760,8 @@ def _compile_roc_pr_curve(
                         meta={"skip_legend": True, "is_chance_line": True, "baseline_for": m_nm_b, "pos_rate": m_pr},
                     )
                 )
-        else:
-            pos_rate = all_pr_rates[0] if all_pr_rates else 0.5
+        elif known_pr_rates:
+            pos_rate = known_pr_rates[0]
             series_specs.append(
                 SeriesSpec(
                     name="Baseline",
@@ -8719,11 +8738,15 @@ def _compile_parity_residual_plot(
         for i, s in enumerate(top_series_in):
             if not isinstance(s, dict):
                 continue
+            sx_cur = _as_float_list(s.get("x"), "x")
+            sy_cur = _as_float_list(s.get("y"), "y")
+            if sx_cur is None and x_main is not None and (sy_cur is None or len(x_main) == len(sy_cur)):
+                sx_cur = list(x_main)
             top_series.append(
                 SeriesSpec(
                     name=str(s.get("name") or f"Series {i+1}"),
-                    x=_as_float_list(s.get("x"), "x"),
-                    y=_as_float_list(s.get("y"), "y"),
+                    x=sx_cur,
+                    y=sy_cur,
                     y_err=_as_float_list(s.get("y_err"), "y_err"),
                     y_low=_as_float_list(s.get("y_low"), "y_low"),
                     y_high=_as_float_list(s.get("y_high"), "y_high"),
@@ -8795,6 +8818,17 @@ def _compile_parity_residual_plot(
                 "parity_residual_plot specifies conflicting top-level 'y_fit' alongside 'series'; "
                 "plotted curves and fit metrics must share one source of truth."
             )
+        if x_main is not None and s0_x is not None and not _arr_matches(x_main, s0_x):
+            raise ValueError(
+                "parity_residual_plot specifies conflicting top-level 'x' alongside 'series'; "
+                "plotted curves and residuals must share one X grid."
+            )
+        # Materialize implicit 1-based row indices when top curves omit X (matching origin_renderer & plotter!)
+        for s_top in top_series:
+            if s_top.x is None and s_top.y is not None and len(s_top.y) > 0:
+                s_top.x = [float(i_r + 1) for i_r in range(len(s_top.y))]
+        s0_x = list(top_series[0].x) if (top_series and top_series[0].x is not None) else None
+        s1_x = list(top_series[1].x) if (len(top_series) >= 2 and top_series[1].x is not None) else None
         if len(top_series) >= 2:
             if s0_y is not None and s1_y is not None and len(s0_y) == len(s1_y):
                 if s0_x is not None and s1_x is not None and _arr_matches(s0_x, s1_x):
@@ -9217,25 +9251,65 @@ _NON_UNIT_QUALIFIER_RE = re.compile(
     r"^(?:n\s*=\s*\d+|rep(?:licate)?\s*\d*|trial\s*\d*|run\s*\d*|control|ctrl|sample|group|ref|avg|mean|sd|se|std|err)$",
     re.IGNORECASE,
 )
-_PHYSICAL_UNIT_SUFFIX_RE = re.compile(
-    r"^(?P<base>.+?)[_\-\s]+(?P<unit>"
-    r"states/(?:meV|keV|MeV|GeV|ueV|µeV|μeV|eV|THz|GHz|MHz|kHz|Hz|cm\^-1|cm-1|cm⁻¹|mev|kev|uev|ev|thz|ghz|mhz|khz|hz)"
-    r"|kJ/mol|kcal/mol|Hartree|cm\^-1|cm-1|cm⁻¹"
-    r"|meV|keV|MeV|GeV|ueV|µeV|μeV|eV|THz|GHz|MHz|kHz|Hz|Ry|Ha"
-    r"|mev|kev|uev|ev|thz|ghz|mhz|khz|hz"
-    r")$"
+_ENERGY_PHYSICAL_UNITS: Tuple[str, ...] = (
+    "Hartree",
+    "kcal/mol",
+    "kJ/mol",
+    "meV",
+    "keV",
+    "MeV",
+    "GeV",
+    "ueV",
+    "µeV",
+    "μeV",
+    "eV",
+    "Ry",
+    "Ha",
+    "mJ",
+    "J",
 )
+_DISPERSION_PHYSICAL_UNITS: Tuple[str, ...] = (
+    "cm^-1",
+    "cm-1",
+    "cm⁻¹",
+    "THz",
+    "GHz",
+    "MHz",
+    "kHz",
+    "Hz",
+)
+_ALL_PHYSICAL_SUFFIX_UNITS: Tuple[str, ...] = _ENERGY_PHYSICAL_UNITS + _DISPERSION_PHYSICAL_UNITS
+# Multi-character lowercase aliases safe for suffix parsing (excludes single-letter `j` so `band_j` stays an index label).
 _LOWERCASE_SUFFIX_UNIT_NORM: Dict[str, str] = {
+    "hartree": "Hartree",
+    "kcal/mol": "kcal/mol",
+    "kj/mol": "kJ/mol",
     "ev": "eV",
     "mev": "meV",
     "kev": "keV",
+    "gev": "GeV",
     "uev": "µeV",
+    "ry": "Ry",
+    "ha": "Ha",
     "thz": "THz",
     "ghz": "GHz",
     "mhz": "MHz",
     "khz": "kHz",
     "hz": "Hz",
 }
+_SUFFIX_UNIT_ALT_EXACT = "|".join(
+    re.escape(u) for u in sorted(set(_ALL_PHYSICAL_SUFFIX_UNITS) | set(_LOWERCASE_SUFFIX_UNIT_NORM.keys()), key=len, reverse=True)
+)
+_PHYSICAL_UNIT_SUFFIX_RE = re.compile(
+    rf"^(?P<base>.+?)[_\-\s]+(?P<unit>states/(?:{_SUFFIX_UNIT_ALT_EXACT})|(?:{_SUFFIX_UNIT_ALT_EXACT}))$"
+)
+_DOS_ENERGY_UNIT_ALT_CI = "|".join(
+    re.escape(u) for u in sorted(set(_ALL_PHYSICAL_SUFFIX_UNITS) | {"ef", "rel"}, key=len, reverse=True)
+)
+_DOS_ENERGY_COL_HDR_RE = re.compile(
+    rf"^(?:(?:e(?:nergy)?|freq(?:uency)?|omega|wavenumber)(?:[_\-\s]+(?:{_DOS_ENERGY_UNIT_ALT_CI}))?|e\s*-\s*e[_]?f|ν|ω)(?:\s*[\(\[（【［].*[\)\]）】］])?$",
+    re.I,
+)
 
 
 def canonicalize_unit_key(raw_unit: Optional[str]) -> str:
@@ -9438,7 +9512,7 @@ def _compile_band_structure(
             y_label_str = "Frequency"
         elif energy_unit in ("cm^-1", "cm-1", "cm⁻¹"):
             y_label_str = "Wavenumber"
-        elif energy_unit in ("", "eV", "meV", "keV", "MeV", "µeV", "μeV", "ueV", "J", "mJ", "Ry", "Ha", "Hartree", "kcal/mol", "kJ/mol"):
+        elif energy_unit in ("", *_ENERGY_PHYSICAL_UNITS):
             y_label_str = "Energy"
         else:
             y_label_str = "Value"
@@ -9456,8 +9530,10 @@ def _compile_band_structure(
     k_vals: List[float] = []
     if raw_k is not None:
         k_vals = [float(v) for v in raw_k]
-    elif isinstance(cfg.get("series"), list) and cfg["series"] and isinstance(cfg["series"][0], dict) and cfg["series"][0].get("x") is not None:
-        k_vals = [float(v) for v in cfg["series"][0]["x"]]
+    elif isinstance(cfg.get("series"), list) and cfg["series"] and isinstance(cfg["series"][0], dict):
+        s0_k_src = cfg["series"][0].get("x") if cfg["series"][0].get("x") is not None else cfg["series"][0].get("k")
+        if s0_k_src is not None:
+            k_vals = [float(v) for v in s0_k_src]
     k_min, k_max = validate_monotonic_k_coords(k_vals)
 
     k_span_s = abs(k_max - k_min)
@@ -9480,16 +9556,16 @@ def _compile_band_structure(
                 for b_i, b_it in enumerate(raw_bands):
                     if not isinstance(b_it, dict):
                         raise TypeError(f"band_structure band[{b_i}] in '{grp_label}' must be a dict.")
-                    bx_raw = b_it.get("x") if b_it.get("x") is not None else b_it.get("k")
-                    if bx_raw is not None:
-                        bx_chk = [float(v) for v in bx_raw]
-                        if len(bx_chk) != len(k_vals) or any(
-                            (not math.isfinite(a)) or abs(a - b) > k_cmp_tol_s for a, b in zip(bx_chk, k_vals)
-                        ):
-                            raise ValueError(
-                                f"band_structure band[{b_i}] in '{grp_label}' x-coordinates do not match shared k-path; "
-                                "all bands must share identical finite k-coordinates."
-                            )
+                    for bx_lbl, bx_raw in (("x", b_it.get("x")), ("k", b_it.get("k"))):
+                        if bx_raw is not None:
+                            bx_chk = [float(v) for v in bx_raw]
+                            if len(bx_chk) != len(k_vals) or any(
+                                (not math.isfinite(a)) or abs(a - b) > k_cmp_tol_s for a, b in zip(bx_chk, k_vals)
+                            ):
+                                raise ValueError(
+                                    f"band_structure band[{b_i}] in '{grp_label}' {bx_lbl}-coordinates do not match shared k-path; "
+                                    "all bands must share identical finite k-coordinates."
+                                )
                     arr = [float(v) - fermi_shift for v in (b_it.get("y") or b_it.get("energies") or [])]
                     if len(arr) != len(k_vals):
                         raise ValueError(
@@ -9756,6 +9832,8 @@ def _compile_band_structure(
                 eg_ev_conv = eg_val * 1e3
             elif _unit_key_exact == "MeV":
                 eg_ev_conv = eg_val * 1e6
+            elif _unit_key_exact == "GeV":
+                eg_ev_conv = eg_val * 1e9
             elif _unit_key_exact == "ueV":
                 eg_ev_conv = eg_val * 1e-6
 

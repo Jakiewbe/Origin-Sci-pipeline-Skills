@@ -278,18 +278,33 @@ def _resolve_1d_equal_aspect_bounds_and_step(
     user_step = panel.x_axis.major_step or panel.y1_axis.major_step
     xs_eff = [float(v) for v in xs if v is not None and math.isfinite(float(v))]
     ys_eff = [float(v) for v in ys if v is not None and math.isfinite(float(v))]
-    x_tp_eq = getattr(panel.x_axis, "tick_positions", None)
+    x_tp_eq = [
+        float(v)
+        for v in (getattr(panel.x_axis, "tick_positions", None) or [])
+        if v is not None and math.isfinite(float(v))
+    ]
     if x_tp_eq:
-        xs_eff.extend(float(v) for v in x_tp_eq if v is not None and math.isfinite(float(v)))
-    y_tp_eq = getattr(panel.y1_axis, "tick_positions", None)
+        xs_eff.extend(x_tp_eq)
+    y_tp_eq = [
+        float(v)
+        for v in (getattr(panel.y1_axis, "tick_positions", None) or [])
+        if v is not None and math.isfinite(float(v))
+    ]
     if y_tp_eq:
-        ys_eff.extend(float(v) for v in y_tp_eq if v is not None and math.isfinite(float(v)))
+        ys_eff.extend(y_tp_eq)
 
     if x_lim_in is None and y_lim_in is None:
         has_neg_eq = (bool(xs_eff) and min(xs_eff) < 0.0) or (bool(ys_eff) and min(ys_eff) < 0.0)
         if not has_neg_eq:
             if abs(target_ratio - (4.0 / 3.0)) <= 0.03:
                 xb, yb, st = cg.compute_isometric_4_3_bounds(xs_eff, ys_eff)
+                # Explicit quantitative tick_positions are hard boundary requirements — NEVER allow Nyquist high-Y cap to clip them!
+                req_x_tp = max(x_tp_eq) if x_tp_eq else 0.0
+                req_y_tp = max(y_tp_eq) if y_tp_eq else 0.0
+                if (x_tp_eq and xb[1] < req_x_tp - 1e-12) or (y_tp_eq and yb[1] < req_y_tp - 1e-12):
+                    st = cg.pick_iso_4_3_step(max(xb[1], req_x_tp), max(yb[1], req_y_tp))
+                    xb = (0.0, round(4.0 * st, 6))
+                    yb = (0.0, round(3.0 * st, 6))
                 return xb, yb, (float(user_step) if (user_step and user_step > 0) else st)
             max_x_e = max(xs_eff, default=1.0)
             max_y_e = max(ys_eff, default=1.0)

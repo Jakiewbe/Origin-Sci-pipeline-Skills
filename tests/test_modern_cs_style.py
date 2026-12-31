@@ -468,6 +468,8 @@ def test_round7_parity_x_mismatch_pr_reverse_ties_and_exact_crossing_shade():
                     "tpr": [0.0, 0.8, 1.0],
                     "recall": [1.0, 1.0, 0.5, 0.5, 0.0],
                     "precision": [0.5, 2.0 / 3.0, 0.5, 1.0, 1.0],
+                    "n_pos": 2,
+                    "n_neg": 2,
                 },
                 {
                     "name": "RunnerUp",
@@ -475,6 +477,7 @@ def test_round7_parity_x_mismatch_pr_reverse_ties_and_exact_crossing_shade():
                     "tpr": [0.0, 0.8, 1.0],
                     "recall": [0.0, 1.0],
                     "precision": [0.77, 0.77],
+                    "pos_rate": 0.5,
                 },
             ],
         }
@@ -522,3 +525,113 @@ def test_round7_parity_x_mismatch_pr_reverse_ties_and_exact_crossing_shade():
     assert bool(np.all(hi_r >= xs_r - 1e-12))
     # Crossing between (0.2, 0.6) and (0.5, 0.2) with y=x occurs at x = 22/70? Solve 0.6 - (4/3)(x - 0.2) = x -> (7/3)x = 13/15 -> x = 13/35!
     assert any(abs(v - (13.0 / 35.0)) < 1e-12 for v in xs_r)
+
+
+def test_round8_parity_top_x_implicit_index_and_pr_prevalence_parity():
+    import numpy as np
+
+    # 1. Blocker #6a: top-level x=[1, 2, 3] with series providing only y inherits shared X cleanly (no empty min() crash!)
+    topx_spec = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "x": [1.0, 2.0, 3.0],
+            "series": [
+                {"name": "Obs", "y": [2.0, 4.0, 6.0]},
+                {"name": "Fit", "y": [1.0, 2.0, 3.0]},
+            ],
+        }
+    )
+    assert topx_spec.panels[0].layers[0].series[0].x == [1.0, 2.0, 3.0]
+    assert topx_spec.panels[1].layers[0].series[0].x == [1.0, 2.0, 3.0]
+    assert topx_spec.panels[1].layers[0].series[0].y == [1.0, 2.0, 3.0]
+    assert "rmse" in topx_spec.summary_metrics
+
+    # 2. Blocker #6b: series omitting explicit X uses implicit row index [1, 2, 3]; misaligned x_residual=[10, 20, 30] suppressed & x_lim covers both!
+    imp_mis = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "series": [
+                {"name": "Obs", "y": [2.0, 4.0, 6.0]},
+                {"name": "Fit", "y": [1.0, 2.0, 3.0]},
+            ],
+            "x_residual": [10.0, 20.0, 30.0],
+            "y_residual": [1.0, 2.0, 3.0],
+        }
+    )
+    assert "rmse" not in imp_mis.summary_metrics
+    assert "mae" not in imp_mis.summary_metrics
+    assert "r2" not in imp_mis.summary_metrics
+    assert not any(g.kind == "text" for g in imp_mis.panels[0].guides)
+    assert imp_mis.panels[0].x_axis.limits[0] <= 1.0 and imp_mis.panels[0].x_axis.limits[1] >= 30.0
+
+    with pytest.raises(ValueError, match="explicit 'x_residual' does not match"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "series": [
+                    {"name": "Obs", "y": [2.0, 4.0, 6.0]},
+                    {"name": "Fit", "y": [1.0, 2.0, 3.0]},
+                ],
+                "x_residual": [10.0, 20.0, 30.0],
+            }
+        )
+
+    # 3. Blocker #7: Precomputed PR curve never fabricates 0.5 baseline; raw labels vs explicit counts/pos_rate give exact 0.375 shaded area
+    raw_1pos3neg = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "pr",
+            "fill_top_model": True,
+            "models": [{"name": "Raw", "y_true": [1, 0, 0, 0], "y_score": [0.5, 0.5, 0.5, 0.5]}],
+        }
+    )
+    s_raw = raw_1pos3neg.panels[0].layers[0].series[0]
+    area_raw = float(np.trapezoid(np.asarray(s_raw.y_high) - np.asarray(s_raw.y_low), np.asarray(s_raw.x)) if hasattr(np, "trapezoid") else np.trapz(np.asarray(s_raw.y_high) - np.asarray(s_raw.y_low), np.asarray(s_raw.x)))
+    assert abs(float(s_raw.meta["auprc"]) - 0.625) < 1e-12
+    assert abs(area_raw - 0.375) < 1e-12
+
+    for extra_prev in ({"n_pos": 1, "n_neg": 3}, {"pos_rate": 0.25}):
+        pre_eq = cg.compile_config_to_figure_spec(
+            {
+                "mode": "roc_pr_curve",
+                "curve_kind": "pr",
+                "fill_top_model": True,
+                "models": [
+                    {
+                        "name": "PreEq",
+                        "fpr": [0.0, 1.0],
+                        "tpr": [0.0, 1.0],
+                        "recall": [0.0, 1.0],
+                        "precision": [1.0, 0.25],
+                        **extra_prev,
+                    }
+                ],
+            }
+        )
+        s_pre = pre_eq.panels[0].layers[0].series[0]
+        area_pre = float(np.trapezoid(np.asarray(s_pre.y_high) - np.asarray(s_pre.y_low), np.asarray(s_pre.x)) if hasattr(np, "trapezoid") else np.trapz(np.asarray(s_pre.y_high) - np.asarray(s_pre.y_low), np.asarray(s_pre.x)))
+        assert abs(float(s_pre.meta["auprc"]) - 0.625) < 1e-12
+        assert abs(area_pre - 0.375) < 1e-12
+
+    # Without pos_rate / n_pos+n_neg: gain shading MUST fail fast (refuse to fabricate 0.5 baseline!), and unshaded omits fake 0.5 baseline
+    with pytest.raises(ValueError, match="refusing to fabricate 0.5"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "roc_pr_curve",
+                "curve_kind": "pr",
+                "fill_top_model": True,
+                "models": [{"name": "NoPrev", "fpr": [0.0, 1.0], "tpr": [0.0, 1.0], "recall": [0.0, 1.0], "precision": [1.0, 0.25]}],
+            }
+        )
+
+    pre_noshade = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "pr",
+            "models": [{"name": "NoPrev", "fpr": [0.0, 1.0], "tpr": [0.0, 1.0], "recall": [0.0, 1.0], "precision": [1.0, 0.25]}],
+        }
+    )
+    assert abs(float(pre_noshade.panels[0].layers[0].series[0].meta["auprc"]) - 0.625) < 1e-12
+    assert not any(s.meta.get("is_chance_line") for s in pre_noshade.panels[0].layers[0].series)

@@ -1425,10 +1425,22 @@ def compute_roc_pr_curves(
                 fpr_c = np.r_[fpr_c, 1.0]
                 tpr_c = np.r_[tpr_c, 1.0]
 
+            has_explicit_counts = (cfg.get("n_pos") is not None) and (cfg.get("n_neg") is not None)
             n_pos = int(cfg.get("n_pos", 100))
             n_neg = int(cfg.get("n_neg", 100))
             if n_pos <= 0 or n_neg <= 0:
                 raise ValueError(f"Precomputed ROC model {name!r} requires positive n_pos and n_neg.")
+            raw_pos_rate = cfg.get("pos_rate")
+            if raw_pos_rate is not None:
+                if isinstance(raw_pos_rate, bool):
+                    raise ValueError(f"Precomputed model {name!r} 'pos_rate' must be numeric in [0, 1], got {raw_pos_rate!r}.")
+                pos_rate_val: Optional[float] = float(raw_pos_rate)
+                if not math.isfinite(pos_rate_val) or not (0.0 <= pos_rate_val <= 1.0):
+                    raise ValueError(f"Precomputed model {name!r} 'pos_rate' must be in [0, 1], got {raw_pos_rate!r}.")
+            elif has_explicit_counts:
+                pos_rate_val = float(n_pos / float(n_pos + n_neg))
+            else:
+                pos_rate_val = None
 
             auroc = float(np.clip(_trapz_1d(tpr_c, fpr_c), 0.0, 1.0))
             se_auc, ci_lo, ci_hi, z_stat, p_val = _hanley_mcneil_ci(auroc, n_pos, n_neg, conf_level=conf_level)
@@ -1478,7 +1490,7 @@ def compute_roc_pr_curves(
                 rec_list = None
                 prec_list = None
 
-            pos_rate = float(n_pos / float(n_pos + n_neg))
+            pos_rate = pos_rate_val
             curves.append(
                 {
                     "name": name,
