@@ -620,13 +620,8 @@ def cmd_scan(args: argparse.Namespace) -> Dict[str, Any]:
     return _get_parsers().scan_directory(args.target)
 
 
-_HEADER_UNIT_RE = re.compile(
-    r"^(.*?)\s*(?:\(([^()]{1,36})\)|\[([^\[\]]{1,36})\]|（([^（）]{1,36})）|【([^【】]{1,36})】)\s*$"
-)
-_NON_UNIT_QUALIFIER_RE = re.compile(
-    r"^(?:n\s*=\s*\d+|rep(?:licate)?\s*\d*|trial\s*\d*|run\s*\d*|control|ctrl|sample|group|ref|avg|mean|sd|se|std|err)$",
-    re.IGNORECASE,
-)
+_HEADER_UNIT_RE = chart_grammar._HEADER_UNIT_RE
+_NON_UNIT_QUALIFIER_RE = chart_grammar._NON_UNIT_QUALIFIER_RE
 _ERR_STANDALONE_RE = re.compile(
     r"^(?:sd|se|sem|std|stdev|err|error|errbar|ci|ci95|uncertainty|±|\+/-|误差|标准差|标准误)$",
     re.IGNORECASE,
@@ -809,32 +804,13 @@ _UNIT_TO_QUANTITY_LABEL: Dict[str, str] = {
 
 
 def _canonicalize_unit_key(raw_unit: Optional[str]) -> str:
-    """Canonicalize physical unit formatting while strictly preserving SI prefix case (e.g. `meV` != `MeV`)."""
-    if not raw_unit:
-        return ""
-    u = str(raw_unit).strip()
-    u = u.replace("·", " ").replace("⋅", " ").replace("µ", "u").replace("μ", "u")
-    u = u.replace("⁻¹", "^-1").replace("⁻²", "^-2").replace("²", "^2").replace("³", "^3")
-    u = re.sub(r"\s+([A-Za-z0-9_]+)\s*\^\s*-1\b", r"/\1", u)
-    u = re.sub(r"\s+([A-Za-z0-9_]+)-1\b", r"/\1", u)
-    u = re.sub(r"\s*/\s*", "/", u)
-    u = re.sub(r"\s+", " ", u).strip()
-    if u.lower() in ("a.u.", "au", "arb. unit", "arb. units", "percent", "pct", "wt%", "at%", "vol%"):
-        return u.lower()
-    return u
+    """Delegate to unified `chart_grammar.canonicalize_unit_key` (strict SI prefix case preservation)."""
+    return chart_grammar.canonicalize_unit_key(raw_unit)
 
 
-def _parse_header_label_unit(col_name: str) -> Tuple[str, Optional[str], str]:
-    """Parse `Label (Unit)` / `Label [Unit]` (ASCII or full-width CJK brackets)."""
-    raw = str(col_name or "").strip()
-    m = _HEADER_UNIT_RE.match(raw)
-    if not m:
-        return raw, None, ""
-    base = (m.group(1) or "").strip()
-    unit_cand = next((g for g in m.groups()[1:] if g is not None), "").strip()
-    if not base or not unit_cand or _NON_UNIT_QUALIFIER_RE.fullmatch(unit_cand):
-        return raw, None, ""
-    return base, unit_cand, _canonicalize_unit_key(unit_cand)
+def _parse_header_label_unit(col_name: str, *, allow_physical_suffix: bool = False) -> Tuple[str, Optional[str], str]:
+    """Delegate to unified `chart_grammar.parse_header_label_unit` (ASCII/fullwidth brackets + optional physical suffix)."""
+    return chart_grammar.parse_header_label_unit(col_name, allow_physical_suffix=allow_physical_suffix)
 
 
 def _norm_match_key(text: str) -> str:
@@ -1274,7 +1250,7 @@ def _recommend_table_chart(
                 and not _BAND_K_COL_RE.match(str(c["name"]).strip())
             ]
         # Re-evaluate physical unit compatibility strictly on the actual candidate band columns `_band_ys_cand`
-        _by_ukeys = [_parse_header_label_unit(c["name"])[2] for c in _band_ys_cand]
+        _by_ukeys = [_parse_header_label_unit(c["name"], allow_physical_suffix=True)[2] for c in _band_ys_cand]
         _by_nonempty_u = {uk for uk in _by_ukeys if uk}
         _by_incompat = len(_by_nonempty_u) >= 2 or (bool(_by_nonempty_u) and ("" in _by_ukeys))
 
@@ -2917,7 +2893,7 @@ def _preload_grammar_config_data_impl(
     # 8b. band_structure (strict row order & coordinate alignment; zero silent row drops)
     if mode == "band_structure":
         _k_col_hdr_re = re.compile(
-            r"^(?:k(?:[_\-\s]?(?:dist|path|coord|point|vec|val))?|kpt|wave[_\-\s]?vector|x|coord)(?:\s*[\(\[].*[\)\]])?$",
+            r"^(?:k(?:[_\-\s]?(?:dist|path|coord|point|vec|val))?|kpt|wave[_\-\s]?vector|x|coord)(?:\s*[\(\[（【［].*[\)\]）】］])?$",
             re.I,
         )
         _idx_col_hdr_re = re.compile(
@@ -2925,11 +2901,11 @@ def _preload_grammar_config_data_impl(
             re.I,
         )
         _dos_e_col_hdr_re = re.compile(
-            r"^(?:e(?:nergy)?(?:[_\-\s]?(?:ev|mev|ef|rel))?|e\s*-\s*e[_]?f|freq(?:uency)?|omega|wavenumber|ν|ω)(?:\s*[\(\[].*[\)\]])?$",
+            r"^(?:(?:e(?:nergy)?|freq(?:uency)?|omega|wavenumber)(?:[_\-\s]?(?:ev|mev|kev|uev|µev|μev|thz|ghz|mhz|khz|hz|ry|ha|cm\^-1|cm-1|cm⁻¹|ef|rel))?|e\s*-\s*e[_]?f|ν|ω)(?:\s*[\(\[（【［].*[\)\]）】］])?$",
             re.I,
         )
         inp_b = work_cfg.get("input_file")
-        if inp_b and (work_cfg.get("k") is None or (work_cfg.get("bands") is None and not any(isinstance(g, dict) and g.get("bands") for g in (work_cfg.get("band_groups") or [])))):
+        if inp_b:
             df_b = _load_plain_tabular_sheet_cached(
                 inp_b,
                 sheet=work_cfg.get("sheet", 0),
@@ -2957,14 +2933,14 @@ def _preload_grammar_config_data_impl(
                                 except Exception:
                                     pass
                 col0_b = df_b.columns[0]
+                k_pool_p = [
+                    c
+                    for c in df_b.columns
+                    if c not in explicit_primary_bcols
+                    and not _idx_col_hdr_re.match(str(c).strip())
+                    and _k_col_hdr_re.match(str(c).strip())
+                ]
                 if _idx_col_hdr_re.match(str(col0_b).strip()) or col0_b in explicit_primary_bcols:
-                    k_pool_p = [
-                        c
-                        for c in df_b.columns
-                        if c not in explicit_primary_bcols
-                        and not _idx_col_hdr_re.match(str(c).strip())
-                        and _k_col_hdr_re.match(str(c).strip())
-                    ]
                     if len(k_pool_p) == 1:
                         k_col_spec = k_pool_p[0]
                     else:
@@ -2972,6 +2948,12 @@ def _preload_grammar_config_data_impl(
                             f"band_structure primary table leading column '{col0_b}' is an index or band column "
                             f"and no unique k-coordinate column could be inferred (candidates={k_pool_p}); specify 'k_col' explicitly."
                         )
+                elif len(k_pool_p) == 1:
+                    k_col_spec = k_pool_p[0]
+                elif len(k_pool_p) > 1:
+                    raise ValueError(
+                        f"band_structure primary table has multiple candidate k-coordinate columns {k_pool_p}; specify 'k_col' explicitly."
+                    )
                 else:
                     k_col_spec = 0
             k_col_name = tc.resolve_column(df_b, k_col_spec)
@@ -2989,18 +2971,31 @@ def _preload_grammar_config_data_impl(
             k_span_p = float(np.max(primary_k) - np.min(primary_k)) if primary_k.size else 0.0
             k_cmp_tol_p = (1e-9 * k_span_p) if k_span_p > 0.0 else 0.0
 
-            if work_cfg.get("k") is None:
-                work_cfg["k"] = primary_k.tolist()
-            else:
-                inline_k = np.asarray([float(v) for v in work_cfg["k"]], dtype=float)
+            def _check_inline_k_matches(raw_arr: Any, label_k: str) -> None:
+                arr_k = np.asarray([float(v) for v in raw_arr], dtype=float)
                 if (
-                    len(inline_k) != len(primary_k)
-                    or not bool(np.all(np.isfinite(inline_k)))
-                    or (primary_k.size > 0 and float(np.max(np.abs(inline_k - primary_k))) > k_cmp_tol_p)
+                    len(arr_k) != len(primary_k)
+                    or not bool(np.all(np.isfinite(arr_k)))
+                    or (primary_k.size > 0 and float(np.max(np.abs(arr_k - primary_k))) > k_cmp_tol_p)
                 ):
                     raise ValueError(
-                        "band_structure specifies both inline 'k' and 'input_file' with mismatched k-coordinates."
+                        f"band_structure specifies both inline '{label_k}' and 'input_file' with mismatched k-coordinates."
                     )
+
+            if work_cfg.get("k") is not None:
+                _check_inline_k_matches(work_cfg["k"], "k")
+            if work_cfg.get("x") is not None:
+                _check_inline_k_matches(work_cfg["x"], "x")
+            if work_cfg.get("k") is None and work_cfg.get("x") is None:
+                work_cfg["k"] = primary_k.tolist()
+
+            has_inline_series_b = isinstance(work_cfg.get("series"), list) and len(work_cfg["series"]) > 0
+            if has_inline_series_b:
+                for s_idx_b, s_it_b in enumerate(work_cfg["series"]):
+                    if isinstance(s_it_b, dict):
+                        sx_b = s_it_b.get("x") if s_it_b.get("x") is not None else s_it_b.get("k")
+                        if sx_b is not None:
+                            _check_inline_k_matches(sx_b, f"series[{s_idx_b}].x")
 
             loaded_band_col_names: List[str] = []
 
@@ -3096,7 +3091,7 @@ def _preload_grammar_config_data_impl(
                         loaded_band_col_names.append(str(rc_nm))
                         g_dict[str(rc_nm)] = pd.to_numeric(g_df[rc_nm], errors="coerce").astype(float).tolist()
                     g_it["bands"] = g_dict
-            elif work_cfg.get("bands") is None:
+            elif work_cfg.get("bands") is None and not has_inline_series_b:
                 if work_cfg.get("band_cols") is not None:
                     b_cols_spec = work_cfg["band_cols"]
                 else:
@@ -3120,9 +3115,9 @@ def _preload_grammar_config_data_impl(
                     b_dict[str(rc_nm)] = vals_c.astype(float).tolist()
                 work_cfg["bands"] = b_dict
 
-            # Enforce/infer physical unit consistency from loaded band column headers (e.g. `VB (meV)`, `CB (meV)`)
+            # Enforce/infer physical unit consistency from loaded band column headers (e.g. `VB (meV)`, `VB［meV］`, `VB_meV`)
             if loaded_band_col_names:
-                _parsed_bu = [_parse_header_label_unit(nm) for nm in loaded_band_col_names]
+                _parsed_bu = [_parse_header_label_unit(nm, allow_physical_suffix=True) for nm in loaded_band_col_names]
                 _raw_bu = [p[1] for p in _parsed_bu if p[1]]
                 _keys_bu = [p[2] for p in _parsed_bu]
                 _nonempty_bu = {uk for uk in _keys_bu if uk}
@@ -3135,7 +3130,7 @@ def _preload_grammar_config_data_impl(
                     _hdr_uk_b = next(iter(_nonempty_bu))
                     _cfg_eu_s = str(work_cfg.get("energy_unit") or "").strip()
                     _cfg_yu_s = str(work_cfg.get("y_unit") or "").strip()
-                    _, _ylbl_u_b, _ylbl_uk_b = _parse_header_label_unit(str(work_cfg.get("y_label") or ""))
+                    _, _ylbl_u_b, _ylbl_uk_b = _parse_header_label_unit(str(work_cfg.get("y_label") or ""), allow_physical_suffix=True)
                     if _cfg_eu_s and _canonicalize_unit_key(_cfg_eu_s) != _hdr_uk_b:
                         raise ValueError(
                             f"band_structure config energy_unit ({_cfg_eu_s!r}) conflicts with source band column unit ({_hdr_u_b!r})."
@@ -3182,14 +3177,14 @@ def _preload_grammar_config_data_impl(
                                 except Exception:
                                     pass
                 d_col0 = df_d.columns[0]
+                e_cands_d = [
+                    c
+                    for c in df_d.columns
+                    if c not in explicit_dos_cols
+                    and not _idx_col_hdr_re.match(str(c).strip())
+                    and _dos_e_col_hdr_re.match(str(c).strip())
+                ]
                 if _idx_col_hdr_re.match(str(d_col0).strip()) or d_col0 in explicit_dos_cols:
-                    e_cands_d = [
-                        c
-                        for c in df_d.columns
-                        if c not in explicit_dos_cols
-                        and not _idx_col_hdr_re.match(str(c).strip())
-                        and _dos_e_col_hdr_re.match(str(c).strip())
-                    ]
                     if len(e_cands_d) == 1:
                         e_col_spec = e_cands_d[0]
                     else:
@@ -3197,10 +3192,16 @@ def _preload_grammar_config_data_impl(
                             f"band_structure dos leading column '{d_col0}' is an index or data column "
                             f"and no unique energy column could be inferred (candidates={e_cands_d}); specify 'dos.energy_col' explicitly."
                         )
+                elif len(e_cands_d) == 1:
+                    e_col_spec = e_cands_d[0]
+                elif len(e_cands_d) > 1:
+                    raise ValueError(
+                        f"band_structure dos table has multiple candidate energy columns {e_cands_d}; specify 'dos.energy_col' explicitly."
+                    )
                 else:
                     e_col_spec = 0
             e_col_nm = tc.resolve_column(df_d, e_col_spec)
-            _, _dos_hdr_u, _dos_hdr_uk = _parse_header_label_unit(str(e_col_nm))
+            _, _dos_hdr_u, _dos_hdr_uk = _parse_header_label_unit(str(e_col_nm), allow_physical_suffix=True)
             if _dos_hdr_u:
                 _cfg_du_s = str(dos_blk.get("energy_unit") or "").strip()
                 if not _cfg_du_s:
@@ -3254,7 +3255,9 @@ def _preload_grammar_config_data_impl(
                     bad_non_dos = [
                         str(c)
                         for c in rem_d
-                        if _idx_col_hdr_re.match(str(c).strip()) or _k_col_hdr_re.match(str(c).strip())
+                        if _idx_col_hdr_re.match(str(c).strip())
+                        or _k_col_hdr_re.match(str(c).strip())
+                        or _dos_e_col_hdr_re.match(str(c).strip())
                     ]
                     if bad_non_dos:
                         raise ValueError(
@@ -3273,7 +3276,7 @@ def _preload_grammar_config_data_impl(
                         }
                     )
             if loaded_dos_col_names:
-                _parsed_du = [_parse_header_label_unit(nm) for nm in loaded_dos_col_names]
+                _parsed_du = [_parse_header_label_unit(nm, allow_physical_suffix=True) for nm in loaded_dos_col_names]
                 _raw_du = [p[1] for p in _parsed_du if p[1]]
                 _keys_du = [p[2] for p in _parsed_du]
                 _nonempty_du = {uk for uk in _keys_du if uk}
@@ -3285,7 +3288,7 @@ def _preload_grammar_config_data_impl(
                     _hdr_u_d = _raw_du[0]
                     _hdr_uk_d = next(iter(_nonempty_du))
                     _cfg_dxu_s = str(dos_blk.get("x_unit") or "").strip()
-                    _, _dxlbl_u, _dxlbl_uk = _parse_header_label_unit(str(dos_blk.get("x_label") or ""))
+                    _, _dxlbl_u, _dxlbl_uk = _parse_header_label_unit(str(dos_blk.get("x_label") or ""), allow_physical_suffix=True)
                     if _cfg_dxu_s and _canonicalize_unit_key(_cfg_dxu_s) != _hdr_uk_d:
                         raise ValueError(
                             f"band_structure dos.x_unit ({_cfg_dxu_s!r}) conflicts with DOS series column unit ({_hdr_u_d!r})."

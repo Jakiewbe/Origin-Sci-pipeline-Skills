@@ -1461,9 +1461,15 @@ def compute_roc_pr_curves(
                     )
                 rec_arr = np.clip(rec_raw, 0.0, 1.0)
                 prec_arr = np.clip(prec_raw, 0.0, 1.0)
-                rec_order = np.argsort(rec_arr, kind="mergesort")
-                rec_arr = rec_arr[rec_order]
-                prec_arr = prec_arr[rec_order]
+                if rec_arr.size >= 2 and rec_arr[0] > rec_arr[-1] and bool(np.all(np.diff(rec_arr) <= 0.0)):
+                    # Preserve exact reversed-threshold PR curve traversal order (e.g. sklearn precision_recall_curve)
+                    rec_arr = rec_arr[::-1]
+                    prec_arr = prec_arr[::-1]
+                elif rec_arr.size >= 2 and not bool(np.all(np.diff(rec_arr) >= 0.0)):
+                    # Unsorted input: ascending recall, descending precision on duplicate recall ties
+                    rec_order = np.lexsort((-prec_arr, rec_arr))
+                    rec_arr = rec_arr[rec_order]
+                    prec_arr = prec_arr[rec_order]
                 auprc_val: Optional[float] = float(np.clip(_trapz_1d(prec_arr, rec_arr), 0.0, 1.0))
                 rec_list: Optional[List[float]] = [float(x) for x in rec_arr]
                 prec_list: Optional[List[float]] = [float(x) for x in prec_arr]

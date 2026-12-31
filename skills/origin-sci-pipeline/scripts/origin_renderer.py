@@ -279,10 +279,10 @@ def _resolve_1d_equal_aspect_bounds_and_step(
     xs_eff = [float(v) for v in xs if v is not None and math.isfinite(float(v))]
     ys_eff = [float(v) for v in ys if v is not None and math.isfinite(float(v))]
     x_tp_eq = getattr(panel.x_axis, "tick_positions", None)
-    if x_lim_in is None and x_tp_eq:
+    if x_tp_eq:
         xs_eff.extend(float(v) for v in x_tp_eq if v is not None and math.isfinite(float(v)))
     y_tp_eq = getattr(panel.y1_axis, "tick_positions", None)
-    if y_lim_in is None and y_tp_eq:
+    if y_tp_eq:
         ys_eff.extend(float(v) for v in y_tp_eq if v is not None and math.isfinite(float(v)))
 
     if x_lim_in is None and y_lim_in is None:
@@ -382,8 +382,14 @@ def _resolve_1d_equal_aspect_bounds_and_step(
     min_all_y = float(min(ys_eff)) if ys_eff else y0
     max_all_y = float(max(ys_eff)) if ys_eff else y1
     if abs(target_ratio - (4.0 / 3.0)) <= 0.03 and abs(x0) < 1e-9 and abs(y0) < 1e-9 and min_all_x >= 0.0 and min_all_y >= 0.0:
-        # Check if `(0, x1)` x `(0, 0.75 * x1)` fits all data cleanly without clipping
-        if ys_eff and max_all_x <= x1 and max_all_y <= 0.75 * x1 * 0.96 and (x1 / 4.0) in cg.ISO_4_3_STEPS:
+        # Only shrink Y to `0.75 * x1` when Y limits were omitted or explicitly legacy-square `(0, L) x (0, L)`
+        # AND every data point AND custom tick position fits inside without clipping.
+        is_legacy_square = (
+            x_lim_in is not None
+            and y_lim_in is not None
+            and abs(x1 - y1) <= 1e-9 * max(abs(x1), abs(y1), 1.0)
+        )
+        if (y_lim_in is None or is_legacy_square) and ys_eff and max_all_x <= x1 and max_all_y <= 0.75 * x1 * 0.96 and (x1 / 4.0) in cg.ISO_4_3_STEPS:
             st = x1 / 4.0
             return (0.0, round(4.0 * st, 6)), (0.0, round(3.0 * st, 6)), st
         if (4.0 / 3.0) * y1 + 1e-9 >= x1 and (y1 / 3.0) in cg.ISO_4_3_STEPS:

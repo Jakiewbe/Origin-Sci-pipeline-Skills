@@ -394,3 +394,131 @@ def test_part8_cs_modern_rng_isolation_and_exact_unclipped_ci():
         ci_l, ci_h = _sp_stats.t.interval(0.95, df=6, loc=runs_chk[:, col_i].mean(), scale=_sp_stats.sem(runs_chk[:, col_i]))
         assert abs(lo7[col_i] - ci_l) < 1e-12
         assert abs(hi7[col_i] - ci_h) < 1e-12
+
+
+def test_round7_parity_x_mismatch_pr_reverse_ties_and_exact_crossing_shade():
+    import numpy as np
+
+    # 1. Blocker #5a: parity_residual_plot with mismatched top_series X grids MUST suppress contradicting RMSE/MAE/R^2
+    mis_x_spec = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "series": [
+                {"name": "Obs", "x": [0.0, 1.0, 2.0], "y": [2.0, 4.0, 6.0]},
+                {"name": "Fit", "x": [2.0, 1.0, 0.0], "y": [1.0, 2.0, 3.0]},
+            ],
+            "y_residual": [0.0, 0.0, 0.0],
+        }
+    )
+    assert "rmse" not in mis_x_spec.summary_metrics
+    assert "mae" not in mis_x_spec.summary_metrics
+    assert "r2" not in mis_x_spec.summary_metrics
+    assert not any(g.kind == "text" for g in mis_x_spec.panels[0].guides)
+
+    with pytest.raises(ValueError, match="mismatched x-coordinates"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "series": [
+                    {"name": "Obs", "x": [0.0, 1.0, 2.0], "y": [2.0, 4.0, 6.0]},
+                    {"name": "Fit", "x": [2.0, 1.0, 0.0], "y": [1.0, 2.0, 3.0]},
+                ],
+            }
+        )
+
+    # 2. Blocker #5b: explicit reversed x_residual rejects auto-computed mismatch and suppresses metrics on explicit y_residual
+    with pytest.raises(ValueError, match="explicit 'x_residual' does not match"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "x": [0.0, 1.0, 2.0],
+                "y": [2.0, 4.0, 6.0],
+                "y_fit": [1.0, 2.0, 3.0],
+                "x_residual": [2.0, 1.0, 0.0],
+            }
+        )
+
+    rev_rx_spec = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "x": [0.0, 1.0, 2.0],
+            "y": [2.0, 4.0, 6.0],
+            "y_fit": [1.0, 2.0, 3.0],
+            "x_residual": [2.0, 1.0, 0.0],
+            "y_residual": [1.0, 2.0, 3.0],
+        }
+    )
+    assert "rmse" not in rev_rx_spec.summary_metrics
+    assert "mae" not in rev_rx_spec.summary_metrics
+    assert "r2" not in rev_rx_spec.summary_metrics
+    assert not any(g.kind == "text" for g in rev_rx_spec.panels[0].guides)
+
+    # 3. Blocker #6: Precomputed PR decreasing recall with ties preserves exact AUPRC = 19/24 (0.791667) & wins fill_top_model
+    pr_rev = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "pr",
+            "fill_top_model": True,
+            "models": [
+                {
+                    "name": "ReversedPR",
+                    "fpr": [0.0, 0.5, 1.0],
+                    "tpr": [0.0, 0.8, 1.0],
+                    "recall": [1.0, 1.0, 0.5, 0.5, 0.0],
+                    "precision": [0.5, 2.0 / 3.0, 0.5, 1.0, 1.0],
+                },
+                {
+                    "name": "RunnerUp",
+                    "fpr": [0.0, 0.5, 1.0],
+                    "tpr": [0.0, 0.8, 1.0],
+                    "recall": [0.0, 1.0],
+                    "precision": [0.77, 0.77],
+                },
+            ],
+        }
+    )
+    s_rev, s_ru = pr_rev.panels[0].layers[0].series[:2]
+    assert abs(float(s_rev.meta["auprc"]) - (19.0 / 24.0)) < 1e-12
+    assert s_rev.y_low is not None and s_ru.y_low is None
+
+    # 4. Blocker #7: PR & ROC baseline-crossing gain shading inserts exact crossing points -> ZERO area shaded below baseline!
+    pr_cross = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "pr",
+            "fill_top_model": True,
+            "models": [
+                {"name": "CrossPR", "y_true": [1, 0, 0, 1], "y_score": [2.0, 2.0, 2.0, 1.0]},
+            ],
+        }
+    )
+    sc_pr = pr_cross.panels[0].layers[0].series[0]
+    xs_pr = np.asarray(sc_pr.x, dtype=float)
+    lo_pr = np.asarray(sc_pr.y_low, dtype=float)
+    hi_pr = np.asarray(sc_pr.y_high, dtype=float)
+    assert any(abs(v - 0.375) < 1e-12 for v in xs_pr)
+    assert bool(np.allclose(lo_pr, 0.5, atol=1e-12))
+    assert bool(np.all(hi_pr >= 0.5 - 1e-12))
+    shaded_area_pr = float(np.trapezoid(hi_pr - lo_pr, xs_pr) if hasattr(np, "trapezoid") else np.trapz(hi_pr - lo_pr, xs_pr))
+    assert abs(shaded_area_pr - (0.5 * 0.375 * 0.5)) < 1e-12
+
+    roc_cross = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "roc",
+            "fill_top_model": True,
+            "models": [
+                {"name": "CrossROC", "fpr": [0.0, 0.2, 0.5, 1.0], "tpr": [0.0, 0.6, 0.2, 1.0]},
+            ],
+        }
+    )
+    sc_roc = roc_cross.panels[0].layers[0].series[0]
+    xs_r = np.asarray(sc_roc.x, dtype=float)
+    lo_r = np.asarray(sc_roc.y_low, dtype=float)
+    hi_r = np.asarray(sc_roc.y_high, dtype=float)
+    assert bool(np.allclose(lo_r, xs_r, atol=1e-12))
+    assert bool(np.all(hi_r >= xs_r - 1e-12))
+    # Crossing between (0.2, 0.6) and (0.5, 0.2) with y=x occurs at x = 22/70? Solve 0.6 - (4/3)(x - 0.2) = x -> (7/3)x = 13/15 -> x = 13/35!
+    assert any(abs(v - (13.0 / 35.0)) < 1e-12 for v in xs_r)

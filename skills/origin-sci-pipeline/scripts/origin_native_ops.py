@@ -4990,6 +4990,9 @@ def sync_compose_layout(
         tag_mapping_mode = "skipped"
         ref_lay_nm = ""
         tgt_lay_nm = ""
+        output_sha256: Optional[str] = None
+        tif_committed = False
+        export_sha256: Optional[str] = None
 
         with _tracked_origin_session(s_state) as op:
             # 1. Inspect reference LayoutPage read-only
@@ -5362,15 +5365,19 @@ def sync_compose_layout(
                         f"Layout synced and committed to {out_p.name}, but post-commit export failed: {exp_detail}"
                     ),
                     "opju_committed": True,
+                    "tif_committed": False,
                     "export_failed": True,
                     "output_opju": str(out_p),
                     "output_sha256": output_sha256,
+                    "export_sha256": None,
                     "backup_opju": backup_path,
                     "mapping_mode": panel_mapping_mode,
                     "panel_mappings": applied_panels,
                     "export": export_res,
                     "uff_hygiene_guard": oc.get_last_uff_guard_report() or uff_guard_sync,
                 }
+            tif_committed = True
+            export_sha256 = str(export_res.get("output_sha256") or "") or None
 
         return {
             "status": "success",
@@ -5381,6 +5388,8 @@ def sync_compose_layout(
             "output_opju": str(out_p),
             "output_sha256": output_sha256,
             "opju_committed": True,
+            "tif_committed": bool(tif_committed),
+            "export_sha256": export_sha256,
             "export_failed": False,
             "in_place": in_place,
             "backup_opju": backup_path,
@@ -5403,6 +5412,9 @@ def sync_compose_layout(
             "error_code": _extract_error_code(exc, "ERR_SYNC_LAYOUT"),
             "detail": str(exc),
             "opju_committed": bool(opju_committed),
+            "output_sha256": (output_sha256 if opju_committed else None),
+            "tif_committed": bool(tif_committed),
+            "export_sha256": (export_sha256 if tif_committed else None),
             "session_entered": bool(s_state["entered"]),
             "uff_hygiene_guard": oc.get_last_uff_guard_report(),
         }

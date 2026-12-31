@@ -1830,3 +1830,266 @@ def test_round6_invariants_unitless_as_provided_fullwidth_dos_units_row_index_la
     )
     assert len(fig_desc_c2d.panels) == 2
     assert fig_desc_c2d.panels[0].y1_axis.invert == fig_desc_c2d.panels[1].y1_axis.invert
+
+    # Direct renderer probe (Suggestion #1): verify actual gl_c.set_ylim, gl_side.set_ylim, and recorded _c2d_targets invert flags!
+    class _FakeMSheet:
+        def __init__(self, nm: str):
+            self.name = nm
+            self.xymap = None
+            self.obj = type("MO", (), {"MatrixObjects": lambda self, i: type("M0", (), {"SetLongName": lambda s, v: None})()})()
+
+        def from_np(self, arr):
+            self._arr = arr
+
+    class _FakeMBook:
+        def __init__(self, nm: str):
+            self.name = nm
+            self._sheets = [_FakeMSheet("S0")]
+            self.obj = type("BO", (), {"Layers": type("L", (), {"Count": 1})()})()
+
+        def __getitem__(self, idx):
+            return self._sheets[idx]
+
+        def add_sheet(self, nm: str):
+            s = _FakeMSheet(nm)
+            self._sheets.append(s)
+            return s
+
+    class _FakeMPlot:
+        def __init__(self):
+            self.zlevels = {"levels": [1.0, 6.0], "minors": 16}
+            self.colormap = ""
+            self.obj = type("PO", (), {"Theme": None})()
+
+    class _FakeGL2D:
+        def __init__(self, idx: int):
+            self.idx = idx
+            self.xlims: list[tuple[float, float]] = []
+            self.ylims: list[tuple[float, float]] = []
+            self.cmds: list[str] = []
+            self.obj = type("LO", (), {"Theme": None})()
+
+        def add_mplot(self, ms, idx, type=226):
+            return _FakeMPlot()
+
+        def set_xlim(self, a, b):
+            self.xlims.append((float(a), float(b)))
+
+        def set_ylim(self, a, b):
+            self.ylims.append((float(a), float(b)))
+
+        def lt_exec(self, cmd: str):
+            self.cmds.append(cmd)
+
+    class _FakeGP2D:
+        def __init__(self, nm: str):
+            self.name = nm
+            self.layers = [_FakeGL2D(1)]
+
+        def __getitem__(self, idx):
+            return self.layers[idx]
+
+        def add_layer(self, t=0):
+            gl_new = _FakeGL2D(len(self.layers) + 1)
+            self.layers.append(gl_new)
+            return gl_new
+
+    class _FakeOp2D:
+        def new_book(self, kind: str, lname: str = ""):
+            return _FakeMBook(lname or "Book")
+
+    fake_gp = _FakeGP2D("DescYGraph")
+    recorded_meta: dict[str, Any] = {}
+    monkeypatch.setattr(ornd.oc, "safe_new_graph", lambda op, lname="", template="": fake_gp)
+    monkeypatch.setattr(ornd.oc, "style_native_colorscale", lambda *a, **kw: None)
+    monkeypatch.setattr(ornd.ob, "activate_layer", lambda *a, **kw: None)
+    monkeypatch.setattr(ornd.ob, "set_graph_page_inches", lambda *a, **kw: None)
+    monkeypatch.setattr(ornd.ob, "get_font_id", lambda *a, **kw: 1)
+    monkeypatch.setattr(ornd.ob, "get_font_face_dword", lambda *a, **kw: 1)
+    monkeypatch.setattr(ornd.ob, "add_page_text_label", lambda *a, **kw: None)
+    monkeypatch.setattr(ornd.ob, "_compute_compensated_layer_pt", lambda op, gp, ln, pt: float(pt))
+    monkeypatch.setattr(ornd, "_apply_2d_mplot_colormap_and_zlevels", lambda *a, **kw: [1.0, 3.5, 6.0])
+    monkeypatch.setattr(ornd, "_apply_single_axis_layer_style", lambda *a, **kw: None)
+    monkeypatch.setattr(ornd, "_plot_layer_into_glayer", lambda *a, **kw: None)
+    monkeypatch.setattr(ornd, "_rebind_custom_quantitative_ticks", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        ornd,
+        "_record_graph_render_meta",
+        lambda gnm, p_layers, a_targets: recorded_meta.update({"graph": gnm, "layers": p_layers, "targets": a_targets}),
+    )
+
+    contour_p = next(p for p in fig_desc_c2d.panels if any(ly.mark == "contour_pseudocolor" for ly in p.layers))
+    side_p = next(p for p in fig_desc_c2d.panels if p is not contour_p)
+    ornd._render_contour_2d_page(_FakeOp2D(), fig_desc_c2d, contour_p, side_p, "DescYGraph", tmp_path)
+    gl_c_probe, gl_side_probe = fake_gp.layers[0], fake_gp.layers[1]
+    assert gl_c_probe.ylims and gl_c_probe.ylims[-1] == (3.0, 1.0)
+    assert gl_side_probe.ylims and gl_side_probe.ylims[-1] == (3.0, 1.0)
+    y_targets_probe = {t["layer_num"]: t["invert"] for t in recorded_meta["targets"] if t["axis"] == "y"}
+    assert y_targets_probe == {1: True, 2: True}
+
+
+def test_round7_invariants_unified_units_coord_inference_inline_precedence_and_equal_aspect(tmp_path: Path):
+    import origin_renderer as ornd
+
+    # 1. Blocker #3a: Fullwidth square brackets `VB［meV］`, `CB［meV］` parsed in BOTH CSV preload AND inline bands -> eg_ev = 0.3
+    p_fw_sq = tmp_path / "fw_sq_bands.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB［meV］": [-100.0, -100.0, -150.0], "CB［meV］": [200.0, 200.0, 250.0]}).to_csv(
+        p_fw_sq, index=False
+    )
+    pre_fw_sq, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r7_fwsq"),
+            "input_file": str(p_fw_sq),
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 0}, "cbm": {"band": 1, "row": 0}},
+        },
+        [],
+    )
+    fig_fw_sq = cg.compile_config_to_figure_spec(pre_fw_sq)
+    assert pre_fw_sq["energy_unit"] == "meV"
+    assert abs(fig_fw_sq.summary_metrics["bandgap_ev"] - 0.3) < 1e-12
+
+    # 2. Blocker #3b: Suffix-style physical units `E_meV` (DOS) & `VB_meV`/`CB_meV` (bands) parsed uniformly
+    p_b_ev = tmp_path / "b_ev.csv"
+    p_d_emev = tmp_path / "d_emev.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (eV)": [-1.0, -0.5, -1.0], "CB (eV)": [1.0, 0.8, 1.0]}).to_csv(p_b_ev, index=False)
+    pd.DataFrame({"E_meV": [-1000.0, 0.0, 1000.0], "Total": [0.5, 0.0, 0.8]}).to_csv(p_d_emev, index=False)
+    pre_emev, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r7_emev"),
+            "input_file": str(p_b_ev),
+            "dos": {"input_file": str(p_d_emev)},
+        },
+        [],
+    )
+    assert pre_emev["dos"]["energy_unit"] == "meV"
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        cg.compile_config_to_figure_spec(pre_emev)
+
+    fig_suf_b = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "k": [0.0, 0.5, 1.0],
+            "bands": {"VB_meV": [-100.0, -100.0, -150.0], "CB_meV": [200.0, 200.0, 250.0]},
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 0}, "cbm": {"band": 1, "row": 0}},
+        }
+    )
+    assert abs(fig_suf_b.summary_metrics["bandgap_ev"] - 0.3) < 1e-12
+
+    # 3. Blocker #3c: Inline bands/band_groups parse & enforce band-name units (ASCII, fullwidth, mixed/conflict rejection)
+    fig_inl_mev = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "k": [0.0, 0.5, 1.0],
+            "bands": {"VB (meV)": [-100.0, -100.0, -150.0], "CB (meV)": [200.0, 200.0, 250.0]},
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 0}, "cbm": {"band": 1, "row": 0}},
+        }
+    )
+    assert abs(fig_inl_mev.summary_metrics["bandgap_ev"] - 0.3) < 1e-12
+
+    with pytest.raises(ValueError, match="mixed or incompatible physical units"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "k": [0.0, 0.5, 1.0],
+                "bands": {"VB (meV)": [-100.0, -100.0, -150.0], "CB (eV)": [0.2, 0.2, 0.25]},
+            }
+        )
+    with pytest.raises(ValueError, match="conflicts with band unit"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "energy_unit": "eV",
+                "k": [0.0, 0.5, 1.0],
+                "bands": {"VB (meV)": [-100.0, -100.0, -150.0], "CB (meV)": [200.0, 200.0, 250.0]},
+            }
+        )
+
+    # 4. Blocker #4a: DOS table `Total, Energy` & primary table `Band1, k, Band2` pick coordinate col (never swap axes!)
+    p_b_swap = tmp_path / "b_swap.csv"
+    p_d_swap = tmp_path / "d_swap.csv"
+    pd.DataFrame({"Band1": [-1.0, -0.5, -1.0], "k": [0.0, 0.5, 1.0], "Band2": [1.0, 0.8, 1.0]}).to_csv(p_b_swap, index=False)
+    pd.DataFrame({"Total": [2.0, 3.0, 4.0], "Energy": [-1.0, 0.0, 1.0]}).to_csv(p_d_swap, index=False)
+    pre_sw, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r7_sw"),
+            "input_file": str(p_b_swap),
+            "dos": {"input_file": str(p_d_swap)},
+        },
+        [],
+    )
+    assert np.allclose(pre_sw["k"], [0.0, 0.5, 1.0])
+    assert set(pre_sw["bands"].keys()) == {"Band1", "Band2"}
+    assert np.allclose(pre_sw["dos"]["energy"], [-1.0, 0.0, 1.0])
+    assert pre_sw["dos"]["series"][0]["name"] == "Total"
+    assert np.allclose(pre_sw["dos"]["series"][0]["values"], [2.0, 3.0, 4.0])
+
+    # 5. Blocker #4b & #4c: input_file + reversed inline `x` or inline `series` rejects mismatch & never shadows `series`
+    with pytest.raises(ValueError, match="mismatched k-coordinates"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r7_badx"),
+                "input_file": str(p_b_ev),
+                "x": [1.0, 0.5, 0.0],
+            },
+            [],
+        )
+    with pytest.raises(ValueError, match="mismatched k-coordinates"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r7_badsx"),
+                "input_file": str(p_b_ev),
+                "series": [{"name": "InlineS", "x": [1.0, 0.5, 0.0], "y": [-1.0, 0.0, 1.0]}],
+            },
+            [],
+        )
+    pre_inl_ser, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r7_oksx"),
+            "input_file": str(p_b_ev),
+            "series": [{"name": "InlineS", "x": [0.0, 0.5, 1.0], "y": [-2.0, 0.0, 2.0]}],
+        },
+        [],
+    )
+    assert "bands" not in pre_inl_ser
+    fig_inl_ser = cg.compile_config_to_figure_spec(pre_inl_ser)
+    assert fig_inl_ser.panels[0].layers[0].series[0].y == [-2.0, 0.0, 2.0]
+
+    with pytest.raises(ValueError, match="multiple band containers"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "k": [0.0, 0.5, 1.0],
+                "bands": [[-1.0, 0.0, 1.0]],
+                "series": [{"name": "S", "x": [0.0, 0.5, 1.0], "y": [1.0, 0.0, -1.0]}],
+            }
+        )
+
+    # 6. Blocker #8: equal_aspect explicit non-square limits + tick_positions MUST NOT shrink/clip ticks or limits
+    p_eq_exp = cg.PanelSpec(
+        panel_id="eq_exp_ticks",
+        equal_aspect=True,
+        x_axis=cg.AxisSpec(which="x", limits=(0.0, 4.0)),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 10.0), tick_positions=[0.0, 5.0, 10.0], tick_labels=["0", "5", "10"]),
+        layers=[cg.LayerSpec(layer_id="l_ee", mark="line_scatter", series=[cg.SeriesSpec(name="s", x=[1.0, 2.0], y=[1.0, 2.0])])],
+    )
+    xb_ee, yb_ee, _ = ornd._resolve_1d_equal_aspect_bounds_and_step(p_eq_exp, [1.0, 2.0], [1.0, 2.0], target_ratio=4.0 / 3.0)
+    assert xb_ee[0] <= 0.0 and xb_ee[1] >= 4.0
+    assert yb_ee[0] <= 0.0 and yb_ee[1] >= 10.0
+    assert abs(((xb_ee[1] - xb_ee[0]) / (yb_ee[1] - yb_ee[0])) - (4.0 / 3.0)) < 1e-6
+
+    # Legacy square Nyquist (0,100)x(0,100) without custom ticks still adapts cleanly to (0,100)x(0,75)
+    p_eq_sq = cg.PanelSpec(
+        panel_id="eq_legacy_sq",
+        equal_aspect=True,
+        x_axis=cg.AxisSpec(which="x", limits=(0.0, 100.0)),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 100.0)),
+        layers=[cg.LayerSpec(layer_id="l_sq", mark="line_scatter", series=[cg.SeriesSpec(name="s", x=[10.0, 80.0], y=[10.0, 40.0])])],
+    )
+    xb_sq, yb_sq, _ = ornd._resolve_1d_equal_aspect_bounds_and_step(p_eq_sq, [10.0, 80.0], [10.0, 40.0], target_ratio=4.0 / 3.0)
+    assert xb_sq == (0.0, 100.0) and yb_sq == (0.0, 75.0)

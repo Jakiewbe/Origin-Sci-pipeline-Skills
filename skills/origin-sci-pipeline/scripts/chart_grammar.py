@@ -6632,12 +6632,43 @@ def _compile_roc_pr_curve(
         shade_lo: Optional[List[float]] = None
         shade_hi: Optional[List[float]] = None
         if fill_flag and len(xv) == len(yv) and len(xv) >= 2:
+            def _insert_baseline_crossings(
+                xs_in: List[float], ys_in: List[float], base_fn: Any
+            ) -> Tuple[List[float], List[float], List[float], List[float]]:
+                x_o: List[float] = []
+                y_o: List[float] = []
+                lo_o: List[float] = []
+                hi_o: List[float] = []
+                n_pts = len(xs_in)
+                for i_pt in range(n_pts):
+                    xi_v = float(xs_in[i_pt])
+                    yi_v = float(ys_in[i_pt])
+                    bi_v = float(base_fn(xi_v))
+                    x_o.append(xi_v)
+                    y_o.append(yi_v)
+                    lo_o.append(bi_v)
+                    hi_o.append(yi_v if yi_v > bi_v else bi_v)
+                    if i_pt + 1 < n_pts:
+                        xj_v = float(xs_in[i_pt + 1])
+                        yj_v = float(ys_in[i_pt + 1])
+                        bj_v = float(base_fn(xj_v))
+                        di_v = yi_v - bi_v
+                        dj_v = yj_v - bj_v
+                        if (di_v > 0.0 and dj_v < 0.0) or (di_v < 0.0 and dj_v > 0.0):
+                            t_c = di_v / (di_v - dj_v)
+                            xc_v = xi_v + t_c * (xj_v - xi_v)
+                            bc_v = float(base_fn(xc_v))
+                            x_o.append(xc_v)
+                            y_o.append(bc_v)
+                            lo_o.append(bc_v)
+                            hi_o.append(bc_v)
+                return x_o, y_o, lo_o, hi_o
+
             if curve_kind == "roc":
-                shade_lo = [min(float(yi), float(xi)) for xi, yi in zip(xv, yv)]
+                xv, yv, shade_lo, shade_hi = _insert_baseline_crossings(xv, yv, lambda x_v: x_v)
             else:
                 pos_r_b = _curve_pos_rate(c_rec)
-                shade_lo = [min(float(yi), pos_r_b) for yi in yv]
-            shade_hi = [float(yi) for yi in yv]
+                xv, yv, shade_lo, shade_hi = _insert_baseline_crossings(xv, yv, lambda _x_v, _pr=pos_r_b: _pr)
         series_specs.append(
             SeriesSpec(
                 name=disp_nm,
@@ -8734,24 +8765,25 @@ def _compile_parity_residual_plot(
     else:
         raise ValueError("parity_residual_plot requires `series` or `x` and `y`.")
 
+    def _arr_matches(a: Optional[List[float]], b: Optional[List[float]]) -> bool:
+        if a is None or b is None or len(a) != len(b):
+            return False
+        if not a:
+            return True
+        aa = _np.asarray(a, dtype=float)
+        bb = _np.asarray(b, dtype=float)
+        sp = float(_np.max(aa) - _np.min(aa))
+        tol = (1e-9 * sp) if sp > 0.0 else 0.0
+        return bool(float(_np.max(_np.abs(aa - bb))) <= tol)
+
     # Single source of truth between plotted top_series and residual/fit metrics:
     # When `series` is provided, reject conflicting top-level `y`/`y_fit` and derive metrics strictly from plotted series.
+    top_series_x_mismatch = False
     if top_series_in:
         s0_y = list(top_series[0].y) if (top_series and top_series[0].y is not None) else None
         s1_y = list(top_series[1].y) if (len(top_series) >= 2 and top_series[1].y is not None) else None
         s0_x = list(top_series[0].x) if (top_series and top_series[0].x is not None) else None
         s1_x = list(top_series[1].x) if (len(top_series) >= 2 and top_series[1].x is not None) else None
-
-        def _arr_matches(a: Optional[List[float]], b: Optional[List[float]]) -> bool:
-            if a is None or b is None or len(a) != len(b):
-                return False
-            if not a:
-                return True
-            aa = _np.asarray(a, dtype=float)
-            bb = _np.asarray(b, dtype=float)
-            sp = float(_np.max(aa) - _np.min(aa))
-            tol = (1e-9 * sp) if sp > 0.0 else 0.0
-            return bool(float(_np.max(_np.abs(aa - bb))) <= tol)
 
         if y_main is not None and not _arr_matches(y_main, s0_y):
             raise ValueError(
@@ -8763,24 +8795,44 @@ def _compile_parity_residual_plot(
                 "parity_residual_plot specifies conflicting top-level 'y_fit' alongside 'series'; "
                 "plotted curves and fit metrics must share one source of truth."
             )
-        if s0_y is not None and s1_y is not None and len(s0_y) == len(s1_y):
-            if s0_x is not None and s1_x is not None and _arr_matches(s0_x, s1_x):
-                x_main_eff, y_main_eff, y_fit_eff = s0_x, s0_y, s1_y
-            elif s0_x is None and s1_x is None:
-                x_main_eff, y_main_eff, y_fit_eff = None, s0_y, s1_y
+        if len(top_series) >= 2:
+            if s0_y is not None and s1_y is not None and len(s0_y) == len(s1_y):
+                if s0_x is not None and s1_x is not None and _arr_matches(s0_x, s1_x):
+                    x_main_eff, y_main_eff, y_fit_eff = s0_x, s0_y, s1_y
+                elif s0_x is None and s1_x is None:
+                    x_main_eff, y_main_eff, y_fit_eff = None, s0_y, s1_y
+                else:
+                    top_series_x_mismatch = True
+                    x_main_eff, y_main_eff, y_fit_eff = None, None, None
             else:
+                top_series_x_mismatch = True
                 x_main_eff, y_main_eff, y_fit_eff = None, None, None
         else:
-            x_main_eff, y_main_eff, y_fit_eff = None, None, None
+            x_main_eff, y_main_eff, y_fit_eff = s0_x, s0_y, None
     else:
         x_main_eff, y_main_eff, y_fit_eff = x_main, y_main, y_fit
 
-    res_x = _as_float_list(cfg.get("x_residual"), "x_residual") or x_main_eff or (list(top_series[0].x) if top_series and top_series[0].x else [])
-    res_y = _as_float_list(cfg.get("y_residual"), "y_residual")
-    if res_y is None and y_main_eff is not None and y_fit_eff is not None and len(y_main_eff) == len(y_fit_eff):
-        res_y = [float(a - b) for a, b in zip(y_main_eff, y_fit_eff)]
-    if res_y is None:
-        raise ValueError("parity_residual_plot requires `y_residual` (or both `y` and `y_fit`).")
+    res_x_in = _as_float_list(cfg.get("x_residual"), "x_residual")
+    res_y_in = _as_float_list(cfg.get("y_residual"), "y_residual")
+    if res_y_in is None:
+        if top_series_x_mismatch:
+            raise ValueError(
+                "parity_residual_plot cannot auto-compute residuals when top series have mismatched x-coordinates or lengths."
+            )
+        if y_main_eff is not None and y_fit_eff is not None and len(y_main_eff) == len(y_fit_eff):
+            if res_x_in is not None and x_main_eff is not None and not _arr_matches(res_x_in, x_main_eff):
+                raise ValueError(
+                    "parity_residual_plot explicit 'x_residual' does not match main 'x' coordinates "
+                    "when auto-computing residuals from y - y_fit."
+                )
+            res_y = [float(a - b) for a, b in zip(y_main_eff, y_fit_eff)]
+        else:
+            raise ValueError("parity_residual_plot requires `y_residual` (or both `y` and `y_fit`).")
+    else:
+        res_y = res_y_in
+    res_x = res_x_in if res_x_in is not None else (x_main_eff if x_main_eff is not None else (list(top_series[0].x) if top_series and top_series[0].x else []))
+    if res_x and len(res_x) != len(res_y):
+        raise ValueError(f"parity_residual_plot x_residual length ({len(res_x)}) != y_residual length ({len(res_y)}).")
 
     all_xs = [float(v) for s in top_series for v in (s.x or [])] + [float(v) for v in res_x]
     if cfg.get("x_limits") is not None:
@@ -8829,7 +8881,15 @@ def _compile_parity_residual_plot(
     mae_val: Optional[float] = float(_np.mean(_np.abs(res_arr))) if res_arr.size > 0 else 0.0
     r2_val: Optional[float] = None
     ext_res_consistent = True
-    if y_main_eff is not None and y_fit_eff is not None and len(y_main_eff) == len(y_fit_eff) and len(y_main_eff) > 1:
+    x_ref_for_res = x_main_eff if x_main_eff is not None else (list(top_series[0].x) if (top_series and top_series[0].x is not None) else None)
+    res_x_aligned = (res_x_in is None) or (x_ref_for_res is None) or _arr_matches(res_x_in, x_ref_for_res)
+    if top_series_x_mismatch or not res_x_aligned:
+        # Mismatched top-series X grids or misaligned explicit x_residual cannot yield verified fit summary metrics.
+        ext_res_consistent = False
+        rmse_val = None
+        mae_val = None
+        r2_val = None
+    elif y_main_eff is not None and y_fit_eff is not None and len(y_main_eff) == len(y_fit_eff) and len(y_main_eff) > 1:
         y_m_a = _np.asarray(y_main_eff, dtype=float)
         y_f_a = _np.asarray(y_fit_eff, dtype=float)
         x_m_a = _np.asarray(x_main_eff, dtype=float) if (x_main_eff is not None and len(x_main_eff) == len(y_main_eff)) else None
@@ -9150,6 +9210,75 @@ def validate_monotonic_k_coords(k_vals: Sequence[float]) -> Tuple[float, float]:
     return k_min, k_max
 
 
+_HEADER_UNIT_RE = re.compile(
+    r"^(.*?)\s*(?:\(([^()]{1,36})\)|\[([^\[\]]{1,36})\]|（([^（）]{1,36})）|【([^【】]{1,36})】|［([^［］]{1,36})］)\s*$"
+)
+_NON_UNIT_QUALIFIER_RE = re.compile(
+    r"^(?:n\s*=\s*\d+|rep(?:licate)?\s*\d*|trial\s*\d*|run\s*\d*|control|ctrl|sample|group|ref|avg|mean|sd|se|std|err)$",
+    re.IGNORECASE,
+)
+_PHYSICAL_UNIT_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+?)[_\-\s]+(?P<unit>"
+    r"states/(?:meV|keV|MeV|GeV|ueV|µeV|μeV|eV|THz|GHz|MHz|kHz|Hz|cm\^-1|cm-1|cm⁻¹|mev|kev|uev|ev|thz|ghz|mhz|khz|hz)"
+    r"|kJ/mol|kcal/mol|Hartree|cm\^-1|cm-1|cm⁻¹"
+    r"|meV|keV|MeV|GeV|ueV|µeV|μeV|eV|THz|GHz|MHz|kHz|Hz|Ry|Ha"
+    r"|mev|kev|uev|ev|thz|ghz|mhz|khz|hz"
+    r")$"
+)
+_LOWERCASE_SUFFIX_UNIT_NORM: Dict[str, str] = {
+    "ev": "eV",
+    "mev": "meV",
+    "kev": "keV",
+    "uev": "µeV",
+    "thz": "THz",
+    "ghz": "GHz",
+    "mhz": "MHz",
+    "khz": "kHz",
+    "hz": "Hz",
+}
+
+
+def canonicalize_unit_key(raw_unit: Optional[str]) -> str:
+    """Single source of truth for unit canonicalization while strictly preserving SI prefix case (`meV` != `MeV`)."""
+    if not raw_unit:
+        return ""
+    u = str(raw_unit).strip()
+    u = u.replace("·", " ").replace("⋅", " ").replace("µ", "u").replace("μ", "u")
+    u = u.replace("⁻¹", "^-1").replace("⁻²", "^-2").replace("²", "^2").replace("³", "^3")
+    u = re.sub(r"\bcm-1\b", "cm^-1", u)
+    u = re.sub(r"\s+([A-Za-z0-9_]+)\s*\^\s*-1\b", r"/\1", u)
+    u = re.sub(r"\s+([A-Za-z0-9_]+)-1\b", r"/\1", u)
+    u = re.sub(r"\s*/\s*", "/", u)
+    u = re.sub(r"\s+", " ", u).strip()
+    if u.lower() in ("a.u.", "au", "arb. unit", "arb. units", "percent", "pct", "wt%", "at%", "vol%"):
+        return u.lower()
+    return u
+
+
+def parse_header_label_unit(col_name: str, *, allow_physical_suffix: bool = False) -> Tuple[str, Optional[str], str]:
+    """Unified label/header unit parser covering ASCII/fullwidth brackets (`() [] （） 【】 ［］`) and optional physical suffixes (`E_meV`)."""
+    raw = str(col_name or "").strip()
+    m = _HEADER_UNIT_RE.match(raw)
+    if m:
+        base = (m.group(1) or "").strip()
+        unit_cand = next((g for g in m.groups()[1:] if g is not None), "").strip()
+        if base and unit_cand and not _NON_UNIT_QUALIFIER_RE.fullmatch(unit_cand):
+            return base, unit_cand, canonicalize_unit_key(unit_cand)
+    if allow_physical_suffix:
+        ms = _PHYSICAL_UNIT_SUFFIX_RE.match(raw)
+        if ms:
+            base_s = (ms.group("base") or "").strip()
+            u_raw = (ms.group("unit") or "").strip()
+            if base_s and u_raw:
+                if u_raw.startswith("states/"):
+                    den = u_raw[7:]
+                    u_norm = f"states/{_LOWERCASE_SUFFIX_UNIT_NORM.get(den, den)}"
+                else:
+                    u_norm = _LOWERCASE_SUFFIX_UNIT_NORM.get(u_raw, u_raw)
+                return base_s, u_norm, canonicalize_unit_key(u_norm)
+    return raw, None, ""
+
+
 def _compile_band_structure(
     cfg: Dict[str, Any],
     theme: Dict[str, Any],
@@ -9165,17 +9294,53 @@ def _compile_band_structure(
     palette = list(theme.get("series_palette") or ot.DEFAULT_PALETTE)
 
     def _norm_band_unit_key(u_txt: str) -> str:
-        s_u = str(u_txt or "").strip()
-        if not s_u:
-            return ""
-        s_u = s_u.replace("μ", "µ")
-        if s_u == "ueV":
-            return "µeV"
-        if s_u in ("cm-1", "cm⁻¹"):
-            return "cm^-1"
-        return s_u
+        return canonicalize_unit_key(u_txt)
 
-    _EMBEDDED_BRACKET_UNIT_RE = re.compile(r"[\(\[（【［]([^()\[\]（）【】［］]+)[\)\]）】］]\s*$")
+    # 0. Reject multiple simultaneous band containers & inspect inline band names for physical units
+    _has_bg = isinstance(cfg.get("band_groups"), list) and len(cfg["band_groups"]) > 0
+    _has_bd = cfg.get("bands") is not None
+    _has_sr = isinstance(cfg.get("series"), list) and len(cfg["series"]) > 0
+    if sum(1 for _fl in (_has_bg, _has_bd, _has_sr) if _fl) > 1:
+        raise ValueError(
+            "band_structure cannot specify multiple band containers simultaneously; "
+            "choose exactly one of 'band_groups', 'bands', or 'series'."
+        )
+
+    _inline_band_names: List[str] = []
+    if _has_bg:
+        for _g_it_u in cfg["band_groups"]:
+            if isinstance(_g_it_u, dict):
+                _gb_u = _g_it_u.get("bands")
+                if isinstance(_gb_u, dict):
+                    _inline_band_names.extend(str(k_n) for k_n in _gb_u.keys())
+                elif isinstance(_gb_u, list):
+                    for _bi_u, _be_u in enumerate(_gb_u):
+                        _inline_band_names.append(str(_be_u.get("name") or f"b_{_bi_u}") if isinstance(_be_u, dict) else f"b_{_bi_u}")
+    elif _has_bd:
+        _bd_u = cfg["bands"]
+        if isinstance(_bd_u, dict):
+            _inline_band_names.extend(str(k_n) for k_n in _bd_u.keys())
+        elif isinstance(_bd_u, list):
+            for _bi_u, _be_u in enumerate(_bd_u):
+                _inline_band_names.append(str(_be_u.get("name") or f"b_{_bi_u}") if isinstance(_be_u, dict) else f"b_{_bi_u}")
+    elif _has_sr:
+        for _bi_u, _be_u in enumerate(cfg["series"]):
+            _inline_band_names.append(str(_be_u.get("name") or f"s_{_bi_u}") if isinstance(_be_u, dict) else f"s_{_bi_u}")
+
+    _band_inferred_unit: Optional[str] = None
+    _band_inferred_uk = ""
+    if _inline_band_names:
+        _parsed_ib = [parse_header_label_unit(nm, allow_physical_suffix=True) for nm in _inline_band_names]
+        _raw_ib_u = [p[1] for p in _parsed_ib if p[1]]
+        _keys_ib = [p[2] for p in _parsed_ib]
+        _nonempty_ib = {uk for uk in _keys_ib if uk}
+        if len(_nonempty_ib) >= 2 or (bool(_nonempty_ib) and ("" in _keys_ib)):
+            raise ValueError(
+                f"band_structure band names have mixed or incompatible physical units: {_inline_band_names}."
+            )
+        if len(_raw_ib_u) == len(_inline_band_names) and len(_nonempty_ib) == 1:
+            _band_inferred_unit = _raw_ib_u[0]
+            _band_inferred_uk = next(iter(_nonempty_ib))
 
     # 1. Resolve physical unit BEFORE energy_reference so phonon/dispersion units (THz, cm^-1) never default to E - E_F
     raw_energy_unit = cfg.get("energy_unit")
@@ -9183,23 +9348,43 @@ def _compile_band_structure(
     raw_ref_in = cfg.get("energy_reference")
     raw_y_lbl = cfg.get("y_label")
     y_lbl_stripped = str(raw_y_lbl).strip() if (raw_y_lbl is not None and str(raw_y_lbl).strip()) else ""
-    _m_lbl_u = _EMBEDDED_BRACKET_UNIT_RE.search(y_lbl_stripped) if y_lbl_stripped else None
-    _lbl_u_tok = _m_lbl_u.group(1).strip() if _m_lbl_u else ""
+    _, _lbl_u_raw, _lbl_uk_raw = parse_header_label_unit(y_lbl_stripped, allow_physical_suffix=True) if y_lbl_stripped else ("", None, "")
+    _lbl_u_tok = str(_lbl_u_raw or "").strip()
     eu_explicit = str(raw_energy_unit).strip() if (raw_energy_unit is not None and str(raw_energy_unit).strip()) else ""
     y_unit_explicit = str(raw_y_unit).strip() if (raw_y_unit is not None and str(raw_y_unit).strip()) else ""
     if eu_explicit and y_unit_explicit and _norm_band_unit_key(eu_explicit) != _norm_band_unit_key(y_unit_explicit):
         raise ValueError(
             f"band_structure conflicting y_unit ({y_unit_explicit!r}) and energy_unit ({eu_explicit!r}); units must match exactly."
         )
+    if _band_inferred_unit:
+        if eu_explicit and _norm_band_unit_key(eu_explicit) != _band_inferred_uk:
+            raise ValueError(
+                f"band_structure config energy_unit ({eu_explicit!r}) conflicts with band unit ({_band_inferred_unit!r})."
+            )
+        if y_unit_explicit and _norm_band_unit_key(y_unit_explicit) != _band_inferred_uk:
+            raise ValueError(
+                f"band_structure config y_unit ({y_unit_explicit!r}) conflicts with band unit ({_band_inferred_unit!r})."
+            )
+        if _lbl_uk_raw and _lbl_uk_raw != _band_inferred_uk:
+            raise ValueError(
+                f"band_structure y_label {y_lbl_stripped!r} embeds unit {_lbl_u_tok!r} "
+                f"which conflicts with band unit ({_band_inferred_unit!r})."
+            )
+        if raw_energy_unit is not None and not eu_explicit:
+            raise ValueError(
+                f"band_structure blank energy_unit ('') conflicts with band unit ({_band_inferred_unit!r})."
+            )
     if eu_explicit:
         energy_unit = eu_explicit
     elif y_unit_explicit:
         energy_unit = y_unit_explicit
+    elif _band_inferred_unit:
+        energy_unit = _band_inferred_unit
     elif raw_energy_unit is not None:
         energy_unit = ""
     elif raw_ref_in is not None and str(raw_ref_in).strip().lower() == "as_provided":
         # Preserve unitless data when energy_reference='as_provided' without explicit unit (do not fabricate 'eV');
-        # if y_label embeds an explicit unit (ASCII or fullwidth brackets), adopt it so bandgap_ev stays dimensionally sound.
+        # if y_label embeds an explicit unit (ASCII/fullwidth brackets or suffix), adopt it so bandgap_ev stays dimensionally sound.
         energy_unit = _lbl_u_tok if _lbl_u_tok else ""
     else:
         energy_unit = "eV"
@@ -9237,8 +9422,8 @@ def _compile_band_structure(
 
     if y_lbl_stripped:
         y_label_str = y_lbl_stripped
-        # Reject conflicting embedded unit inside y_label (supports both ASCII `()`/`[]` and fullwidth `（）`/`【】`/`［］`)
-        _lbl_has_unit = bool(_m_lbl_u)
+        # Reject conflicting embedded unit inside y_label (ASCII/fullwidth brackets or physical suffix)
+        _lbl_has_unit = bool(_lbl_u_tok)
         if _lbl_u_tok and energy_unit:
             if _norm_band_unit_key(_lbl_u_tok) != _norm_band_unit_key(energy_unit):
                 raise ValueError(
@@ -9253,13 +9438,20 @@ def _compile_band_structure(
             y_label_str = "Frequency"
         elif energy_unit in ("cm^-1", "cm-1", "cm⁻¹"):
             y_label_str = "Wavenumber"
-        elif energy_unit in ("", "eV", "meV", "keV", "µeV", "μeV", "ueV", "J", "mJ", "Ry", "Ha", "Hartree", "kcal/mol", "kJ/mol"):
+        elif energy_unit in ("", "eV", "meV", "keV", "MeV", "µeV", "μeV", "ueV", "J", "mJ", "Ry", "Ha", "Hartree", "kcal/mol", "kJ/mol"):
             y_label_str = "Energy"
         else:
             y_label_str = "Value"
         y_unit_str = energy_unit or None
 
     # 2. Extract shared k-path coordinates & band groups
+    if cfg.get("k") is not None and cfg.get("x") is not None:
+        k_chk_a = [float(v) for v in cfg["k"]]
+        x_chk_a = [float(v) for v in cfg["x"]]
+        k_lo_chk, k_hi_chk = validate_monotonic_k_coords(k_chk_a)
+        k_tol_chk = 1e-9 * abs(k_hi_chk - k_lo_chk)
+        if len(k_chk_a) != len(x_chk_a) or any((not math.isfinite(b)) or abs(a - b) > k_tol_chk for a, b in zip(k_chk_a, x_chk_a)):
+            raise ValueError("band_structure specifies conflicting inline 'k' and 'x' coordinates.")
     raw_k = cfg.get("k") if cfg.get("k") is not None else cfg.get("x")
     k_vals: List[float] = []
     if raw_k is not None:
@@ -9554,7 +9746,7 @@ def _compile_band_structure(
                 # Separated across a discontinuous path break without verified k-point identity: stay honestly unknown.
                 is_direct = None
 
-            _unit_key_exact = energy_unit.strip()
+            _unit_key_exact = _norm_band_unit_key(energy_unit)
             eg_ev_conv: Optional[float] = None
             if _unit_key_exact == "eV":
                 eg_ev_conv = eg_val
@@ -9562,7 +9754,9 @@ def _compile_band_structure(
                 eg_ev_conv = eg_val * 1e-3
             elif _unit_key_exact == "keV":
                 eg_ev_conv = eg_val * 1e3
-            elif _unit_key_exact in ("µeV", "μeV", "ueV"):
+            elif _unit_key_exact == "MeV":
+                eg_ev_conv = eg_val * 1e6
+            elif _unit_key_exact == "ueV":
                 eg_ev_conv = eg_val * 1e-6
 
             def _fmt_gap_num(v_num: float) -> str:
@@ -9840,17 +10034,16 @@ def _compile_band_structure(
         dos_ser_units: List[str] = []
         dos_ser_keys: List[str] = []
         for ds_s in dos_series_list:
-            _m_dsu = _EMBEDDED_BRACKET_UNIT_RE.search(ds_s.name)
-            _u_ds = _m_dsu.group(1).strip() if _m_dsu else ""
-            dos_ser_units.append(_u_ds)
-            dos_ser_keys.append(_norm_band_unit_key(_u_ds))
+            _, _u_ds_raw, _uk_ds = parse_header_label_unit(ds_s.name, allow_physical_suffix=True)
+            dos_ser_units.append(str(_u_ds_raw or ""))
+            dos_ser_keys.append(_uk_ds)
         _nonempty_dsu = {uk for uk in dos_ser_keys if uk}
         if len(_nonempty_dsu) >= 2 or (bool(_nonempty_dsu) and ("" in dos_ser_keys)):
             raise ValueError(
                 f"band_structure dos.series have mixed or incompatible density units: {[s.name for s in dos_series_list]}."
             )
-        _m_dxl = _EMBEDDED_BRACKET_UNIT_RE.search(dos_x_lbl)
-        _dxl_u = _m_dxl.group(1).strip() if _m_dxl else ""
+        _, _dxl_u_raw, _dxl_uk = parse_header_label_unit(dos_x_lbl, allow_physical_suffix=True)
+        _dxl_u = str(_dxl_u_raw or "")
         if len(_nonempty_dsu) == 1:
             _inferred_dsu = next(u for u in dos_ser_units if u)
             _inferred_dsk = next(iter(_nonempty_dsu))

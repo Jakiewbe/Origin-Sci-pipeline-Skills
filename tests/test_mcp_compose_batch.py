@@ -341,7 +341,8 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
     assert pay_ef["tif_committed"] is False and "export_tif_rel" not in pay_ef
     assert (ws_root / pay_ef["output_opju_rel"]).is_file()
     assert (ws_root / pay_ef["output_opju_rel"]).with_suffix(".tif").read_bytes() == b"PROTECTED_OR_EXISTING_TIF"
-    assert not ((ws_root / pay_ef["output_opju_rel"]).parent / ".tgt_synced.12345.a1b2c3d4.tmp.tif").exists()
+    # MCP server MUST NEVER unlink files it did not exclusively create (native ops clean their own temp files)
+    assert ((ws_root / pay_ef["output_opju_rel"]).parent / ".tgt_synced.12345.a1b2c3d4.tmp.tif").read_bytes() == b"OWNED_STAGED_TMP"
     assert ((ws_root / pay_ef["output_opju_rel"]).parent / "user.tmp.keep").read_bytes() == b"USER_FILE_WITH_DOT_TMP"
 
     # Unstructured crash after files appear preserves both files untouched & honestly reports unknown_artifact_present
@@ -690,3 +691,240 @@ def test_revision_toctou_manifest_validation_and_native_hash_guards(tmp_path: Pa
     spw_dir = ws_root / "_exports" / "sync-spawn-fail-concurrent"
     assert (spw_dir / "tgt_s_synced.opju").read_bytes() == b"CONCURRENT_BEFORE_SPAWN_OPJU"
     assert (spw_dir / "tgt_s_synced.tif").read_bytes() == b"CONCURRENT_BEFORE_SPAWN_TIF"
+
+
+def test_round7_mcp_zero_unowned_unlink_receipt_hash_and_native_opju_guards(tmp_path: Path, monkeypatch):
+    import hashlib
+    import json as _json
+
+    srv = _import_server_module_for_offline_tests()
+    in_root = tmp_path / "inputs"
+    ws_root = tmp_path / "ws"
+    in_root.mkdir()
+    ws_root.mkdir()
+    (in_root / "ref.opju").write_bytes(b"R7_REF_OPJU")
+    (in_root / "tgt.opju").write_bytes(b"R7_TGT_OPJU")
+    monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
+
+    # 1. Blocker #1 [critical]: ERR_MCP_CLI_SPAWN MUST NOT unlink hidden PID+hex temp files owned by another process!
+    def _spawn_fail_with_unrelated_hidden_tmp(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        (out_p.parent / ".unrelated.98765.aabbccdd.tmp.opju").write_bytes(b"OTHER_PROC_TEMP")
+        (out_p.parent / ".sciorigin_delivery.lock").write_bytes(b"LOCK")
+        return {"status": "error", "error_code": "ERR_MCP_CLI_SPAWN", "detail": "spawn failed"}
+
+    monkeypatch.setattr(srv, "_run_cli", _spawn_fail_with_unrelated_hidden_tmp)
+    res_r7_spw = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_id="r7-spawn-keep-hidden",
+        export_tif=False,
+    )
+    assert res_r7_spw.is_error is True
+    spw_d = ws_root / "_exports" / "r7-spawn-keep-hidden"
+    assert (spw_d / ".unrelated.98765.aabbccdd.tmp.opju").read_bytes() == b"OTHER_PROC_TEMP"
+    assert (spw_d / ".sciorigin_delivery.lock").read_bytes() == b"LOCK"
+
+    # 2. Blocker #1 [critical]: render_batch uses O_EXCL + inode/SHA verified cleanup (never deletes concurrently replaced config)
+    orig_sanitize = srv._sanitize_plot_config
+    call_count = {"n": 0}
+
+    def _sanitize_replace_first_then_fail(raw_cfg, *, job_dir):
+        call_count["n"] += 1
+        if call_count["n"] == 2:
+            # Concurrently replace item_01/task_config.json with different content before item_02 fails
+            p1 = job_dir.parent / "item_01" / "task_config.json"
+            p1.unlink()
+            p1.write_text('{"concurrently_replaced": true}', encoding="utf-8")
+            raise srv.McpToolError("ERR_FORBIDDEN_CONFIG_KEY", "simulated item_02 failure")
+        return orig_sanitize(raw_cfg, job_dir=job_dir)
+
+    monkeypatch.setattr(srv, "_sanitize_plot_config", _sanitize_replace_first_then_fail)
+    res_rb_race = srv.render_batch(
+        configs=[
+            {"mode": "line_scatter", "title": "A", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]},
+            {"mode": "line_scatter", "title": "B", "series": [{"name": "s", "x": [0, 1], "y": [1, 2]}]},
+        ],
+        batch_id="r7-batch-race",
+        skip_origin=True,
+        auto_heal=0,
+    )
+    assert res_rb_race.is_error is True
+    replaced_p = ws_root / "_plots" / "r7-batch-race" / "item_01" / "task_config.json"
+    assert replaced_p.is_file() and replaced_p.read_text(encoding="utf-8") == '{"concurrently_replaced": true}'
+    monkeypatch.setattr(srv, "_sanitize_plot_config", orig_sanitize)
+
+    # 3. Blocker #2a [high]: opju_committed=True with MISMATCHED output_sha256 MUST return opju_committed=False + ERR_SYNC_LAYOUT_HASH_MISMATCH
+    def _sha_mismatch_err(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        out_p.write_bytes(b"DIFFERENT_BYTES_ON_DISK")
+        return {
+            "status": "error",
+            "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED",
+            "opju_committed": True,
+            "export_failed": True,
+            "output_sha256": "0" * 64,
+        }
+
+    monkeypatch.setattr(srv, "_run_cli", _sha_mismatch_err)
+    res_hm = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_id="r7-hash-mismatch",
+        export_tif=True,
+    )
+    assert res_hm.is_error is True
+    pay_hm = _json.loads(res_hm.content[0].text)
+    assert pay_hm["opju_committed"] is False
+    assert pay_hm["commit_status"] == "hash_mismatch"
+    assert pay_hm["error_code"] == "ERR_SYNC_LAYOUT_HASH_MISMATCH"
+    assert pay_hm["partial_success"] is False
+    assert "output_opju_rel" not in pay_hm
+    assert (ws_root / pay_hm["existing_opju_rel"]).read_bytes() == b"DIFFERENT_BYTES_ON_DISK"
+
+    # Missing disk file with opju_committed=True MUST also return opju_committed=False (never fall through with True)
+    monkeypatch.setattr(
+        srv,
+        "_run_cli",
+        lambda args, **kw: {"status": "error", "error_code": "ERR_SYNC_LAYOUT", "opju_committed": True},
+    )
+    res_miss = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_id="r7-missing-opju",
+        export_tif=False,
+    )
+    pay_miss = _json.loads(res_miss.content[0].text)
+    assert pay_miss["opju_committed"] is False
+    assert pay_miss["error_code"] == "ERR_SYNC_LAYOUT_MISSING_OUTPUT"
+
+    # 4. Blocker #2b [high]: concurrent TIFF on disk without explicit tif_committed=True MUST NOT be claimed tif_committed=True
+    opju_bytes = b"VERIFIED_COMMITTED_OPJU_R7"
+    opju_sha = hashlib.sha256(opju_bytes).hexdigest()
+
+    def _opju_ok_concurrent_tif_no_receipt(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        tif_p = Path(cli_args[cli_args.index("--export-tif") + 1])
+        out_p.write_bytes(opju_bytes)
+        tif_p.write_bytes(b"CONCURRENT_UNVERIFIED_TIF")
+        return {
+            "status": "error",
+            "error_code": "ERR_SYNC_LAYOUT",
+            "opju_committed": True,
+            "output_sha256": opju_sha,
+        }
+
+    monkeypatch.setattr(srv, "_run_cli", _opju_ok_concurrent_tif_no_receipt)
+    res_ctif = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_id="r7-concurrent-tif-unverified",
+        export_tif=True,
+    )
+    pay_ctif = _json.loads(res_ctif.content[0].text)
+    assert pay_ctif["opju_committed"] is True
+    assert pay_ctif["tif_committed"] is None
+    assert pay_ctif["export_tif_present"] is True
+    assert "export_tif_rel" not in pay_ctif
+    assert (ws_root / pay_ctif["existing_tif_rel"]).read_bytes() == b"CONCURRENT_UNVERIFIED_TIF"
+
+    # Explicit native tif_committed=True + matching export_sha256 IS honored cleanly
+    tif_bytes = b"VERIFIED_NATIVE_TIF_R7"
+    tif_sha = hashlib.sha256(tif_bytes).hexdigest()
+
+    def _opju_and_tif_verified_receipt(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        tif_p = Path(cli_args[cli_args.index("--export-tif") + 1])
+        out_p.write_bytes(opju_bytes)
+        tif_p.write_bytes(tif_bytes)
+        return {
+            "status": "error",
+            "error_code": "ERR_POST_CLEANUP",
+            "opju_committed": True,
+            "output_sha256": opju_sha,
+            "tif_committed": True,
+            "export_sha256": tif_sha,
+        }
+
+    monkeypatch.setattr(srv, "_run_cli", _opju_and_tif_verified_receipt)
+    res_vtif = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_id="r7-verified-tif-receipt",
+        export_tif=True,
+    )
+    pay_vtif = _json.loads(res_vtif.content[0].text)
+    assert pay_vtif["opju_committed"] is True and pay_vtif["tif_committed"] is True
+    assert (ws_root / pay_vtif["export_tif_rel"]).read_bytes() == tif_bytes
+
+    # 5. Blocker #2c [high]: render_batch & render_plot MUST NEVER glob stray .opju or claim opju_rel unless execution_mode=='origin_native'
+    def _fake_batch_offline_with_stray_opju(cli_args, **kw):
+        cfg_p = Path(cli_args[1])
+        stray = cfg_p.parent / "stray_concurrent.opju"
+        stray.write_bytes(b"STRAY_OPJU")
+        return {
+            "status": "success",
+            "execution_mode": "offline_preview",
+            "items": [
+                {"config": str(cfg_p), "status": "success", "execution_mode": "offline_preview", "opju": str(stray)}
+            ],
+        }
+
+    monkeypatch.setattr(srv, "_run_cli", _fake_batch_offline_with_stray_opju)
+    res_boff = srv.render_batch(
+        configs=[{"mode": "line_scatter", "title": "Off", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]}],
+        batch_id="r7-batch-offline-stray",
+        skip_origin=True,
+        auto_heal=0,
+    )
+    pay_boff = _json.loads(res_boff.content[0].text)
+    assert pay_boff["items"][0]["opju_rel"] is None
+
+    def _fake_plot_offline_with_stray_opju(cli_args, **kw):
+        cfg_p = Path(cli_args[1])
+        (cfg_p.parent / "stray_plot.opju").write_bytes(b"STRAY_PLOT_OPJU")
+        return {"status": "success", "execution_mode": "offline_preview", "opju": None}
+
+    monkeypatch.setattr(srv, "_run_cli", _fake_plot_offline_with_stray_opju)
+    res_poff = srv.render_plot(
+        config={"mode": "line_scatter", "title": "OffPlot", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]},
+        job_id="r7-plot-offline-stray",
+        skip_origin=True,
+        auto_heal=0,
+        include_preview=False,
+    )
+    pay_poff = _json.loads(res_poff.content[0].text)
+    assert pay_poff["opju_rel"] is None
+
+    def _fake_plot_native_no_opju_stray_present(cli_args, **kw):
+        cfg_p = Path(cli_args[1])
+        (cfg_p.parent / "stray_native.opju").write_bytes(b"STRAY_NATIVE_OPJU")
+        return {"status": "success", "execution_mode": "origin_native", "opju": None}
+
+    monkeypatch.setattr(srv, "_run_cli", _fake_plot_native_no_opju_stray_present)
+    res_pnat_none = srv.render_plot(
+        config={"mode": "line_scatter", "title": "NatNone", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]},
+        job_id="r7-plot-native-no-opju",
+        skip_origin=True,
+        auto_heal=0,
+        include_preview=False,
+    )
+    assert _json.loads(res_pnat_none.content[0].text)["opju_rel"] is None
+
+    def _fake_plot_native_exact_opju(cli_args, **kw):
+        cfg_p = Path(cli_args[1])
+        real_opju = cfg_p.parent / "NatExact.opju"
+        real_opju.write_bytes(b"REAL_NATIVE_OPJU")
+        return {"status": "success", "execution_mode": "origin_native", "opju": str(real_opju)}
+
+    monkeypatch.setattr(srv, "_run_cli", _fake_plot_native_exact_opju)
+    res_pnat_ok = srv.render_plot(
+        config={"mode": "line_scatter", "title": "NatOk", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]},
+        job_id="r7-plot-native-ok",
+        skip_origin=True,
+        auto_heal=0,
+        include_preview=False,
+    )
+    pay_pnat_ok = _json.loads(res_pnat_ok.content[0].text)
+    assert pay_pnat_ok["opju_rel"] == "_plots/r7-plot-native-ok/NatExact.opju"

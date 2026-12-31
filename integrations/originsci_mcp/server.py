@@ -1558,22 +1558,70 @@ def _extract_primary_plot_preview(job_dir: Path, payload: Dict[str, Any]) -> Tup
 
 
 def _resolve_opju_from_run_payload(job_dir: Path, payload: Dict[str, Any]) -> Optional[Path]:
-    job_real = job_dir.resolve()
+    """Resolve delivered `.opju`/`.opj` strictly from an `origin_native` success payload (never directory globbing)."""
+    if str(payload.get("execution_mode") or "").strip().lower() != "origin_native":
+        return None
+    if str(payload.get("status") or "").strip().lower() != "success":
+        return None
     raw_opju = payload.get("opju")
-    candidates: List[Path] = []
-    if isinstance(raw_opju, str) and raw_opju.strip():
-        candidates.append(Path(raw_opju.strip()))
-    candidates.extend(sorted(job_real.glob("*.opju")))
-    candidates.extend(sorted(job_real.glob("*.opj")))
-    for cand in candidates:
-        p = cand if cand.is_absolute() else (job_real / cand)
-        try:
-            real = p.resolve(strict=True)
-            if _verify_real_under_root(real, job_real) and real.is_file() and real.suffix.lower() in _ALLOWED_PROJECT_EXTS:
-                return real
-        except OSError:
-            continue
+    if not isinstance(raw_opju, str) or not raw_opju.strip():
+        return None
+    job_real = job_dir.resolve()
+    cand = Path(raw_opju.strip())
+    p = cand if cand.is_absolute() else (job_real / cand)
+    try:
+        if _is_symlink_or_junction(p):
+            return None
+        real = p.resolve(strict=True)
+        if (
+            _verify_real_under_root(real, job_real)
+            and not _is_symlink_or_junction(real)
+            and real.is_file()
+            and real.suffix.lower() in _ALLOWED_PROJECT_EXTS
+        ):
+            return real
+    except OSError:
+        return None
     return None
+
+
+def _write_file_exclusive_tracked(path: Path, text: str) -> Tuple[Path, int, int, str]:
+    """Create a regular file exclusively via `O_CREAT | O_EXCL` and return `(path, st_dev, st_ino, sha256)`."""
+    raw = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        mv = memoryview(raw)
+        written = 0
+        while written < len(mv):
+            n = os.write(fd, mv[written:])
+            if n <= 0:
+                raise OSError(f"short write while creating {path.name}")
+            written += n
+    finally:
+        os.close(fd)
+    return path, int(st.st_dev), int(st.st_ino), hashlib.sha256(raw).hexdigest()
+
+
+def _unlink_owned_tracked_file(rec: Optional[Tuple[Path, int, int, str]]) -> None:
+    """Unlink a file ONLY if `lstat` proves it is the exact regular file `(st_dev, st_ino)` + SHA-256 we created."""
+    if rec is None:
+        return
+    path, exp_dev, exp_ino, exp_sha = rec
+    try:
+        st = os.lstat(str(path))
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return
+        if int(st.st_dev) != exp_dev or int(st.st_ino) != exp_ino:
+            return
+        if hashlib.sha256(path.read_bytes()).hexdigest() != exp_sha:
+            return
+        path.unlink()
+    except OSError:
+        pass
 
 
 class StrictMCPServer(MCPServer):
@@ -1881,7 +1929,7 @@ def extract_style(
             payload = _run_cli(cli_args, use_persistent_worker=False)
 
         if payload.get("status") not in ("success", "ok"):
-            shutil.rmtree(out_dir, ignore_errors=True)
+            _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="extract_style", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         payload["style_id"] = sid
@@ -2166,6 +2214,8 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
     js = str(journal_spec or "").strip()
     params = {"journal_spec": js, "mode": config.get("mode") if isinstance(config, dict) else None}
     val_dir: Optional[Path] = None
+    val_dir_created = False
+    val_cfg_rec: Optional[Tuple[Path, int, int, str]] = None
     try:
         ws_root = _workspace_root()
         roots = _input_roots()
@@ -2174,9 +2224,10 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
             js = _validate_id(js, "journal_spec")
         val_dir = plots_root / f"_val_{uuid.uuid4().hex[:10]}"
         val_dir.mkdir(parents=True, exist_ok=False)
+        val_dir_created = True
         sanitized_cfg = _sanitize_plot_config(config, job_dir=val_dir)
         cfg_path = val_dir / "task_config.json"
-        cfg_path.write_text(json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        val_cfg_rec = _write_file_exclusive_tracked(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False))
         cli_args = ["validate", str(cfg_path)]
         if js:
             cli_args.extend(["--journal-spec", js])
@@ -2187,8 +2238,12 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
     except Exception as exc:  # pragma: no cover - defensive
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="validate_plot_config", params=params, t0=t0)
     finally:
-        if val_dir is not None and val_dir.exists():
-            shutil.rmtree(val_dir, ignore_errors=True)
+        _unlink_owned_tracked_file(val_cfg_rec)
+        if val_dir_created and val_dir is not None:
+            try:
+                val_dir.rmdir()
+            except OSError:
+                pass
 
 
 @server.tool(
@@ -2248,12 +2303,17 @@ def render_plot(
         except FileExistsError:
             raise McpToolError("ERR_JOB_EXISTS", f"plot job {jid!r} already exists; use a new job_id or omit it") from None
 
+        cfg_rec: Optional[Tuple[Path, int, int, str]] = None
         try:
             sanitized_cfg = _sanitize_plot_config(config, job_dir=job_dir)
             cfg_path = job_dir / "task_config.json"
-            cfg_path.write_text(json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+            cfg_rec = _write_file_exclusive_tracked(cfg_path, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False))
         except Exception:
-            shutil.rmtree(job_dir, ignore_errors=True)
+            _unlink_owned_tracked_file(cfg_rec)
+            try:
+                job_dir.rmdir()
+            except OSError:
+                pass
             raise
 
         cli_args = ["run", str(cfg_path), "--auto-heal", str(auto_heal)]
@@ -2652,6 +2712,7 @@ def render_batch(
             raise McpToolError("ERR_JOB_EXISTS", f"batch {bid!r} already exists; use a new batch_id or omit it") from None
 
         cfg_paths: List[Path] = []
+        cfg_recs: List[Tuple[Path, int, int, str]] = []
         item_dirs: List[Path] = []
         try:
             for idx, raw_cfg in enumerate(configs):
@@ -2660,16 +2721,12 @@ def render_batch(
                 item_dirs.append(item_dir)
                 sanitized_cfg = _sanitize_plot_config(raw_cfg, job_dir=item_dir)
                 cfg_p = item_dir / "task_config.json"
-                cfg_p.write_text(json.dumps(sanitized_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+                cfg_recs.append(_write_file_exclusive_tracked(cfg_p, json.dumps(sanitized_cfg, indent=2, ensure_ascii=False)))
                 cfg_paths.append(cfg_p)
         except Exception:
-            # Remove ONLY the exact files and empty directories created by this call (never rmtree concurrent files).
-            for created_cfg in reversed(cfg_paths):
-                try:
-                    if created_cfg.exists() and not created_cfg.is_symlink() and created_cfg.is_file():
-                        created_cfg.unlink()
-                except OSError:
-                    pass
+            # Remove ONLY exact O_EXCL+inode+SHA verified files and empty directories created by this call.
+            for created_rec in reversed(cfg_recs):
+                _unlink_owned_tracked_file(created_rec)
             for created_dir in reversed(item_dirs):
                 try:
                     created_dir.rmdir()
@@ -2746,8 +2803,6 @@ def render_batch(
         return _tool_error("ERR_MCP_INTERNAL", f"{type(exc).__name__}: {exc}", tool="render_batch", params=params, t0=t0)
 
 
-_SCIO_OWNED_STAGED_TMP_RE = re.compile(r"^\..+\.\d+\.[0-9a-f]{8}\.tmp(?:\.[A-Za-z0-9]+)?$", re.I)
-
 _UNCOMMITTED_SYNC_ERROR_CODES = frozenset(
     {
         "ERR_MCP_CLI_SPAWN",
@@ -2764,35 +2819,18 @@ _UNCOMMITTED_SYNC_ERROR_CODES = frozenset(
 )
 
 
-def _is_sciorigin_owned_staged_tmp(p: Path, *, protected_names: frozenset[str] = frozenset()) -> bool:
-    """Match ONLY hidden PID+hex atomic staging temp files emitted by origin_native_ops (never user filenames containing `.tmp`)."""
-    if p.name in protected_names or p.is_symlink() or not p.is_file():
-        return False
-    return bool(_SCIO_OWNED_STAGED_TMP_RE.fullmatch(p.name))
-
-
-def _cleanup_export_dir_safe(out_dir: Path, *, protected_names: frozenset[str] = frozenset()) -> None:
-    """Remove only verified SciOrigin-owned hidden temp/lock artifacts and remove `out_dir` iff completely empty.
-    Never deletes legitimate target names (even if containing `.tmp`) or concurrently created protected files."""
+def _cleanup_export_dir_safe(out_dir: Path) -> None:
+    """Remove `out_dir` (and an empty `_qa_previews` subdir) ONLY if completely empty.
+    Never unlinks any file (native ops clean their own staged temp files in their own finally blocks)."""
     if not out_dir.exists() or out_dir.is_symlink() or not out_dir.is_dir():
         return
     try:
-        for child in list(out_dir.iterdir()):
-            if child.is_symlink() or child.name in protected_names:
-                continue
-            if child.is_file() and (
-                child.name == ".sciorigin_delivery.lock"
-                or _is_sciorigin_owned_staged_tmp(child, protected_names=protected_names)
-            ):
-                try:
-                    child.unlink()
-                except OSError:
-                    pass
-            elif child.is_dir() and child.name == "_qa_previews":
-                try:
-                    child.rmdir()
-                except OSError:
-                    pass
+        qa_dir = out_dir / "_qa_previews"
+        if qa_dir.exists() and not qa_dir.is_symlink() and qa_dir.is_dir():
+            try:
+                qa_dir.rmdir()
+            except OSError:
+                pass
         out_dir.rmdir()
     except OSError:
         pass
@@ -2919,10 +2957,7 @@ def export_compose(
                 payload = _run_cli(cli_args, use_persistent_worker=True)
         except Exception:
             if out_dir_created:
-                _cleanup_export_dir_safe(
-                    out_dir,
-                    protected_names=frozenset({out_img.name} if out_img is not None else ()),
-                )
+                _cleanup_export_dir_safe(out_dir)
             raise
         finally:
             if stage_dir_created:
@@ -2931,7 +2966,7 @@ def export_compose(
         assert out_img is not None
 
         if payload.get("status") != "success":
-            _cleanup_export_dir_safe(out_dir, protected_names=frozenset({out_img.name}))
+            _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="export_compose", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         ws_real = ws_root.resolve()
@@ -3059,42 +3094,73 @@ def sync_layout(
                 and p_cand.stat().st_size > 0
             )
 
-        def _protected_sync_names() -> frozenset[str]:
-            return frozenset(p.name for p in (out_opju, out_tif) if p is not None)
-
         def _recover_committed_sync_payload(err_payload: Dict[str, Any]) -> Optional[CallToolResult]:
-            prot_names = _protected_sync_names()
             # 1. Explicit native uncommitted receipt or pre-launch / protected-collision error -> NEVER claim committed!
             if err_payload.get("opju_committed") is False or err_payload.get("error_code") in _UNCOMMITTED_SYNC_ERROR_CODES:
                 return None
             opju_present = _is_committed_file(out_opju)
             tif_present = bool(export_tif) and _is_committed_file(out_tif)
-            if not opju_present and not tif_present:
-                return None
 
-            # Clean ONLY verified SciOrigin-owned hidden PID+hex temp files (never user/target filenames containing `.tmp`).
-            for leftover in list(out_dir.iterdir()):
-                if _is_sciorigin_owned_staged_tmp(leftover, protected_names=prot_names):
-                    try:
-                        leftover.unlink()
-                    except OSError:
-                        pass
+            # 2. Native ops explicitly claimed `opju_committed=True`: verify disk artifact & SHA-256 (never pass through unverified True!).
+            if err_payload.get("opju_committed") is True:
+                if not opju_present or out_opju is None:
+                    miss_pay = dict(err_payload)
+                    miss_pay["status"] = "error"
+                    miss_pay["original_error_code"] = err_payload.get("error_code")
+                    miss_pay["error_code"] = "ERR_SYNC_LAYOUT_MISSING_OUTPUT"
+                    miss_pay["opju_committed"] = False
+                    miss_pay["tif_committed"] = False
+                    miss_pay["commit_status"] = "missing_artifact"
+                    miss_pay["partial_success"] = False
+                    miss_pay["export_id"] = eid
+                    miss_pay.pop("output_opju_rel", None)
+                    miss_pay.pop("export_tif_rel", None)
+                    return _tool_result(miss_pay, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
-            # 2. Proven committed ONLY when native ops explicitly confirmed `opju_committed=True` (and matching sha256 if given).
-            if err_payload.get("opju_committed") is True and opju_present:
-                assert out_opju is not None
                 exp_sha_out = str(err_payload.get("output_sha256") or "").strip().lower()
                 if exp_sha_out:
+                    sha_ok = False
                     try:
-                        if hashlib.sha256(out_opju.read_bytes()).hexdigest().lower() != exp_sha_out:
-                            return None
+                        sha_ok = hashlib.sha256(out_opju.read_bytes()).hexdigest().lower() == exp_sha_out
                     except OSError:
-                        return None
+                        sha_ok = False
+                    if not sha_ok:
+                        bad_pay = dict(err_payload)
+                        bad_pay["status"] = "error"
+                        bad_pay["original_error_code"] = err_payload.get("error_code")
+                        bad_pay["error_code"] = "ERR_SYNC_LAYOUT_HASH_MISMATCH"
+                        bad_pay["detail"] = (
+                            f"Synced output '{out_opju.name}' failed SHA-256 verification against native commit receipt; "
+                            "preserved untouched on disk without claiming commit."
+                        )
+                        bad_pay["opju_committed"] = False
+                        bad_pay["tif_committed"] = False
+                        bad_pay["commit_status"] = "hash_mismatch"
+                        bad_pay["partial_success"] = False
+                        bad_pay["export_id"] = eid
+                        bad_pay["preserved_output_dir"] = True
+                        bad_pay["existing_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+                        bad_pay.pop("output_opju_rel", None)
+                        bad_pay.pop("export_tif_rel", None)
+                        if tif_present and out_tif is not None:
+                            bad_pay["export_tif_present"] = True
+                            bad_pay["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+                        return _tool_result(bad_pay, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+                exp_tif_sha = str(err_payload.get("export_sha256") or "").strip().lower()
+                tif_hash_ok = True
+                if tif_present and out_tif is not None and exp_tif_sha:
+                    try:
+                        tif_hash_ok = hashlib.sha256(out_tif.read_bytes()).hexdigest().lower() == exp_tif_sha
+                    except OSError:
+                        tif_hash_ok = False
+                # Require explicit native `tif_committed is True` (never attribute a concurrent TIFF on disk as committed!)
                 tif_committed_ok = (
                     tif_present
+                    and err_payload.get("tif_committed") is True
                     and not bool(err_payload.get("export_failed"))
                     and err_payload.get("export_error_code") != "ERR_TARGET_EXISTS_PROTECTED"
-                    and err_payload.get("tif_committed") is not False
+                    and tif_hash_ok
                 )
                 rec_pay = dict(err_payload)
                 rec_pay["opju_committed"] = True
@@ -3104,10 +3170,21 @@ def sync_layout(
                 if tif_committed_ok and out_tif is not None:
                     rec_pay["export_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
                     rec_pay["tif_committed"] = True
+                elif tif_present and out_tif is not None and not bool(err_payload.get("export_failed")) and err_payload.get("tif_committed") is not False:
+                    rec_pay["tif_committed"] = False if (err_payload.get("tif_committed") is True and not tif_hash_ok) else None
+                    rec_pay["export_tif_present"] = True
+                    rec_pay["existing_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+                    rec_pay.pop("export_tif_rel", None)
                 else:
                     rec_pay["tif_committed"] = False
+                    rec_pay.pop("export_tif_rel", None)
+                    if tif_present and out_tif is not None:
+                        rec_pay["export_tif_present"] = True
                 rec_pay["partial_success"] = True
                 return _tool_result(rec_pay, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
+            if not opju_present and not tif_present:
+                return None
 
             # 3. Unstructured post-launch failure (worker crash / timeout / bad JSON) where file(s) exist on disk
             # without native provenance receipt: preserve files untouched and report commit_status="unknown_artifact_present"
@@ -3198,7 +3275,7 @@ def sync_layout(
                 )
                 if recovered is not None:
                     return recovered
-                _cleanup_export_dir_safe(out_dir, protected_names=_protected_sync_names())
+                _cleanup_export_dir_safe(out_dir)
             raise
         except Exception as exc:
             if out_dir_created:
@@ -3211,7 +3288,7 @@ def sync_layout(
                 )
                 if recovered is not None:
                     return recovered
-                _cleanup_export_dir_safe(out_dir, protected_names=_protected_sync_names())
+                _cleanup_export_dir_safe(out_dir)
             raise
         finally:
             if stage_dir_created:
@@ -3222,14 +3299,47 @@ def sync_layout(
             recovered = _recover_committed_sync_payload(payload)
             if recovered is not None:
                 return recovered
-            _cleanup_export_dir_safe(out_dir, protected_names=_protected_sync_names())
+            _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
+        exp_sha_ok = str(payload.get("output_sha256") or "").strip().lower()
+        if exp_sha_ok:
+            ok_sha_match = False
+            if _is_committed_file(out_opju):
+                try:
+                    ok_sha_match = hashlib.sha256(out_opju.read_bytes()).hexdigest().lower() == exp_sha_ok
+                except OSError:
+                    ok_sha_match = False
+            if not ok_sha_match:
+                bad_ok = dict(payload)
+                bad_ok["status"] = "error"
+                bad_ok["error_code"] = "ERR_SYNC_LAYOUT_HASH_MISMATCH"
+                bad_ok["opju_committed"] = False
+                bad_ok["tif_committed"] = False
+                bad_ok["commit_status"] = "hash_mismatch"
+                bad_ok["partial_success"] = False
+                bad_ok["export_id"] = eid
+                return _tool_result(bad_ok, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
         payload["export_id"] = eid
-        if out_opju.is_file():
+        if _is_committed_file(out_opju):
             payload["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
-        if export_tif and out_tif.is_file():
-            payload["export_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+        tif_ok_receipt = (
+            payload.get("tif_committed") is True
+            or (isinstance(payload.get("export"), dict) and payload["export"].get("status") == "success")
+        )
+        if export_tif and _is_committed_file(out_tif) and tif_ok_receipt:
+            exp_tif_sha_ok = str(payload.get("export_sha256") or "").strip().lower()
+            tif_ok_sha = True
+            if exp_tif_sha_ok:
+                try:
+                    tif_ok_sha = hashlib.sha256(out_tif.read_bytes()).hexdigest().lower() == exp_tif_sha_ok
+                except OSError:
+                    tif_ok_sha = False
+            if tif_ok_sha:
+                payload["export_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+            else:
+                payload["tif_committed"] = False
         return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
     except McpToolError as exc:
         return _tool_error(exc.code, exc.detail, tool="sync_layout", params=params, t0=t0)
@@ -3346,10 +3456,7 @@ def export_ppt(
                 payload = _run_cli(cli_args, use_persistent_worker=True)
         except Exception:
             if out_dir_created:
-                _cleanup_export_dir_safe(
-                    out_dir,
-                    protected_names=frozenset({out_pptx.name} if out_pptx is not None else ()),
-                )
+                _cleanup_export_dir_safe(out_dir)
             raise
         finally:
             if stage_dir_created:
@@ -3358,7 +3465,7 @@ def export_ppt(
         assert out_pptx is not None
 
         if payload.get("status") != "success":
-            _cleanup_export_dir_safe(out_dir, protected_names=frozenset({out_pptx.name}))
+            _cleanup_export_dir_safe(out_dir)
             return _tool_result(payload, tool="export_ppt", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
         payload["export_id"] = eid
