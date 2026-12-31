@@ -1645,3 +1645,188 @@ def test_round5_invariants_empty_units_index_cols_small_grid_interp_equal_aspect
     assert len(rec_60["starter_config"]["band_cols"]) == 60
     alt_ser_60 = rec_60["alternatives"][0]["starter_config"]["panels"][0]["layers"][0]["series"]
     assert len(alt_ser_60) == 60
+
+
+def test_round6_invariants_unitless_as_provided_fullwidth_dos_units_row_index_large_offset_eq_and_contour_y(tmp_path: Path, monkeypatch):
+    import matplotlib.axes
+    import origin_renderer as ornd
+    import plotter
+
+    # 1. Blocker #3: unitless `as_provided` stays unitless (no fabricated eV); fullwidth `Energy（meV）` enforced; DOS density units enforced
+    fig_ul = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "energy_reference": "as_provided",
+            "k": [0.0, 0.5, 1.0],
+            "bands": [[-1.0, -0.5, -1.0], [2.0, 1.5, 2.0]],
+        }
+    )
+    assert fig_ul.panels[0].y1_axis.unit is None
+
+    with pytest.raises(ValueError, match="embeds unit"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "energy_reference": "fermi_relative",
+                "y_label": "Energy（meV）",
+                "k": [0.0, 0.5, 1.0],
+                "bands": [[-100.0, -100.0, -150.0], [200.0, 200.0, 250.0]],
+            }
+        )
+
+    fig_fw_ap = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "energy_reference": "as_provided",
+            "y_label": "Energy（meV）",
+            "k": [0.0, 0.5, 1.0],
+            "bands": [[-100.0, -100.0, -150.0], [200.0, 200.0, 250.0]],
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 1}, "cbm": {"band": 1, "row": 1}},
+        }
+    )
+    assert abs(fig_fw_ap.summary_metrics["bandgap_ev"] - 0.3) < 1e-12
+
+    # Mixed DOS density units rejected in BOTH CSV preload AND inline dict
+    p_b6 = tmp_path / "b6.csv"
+    p_d6_mix = tmp_path / "d6_mix.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (eV)": [-1.0, -0.5, -1.0], "CB (eV)": [1.0, 0.8, 1.0]}).to_csv(p_b6, index=False)
+    pd.DataFrame({"E (eV)": [-1.0, 0.0, 1.0], "s (states/eV)": [0.2, 0.0, 0.4], "p (states/meV)": [0.1, 0.0, 0.3]}).to_csv(p_d6_mix, index=False)
+    with pytest.raises(ValueError, match="mixed or incompatible physical units"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r6_dmix"),
+                "input_file": str(p_b6),
+                "dos": {"input_file": str(p_d6_mix)},
+            },
+            [],
+        )
+    with pytest.raises(ValueError, match="mixed or incompatible density units"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "k": [0.0, 0.5, 1.0],
+                "bands": [[-1.0, -0.5, -1.0]],
+                "dos": {
+                    "energy": [-1.0, 0.0, 1.0],
+                    "series": [
+                        {"name": "s (states/eV)", "values": [0.2, 0.0, 0.4]},
+                        {"name": "p (states/meV)", "values": [0.1, 0.0, 0.3]},
+                    ],
+                },
+            }
+        )
+
+    # 2. Blocker #4: `row_index` skipped for band k & DOS energy; dict-valued bands/band_groups validate own `x`
+    p_ri_b = tmp_path / "ri_b.csv"
+    p_ri_d = tmp_path / "ri_d.csv"
+    pd.DataFrame({"row_index": [1, 2, 3], "k": [0.0, 0.5, 1.0], "VB": [-1.0, -0.5, -1.0], "CB": [1.0, 0.8, 1.0]}).to_csv(p_ri_b, index=False)
+    pd.DataFrame({"row_index": [1, 2, 3], "E (meV)": [-100.0, 0.0, 100.0], "Total": [0.2, 0.0, 0.5]}).to_csv(p_ri_d, index=False)
+    pre_ri, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r6_ri"),
+            "input_file": str(p_ri_b),
+            "band_cols": ["VB", "CB"],
+            "dos": {"input_file": str(p_ri_d), "cols": ["Total"]},
+        },
+        [],
+    )
+    assert np.allclose(pre_ri["k"], [0.0, 0.5, 1.0])
+    assert np.allclose(pre_ri["dos"]["energy"], [-100.0, 0.0, 100.0])
+
+    for bad_dict_cfg in (
+        {"mode": "band_structure", "k": [0.0, 0.5, 1.0], "bands": [{"name": "b0", "x": [1.0, 0.5, 0.0], "y": [-1.0, 0.0, 1.0]}]},
+        {"mode": "band_structure", "k": [0.0, 0.5, 1.0], "band_groups": [{"name": "Up", "bands": [{"name": "u0", "x": [1.0, 0.5, 0.0], "y": [-1.0, 0.0, 1.0]}]}]},
+    ):
+        with pytest.raises(ValueError, match="x-coordinates do not match"):
+            cg.compile_config_to_figure_spec(bad_dict_cfg)
+
+    # 3. Blocker #5: large offset a=1e15 rejects non-monotonic [a, a+2, a+1], classifies indirect gap, and interpolates baseline
+    a = 1e15
+    with pytest.raises(ValueError, match="monotonic non-decreasing"):
+        cg.validate_monotonic_k_coords([a, a + 2.0, a + 1.0])
+
+    fig_a_gap = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "k": [a, a + 1.0, a + 2.0],
+            "bands": [[-0.2, -0.5, -0.4], [1.2, 1.5, 0.8]],
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 0}, "cbm": {"band": 1, "row": 2}},
+        }
+    )
+    assert fig_a_gap.summary_metrics["direct_gap"] is False
+    assert fig_a_gap.summary_metrics["gap_type"] == "indirect"
+
+    with pytest.raises(ValueError, match="lies outside limits"):
+        cg.AxisSpec(which="x", limits=(a, a + 2.0), tick_positions=[a, a + 3.0])
+
+    fig_a_dec = cg.compile_config_to_figure_spec(
+        {
+            "mode": "chart_grammar",
+            "title": "LargeOffset_Baseline_Interp",
+            "panels": [
+                {
+                    "panel_id": "p_a_dec",
+                    "layers": [
+                        {
+                            "layer_id": "l_ad",
+                            "mark": "deconv_envelope",
+                            "series": [
+                                {"name": "BG", "role": "baseline", "x": [a, a + 1.0, a + 2.0], "y": [0.0, 10.0, 0.0]},
+                                {"name": "Peak", "x": [a, a + 0.5, a + 2.0], "y": [0.0, 15.0, 0.0], "fill_to_baseline": True, "fill_alpha": 0.35},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    a_fills: list[np.ndarray] = []
+    orig_fb_a = matplotlib.axes.Axes.fill_between
+
+    def _spy_fb_a(self, x, y1, y2=0, *args, **kw):
+        a_fills.append(np.asarray(y1, dtype=float))
+        return orig_fb_a(self, x, y1, y2, *args, **kw)
+
+    monkeypatch.setattr(matplotlib.axes.Axes, "fill_between", _spy_fb_a)
+    prev_ad = plotter.render_figure_spec_offline_preview(fig_a_dec, tmp_path / "off_a_dec")
+    assert Path(prev_ad["qa_preview_jpg"]).is_file()
+    assert a_fills and any(np.allclose(arr, [0.0, 5.0, 0.0], atol=1e-9) for arr in a_fills)
+
+    # 4. Blocker #8: equal_aspect negative ticks [-10, -5] not clipped; 1e-9 scale preserves exact 4/3 aspect ratio
+    p_eq_neg = cg.PanelSpec(
+        panel_id="eq_neg",
+        equal_aspect=True,
+        x_axis=cg.AxisSpec(which="x", tick_positions=[-10.0, -5.0], tick_labels=["-10", "-5"]),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 1.0)),
+        layers=[cg.LayerSpec(layer_id="l_en", mark="line_scatter", series=[cg.SeriesSpec(name="s", x=[-9.0, -6.0], y=[0.2, 0.8])])],
+    )
+    xb_en, yb_en = ornd._infer_panel_xy_bounds(p_eq_neg, y_axis_filter="y1")
+    assert xb_en[0] <= -10.0 and xb_en[1] >= -5.0
+    assert abs(((xb_en[1] - xb_en[0]) / (yb_en[1] - yb_en[0])) - (4.0 / 3.0)) < 1e-6
+
+    p_eq_tiny = cg.PanelSpec(
+        panel_id="eq_tiny",
+        equal_aspect=True,
+        x_axis=cg.AxisSpec(which="x", tick_positions=[-1e-9, 0.0], tick_labels=["-1n", "0"]),
+        y1_axis=cg.AxisSpec(which="y1", tick_positions=[-1e-9, 0.0], tick_labels=["-1n", "0"]),
+        layers=[cg.LayerSpec(layer_id="l_et", mark="line_scatter", series=[cg.SeriesSpec(name="s", x=[-5e-10, 0.0], y=[-5e-10, 0.0])])],
+    )
+    xb_et, yb_et = ornd._infer_panel_xy_bounds(p_eq_tiny, y_axis_filter="y1")
+    assert xb_et[0] <= -1e-9 and xb_et[1] >= 0.0 and yb_et[0] <= -1e-9 and yb_et[1] >= 0.0
+    assert abs(((xb_et[1] - xb_et[0]) / (yb_et[1] - yb_et[0])) - (4.0 / 3.0)) < 1e-6
+
+    # 5. Blocker #9: descending matrix_y=[3, 2, 1] preserves identical (3.0, 1.0) Y orientation across contour & coupled side panel
+    fig_desc_c2d = cg.compile_config_to_figure_spec(
+        {
+            "mode": "contour_pseudocolor_2d",
+            "title": "Desc_Y_Shared_Side",
+            "matrix_x": [0.0, 1.0],
+            "matrix_y": [3.0, 2.0, 1.0],
+            "matrix_z": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+            "side_panel": {"position": "left", "x": [0.1, 0.5, 0.9], "y": [3.0, 2.0, 1.0]},
+        }
+    )
+    assert len(fig_desc_c2d.panels) == 2
+    assert fig_desc_c2d.panels[0].y1_axis.invert == fig_desc_c2d.panels[1].y1_axis.invert

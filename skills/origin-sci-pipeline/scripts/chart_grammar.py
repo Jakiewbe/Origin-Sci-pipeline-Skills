@@ -768,12 +768,7 @@ class AxisSpec:
             if self.limits is not None:
                 lo_lim, hi_lim = min(self.limits[0], self.limits[1]), max(self.limits[0], self.limits[1])
                 lim_span = abs(hi_lim - lo_lim)
-                max_lim_mag = max(abs(lo_lim), abs(hi_lim))
-                tol_lim = (
-                    max(1e-7 * lim_span, 1e-14 * max_lim_mag)
-                    if lim_span > 0.0
-                    else max(1e-14 * max_lim_mag, 1e-15)
-                )
+                tol_lim = (1e-7 * lim_span) if lim_span > 0.0 else 0.0
                 for idx_p, pv in enumerate(self.tick_positions):
                     if pv < lo_lim - tol_lim or pv > hi_lim + tol_lim:
                         raise ValueError(
@@ -6575,7 +6570,7 @@ def _compile_roc_pr_curve(
 
     all_pr_rates = [_curve_pos_rate(rec_m) for rec_m in curves_list] if curves_list else [0.5]
     has_heterogeneous_pr_rates = bool(
-        curve_kind == "pr" and len(all_pr_rates) >= 2 and (max(all_pr_rates) - min(all_pr_rates)) > 1e-6
+        curve_kind == "pr" and len(all_pr_rates) >= 2 and (max(all_pr_rates) - min(all_pr_rates)) > 1e-12
     )
 
     # Select highest-performing model by AUROC (for ROC) or genuine AUPRC (for PR; never mix ROC-only fallback AUROC into PR ranking).
@@ -6604,9 +6599,15 @@ def _compile_roc_pr_curve(
         has_real_pr = _has_valid_pr_record(c_rec)
 
         if curve_kind == "pr":
-            xv = _as_float_list(c_rec.get("recall") if has_real_pr else c_rec.get("fpr"), f"models[{idx}].recall") or [0.0, 1.0]
-            yv = _as_float_list(c_rec.get("precision") if has_real_pr else c_rec.get("tpr"), f"models[{idx}].precision") or [1.0, 0.5]
-            metric_val = float(auprc) if has_real_pr else auroc
+            if not has_real_pr:
+                raise ValueError(
+                    f"roc_pr_curve(curve_kind='pr'): model {m_nm!r} has no valid precision-recall curve data "
+                    "(provide y_true+y_score or equal-length finite recall+precision arrays of length >= 2); "
+                    "refusing to plot ROC fpr/tpr as a PR curve."
+                )
+            xv = _as_float_list(c_rec.get("recall"), f"models[{idx}].recall") or [0.0, 1.0]
+            yv = _as_float_list(c_rec.get("precision"), f"models[{idx}].precision") or [1.0, 0.5]
+            metric_val = float(auprc)
             disp_nm = f"{m_nm} (AUPRC = {metric_val:.3f})"
         else:
             xv = _as_float_list(c_rec.get("fpr"), f"models[{idx}].fpr") or [0.0, 1.0]
@@ -6620,16 +6621,6 @@ def _compile_roc_pr_curve(
 
         manual_fill_req = bool(norm_models[idx].get("fill_to_baseline"))
         raw_model_fa = norm_models[idx].get("fill_alpha")
-        has_pos_model_fa = (
-            raw_model_fa is not None
-            and not isinstance(raw_model_fa, bool)
-            and float(raw_model_fa) > 0.0
-        )
-        if curve_kind == "pr" and (manual_fill_req or has_pos_model_fa) and not has_real_pr:
-            raise ValueError(
-                f"roc_pr_curve(curve_kind='pr'): model {m_nm!r} requests area shading (fill_to_baseline/fill_alpha) "
-                "but has no valid precision-recall curve data (requires >=2 finite recall/precision points); refusing to shade ROC fallback as PR."
-            )
         fill_flag = bool(
             manual_fill_req
             or (best_fill_idx is not None and idx == best_fill_idx)
@@ -6642,10 +6633,10 @@ def _compile_roc_pr_curve(
         shade_hi: Optional[List[float]] = None
         if fill_flag and len(xv) == len(yv) and len(xv) >= 2:
             if curve_kind == "roc":
-                shade_lo = [round(min(float(yi), float(xi)), 6) for xi, yi in zip(xv, yv)]
+                shade_lo = [min(float(yi), float(xi)) for xi, yi in zip(xv, yv)]
             else:
                 pos_r_b = _curve_pos_rate(c_rec)
-                shade_lo = [round(min(float(yi), pos_r_b), 6) for yi in yv]
+                shade_lo = [min(float(yi), pos_r_b) for yi in yv]
             shade_hi = [float(yi) for yi in yv]
         series_specs.append(
             SeriesSpec(
@@ -8743,12 +8734,51 @@ def _compile_parity_residual_plot(
     else:
         raise ValueError("parity_residual_plot requires `series` or `x` and `y`.")
 
-    res_x = _as_float_list(cfg.get("x_residual"), "x_residual") or x_main or (list(top_series[0].x) if top_series and top_series[0].x else [])
+    # Single source of truth between plotted top_series and residual/fit metrics:
+    # When `series` is provided, reject conflicting top-level `y`/`y_fit` and derive metrics strictly from plotted series.
+    if top_series_in:
+        s0_y = list(top_series[0].y) if (top_series and top_series[0].y is not None) else None
+        s1_y = list(top_series[1].y) if (len(top_series) >= 2 and top_series[1].y is not None) else None
+        s0_x = list(top_series[0].x) if (top_series and top_series[0].x is not None) else None
+        s1_x = list(top_series[1].x) if (len(top_series) >= 2 and top_series[1].x is not None) else None
+
+        def _arr_matches(a: Optional[List[float]], b: Optional[List[float]]) -> bool:
+            if a is None or b is None or len(a) != len(b):
+                return False
+            if not a:
+                return True
+            aa = _np.asarray(a, dtype=float)
+            bb = _np.asarray(b, dtype=float)
+            sp = float(_np.max(aa) - _np.min(aa))
+            tol = (1e-9 * sp) if sp > 0.0 else 0.0
+            return bool(float(_np.max(_np.abs(aa - bb))) <= tol)
+
+        if y_main is not None and not _arr_matches(y_main, s0_y):
+            raise ValueError(
+                "parity_residual_plot specifies conflicting top-level 'y' alongside 'series'; "
+                "plotted curves and fit metrics must share one source of truth."
+            )
+        if y_fit is not None and not _arr_matches(y_fit, s1_y):
+            raise ValueError(
+                "parity_residual_plot specifies conflicting top-level 'y_fit' alongside 'series'; "
+                "plotted curves and fit metrics must share one source of truth."
+            )
+        if s0_y is not None and s1_y is not None and len(s0_y) == len(s1_y):
+            if s0_x is not None and s1_x is not None and _arr_matches(s0_x, s1_x):
+                x_main_eff, y_main_eff, y_fit_eff = s0_x, s0_y, s1_y
+            elif s0_x is None and s1_x is None:
+                x_main_eff, y_main_eff, y_fit_eff = None, s0_y, s1_y
+            else:
+                x_main_eff, y_main_eff, y_fit_eff = None, None, None
+        else:
+            x_main_eff, y_main_eff, y_fit_eff = None, None, None
+    else:
+        x_main_eff, y_main_eff, y_fit_eff = x_main, y_main, y_fit
+
+    res_x = _as_float_list(cfg.get("x_residual"), "x_residual") or x_main_eff or (list(top_series[0].x) if top_series and top_series[0].x else [])
     res_y = _as_float_list(cfg.get("y_residual"), "y_residual")
-    if res_y is None and y_main is not None and y_fit is not None and len(y_main) == len(y_fit):
-        res_y = [float(a - b) for a, b in zip(y_main, y_fit)]
-    elif res_y is None and len(top_series) >= 2 and top_series[0].y is not None and top_series[1].y is not None and len(top_series[0].y) == len(top_series[1].y):
-        res_y = [float(a - b) for a, b in zip(top_series[0].y, top_series[1].y)]
+    if res_y is None and y_main_eff is not None and y_fit_eff is not None and len(y_main_eff) == len(y_fit_eff):
+        res_y = [float(a - b) for a, b in zip(y_main_eff, y_fit_eff)]
     if res_y is None:
         raise ValueError("parity_residual_plot requires `y_residual` (or both `y` and `y_fit`).")
 
@@ -8795,13 +8825,14 @@ def _compile_parity_residual_plot(
     y_sc = "log10" if cfg.get("log_y") else str(cfg.get("y_scale", "linear"))
     y_lims_top = (float(cfg["y_limits"][0]), float(cfg["y_limits"][1])) if cfg.get("y_limits") is not None else None
     top_guides = _build_guides_from_cfg(cfg.get("guides", []), theme)
-    rmse_val = float(_np.sqrt(_np.mean(res_arr * res_arr))) if res_arr.size > 0 else 0.0
-    mae_val = float(_np.mean(_np.abs(res_arr))) if res_arr.size > 0 else 0.0
+    rmse_val: Optional[float] = float(_np.sqrt(_np.mean(res_arr * res_arr))) if res_arr.size > 0 else 0.0
+    mae_val: Optional[float] = float(_np.mean(_np.abs(res_arr))) if res_arr.size > 0 else 0.0
     r2_val: Optional[float] = None
-    if y_main is not None and y_fit is not None and len(y_main) == len(y_fit) and len(y_main) > 1:
-        y_m_a = _np.asarray(y_main, dtype=float)
-        y_f_a = _np.asarray(y_fit, dtype=float)
-        x_m_a = _np.asarray(x_main, dtype=float) if (x_main is not None and len(x_main) == len(y_main)) else None
+    ext_res_consistent = True
+    if y_main_eff is not None and y_fit_eff is not None and len(y_main_eff) == len(y_fit_eff) and len(y_main_eff) > 1:
+        y_m_a = _np.asarray(y_main_eff, dtype=float)
+        y_f_a = _np.asarray(y_fit_eff, dtype=float)
+        x_m_a = _np.asarray(x_main_eff, dtype=float) if (x_main_eff is not None and len(x_main_eff) == len(y_main_eff)) else None
         raw_mref = str(cfg.get("metrics_reference", "auto") or "auto").strip().lower()
         if raw_mref not in ("auto", "y", "y_fit", "x"):
             raise ValueError(f"parity_residual_plot metrics_reference must be 'auto', 'y', 'y_fit', or 'x', got {raw_mref!r}.")
@@ -8851,7 +8882,12 @@ def _compile_parity_residual_plot(
                 ss_res = float(_np.sum(res_arr * res_arr))
                 if ss_tot > 0.0:
                     r2_val = 1.0 - (ss_res / ss_tot)
-    if bool(cfg.get("show_metrics", False)) and len(all_xs) >= 2:
+        else:
+            # External y_residual contradicts plotted y - y_fit: suppress all contradicting fit metrics (R^2, RMSE, MAE).
+            rmse_val = None
+            mae_val = None
+            r2_val = None
+    if bool(cfg.get("show_metrics", False)) and len(all_xs) >= 2 and ext_res_consistent:
         all_ys_top = [float(v) for s in top_series for v in (s.y or []) if isinstance(v, (int, float))]
         if all_ys_top:
             def _fmt_parity_scalar(v_sc: float) -> str:
@@ -8869,18 +8905,21 @@ def _compile_parity_residual_plot(
             m_lines: List[str] = []
             if r2_val is not None:
                 m_lines.append(f"R^2 = {r2_val:.3f}")
-            m_lines.append(f"RMSE = {_fmt_parity_scalar(rmse_val)}")
-            m_lines.append(f"MAE = {_fmt_parity_scalar(mae_val)}")
-            top_guides.append(
-                GuideSpec(
-                    kind="text",
-                    x=x_txt,
-                    y=y_txt,
-                    label="\n".join(m_lines),
-                    color=str(theme.get("ink_color") or "#1E293B"),
-                    font_size_pt=float(theme.get("callout_font_size", 16.0)),
+            if rmse_val is not None:
+                m_lines.append(f"RMSE = {_fmt_parity_scalar(rmse_val)}")
+            if mae_val is not None:
+                m_lines.append(f"MAE = {_fmt_parity_scalar(mae_val)}")
+            if m_lines:
+                top_guides.append(
+                    GuideSpec(
+                        kind="text",
+                        x=x_txt,
+                        y=y_txt,
+                        label="\n".join(m_lines),
+                        color=str(theme.get("ink_color") or "#1E293B"),
+                        font_size_pt=float(theme.get("callout_font_size", 16.0)),
+                    )
                 )
-            )
 
     panel_top = PanelSpec(
         panel_id="panel_top",
@@ -8922,8 +8961,8 @@ def _compile_parity_residual_plot(
         build_opju=bool(cfg.get("build_opju", True)),
         summary_metrics={
             "n_points": len(res_y),
-            "rmse": float(f"{rmse_val:.12g}"),
-            "mae": float(f"{mae_val:.12g}"),
+            **({"rmse": float(f"{rmse_val:.12g}")} if rmse_val is not None else {}),
+            **({"mae": float(f"{mae_val:.12g}")} if mae_val is not None else {}),
             **({"r2": float(f"{r2_val:.12g}")} if r2_val is not None else {}),
         },
         meta=fig_meta,
@@ -9101,8 +9140,7 @@ def validate_monotonic_k_coords(k_vals: Sequence[float]) -> Tuple[float, float]:
     k_span = k_max - k_min
     if k_span <= 0.0:
         raise ValueError(f"band_structure 'k' span must be positive, got [{k_min}, {k_max}].")
-    k_mag = max(abs(k_min), abs(k_max))
-    k_mono_tol = max(1e-12 * k_span, 1e-14 * k_mag)
+    k_mono_tol = 1e-12 * k_span
     for idx_k in range(len(vals) - 1):
         if vals[idx_k + 1] < vals[idx_k] - k_mono_tol:
             raise ValueError(
@@ -9137,9 +9175,16 @@ def _compile_band_structure(
             return "cm^-1"
         return s_u
 
+    _EMBEDDED_BRACKET_UNIT_RE = re.compile(r"[\(\[（【［]([^()\[\]（）【】［］]+)[\)\]）】］]\s*$")
+
     # 1. Resolve physical unit BEFORE energy_reference so phonon/dispersion units (THz, cm^-1) never default to E - E_F
     raw_energy_unit = cfg.get("energy_unit")
     raw_y_unit = cfg.get("y_unit")
+    raw_ref_in = cfg.get("energy_reference")
+    raw_y_lbl = cfg.get("y_label")
+    y_lbl_stripped = str(raw_y_lbl).strip() if (raw_y_lbl is not None and str(raw_y_lbl).strip()) else ""
+    _m_lbl_u = _EMBEDDED_BRACKET_UNIT_RE.search(y_lbl_stripped) if y_lbl_stripped else None
+    _lbl_u_tok = _m_lbl_u.group(1).strip() if _m_lbl_u else ""
     eu_explicit = str(raw_energy_unit).strip() if (raw_energy_unit is not None and str(raw_energy_unit).strip()) else ""
     y_unit_explicit = str(raw_y_unit).strip() if (raw_y_unit is not None and str(raw_y_unit).strip()) else ""
     if eu_explicit and y_unit_explicit and _norm_band_unit_key(eu_explicit) != _norm_band_unit_key(y_unit_explicit):
@@ -9152,12 +9197,15 @@ def _compile_band_structure(
         energy_unit = y_unit_explicit
     elif raw_energy_unit is not None:
         energy_unit = ""
+    elif raw_ref_in is not None and str(raw_ref_in).strip().lower() == "as_provided":
+        # Preserve unitless data when energy_reference='as_provided' without explicit unit (do not fabricate 'eV');
+        # if y_label embeds an explicit unit (ASCII or fullwidth brackets), adopt it so bandgap_ev stays dimensionally sound.
+        energy_unit = _lbl_u_tok if _lbl_u_tok else ""
     else:
         energy_unit = "eV"
     is_non_energy_disp = energy_unit in _NON_ENERGY_DISPERSION_UNITS
 
     # Strict energy reference & Fermi-shift contract (zero silent double-subtraction)
-    raw_ref_in = cfg.get("energy_reference")
     if raw_ref_in is None:
         raw_ref = "as_provided" if is_non_energy_disp else "fermi_relative"
     else:
@@ -9187,15 +9235,12 @@ def _compile_band_structure(
                     f"non-zero fermi_energy={raw_ef!r}. Use energy_reference='absolute' to subtract E_F once, or omit fermi_energy."
                 )
 
-    raw_y_lbl = cfg.get("y_label")
-    if raw_y_lbl is not None and str(raw_y_lbl).strip():
-        y_label_str = str(raw_y_lbl).strip()
-        # Reject conflicting embedded unit inside y_label (e.g. y_label="Energy (eV)" with energy_unit="meV")
-        _m_lbl_u = re.search(r"[\(\[]([^()\[\]]+)[\)\]]\s*$", y_label_str)
+    if y_lbl_stripped:
+        y_label_str = y_lbl_stripped
+        # Reject conflicting embedded unit inside y_label (supports both ASCII `()`/`[]` and fullwidth `（）`/`【】`/`［］`)
         _lbl_has_unit = bool(_m_lbl_u)
-        if _m_lbl_u and energy_unit:
-            _lbl_u_tok = _m_lbl_u.group(1).strip()
-            if _lbl_u_tok and _norm_band_unit_key(_lbl_u_tok) != _norm_band_unit_key(energy_unit):
+        if _lbl_u_tok and energy_unit:
+            if _norm_band_unit_key(_lbl_u_tok) != _norm_band_unit_key(energy_unit):
                 raise ValueError(
                     f"band_structure y_label {y_label_str!r} embeds unit {_lbl_u_tok!r} "
                     f"which conflicts with energy_unit ({energy_unit!r})."
@@ -9223,6 +9268,9 @@ def _compile_band_structure(
         k_vals = [float(v) for v in cfg["series"][0]["x"]]
     k_min, k_max = validate_monotonic_k_coords(k_vals)
 
+    k_span_s = abs(k_max - k_min)
+    k_cmp_tol_s = (1e-9 * k_span_s) if k_span_s > 0.0 else 0.0
+
     def _normalize_band_matrix(raw_bands: Any, grp_label: str) -> List[Tuple[str, List[float]]]:
         out_b: List[Tuple[str, List[float]]] = []
         if isinstance(raw_bands, dict):
@@ -9238,6 +9286,18 @@ def _compile_band_structure(
         elif isinstance(raw_bands, list) and raw_bands:
             if isinstance(raw_bands[0], dict):
                 for b_i, b_it in enumerate(raw_bands):
+                    if not isinstance(b_it, dict):
+                        raise TypeError(f"band_structure band[{b_i}] in '{grp_label}' must be a dict.")
+                    bx_raw = b_it.get("x") if b_it.get("x") is not None else b_it.get("k")
+                    if bx_raw is not None:
+                        bx_chk = [float(v) for v in bx_raw]
+                        if len(bx_chk) != len(k_vals) or any(
+                            (not math.isfinite(a)) or abs(a - b) > k_cmp_tol_s for a, b in zip(bx_chk, k_vals)
+                        ):
+                            raise ValueError(
+                                f"band_structure band[{b_i}] in '{grp_label}' x-coordinates do not match shared k-path; "
+                                "all bands must share identical finite k-coordinates."
+                            )
                     arr = [float(v) - fermi_shift for v in (b_it.get("y") or b_it.get("energies") or [])]
                     if len(arr) != len(k_vals):
                         raise ValueError(
@@ -9303,19 +9363,6 @@ def _compile_band_structure(
             }
         )
     elif isinstance(cfg.get("series"), list) and cfg["series"]:
-        k_span_s = abs(k_max - k_min)
-        k_mag_s = max(abs(k_min), abs(k_max))
-        k_cmp_tol_s = max(1e-9 * k_span_s, 1e-14 * k_mag_s) if k_span_s > 0.0 else max(1e-12, 1e-12 * k_mag_s)
-        for s_i, s_it in enumerate(cfg["series"]):
-            if isinstance(s_it, dict) and s_it.get("x") is not None:
-                sx_chk = [float(v) for v in s_it["x"]]
-                if len(sx_chk) != len(k_vals) or any(
-                    (not math.isfinite(a)) or abs(a - b) > k_cmp_tol_s for a, b in zip(sx_chk, k_vals)
-                ):
-                    raise ValueError(
-                        f"band_structure series[{s_i}] x-coordinates do not match shared k-path; "
-                        "all bands must share identical finite k-coordinates."
-                    )
         g_bands = _normalize_band_matrix(cfg["series"], "Bands")
         if not g_bands:
             raise ValueError("band_structure 'series' must contain at least one band curve.")
@@ -9466,8 +9513,7 @@ def _compile_band_structure(
             r_lo, r_hi = min(rv, rc), max(rv, rc)
             crossed_break = bool(break_rows and any(r_lo < br <= r_hi for br in break_rows))
             k_span_g = abs(k_max - k_min)
-            k_mag_g = max(abs(k_min), abs(k_max))
-            k_span_tol = max(1e-7 * k_span_g, 1e-14 * k_mag_g) if k_span_g > 0.0 else max(1e-14 * k_mag_g, 1e-15)
+            k_span_tol = (1e-7 * k_span_g) if k_span_g > 0.0 else 0.0
             tick_match_tol = k_span_tol
             if tick_positions and len(tick_positions) >= 2:
                 sorted_tps = sorted(float(v) for v in tick_positions)
@@ -9788,7 +9834,42 @@ def _compile_band_structure(
             )
 
         dos_x_lbl = str(dos_cfg.get("x_label") or "DOS")
-        dos_x_unit = dos_cfg.get("x_unit")
+        dos_x_unit_raw = dos_cfg.get("x_unit")
+        dos_x_unit = str(dos_x_unit_raw).strip() if (dos_x_unit_raw is not None and str(dos_x_unit_raw).strip()) else None
+        # Validate DOS density unit consistency across inline/preloaded series names (e.g., states/eV vs states/meV)
+        dos_ser_units: List[str] = []
+        dos_ser_keys: List[str] = []
+        for ds_s in dos_series_list:
+            _m_dsu = _EMBEDDED_BRACKET_UNIT_RE.search(ds_s.name)
+            _u_ds = _m_dsu.group(1).strip() if _m_dsu else ""
+            dos_ser_units.append(_u_ds)
+            dos_ser_keys.append(_norm_band_unit_key(_u_ds))
+        _nonempty_dsu = {uk for uk in dos_ser_keys if uk}
+        if len(_nonempty_dsu) >= 2 or (bool(_nonempty_dsu) and ("" in dos_ser_keys)):
+            raise ValueError(
+                f"band_structure dos.series have mixed or incompatible density units: {[s.name for s in dos_series_list]}."
+            )
+        _m_dxl = _EMBEDDED_BRACKET_UNIT_RE.search(dos_x_lbl)
+        _dxl_u = _m_dxl.group(1).strip() if _m_dxl else ""
+        if len(_nonempty_dsu) == 1:
+            _inferred_dsu = next(u for u in dos_ser_units if u)
+            _inferred_dsk = next(iter(_nonempty_dsu))
+            if dos_x_unit and _norm_band_unit_key(dos_x_unit) != _inferred_dsk:
+                raise ValueError(
+                    f"band_structure dos.x_unit ({dos_x_unit!r}) conflicts with DOS series unit ({_inferred_dsu!r})."
+                )
+            if _dxl_u and _norm_band_unit_key(_dxl_u) != _inferred_dsk:
+                raise ValueError(
+                    f"band_structure dos.x_label ({dos_x_lbl!r}) embeds unit {_dxl_u!r} "
+                    f"which conflicts with DOS series unit ({_inferred_dsu!r})."
+                )
+            if not dos_x_unit and not _dxl_u:
+                dos_x_unit = _inferred_dsu
+        elif dos_x_unit and _dxl_u and _norm_band_unit_key(dos_x_unit) != _norm_band_unit_key(_dxl_u):
+            raise ValueError(
+                f"band_structure dos.x_label ({dos_x_lbl!r}) embeds unit {_dxl_u!r} "
+                f"which conflicts with dos.x_unit ({dos_x_unit!r})."
+            )
         dos_panel = PanelSpec(
             panel_id="dos_panel",
             row=0,

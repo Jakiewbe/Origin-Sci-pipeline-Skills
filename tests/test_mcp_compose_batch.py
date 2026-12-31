@@ -311,20 +311,22 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
         )
         pay = _json.loads(res.content[0].text)
         assert res.is_error is True
-        assert pay["opju_committed"] is True
-        assert pay["partial_success"] is True
+        assert pay["opju_committed"] is None
+        assert pay["commit_status"] == "unknown_artifact_present"
+        assert pay["partial_success"] is False
         assert pay["export_id"] == eid
-        preserved = ws_root / pay["output_opju_rel"]
+        preserved = ws_root / pay["existing_opju_rel"]
         assert preserved.is_file()
         assert preserved.read_bytes() == b"COMMITTED_SYNCED_OPJU_CONTENT"
 
-    # Explicit export_failed preserves committed .opju, never claims tif_committed, and never deletes existing .tif (only owned .tmp)
+    # Explicit export_failed preserves committed .opju, never claims tif_committed, and cleans ONLY verified SciOrigin hidden .tmp
     def _fake_export_failed(cli_args, **kw):
         out_opju = Path(cli_args[cli_args.index("-o") + 1])
         out_tif = Path(cli_args[cli_args.index("--export-tif") + 1])
         out_opju.write_bytes(b"COMMITTED_OPJU_EXPFAIL")
         out_tif.write_bytes(b"PROTECTED_OR_EXISTING_TIF")
-        (out_opju.parent / "stage.tmp").write_bytes(b"OWNED_TMP")
+        (out_opju.parent / ".tgt_synced.12345.a1b2c3d4.tmp.tif").write_bytes(b"OWNED_STAGED_TMP")
+        (out_opju.parent / "user.tmp.keep").write_bytes(b"USER_FILE_WITH_DOT_TMP")
         return {"status": "error", "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED", "opju_committed": True, "export_failed": True}
 
     monkeypatch.setattr(srv, "_run_cli", _fake_export_failed)
@@ -335,13 +337,14 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
         export_id="sync-expfail",
     )
     pay_ef = _json.loads(res_ef.content[0].text)
-    assert pay_ef["opju_committed"] is True and pay_ef["partial_success"] is True
-    assert pay_ef.get("tif_committed") is not True and "export_tif_rel" not in pay_ef
+    assert pay_ef["opju_committed"] is True and pay_ef["commit_status"] == "committed" and pay_ef["partial_success"] is True
+    assert pay_ef["tif_committed"] is False and "export_tif_rel" not in pay_ef
     assert (ws_root / pay_ef["output_opju_rel"]).is_file()
     assert (ws_root / pay_ef["output_opju_rel"]).with_suffix(".tif").read_bytes() == b"PROTECTED_OR_EXISTING_TIF"
-    assert not ((ws_root / pay_ef["output_opju_rel"]).parent / "stage.tmp").exists()
+    assert not ((ws_root / pay_ef["output_opju_rel"]).parent / ".tgt_synced.12345.a1b2c3d4.tmp.tif").exists()
+    assert ((ws_root / pay_ef["output_opju_rel"]).parent / "user.tmp.keep").read_bytes() == b"USER_FILE_WITH_DOT_TMP"
 
-    # Atomically committed .tif BEFORE crash/timeout MUST NOT be deleted when export_failed is absent
+    # Unstructured crash after files appear preserves both files untouched & honestly reports unknown_artifact_present
     def _fake_crash_after_both_committed(cli_args, **kw):
         out_opju = Path(cli_args[cli_args.index("-o") + 1])
         out_tif = Path(cli_args[cli_args.index("--export-tif") + 1])
@@ -357,11 +360,12 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
         export_id="sync-both-committed",
     )
     pay_both = _json.loads(res_both.content[0].text)
-    assert pay_both["opju_committed"] is True and pay_both["tif_committed"] is True and pay_both["partial_success"] is True
-    assert (ws_root / pay_both["output_opju_rel"]).read_bytes() == b"COMMITTED_OPJU_BOTH"
-    assert (ws_root / pay_both["export_tif_rel"]).read_bytes() == b"COMMITTED_ATOMIC_TIF"
+    assert pay_both["opju_committed"] is None and pay_both["tif_committed"] is None
+    assert pay_both["commit_status"] == "unknown_artifact_present" and pay_both["partial_success"] is False
+    assert (ws_root / pay_both["existing_opju_rel"]).read_bytes() == b"COMMITTED_OPJU_BOTH"
+    assert (ws_root / pay_both["existing_tif_rel"]).read_bytes() == b"COMMITTED_ATOMIC_TIF"
 
-    # Unexpected Python exception raised AFTER .opju commit STILL returns structured partial_success payload
+    # Unexpected Python exception raised AFTER file appears preserves file and reports unknown_artifact_present
     def _fake_raise_after_commit(cli_args, **kw):
         out_opju = Path(cli_args[cli_args.index("-o") + 1])
         out_opju.write_bytes(b"COMMITTED_BEFORE_RAISE")
@@ -377,10 +381,11 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
     pay_exc = _json.loads(res_exc.content[0].text)
     assert res_exc.is_error is True
     assert pay_exc["error_code"] == "ERR_MCP_INTERNAL"
-    assert pay_exc["opju_committed"] is True
-    assert pay_exc["partial_success"] is True
+    assert pay_exc["opju_committed"] is None
+    assert pay_exc["commit_status"] == "unknown_artifact_present"
+    assert pay_exc["partial_success"] is False
     assert pay_exc["export_id"] == "sync-exc-after-commit"
-    assert (ws_root / pay_exc["output_opju_rel"]).read_bytes() == b"COMMITTED_BEFORE_RAISE"
+    assert (ws_root / pay_exc["existing_opju_rel"]).read_bytes() == b"COMMITTED_BEFORE_RAISE"
 
     # Stage directory ownership guard: pre-existing colliding stage_dir MUST NOT be deleted by finally
     eroot = ws_root / "_exports"
@@ -538,10 +543,11 @@ def test_revision_toctou_manifest_validation_and_native_hash_guards(tmp_path: Pa
     )
     assert res_rec.is_error is True
     pay_rec = _json.loads(res_rec.content[0].text)
-    assert pay_rec["opju_committed"] is True
-    assert pay_rec["partial_success"] is True
+    assert pay_rec["opju_committed"] is None
+    assert pay_rec["commit_status"] == "unknown_artifact_present"
+    assert pay_rec["partial_success"] is False
     assert pay_rec["error_code"] == "ERR_CLI_TIMEOUT"
-    assert (ws_root / pay_rec["output_opju_rel"]).is_file()
+    assert (ws_root / pay_rec["existing_opju_rel"]).is_file()
 
     # 8. Blocker #1: sync_layout MUST preserve explicit opju_committed=False on concurrent protected file & never delete it
     def _concurrent_opju_protected(cli_args, **kw):
@@ -632,3 +638,55 @@ def test_revision_toctou_manifest_validation_and_native_hash_guards(tmp_path: Pa
     tpl_cfg = tpl_pay.get("config") or tpl_pay.get("template") or {}
     assert tpl_cfg.get("input_file") == "bands_tpl.csv"
     assert "energy_unit" not in tpl_cfg and "y_unit" not in tpl_cfg
+
+    # 12. Round-6 Blocker #1 [critical]: legitimate target names containing `.tmp` (e.g. cell.tmp.opju -> cell.tmp_synced.opju/tif) MUST NEVER be unlinked!
+    tmp_tgt = in_root / "cell.tmp.opju"
+    tmp_tgt.write_bytes(b"CELL_TMP_SOURCE")
+
+    def _dot_tmp_protected(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        tif_p = Path(cli_args[cli_args.index("--export-tif") + 1])
+        out_p.write_bytes(b"PROTECTED_CELL_TMP_OPJU")
+        tif_p.write_bytes(b"PROTECTED_CELL_TMP_TIF")
+        return {
+            "status": "error",
+            "error_code": "ERR_TARGET_EXISTS_PROTECTED",
+            "detail": "exists",
+            "opju_committed": False,
+        }
+
+    monkeypatch.setattr(srv, "_run_cli", _dot_tmp_protected)
+    res_dtmp = srv.sync_layout(
+        reference_project_path="ref_s.opju",
+        target_project_path="cell.tmp.opju",
+        export_id="sync-dot-tmp-name",
+        export_tif=True,
+    )
+    assert res_dtmp.is_error is True
+    dt_dir = ws_root / "_exports" / "sync-dot-tmp-name"
+    assert (dt_dir / "cell.tmp_synced.opju").read_bytes() == b"PROTECTED_CELL_TMP_OPJU"
+    assert (dt_dir / "cell.tmp_synced.tif").read_bytes() == b"PROTECTED_CELL_TMP_TIF"
+
+    # 13. Round-6 Blocker #2 [high]: ERR_MCP_CLI_SPAWN (CLI never started!) MUST NOT claim committed even if concurrent files exist
+    def _cli_spawn_failed_with_concurrent(cli_args, **kw):
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        tif_p = Path(cli_args[cli_args.index("--export-tif") + 1])
+        out_p.write_bytes(b"CONCURRENT_BEFORE_SPAWN_OPJU")
+        tif_p.write_bytes(b"CONCURRENT_BEFORE_SPAWN_TIF")
+        return {"status": "error", "error_code": "ERR_MCP_CLI_SPAWN", "detail": "python not found"}
+
+    monkeypatch.setattr(srv, "_run_cli", _cli_spawn_failed_with_concurrent)
+    res_spw = srv.sync_layout(
+        reference_project_path="ref_s.opju",
+        target_project_path="tgt_s.opju",
+        export_id="sync-spawn-fail-concurrent",
+        export_tif=True,
+    )
+    assert res_spw.is_error is True
+    pay_spw = _json.loads(res_spw.content[0].text)
+    assert pay_spw.get("opju_committed") is not True
+    assert pay_spw.get("tif_committed") is not True
+    assert pay_spw.get("partial_success") is not True
+    spw_dir = ws_root / "_exports" / "sync-spawn-fail-concurrent"
+    assert (spw_dir / "tgt_s_synced.opju").read_bytes() == b"CONCURRENT_BEFORE_SPAWN_OPJU"
+    assert (spw_dir / "tgt_s_synced.tif").read_bytes() == b"CONCURRENT_BEFORE_SPAWN_TIF"

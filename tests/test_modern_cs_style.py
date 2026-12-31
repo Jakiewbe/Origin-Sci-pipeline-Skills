@@ -154,29 +154,13 @@ def test_roc_fill_top_model_and_parity_show_metrics():
     s_exp = cg.compile_config_to_figure_spec({**par_base_cfg, "y_residual": [0.2, -0.1, 0.1, -0.2]})
     assert s_imp.summary_metrics == s_exp.summary_metrics
 
-    # PR fill_top_model MUST NOT mix ROC-only fallback AUROC=1.0 against genuine PR AUPRC=0.8
-    pr_mixed_spec = cg.compile_config_to_figure_spec(
-        {
-            "mode": "roc_pr_curve",
-            "curve_kind": "pr",
-            "fill_top_model": True,
-            "models": [
-                {
-                    "name": "RealPR",
-                    "fpr": [0.0, 0.2, 1.0],
-                    "tpr": [0.0, 0.75, 1.0],
-                    "recall": [0.0, 0.5, 1.0],
-                    "precision": [1.0, 0.8, 0.6],
-                },
-                {"name": "RocOnly", "fpr": [0.0, 0.0, 1.0], "tpr": [0.0, 1.0, 1.0]},
-            ],
-        }
-    )
-    assert pr_mixed_spec.panels[0].layers[0].series[0].y_low is not None
-    assert pr_mixed_spec.panels[0].layers[0].series[1].y_low is None
-
-    # PR manual fill_to_baseline=True OR positive fill_alpha on ROC-only fallback model MUST fail fast (refuse fake PR shading)
-    for bad_fill_kw in ({"fill_to_baseline": True}, {"fill_alpha": 0.3}):
+    # Blocker #6: curve_kind="pr" MUST reject ANY model lacking valid PR curve data (even without fill, or with scalar auprc=0.37)
+    for bad_pr_model in (
+        {"name": "RocOnly", "fpr": [0.0, 0.0, 1.0], "tpr": [0.0, 1.0, 1.0]},
+        {"name": "RocScalarAuprc", "fpr": [0.0, 0.2, 1.0], "tpr": [0.0, 0.8, 1.0], "auprc": 0.37},
+        {"name": "RocFill", "fpr": [0.0, 0.05, 1.0], "tpr": [0.0, 0.95, 1.0], "fill_to_baseline": True},
+        {"name": "RocAlpha", "fpr": [0.0, 0.05, 1.0], "tpr": [0.0, 0.95, 1.0], "fill_alpha": 0.3},
+    ):
         with pytest.raises(ValueError, match="precision-recall curve data"):
             cg.compile_config_to_figure_spec(
                 {
@@ -190,7 +174,7 @@ def test_roc_fill_top_model_and_parity_show_metrics():
                             "recall": [0.0, 0.5, 1.0],
                             "precision": [1.0, 0.8, 0.6],
                         },
-                        {"name": "RocOnly", "fpr": [0.0, 0.05, 1.0], "tpr": [0.0, 0.95, 1.0], **bad_fill_kw},
+                        bad_pr_model,
                     ],
                 }
             )
@@ -232,7 +216,26 @@ def test_roc_fill_top_model_and_parity_show_metrics():
             "y_residual": [0.0, 0.0, 0.0],
         }
     )
+    # Blocker #7: inconsistent external residual suppresses ALL contradicting fit metrics (r2, rmse, mae) & top callout
     assert "r2" not in hi_fake_res.summary_metrics
+    assert "rmse" not in hi_fake_res.summary_metrics
+    assert "mae" not in hi_fake_res.summary_metrics
+    assert not any(g.kind == "text" and "RMSE = 0.00" in g.label for g in hi_fake_res.panels[0].guides)
+
+    # Blocker #7: conflicting top-level y/y_fit alongside `series` MUST fail fast (single source of truth)
+    with pytest.raises(ValueError, match="conflicting top-level"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "show_metrics": True,
+                "series": [
+                    {"name": "Obs", "x": [0.0, 1.0, 2.0], "y": [0.0, 1.0, 2.0]},
+                    {"name": "Fit", "x": [0.0, 1.0, 2.0], "y": [2.0, 1.0, 0.0]},
+                ],
+                "y": [0.0, 1.0, 2.0],
+                "y_fit": [0.0, 1.0, 2.0],
+            }
+        )
 
     # Blocker #5: PR empty recall=[]/precision=[] rejected; heterogeneous prevalences emit matched per-model baselines
     with pytest.raises(ValueError, match="length >= 2"):
@@ -264,6 +267,19 @@ def test_roc_fill_top_model_and_parity_show_metrics():
     assert len(base_lines) == 2
     assert base_lines[0].y == [pytest.approx(0.1, abs=1e-6), pytest.approx(0.1, abs=1e-6)]
     assert base_lines[1].y == [pytest.approx(0.5, abs=1e-6), pytest.approx(0.5, abs=1e-6)]
+
+    # Suggestion #3: unrounded float precision preserved in PR shade_lo (1/3 not truncated to 6 decimals)
+    unrnd_pr = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "pr",
+            "fill_top_model": True,
+            "models": [
+                {"name": "ThirdPrev", "y_true": [0, 0, 1], "y_score": [0.1, 0.2, 0.9]},
+            ],
+        }
+    )
+    assert abs(min(unrnd_pr.panels[0].layers[0].series[0].y_low) - (1.0 / 3.0)) < 1e-12
 
     # Parity scale invariance: offset x=1e9 rejects y_fit = x + 0.75 under metrics_reference='x'
     with pytest.raises(ValueError, match="metrics_reference='x'"):
@@ -356,3 +372,25 @@ def test_part8_cs_modern_rng_isolation_and_exact_unclipped_ci():
             assert float(np.min(yl)) >= float(ylim[0]) and float(np.max(yh)) <= float(ylim[1])
             if pid == "p13_c":
                 assert float(np.min(yl)) > 0.0
+
+    # Suggestion #1: independent SciPy benchmark for non-default n_seeds=7 Student-t 95% CI
+    from scipy import stats as _sp_stats
+    from examples.gallery_part8_cs_modern import _simulate_seed_mean_ci95
+
+    base_7 = np.array([10.0, 20.0, 30.0])
+    scale_7 = np.array([1.5, 2.0, 2.5])
+    m7, lo7, hi7 = _simulate_seed_mean_ci95(base_7, scale_7, seed_id=987654, n_seeds=7)
+    # Reconstruct identical trajectories independently and verify against scipy.stats.t.interval(0.95, df=6)
+    rng_chk = np.random.default_rng(987654)
+    runs_chk = np.empty((7, 3), dtype=float)
+    for si in range(7):
+        ep = rng_chk.normal(0.0, 1.0, size=3)
+        ar = np.empty(3, dtype=float)
+        ar[0] = ep[0]
+        for ti in range(1, 3):
+            ar[ti] = 0.72 * ar[ti - 1] + np.sqrt(1.0 - 0.72 * 0.72) * ep[ti]
+        runs_chk[si] = base_7 + scale_7 * (0.65 * ar + rng_chk.normal(0.0, 0.45))
+    for col_i in range(3):
+        ci_l, ci_h = _sp_stats.t.interval(0.95, df=6, loc=runs_chk[:, col_i].mean(), scale=_sp_stats.sem(runs_chk[:, col_i]))
+        assert abs(lo7[col_i] - ci_l) < 1e-12
+        assert abs(hi7[col_i] - ci_h) < 1e-12

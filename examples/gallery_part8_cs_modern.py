@@ -85,6 +85,46 @@ def _cs_style(
     return ov
 
 
+_T95_DF4 = 2.7764451051977987
+
+
+def _student_t_crit_95(df: int) -> float:
+    if df == 4:
+        return _T95_DF4
+    from scipy import stats as _sp_stats
+
+    return float(_sp_stats.t.ppf(0.975, df=df))
+
+
+def _simulate_seed_mean_ci95(
+    base_curve: np.ndarray,
+    noise_scale: np.ndarray,
+    *,
+    seed_id: int,
+    n_seeds: int = 5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Generate `n_seeds` correlated synthetic seed trajectories on an isolated RNG stream
+    and compute exact unclipped sample mean +/- Student-t 95% CI (without shifting shared `rng`)."""
+    if type(n_seeds) is not int or n_seeds < 2:
+        raise ValueError(f"n_seeds must be an integer >= 2, got {n_seeds!r}")
+    ci_rng = np.random.default_rng(int(seed_id))
+    n_pts = base_curve.size
+    runs = np.empty((n_seeds, n_pts), dtype=float)
+    for s_i in range(n_seeds):
+        # Smooth AR(1)-correlated seed perturbation so replicate curves mimic realistic training runs
+        eps = ci_rng.normal(0.0, 1.0, size=n_pts)
+        ar = np.empty(n_pts, dtype=float)
+        ar[0] = eps[0]
+        for t_i in range(1, n_pts):
+            ar[t_i] = 0.72 * ar[t_i - 1] + np.sqrt(1.0 - 0.72 * 0.72) * eps[t_i]
+        seed_offset = ci_rng.normal(0.0, 0.45)
+        runs[s_i] = base_curve + noise_scale * (0.65 * ar + seed_offset)
+    mean_c = runs.mean(axis=0)
+    sem_c = runs.std(axis=0, ddof=1) / np.sqrt(float(n_seeds))
+    ci_hw = _student_t_crit_95(n_seeds - 1) * sem_c
+    return mean_c, mean_c - ci_hw, mean_c + ci_hw
+
+
 def build_part8_entries() -> List[Dict[str, Any]]:
     """Build deterministic `(id, plate, jpg, data, cfg)` entries for 18 CS/Systems showcase panels."""
     rng = np.random.default_rng(20261231)
@@ -100,44 +140,6 @@ def build_part8_entries() -> List[Dict[str, Any]]:
     # =========================================================================
 
     # p12_a: LLM Pretraining Loss Curves + 5-Seed Synthetic Replicate Student-t 95% CI Bands
-    # Exact two-sided 95% Student-t critical value for df = 4 (n_seeds = 5): t_{0.975, 4} = 2.7764451051977987
-    _T95_DF4 = 2.7764451051977987
-
-    def _student_t_crit_95(df: int) -> float:
-        if df == 4:
-            return _T95_DF4
-        from scipy import stats as _sp_stats
-
-        return float(_sp_stats.t.ppf(0.975, df=df))
-
-    def _simulate_seed_mean_ci95(
-        base_curve: np.ndarray,
-        noise_scale: np.ndarray,
-        *,
-        seed_id: int,
-        n_seeds: int = 5,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Generate `n_seeds` correlated synthetic seed trajectories on an isolated RNG stream
-        and compute exact unclipped sample mean +/- Student-t 95% CI (without shifting shared `rng`)."""
-        if type(n_seeds) is not int or n_seeds < 2:
-            raise ValueError(f"n_seeds must be an integer >= 2, got {n_seeds!r}")
-        ci_rng = np.random.default_rng(int(seed_id))
-        n_pts = base_curve.size
-        runs = np.empty((n_seeds, n_pts), dtype=float)
-        for s_i in range(n_seeds):
-            # Smooth AR(1)-correlated seed perturbation so replicate curves mimic realistic training runs
-            eps = ci_rng.normal(0.0, 1.0, size=n_pts)
-            ar = np.empty(n_pts, dtype=float)
-            ar[0] = eps[0]
-            for t_i in range(1, n_pts):
-                ar[t_i] = 0.72 * ar[t_i - 1] + np.sqrt(1.0 - 0.72 * 0.72) * eps[t_i]
-            seed_offset = ci_rng.normal(0.0, 0.45)
-            runs[s_i] = base_curve + noise_scale * (0.65 * ar + seed_offset)
-        mean_c = runs.mean(axis=0)
-        sem_c = runs.std(axis=0, ddof=1) / np.sqrt(float(n_seeds))
-        ci_hw = _student_t_crit_95(n_seeds - 1) * sem_c
-        return mean_c, mean_c - ci_hw, mean_c + ci_hw
-
     toks = np.linspace(20.0, 1000.0, 42)
     moe_m, moe_lo, moe_hi = _simulate_seed_mean_ci95(
         1.62 + 1.55 * np.power(toks / 20.0, -0.44) + 0.012 * np.sin(toks / 90.0),

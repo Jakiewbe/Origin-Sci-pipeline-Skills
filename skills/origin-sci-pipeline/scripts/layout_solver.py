@@ -1068,12 +1068,7 @@ def solve_figure_layout_inches(
         if len(custom_pos_list) >= 2:
             ref_tp = custom_pos_list[0]
             ref_tp_span = abs(max(ref_tp) - min(ref_tp))
-            ref_tp_max_mag = max((abs(v) for v in ref_tp), default=0.0)
-            tp_tol = (
-                max(1e-9 * ref_tp_span, 1e-14 * ref_tp_max_mag)
-                if ref_tp_span > 0.0
-                else max(1e-12, 1e-12 * ref_tp_max_mag)
-            )
+            tp_tol = (1e-9 * ref_tp_span) if ref_tp_span > 0.0 else 0.0
             for tp_other in custom_pos_list[1:]:
                 if len(tp_other) != len(ref_tp) or any(
                     abs(a - b) > tp_tol
@@ -1132,8 +1127,7 @@ def solve_figure_layout_inches(
             lo_f, hi_f = explicit_lims[0]
             if grp_tpos is not None:
                 m_span = abs(hi_f - lo_f)
-                m_mag = max(abs(lo_f), abs(hi_f))
-                m_tol = max(1e-7 * m_span, 1e-14 * m_mag) if m_span > 0.0 else max(1e-14 * m_mag, 1e-15)
+                m_tol = (1e-7 * m_span) if m_span > 0.0 else 0.0
                 for idx_tp, pv in enumerate(grp_tpos):
                     if pv < lo_f - m_tol or pv > hi_f + m_tol:
                         raise ValueError(

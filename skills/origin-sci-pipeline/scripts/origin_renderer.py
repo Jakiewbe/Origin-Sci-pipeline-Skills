@@ -294,22 +294,34 @@ def _resolve_1d_equal_aspect_bounds_and_step(
             max_x_e = max(xs_eff, default=1.0)
             max_y_e = max(ys_eff, default=1.0)
             need_y = max(max_y_e, max_x_e / max(target_ratio, 1e-6)) * 1.10
-            st = ob.compute_nice_linear_step(0.0, need_y, max_ticks=5) or 1.0
-            top = max(st, math.ceil(need_y / st) * st)
+            st = ob.compute_nice_linear_step(0.0, need_y, max_ticks=5) or (need_y / 4.0 if need_y > 0.0 else 1.0)
+            top = max(st, math.ceil(need_y / st) * st) if st > 0.0 else 1.0
             return (0.0, top * target_ratio), (0.0, top), st
         x0_e = min(xs_eff) if xs_eff else 0.0
         x1_e = max(xs_eff) if xs_eff else 1.0
         y0_e = min(ys_eff) if ys_eff else 0.0
         y1_e = max(ys_eff) if ys_eff else 1.0
-        dx_e = max(x1_e - x0_e, 1e-6)
-        dy_e = max(y1_e - y0_e, 1e-6)
+        raw_dx = x1_e - x0_e
+        raw_dy = y1_e - y0_e
+        ref_sp = max(raw_dx, raw_dy)
+        if ref_sp <= 0.0:
+            mag_e = max(abs(x0_e), abs(y0_e))
+            ref_sp = (1e-6 * mag_e) if mag_e > 0.0 else 1.0
+        if raw_dx <= 0.0:
+            hx = 0.5 * ref_sp * target_ratio
+            x0_e, x1_e = x0_e - hx, x1_e + hx
+        if raw_dy <= 0.0:
+            hy = 0.5 * ref_sp / max(target_ratio, 1e-12)
+            y0_e, y1_e = y0_e - hy, y1_e + hy
+        dx_e = x1_e - x0_e
+        dy_e = y1_e - y0_e
         if dx_e / dy_e < target_ratio:
             need_dx = dy_e * target_ratio
             pad_x = 0.5 * (need_dx - dx_e)
             x0_e -= pad_x
             x1_e += pad_x
         else:
-            need_dy = dx_e / max(target_ratio, 1e-6)
+            need_dy = dx_e / max(target_ratio, 1e-12)
             pad_y = 0.5 * (need_dy - dy_e)
             y0_e -= pad_y
             y1_e += pad_y
@@ -318,25 +330,58 @@ def _resolve_1d_equal_aspect_bounds_and_step(
 
     if x_lim_in is not None:
         x0, x1 = float(min(x_lim_in)), float(max(x_lim_in))
+    elif xs_eff:
+        xmin_e, xmax_e = min(xs_eff), max(xs_eff)
+        if xmin_e >= 0.0:
+            x0 = 0.0
+            x1 = xmax_e + 0.08 * xmax_e if xmax_e > 0.0 else 1.0
+        else:
+            sp_x = xmax_e - xmin_e
+            pad_x = (0.08 * sp_x) if sp_x > 0.0 else (0.08 * abs(xmin_e))
+            x0 = xmin_e - pad_x
+            x1 = xmax_e + pad_x
     else:
-        x0 = min(0.0, min(xs_eff)) if xs_eff else 0.0
-        x1 = max(float(max(xs_eff, default=1.0)) * 1.08, x0 + 1.0)
+        x0, x1 = 0.0, 1.0
+
     if y_lim_in is not None:
         y0, y1 = float(min(y_lim_in)), float(max(y_lim_in))
+    elif ys_eff:
+        ymin_e, ymax_e = min(ys_eff), max(ys_eff)
+        if ymin_e >= 0.0:
+            y0 = 0.0
+            y1 = ymax_e + 0.08 * ymax_e if ymax_e > 0.0 else 1.0
+        else:
+            sp_y = ymax_e - ymin_e
+            pad_y = (0.08 * sp_y) if sp_y > 0.0 else (0.08 * abs(ymin_e))
+            y0 = ymin_e - pad_y
+            y1 = ymax_e + pad_y
     else:
-        y0 = min(0.0, min(ys_eff)) if ys_eff else 0.0
-        y1 = max(float(max(ys_eff, default=1.0)) * 1.08, y0 + 1.0)
+        y0, y1 = 0.0, 1.0
 
-    dx = max(x1 - x0, 1e-9)
-    dy = max(y1 - y0, 1e-9)
+    raw_dx2 = x1 - x0
+    raw_dy2 = y1 - y0
+    ref_sp2 = max(raw_dx2, raw_dy2)
+    if ref_sp2 <= 0.0:
+        mag2 = max(abs(x0), abs(y0))
+        ref_sp2 = (1e-6 * mag2) if mag2 > 0.0 else 1.0
+    if raw_dx2 <= 0.0:
+        hx2 = 0.5 * ref_sp2 * target_ratio
+        x0, x1 = x0 - hx2, x1 + hx2
+    if raw_dy2 <= 0.0:
+        hy2 = 0.5 * ref_sp2 / max(target_ratio, 1e-12)
+        y0, y1 = y0 - hy2, y1 + hy2
+    dx = x1 - x0
+    dy = y1 - y0
     if abs((dx / dy) - target_ratio) <= 0.02 * target_ratio:
         st_keep = float(user_step) if (user_step and user_step > 0) else ob.compute_nice_linear_step(x0, x1, max_ticks=5)
         return (x0, x1), (y0, y1), st_keep
 
-    # Adapt legacy square or non-4:3 limits to exact `target_ratio` without clipping any data point
+    # Adapt legacy square or non-4:3 limits to exact `target_ratio` without clipping any data point or custom tick
+    min_all_x = float(min(xs_eff)) if xs_eff else x0
     max_all_x = float(max(xs_eff)) if xs_eff else x1
+    min_all_y = float(min(ys_eff)) if ys_eff else y0
     max_all_y = float(max(ys_eff)) if ys_eff else y1
-    if abs(target_ratio - (4.0 / 3.0)) <= 0.03 and abs(x0) < 1e-9 and abs(y0) < 1e-9:
+    if abs(target_ratio - (4.0 / 3.0)) <= 0.03 and abs(x0) < 1e-9 and abs(y0) < 1e-9 and min_all_x >= 0.0 and min_all_y >= 0.0:
         # Check if `(0, x1)` x `(0, 0.75 * x1)` fits all data cleanly without clipping
         if ys_eff and max_all_x <= x1 and max_all_y <= 0.75 * x1 * 0.96 and (x1 / 4.0) in cg.ISO_4_3_STEPS:
             st = x1 / 4.0
@@ -348,16 +393,22 @@ def _resolve_1d_equal_aspect_bounds_and_step(
         return (0.0, round(4.0 * st, 6)), (0.0, round(3.0 * st, 6)), st
 
     if dx / dy < target_ratio:
-        new_x1 = x0 + target_ratio * dy
-        st = ob.compute_nice_linear_step(x0, new_x1, max_ticks=5)
-        return (x0, new_x1), (y0, y1), st
-    if ys_eff and max_all_y <= y0 + (dx / target_ratio) * 0.98:
-        new_y1 = y0 + (dx / target_ratio)
-        st = ob.compute_nice_linear_step(x0, x1, max_ticks=5)
-        return (x0, x1), (y0, new_y1), st
-    new_x1 = x0 + target_ratio * dy
-    st = ob.compute_nice_linear_step(x0, new_x1, max_ticks=5)
-    return (x0, new_x1), (y0, y1), st
+        need_dx = target_ratio * dy
+        if x0 < 0.0:
+            extra_x = 0.5 * (need_dx - dx)
+            nx0, nx1 = x0 - extra_x, x1 + extra_x
+        else:
+            nx0, nx1 = x0, x0 + need_dx
+        st = ob.compute_nice_linear_step(nx0, nx1, max_ticks=5)
+        return (nx0, nx1), (y0, y1), st
+    need_dy = dx / max(target_ratio, 1e-12)
+    if y0 < 0.0:
+        extra_y = 0.5 * (need_dy - dy)
+        ny0, ny1 = y0 - extra_y, y1 + extra_y
+    else:
+        ny0, ny1 = y0, y0 + need_dy
+    st = ob.compute_nice_linear_step(x0, x1, max_ticks=5)
+    return (x0, x1), (ny0, ny1), st
 
 
 def _infer_panel_xy_bounds(
@@ -6677,6 +6728,8 @@ def _render_contour_2d_page(
     is_heatmap = contour_layer.mark == "matrix_heatmap"
     x1, x2 = float(x_arr[0]), float(x_arr[-1])
     y1, y2 = float(y_arr[0]), float(y_arr[-1])
+    x_desc = x1 > x2
+    y_desc = y1 > y2
     xc_lo, xc_hi = min(x1, x2), max(x1, x2)
     yc_lo, yc_hi = min(y1, y2), max(y1, y2)
     if not is_heatmap:
@@ -6696,6 +6749,9 @@ def _render_contour_2d_page(
             if ytp_c:
                 yc_lo = min(yc_lo, min(ytp_c))
                 yc_hi = max(yc_hi, max(ytp_c))
+    # Preserve natural matrix_x / matrix_y orientation (e.g., descending matrix_y=[3,2,1]) identically for contour & side panel
+    xc_start, xc_end = (xc_hi, xc_lo) if x_desc else (xc_lo, xc_hi)
+    yc_start, yc_end = (yc_hi, yc_lo) if y_desc else (yc_lo, yc_hi)
 
     state_labels = (
         mat_s.meta.get("state_labels")
@@ -6870,12 +6926,12 @@ def _render_contour_2d_page(
                 "layer.y.inc=-1; layer.y.ticks=0; layer.y2.ticks=0; layer.y.minorTicks=0; layer.y.showMinorTicks=0;"
             )
         elif has_y_lbls:
-            gl_c.set_xlim(xc_hi if contour_panel.x_axis.invert else xc_lo, xc_lo if contour_panel.x_axis.invert else xc_hi)
+            gl_c.set_xlim(xc_end if contour_panel.x_axis.invert else xc_start, xc_start if contour_panel.x_axis.invert else xc_end)
             gl_c.set_ylim(y_map_hi, y_map_lo)
             gl_c.lt_exec("layer.y.inc=-1;")
         else:
-            xf_c0, xf_c1 = (xc_hi, xc_lo) if contour_panel.x_axis.invert else (xc_lo, xc_hi)
-            yf_c0, yf_c1 = (yc_hi, yc_lo) if contour_panel.y1_axis.invert else (yc_lo, yc_hi)
+            xf_c0, xf_c1 = (xc_end, xc_start) if contour_panel.x_axis.invert else (xc_start, xc_end)
+            yf_c0, yf_c1 = (yc_end, yc_start) if contour_panel.y1_axis.invert else (yc_start, yc_end)
             gl_c.set_xlim(xf_c0, xf_c1)
             gl_c.set_ylim(yf_c0, yf_c1)
         gl_c.lt_exec("label -r Legend;")
@@ -6909,7 +6965,7 @@ def _render_contour_2d_page(
                 gl_side.set_ylim(y_map_hi, y_map_lo)
                 gl_side.lt_exec("layer.y.inc=-1;")
             else:
-                yf_s0, yf_s1 = (y2, y1) if side_panel.y1_axis.invert else (y1, y2)
+                yf_s0, yf_s1 = (yc_end, yc_start) if side_panel.y1_axis.invert else (yc_start, yc_end)
                 gl_side.set_ylim(yf_s0, yf_s1)
             ob.activate_layer(op, gp, 2)
             gl_side.lt_exec(
@@ -6995,12 +7051,12 @@ def _render_contour_2d_page(
                 "layer.y.inc=-1; layer.y.ticks=0; layer.y2.ticks=0; layer.y.minorTicks=0; layer.y.showMinorTicks=0;"
             )
         elif has_y_lbls:
-            gl_c.set_xlim(xc_hi if contour_panel.x_axis.invert else xc_lo, xc_lo if contour_panel.x_axis.invert else xc_hi)
+            gl_c.set_xlim(xc_end if contour_panel.x_axis.invert else xc_start, xc_start if contour_panel.x_axis.invert else xc_end)
             gl_c.set_ylim(y_map_hi, y_map_lo)
             gl_c.lt_exec("layer.x.label.rotate=0; layer.y.inc=-1; layer.y.ticks=1;")
         else:
-            gl_c.set_xlim(xc_hi if contour_panel.x_axis.invert else xc_lo, xc_lo if contour_panel.x_axis.invert else xc_hi)
-            gl_c.set_ylim(yc_hi if contour_panel.y1_axis.invert else yc_lo, yc_lo if contour_panel.y1_axis.invert else yc_hi)
+            gl_c.set_xlim(xc_end if contour_panel.x_axis.invert else xc_start, xc_start if contour_panel.x_axis.invert else xc_end)
+            gl_c.set_ylim(yc_end if contour_panel.y1_axis.invert else yc_start, yc_start if contour_panel.y1_axis.invert else yc_end)
             gl_c.lt_exec("layer.x.label.rotate=0;")
         gl_c.lt_exec("label -r Legend;")
         c_rect_pct = ot.rect_in_to_page_pct(*sq_box_in, page_w, page_h)
@@ -7047,12 +7103,12 @@ def _render_contour_2d_page(
             gl_c.set_ylim(y2 + 0.5, y1 - 0.5)
             gl_c.lt_exec("layer.x.inc=1; layer.x.label.rotate=0; layer.y.inc=-1;")
         elif has_y_lbls:
-            gl_c.set_xlim(xc_hi if contour_panel.x_axis.invert else xc_lo, xc_lo if contour_panel.x_axis.invert else xc_hi)
+            gl_c.set_xlim(xc_end if contour_panel.x_axis.invert else xc_start, xc_start if contour_panel.x_axis.invert else xc_end)
             gl_c.set_ylim(y_map_hi, y_map_lo)
             gl_c.lt_exec("layer.y.inc=-1;")
         else:
-            gl_c.set_xlim(xc_hi if contour_panel.x_axis.invert else xc_lo, xc_lo if contour_panel.x_axis.invert else xc_hi)
-            gl_c.set_ylim(yc_hi if contour_panel.y1_axis.invert else yc_lo, yc_lo if contour_panel.y1_axis.invert else yc_hi)
+            gl_c.set_xlim(xc_end if contour_panel.x_axis.invert else xc_start, xc_start if contour_panel.x_axis.invert else xc_end)
+            gl_c.set_ylim(yc_end if contour_panel.y1_axis.invert else yc_start, yc_start if contour_panel.y1_axis.invert else yc_end)
         gl_c.lt_exec("label -r Legend;")
 
         gl_side = gp.add_layer(0)
@@ -7075,7 +7131,8 @@ def _render_contour_2d_page(
             gl_side.set_ylim(y_map_hi, y_map_lo)
             gl_side.lt_exec("layer.y.inc=-1;")
         else:
-            gl_side.set_ylim(y1, y2)
+            yf_s2_0, yf_s2_1 = (yc_end, yc_start) if side_panel.y1_axis.invert else (yc_start, yc_end)
+            gl_side.set_ylim(yf_s2_0, yf_s2_1)
         ob.activate_layer(op, gp, 2)
         gl_side.lt_exec("label -r Legend;")
 
@@ -7338,12 +7395,12 @@ def _render_contour_2d_page(
             gl_c.set_xlim(x1 - 0.5, x2 + 0.5)
             gl_c.set_ylim(y2 + 0.5, y1 - 0.5)
         elif has_y_lbls:
-            gl_c.set_xlim(xc_hi if contour_panel.x_axis.invert else xc_lo, xc_lo if contour_panel.x_axis.invert else xc_hi)
+            gl_c.set_xlim(xc_end if contour_panel.x_axis.invert else xc_start, xc_start if contour_panel.x_axis.invert else xc_end)
             gl_c.set_ylim(y_map_hi, y_map_lo)
             gl_c.lt_exec("layer.y.inc=-1;")
         else:
-            xf_c0, xf_c1 = (xc_hi, xc_lo) if contour_panel.x_axis.invert else (xc_lo, xc_hi)
-            yf_c0, yf_c1 = (yc_hi, yc_lo) if contour_panel.y1_axis.invert else (yc_lo, yc_hi)
+            xf_c0, xf_c1 = (xc_end, xc_start) if contour_panel.x_axis.invert else (xc_start, xc_end)
+            yf_c0, yf_c1 = (yc_end, yc_start) if contour_panel.y1_axis.invert else (yc_start, yc_end)
             gl_c.set_xlim(xf_c0, xf_c1)
             gl_c.set_ylim(yf_c0, yf_c1)
             gl_c.lt_exec(f"layer.x.from={xf_c0}; layer.x.to={xf_c1}; layer.y.from={yf_c0}; layer.y.to={yf_c1};")
@@ -7374,10 +7431,8 @@ def _render_contour_2d_page(
             "geometry_target_in": (list(c_box_in_fixed) if (layout_plan is not None and c_box_in_fixed is not None) else None),
         }
     }
-    _c2d_x_inv = False if is_heatmap else bool(contour_panel.x_axis.invert)
-    _c2d_y_inv = True if (is_heatmap or has_y_lbls) else (
-        bool(contour_panel.y1_axis.invert) if (layout_plan is not None or side_panel is not None) else False
-    )
+    _c2d_x_inv = False if is_heatmap else (bool(contour_panel.x_axis.invert) ^ bool(x_desc))
+    _c2d_y_inv = True if (is_heatmap or has_y_lbls) else (bool(contour_panel.y1_axis.invert) ^ bool(y_desc))
     _c2d_targets: List[Dict[str, Any]] = [
         _norm_axis_target(
             1,
@@ -7412,7 +7467,7 @@ def _render_contour_2d_page(
                 _norm_axis_target(
                     2,
                     "y",
-                    invert=(True if has_y_lbls else bool(side_panel.y1_axis.invert)),
+                    invert=(True if has_y_lbls else (bool(side_panel.y1_axis.invert) ^ bool(y_desc))),
                     scale=("log10" if side_panel.y1_axis.scale == "log10" else "linear"),
                     limits=None,
                 ),

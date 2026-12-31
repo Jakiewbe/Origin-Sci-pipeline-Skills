@@ -1235,7 +1235,7 @@ def _recommend_table_chart(
     # Monotonic numeric k-coordinate + >=4 band columns (or >=6 band-like columns) with compatible units
     # and no paired error columns -> propose first-class `band_structure`.
     _BAND_INDEX_COL_RE = re.compile(
-        r"^(?:row[_\-\s]?(?:idx|id|num|no)|index|idx|id|unnamed:\s*\d+|序号|编号)$",
+        r"^(?:(?:row|pt|point|step|sample|item|seq)[_\-\s]?(?:index|idx|id|num|no)|index|idx|id|unnamed:\s*\d+|序号|编号)$",
         re.I,
     )
     _BAND_K_COL_RE = re.compile(
@@ -2921,7 +2921,7 @@ def _preload_grammar_config_data_impl(
             re.I,
         )
         _idx_col_hdr_re = re.compile(
-            r"^(?:row[_\-\s]?(?:idx|id|num|no)|index|idx|id|unnamed:\s*\d+|序号|编号)$",
+            r"^(?:(?:row|pt|point|step|sample|item|seq)[_\-\s]?(?:index|idx|id|num|no)|index|idx|id|unnamed:\s*\d+|序号|编号)$",
             re.I,
         )
         _dos_e_col_hdr_re = re.compile(
@@ -2987,8 +2987,7 @@ def _preload_grammar_config_data_impl(
             if not bool(np.all(np.isfinite(primary_k))):
                 raise ValueError(f"band_structure k-column '{k_col_name}' contains non-finite values.")
             k_span_p = float(np.max(primary_k) - np.min(primary_k)) if primary_k.size else 0.0
-            k_mag_p = float(np.max(np.abs(primary_k))) if primary_k.size else 0.0
-            k_cmp_tol_p = max(1e-9 * k_span_p, 1e-14 * k_mag_p) if k_span_p > 0.0 else max(1e-12, 1e-12 * k_mag_p)
+            k_cmp_tol_p = (1e-9 * k_span_p) if k_span_p > 0.0 else 0.0
 
             if work_cfg.get("k") is None:
                 work_cfg["k"] = primary_k.tolist()
@@ -3225,8 +3224,7 @@ def _preload_grammar_config_data_impl(
             else:
                 inline_dos_e = np.asarray([float(v) for v in dos_blk["energy"]], dtype=float)
                 de_span = float(np.max(file_dos_e) - np.min(file_dos_e)) if file_dos_e.size else 0.0
-                de_mag = float(np.max(np.abs(file_dos_e))) if file_dos_e.size else 0.0
-                de_tol = max(1e-9 * de_span, 1e-14 * de_mag) if de_span > 0.0 else max(1e-12, 1e-12 * de_mag)
+                de_tol = (1e-9 * de_span) if de_span > 0.0 else 0.0
                 if (
                     len(inline_dos_e) != len(file_dos_e)
                     or not bool(np.all(np.isfinite(inline_dos_e)))
@@ -3235,6 +3233,7 @@ def _preload_grammar_config_data_impl(
                     raise ValueError(
                         "band_structure dos specifies both inline 'energy' and 'input_file' with mismatched energy grids."
                     )
+            loaded_dos_col_names: List[str] = []
             if isinstance(dos_blk.get("series"), list) and dos_blk["series"]:
                 for ds_it in dos_blk["series"]:
                     if isinstance(ds_it, dict) and ds_it.get("values") is None and ds_it.get("dos") is None:
@@ -3245,6 +3244,7 @@ def _preload_grammar_config_data_impl(
                         )
                         if col_ref is not None:
                             rc_d = tc.resolve_column(df_dv, col_ref)
+                            loaded_dos_col_names.append(str(rc_d))
                             ds_it["values"] = pd.to_numeric(df_dv[rc_d], errors="coerce").astype(float).tolist()
             else:
                 if dos_blk.get("cols") is not None:
@@ -3262,13 +3262,41 @@ def _preload_grammar_config_data_impl(
                             "while 'dos.cols'/'dos.series' was omitted; specify explicit 'dos.cols' or 'dos.series'."
                         )
                     d_cols = rem_d
-                dos_blk["series"] = [
-                    {
-                        "name": str(tc.resolve_column(df_dv, dc)),
-                        "values": pd.to_numeric(df_dv[tc.resolve_column(df_dv, dc)], errors="coerce").astype(float).tolist(),
-                    }
-                    for dc in d_cols
-                ]
+                dos_blk["series"] = []
+                for dc in d_cols:
+                    rc_d_nm = str(tc.resolve_column(df_dv, dc))
+                    loaded_dos_col_names.append(rc_d_nm)
+                    dos_blk["series"].append(
+                        {
+                            "name": rc_d_nm,
+                            "values": pd.to_numeric(df_dv[rc_d_nm], errors="coerce").astype(float).tolist(),
+                        }
+                    )
+            if loaded_dos_col_names:
+                _parsed_du = [_parse_header_label_unit(nm) for nm in loaded_dos_col_names]
+                _raw_du = [p[1] for p in _parsed_du if p[1]]
+                _keys_du = [p[2] for p in _parsed_du]
+                _nonempty_du = {uk for uk in _keys_du if uk}
+                if len(_nonempty_du) >= 2 or (bool(_nonempty_du) and ("" in _keys_du)):
+                    raise ValueError(
+                        f"band_structure dos series columns have mixed or incompatible physical units: {loaded_dos_col_names}."
+                    )
+                if len(_raw_du) == len(loaded_dos_col_names) and len(_nonempty_du) == 1:
+                    _hdr_u_d = _raw_du[0]
+                    _hdr_uk_d = next(iter(_nonempty_du))
+                    _cfg_dxu_s = str(dos_blk.get("x_unit") or "").strip()
+                    _, _dxlbl_u, _dxlbl_uk = _parse_header_label_unit(str(dos_blk.get("x_label") or ""))
+                    if _cfg_dxu_s and _canonicalize_unit_key(_cfg_dxu_s) != _hdr_uk_d:
+                        raise ValueError(
+                            f"band_structure dos.x_unit ({_cfg_dxu_s!r}) conflicts with DOS series column unit ({_hdr_u_d!r})."
+                        )
+                    if _dxlbl_uk and _dxlbl_uk != _hdr_uk_d:
+                        raise ValueError(
+                            f"band_structure dos.x_label ({dos_blk.get('x_label')!r}) embeds unit ({_dxlbl_u!r}) "
+                            f"which conflicts with DOS series column unit ({_hdr_u_d!r})."
+                        )
+                    if not _cfg_dxu_s:
+                        dos_blk["x_unit"] = _hdr_u_d
         return work_cfg, loaded_tables, summary_tables, audit_notes
 
     # 9. stat_distribution

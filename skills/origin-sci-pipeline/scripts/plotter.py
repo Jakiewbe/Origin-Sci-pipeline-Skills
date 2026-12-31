@@ -2502,8 +2502,7 @@ def render_figure_spec_offline_preview(
                                 bx_c, by_c = eff_base_curve
                                 bx_fin = bx_c[np.isfinite(bx_c)]
                                 bx_span = float(np.max(bx_fin) - np.min(bx_fin)) if bx_fin.size else 0.0
-                                bx_mag = float(np.max(np.abs(bx_fin))) if bx_fin.size else 0.0
-                                x_eq_tol = max(1e-12 * bx_span, 1e-14 * bx_mag) if bx_span > 0.0 else 0.0
+                                x_eq_tol = (1e-12 * bx_span) if bx_span > 0.0 else 0.0
                                 same_grid = (
                                     len(bx_c) == len(xv)
                                     and bool(np.array_equal(np.isfinite(bx_c), np.isfinite(xv)))
