@@ -785,6 +785,9 @@ _UNIT_TO_QUANTITY_LABEL: Dict[str, str] = {
     "a.u.": "Intensity",
     "au": "Intensity",
     "ev": "Energy",
+    "mev": "Energy",
+    "kev": "Energy",
+    "uev": "Energy",
     "k": "Temperature",
     "c": "Temperature",
     "°c": "Temperature",
@@ -794,6 +797,12 @@ _UNIT_TO_QUANTITY_LABEL: Dict[str, str] = {
     "min": "Time",
     "h": "Time",
     "hz": "Frequency",
+    "khz": "Frequency",
+    "mhz": "Frequency",
+    "ghz": "Frequency",
+    "thz": "Frequency",
+    "cm^-1": "Wavenumber",
+    "cm-1": "Wavenumber",
     "ohm": "Resistance",
     "ω": "Resistance",
 }
@@ -986,7 +995,8 @@ def _derive_group_y_axis(series_cols: List[Dict[str, Any]]) -> Tuple[str, Option
     labels = [p[0] for p in parsed]
     units = [p[1] for p in parsed if p[1]]
     unit_keys = [p[2] for p in parsed if p[2]]
-    shared_unit = units[0] if units and len(set(unit_keys)) == 1 else None
+    all_have_unit = len(units) == len(series_cols)
+    shared_unit = units[0] if (all_have_unit and len(set(unit_keys)) == 1) else None
     shared_ukey = unit_keys[0] if shared_unit else ""
 
     if len(series_cols) == 1:
@@ -1219,6 +1229,7 @@ def _recommend_table_chart(
         unit_buckets[ukey].append(c)
     distinct_nonempty_units = [uk for uk in unit_order if uk]
     incompatible_units = len(distinct_nonempty_units) >= 2
+    mixed_unit_presence = bool(distinct_nonempty_units and ("" in unit_buckets))
 
     # Wide electronic/phonon band-structure table heuristic:
     # Monotonic numeric k-coordinate + >=4 band columns (or >=6 band-like columns) with compatible units
@@ -1227,6 +1238,7 @@ def _recommend_table_chart(
         (not category)
         and (not group)
         and (not incompatible_units)
+        and (not mixed_unit_presence)
         and (not paired_err_records)
         and len(ys) >= 4
         and len(df) >= 15
@@ -1252,7 +1264,15 @@ def _recommend_table_chart(
             try:
                 import pandas as _pd
                 _k_ser = _pd.to_numeric(df[tc.resolve_column(df, x_name)], errors="coerce").dropna().to_numpy(dtype=float)
-                _k_mono = len(_k_ser) >= 15 and bool((_k_ser[1:] >= _k_ser[:-1] - 1e-9).all()) and float(_k_ser[-1] - _k_ser[0]) > 0.0
+                _k_span_p = float(np.max(_k_ser) - np.min(_k_ser)) if _k_ser.size else 0.0
+                _k_mag_p = float(np.max(np.abs(_k_ser))) if _k_ser.size else 0.0
+                _k_mono_tol = 1e-12 * max(_k_span_p, 1e-14 * _k_mag_p)
+                _k_mono = (
+                    len(_k_ser) >= 15
+                    and bool(np.all(np.isfinite(_k_ser)))
+                    and _k_span_p > 0.0
+                    and bool((_k_ser[1:] >= _k_ser[:-1] - _k_mono_tol).all())
+                )
             except Exception:
                 _k_mono = False
             if _k_mono:
@@ -1274,6 +1294,7 @@ def _recommend_table_chart(
                     "k_col": x_name,
                     "energy_reference": "as_provided",
                     "energy_unit": str(_inferred_y_unit or ""),
+                    **({"y_label": _inferred_y_lbl} if (_inferred_y_lbl and _inferred_y_lbl != "Value") else {}),
                     "fermi_line": False,
                     "gap": {"mode": "off"},
                     "export": {"formats": ["tif", "pdf"], "dpi": 300, "compression": "lzw", "crop": "tight_in_page", "build_opju": True},
@@ -2920,38 +2941,44 @@ def _preload_grammar_config_data_impl(
                                 f"band_structure external group file {g_it['file']!r} row count ({len(g_df)}) "
                                 f"does not match primary k-path length ({len(primary_k)})."
                             )
+                        raw_ask = g_it.get("assume_same_k", False)
+                        if not isinstance(raw_ask, bool):
+                            raise ValueError(
+                                f"band_structure external group {g_it['file']!r} 'assume_same_k' must be a boolean, got {raw_ask!r}."
+                            )
+                        assume_same_k_g = raw_ask
                         resolved_explicit_g = (
                             [tc.resolve_column(g_df, cs) for cs in col_specs_g]
                             if col_specs_g is not None
                             else None
                         )
+                        _k_col_hdr_re = re.compile(
+                            r"^(?:k(?:[_\-\s]?(?:dist|path|coord|point|vec|val))?|kpt|wave[_\-\s]?vector|x|coord)(?:\s*[\(\[].*[\)\]])?$",
+                            re.I,
+                        )
                         g_k_spec = g_it.get("k_col")
                         if g_k_spec is None and k_col_name in g_df.columns:
                             g_k_spec = k_col_name
                         if g_k_spec is None:
-                            if resolved_explicit_g is not None:
-                                unselected_g = [c for c in g_df.columns if c not in resolved_explicit_g]
-                                k_named_g = [
-                                    c
-                                    for c in unselected_g
-                                    if re.match(
-                                        r"^(?:k(?:_?dist|_?path|_?coord|_?point)?|kpt|wave_?vector|x|coord)\b",
-                                        str(c).strip(),
-                                        re.I,
-                                    )
-                                ]
-                                if k_named_g:
-                                    g_k_spec = k_named_g[0]
-                                elif unselected_g:
-                                    g_k_spec = unselected_g[0]
-                            elif len(g_df.columns) > 0:
-                                g_k_spec = g_df.columns[0]
+                            cand_pool_g = (
+                                [c for c in g_df.columns if c not in resolved_explicit_g]
+                                if resolved_explicit_g is not None
+                                else list(g_df.columns)
+                            )
+                            k_named_g = [c for c in cand_pool_g if _k_col_hdr_re.match(str(c).strip())]
+                            if len(k_named_g) == 1:
+                                g_k_spec = k_named_g[0]
+                            elif len(k_named_g) > 1:
+                                raise ValueError(
+                                    f"band_structure external group file {g_it['file']!r} has multiple candidate "
+                                    f"k-coordinate columns {k_named_g}; specify 'k_col' explicitly."
+                                )
                         if g_k_spec is None:
-                            if not bool(g_it.get("assume_same_k", False)):
+                            if not assume_same_k_g:
                                 raise ValueError(
                                     f"band_structure external group file {g_it['file']!r} has no verifiable "
-                                    f"k-coordinate column matching '{k_col_name}'; specify 'k_col', include matching "
-                                    "k-coordinates, or set 'assume_same_k': true."
+                                    f"k-coordinate column matching '{k_col_name}'; specify 'k_col', include a matching "
+                                    "k-column, or set 'assume_same_k': true."
                                 )
                             g_k_col_exclude = None
                         else:

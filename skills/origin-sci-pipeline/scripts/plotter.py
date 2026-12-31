@@ -2598,6 +2598,27 @@ def render_figure_spec_offline_preview(
                     if lbl_s:
                         ax.text(float(gd.x), float(gd.y), lbl_s, fontsize=8.0 * font_scale, color=gc, ha="center", va="bottom", zorder=6)
 
+            raw_pcalls = (getattr(panel, "meta", None) or {}).get("point_callouts")
+            if isinstance(raw_pcalls, list):
+                for pc_it in raw_pcalls:
+                    if not isinstance(pc_it, dict) or pc_it.get("x") is None or pc_it.get("y") is None:
+                        continue
+                    pc_txt = _clean_mpl_text(str(pc_it.get("text") or pc_it.get("label") or "")).strip()
+                    if not pc_txt:
+                        continue
+                    pc_col = str(pc_it.get("color") or "#111827")
+                    ax.text(
+                        float(pc_it["x"]),
+                        float(pc_it["y"]),
+                        pc_txt,
+                        fontsize=8.5 * font_scale,
+                        fontweight="bold",
+                        color=pc_col,
+                        ha="center",
+                        va="center",
+                        zorder=7,
+                    )
+
             if coord == "cartesian":
                 x_spec = getattr(panel, "x_axis", None)
                 y1_spec = getattr(panel, "y1_axis", None)

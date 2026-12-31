@@ -2346,14 +2346,49 @@ def _sha256_file_mcp(path: Path) -> str:
     return h.hexdigest()
 
 
+def _verify_open_fd_under_roots(fd: int, allowed_roots: Tuple[Path, ...], label: str) -> None:
+    """Verify the actual open OS file handle resolves inside `allowed_roots` (mitigates Windows `O_NOFOLLOW=0`)."""
+    if not allowed_roots:
+        return
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetFinalPathNameByHandleW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        kernel32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+        handle = msvcrt.get_osfhandle(fd)
+        needed = int(kernel32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), None, 0, 0))
+        if needed <= 0:
+            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot verify opened handle path for {label}")
+        buf = ctypes.create_unicode_buffer(needed + 1)
+        written = int(kernel32.GetFinalPathNameByHandleW(ctypes.c_void_p(handle), buf, needed + 1, 0))
+        if written <= 0:
+            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"cannot resolve opened handle path for {label}")
+        raw_p = buf.value
+        if raw_p.startswith("\\\\?\\UNC\\"):
+            raw_p = "\\\\" + raw_p[8:]
+        elif raw_p.startswith("\\\\?\\"):
+            raw_p = raw_p[4:]
+        final_p = Path(raw_p).resolve()
+        if not any(_verify_real_under_root(final_p, r.resolve()) for r in allowed_roots):
+            raise McpToolError("ERR_PATH_OUTSIDE_ROOT", f"{label} opened handle escapes authorized directory")
+
+
 def _stage_verified_opju_copy(
     src: Path,
     stage_dir: Path,
     *,
     expected_sha256: Optional[str] = None,
+    allowed_roots: Tuple[Path, ...] = (),
     label: str = "source project",
 ) -> Tuple[Path, str]:
-    """Single-pass symlink-checked copy + SHA-256 verification into a private per-call staging file."""
+    """Single-pass symlink-checked + handle-verified copy + SHA-256 verification into a private per-call staging file."""
     _assert_no_symlink_components(src, label)
     safe_lbl = re.sub(r"[^A-Za-z0-9_]+", "_", label).strip("_")[:24] or "src"
     staged_dst = stage_dir / f"{safe_lbl}_{uuid.uuid4().hex[:8]}{src.suffix.lower()}"
@@ -2369,6 +2404,8 @@ def _stage_verified_opju_copy(
         st = os.fstat(fd_in)
         if not stat.S_ISREG(st.st_mode):
             raise McpToolError("ERR_SOURCE_NOT_FOUND", f"{label} is not a regular file")
+        if allowed_roots:
+            _verify_open_fd_under_roots(fd_in, allowed_roots, label)
         fd_out = os.open(str(staged_dst), out_flags, 0o600)
         staged_created = True
         with os.fdopen(fd_in, "rb") as fin, os.fdopen(fd_out, "wb") as fout:
@@ -2450,7 +2487,9 @@ def _resolve_opju_source_staged(
     if pp:
         src = _resolve_input_project(pp)
         if stage_dir is not None:
-            staged, actual_sha = _stage_verified_opju_copy(src, stage_dir, label=f"{pfx}project")
+            staged, actual_sha = _stage_verified_opju_copy(
+                src, stage_dir, allowed_roots=tuple(_input_roots()), label=f"{pfx}project"
+            )
             return staged, Path(pp).stem, actual_sha
         return src, Path(pp).stem, None
     if pjid:
@@ -2480,7 +2519,9 @@ def _resolve_opju_source_staged(
             raise McpToolError("ERR_SOURCE_NOT_FOUND", f"plot job {pjid!r} .opju file is missing on disk")
         src = _assert_under_input_roots(str(cand))
         if stage_dir is not None:
-            staged, actual_sha = _stage_verified_opju_copy(src, stage_dir, label=f"{pfx}plot_job")
+            staged, actual_sha = _stage_verified_opju_copy(
+                src, stage_dir, allowed_roots=(job_dir.resolve(),), label=f"{pfx}plot_job"
+            )
             return staged, pjid, actual_sha
         return src, pjid, None
     wid = _validate_id(wid_in, f"{pfx}workspace_id")
@@ -2539,6 +2580,7 @@ def _resolve_opju_source_staged(
             src,
             stage_dir,
             expected_sha256=recorded_sha,
+            allowed_roots=(rev_dir.resolve(),),
             label=f"{pfx}revision_{rev}",
         )
         return staged, f"{wid}_{rev}", actual_sha
@@ -2760,6 +2802,7 @@ def export_compose(
         eid = _validate_id(eid_in, "export_id") if eid_in else f"compose_{uuid.uuid4().hex[:10]}"
         out_dir = eroot / eid
         stage_dir = eroot / f".stage_compose_{uuid.uuid4().hex[:10]}"
+        stage_dir_created = False
         out_dir_created = False
         out_img: Optional[Path] = None
         try:
@@ -2768,6 +2811,7 @@ def export_compose(
                     raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
                 _assert_no_symlink_components(out_dir, "export output directory")
                 stage_dir.mkdir(parents=False, exist_ok=False)
+                stage_dir_created = True
                 src, stem, src_sha = _resolve_opju_source_staged(
                     ws_root,
                     project_path=project_path,
@@ -2812,7 +2856,8 @@ def export_compose(
                 shutil.rmtree(out_dir, ignore_errors=True)
             raise
         finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            if stage_dir_created:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
         assert out_img is not None
 
@@ -2930,15 +2975,56 @@ def sync_layout(
         eid = _validate_id(eid_in, "export_id") if eid_in else f"sync_{uuid.uuid4().hex[:10]}"
         out_dir = eroot / eid
         stage_dir = eroot / f".stage_sync_{uuid.uuid4().hex[:10]}"
+        stage_dir_created = False
         out_dir_created = False
         out_opju: Optional[Path] = None
         out_tif: Optional[Path] = None
+        ws_real = ws_root.resolve()
+
+        def _is_committed_file(p_cand: Optional[Path]) -> bool:
+            return (
+                p_cand is not None
+                and p_cand.exists()
+                and not p_cand.is_symlink()
+                and p_cand.is_file()
+                and p_cand.stat().st_size > 0
+            )
+
+        def _recover_committed_sync_payload(err_payload: Dict[str, Any]) -> Optional[CallToolResult]:
+            if not _is_committed_file(out_opju):
+                return None
+            assert out_opju is not None
+            # Both .opju and .tif are committed via OS-atomic replace in origin_native_ops; preserve committed artifacts.
+            tif_committed_ok = bool(export_tif) and _is_committed_file(out_tif) and not bool(err_payload.get("export_failed"))
+            if export_tif and out_tif is not None and out_tif.exists() and not out_tif.is_symlink() and out_tif.is_file():
+                if not tif_committed_ok:
+                    try:
+                        out_tif.unlink()
+                    except OSError:
+                        pass
+            for leftover in out_dir.iterdir():
+                if leftover != out_opju and (not tif_committed_ok or leftover != out_tif) and ".tmp" in leftover.name and leftover.is_file():
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+            rec_pay = dict(err_payload)
+            rec_pay["opju_committed"] = True
+            rec_pay["export_id"] = eid
+            rec_pay["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
+            if tif_committed_ok and out_tif is not None:
+                rec_pay["export_tif_rel"] = out_tif.resolve().relative_to(ws_real).as_posix()
+                rec_pay["tif_committed"] = True
+            rec_pay["partial_success"] = True
+            return _tool_result(rec_pay, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+
         try:
             with _native_lock(ws_root):
                 if out_dir.exists():
                     raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
                 _assert_no_symlink_components(out_dir, "export output directory")
                 stage_dir.mkdir(parents=False, exist_ok=False)
+                stage_dir_created = True
                 ref_src, _, ref_sha = _resolve_opju_source_staged(
                     ws_root,
                     project_path=reference_project_path,
@@ -2992,48 +3078,32 @@ def sync_layout(
                     cli_args.extend(["--export-tif", str(out_tif)])
 
                 payload = _run_cli(cli_args, use_persistent_worker=True)
-        except Exception:
+        except McpToolError:
+            if out_dir_created and not _is_committed_file(out_opju):
+                shutil.rmtree(out_dir, ignore_errors=True)
+            raise
+        except Exception as exc:
             if out_dir_created:
-                opju_safe = (
-                    out_opju is not None
-                    and out_opju.exists()
-                    and not out_opju.is_symlink()
-                    and out_opju.is_file()
-                    and out_opju.stat().st_size > 0
+                recovered = _recover_committed_sync_payload(
+                    {
+                        "status": "error",
+                        "error_code": "ERR_MCP_INTERNAL",
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    }
                 )
-                if not opju_safe:
-                    shutil.rmtree(out_dir, ignore_errors=True)
+                if recovered is not None:
+                    return recovered
+                shutil.rmtree(out_dir, ignore_errors=True)
             raise
         finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            if stage_dir_created:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
         assert out_opju is not None and out_tif is not None
-        ws_real = ws_root.resolve()
-        opju_on_disk = (
-            out_opju.exists()
-            and not out_opju.is_symlink()
-            and out_opju.is_file()
-            and out_opju.stat().st_size > 0
-        )
         if payload.get("status") != "success":
-            if opju_on_disk:
-                # Atomically committed .opju on disk MUST survive worker crash, timeout, bad JSON, or TIFF export failure.
-                if export_tif and out_tif.exists() and not out_tif.is_symlink() and out_tif.is_file():
-                    try:
-                        out_tif.unlink()
-                    except OSError:
-                        pass
-                for leftover in out_dir.iterdir():
-                    if leftover != out_opju and ".tmp" in leftover.name and leftover.is_file():
-                        try:
-                            leftover.unlink()
-                        except OSError:
-                            pass
-                payload["opju_committed"] = True
-                payload["export_id"] = eid
-                payload["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
-                payload["partial_success"] = True
-                return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
+            recovered = _recover_committed_sync_payload(payload)
+            if recovered is not None:
+                return recovered
             shutil.rmtree(out_dir, ignore_errors=True)
             return _tool_result(payload, tool="sync_layout", params=params, t0=t0, relativize_roots=(ws_root, roots))
 
@@ -3115,6 +3185,7 @@ def export_ppt(
         eid = _validate_id(eid_in, "export_id") if eid_in else f"ppt_{uuid.uuid4().hex[:10]}"
         out_dir = eroot / eid
         stage_dir = eroot / f".stage_ppt_{uuid.uuid4().hex[:10]}"
+        stage_dir_created = False
         out_dir_created = False
         out_pptx: Optional[Path] = None
         try:
@@ -3123,6 +3194,7 @@ def export_ppt(
                     raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
                 _assert_no_symlink_components(out_dir, "export output directory")
                 stage_dir.mkdir(parents=False, exist_ok=False)
+                stage_dir_created = True
                 src, stem, src_sha = _resolve_opju_source_staged(
                     ws_root,
                     project_path=pp,
@@ -3159,7 +3231,8 @@ def export_ppt(
                 shutil.rmtree(out_dir, ignore_errors=True)
             raise
         finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            if stage_dir_created:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
         assert out_pptx is not None
 

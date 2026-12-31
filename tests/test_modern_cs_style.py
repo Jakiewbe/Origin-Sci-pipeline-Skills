@@ -175,6 +175,64 @@ def test_roc_fill_top_model_and_parity_show_metrics():
     assert pr_mixed_spec.panels[0].layers[0].series[0].y_low is not None
     assert pr_mixed_spec.panels[0].layers[0].series[1].y_low is None
 
+    # PR manual fill_to_baseline=True on ROC-only fallback model MUST fail fast (refuse fake PR shading)
+    with pytest.raises(ValueError, match="no precision-recall curve data"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "roc_pr_curve",
+                "curve_kind": "pr",
+                "models": [
+                    {
+                        "name": "RealPR",
+                        "fpr": [0.0, 0.2, 1.0],
+                        "tpr": [0.0, 0.75, 1.0],
+                        "recall": [0.0, 0.5, 1.0],
+                        "precision": [1.0, 0.8, 0.6],
+                    },
+                    {"name": "RocOnly", "fpr": [0.0, 0.05, 1.0], "tpr": [0.0, 0.95, 1.0], "fill_to_baseline": True},
+                ],
+            }
+        )
+
+    # Parity scale invariance: offset x=1e9 rejects y_fit = x + 0.75 under metrics_reference='x'
+    with pytest.raises(ValueError, match="metrics_reference='x'"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "show_metrics": True,
+                "metrics_reference": "x",
+                "x": [1e9, 1e9 + 1.0, 1e9 + 2.0],
+                "y": [1e9, 1e9 + 1.0, 1e9 + 2.0],
+                "y_fit": [1e9 + 0.75, 1e9 + 1.75, 1e9 + 2.75],
+            }
+        )
+
+    # Parity tiny scale (1e-7): exact scale-invariance vs 1.0 scale (R^2 = -1.5 on [0,1,2]), non-zero RMSE/MAE, non-'0.00' callout
+    ref_par = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "x": [0.0, 1.0, 2.0],
+            "y": [0.0, 2.0, 4.0],
+            "y_fit": [0.0, 1.0, 2.0],
+        }
+    )
+    tiny_par = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "x": [0.0, 1e-7, 2e-7],
+            "y": [0.0, 2e-7, 4e-7],
+            "y_fit": [0.0, 1e-7, 2e-7],
+        }
+    )
+    assert abs(ref_par.summary_metrics["r2"] - (-1.5)) < 1e-9
+    assert abs(tiny_par.summary_metrics["r2"] - ref_par.summary_metrics["r2"]) < 1e-9
+    assert tiny_par.summary_metrics["rmse"] > 1e-7
+    assert tiny_par.summary_metrics["mae"] > 9e-8
+    tiny_txt = [g.label for g in tiny_par.panels[0].guides if g.kind == "text"][0]
+    assert "RMSE = 0.00" not in tiny_txt and "MAE = 0.00" not in tiny_txt and "R^2 = -1.500" in tiny_txt
+
 
 @pytest.mark.parametrize("item", build_part8_specs(), ids=lambda it: it["jpg"])
 def test_part8_cs_modern_specs_compile_cleanly(item):

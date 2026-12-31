@@ -9444,6 +9444,7 @@ def _render_multi_panel_composite_page(
 
         # Dual-Y twin layer inside a LayoutPlan cell at identical physical `rect_in` (`layer.unit=2`)
         y2_lay_num_opt: Optional[int] = None
+        gl_y2_opt: Optional[Any] = None
         y2_inv_opt = False
         y2_b_rendered: Optional[Tuple[float, float]] = None
         if has_dual_y and rect_in is not None and panel.y2_axis is not None:
@@ -9451,6 +9452,7 @@ def _render_multi_panel_composite_page(
             gl_p.lt_exec("layer.y.showAxes=1; layer.y2.ticks=0;")
 
             gl_y2 = gp.add_layer(0)
+            gl_y2_opt = gl_y2
             lay_counter += 1
             y2_lay_num = lay_counter
             y2_lay_num_opt = y2_lay_num
@@ -9536,29 +9538,52 @@ def _render_multi_panel_composite_page(
                     ob.activate_layer(op, gp, y2_lay_num)
             y2_b_rendered = y2_b
             yf_y2, yt_y2 = (y2_b[1], y2_b[0]) if y2_inv else (y2_b[0], y2_b[1])
-            if y2_inv:
-                step_y2_pre = (
-                    abs(float(y2_ax.major_step))
-                    if (y2_ax.major_step is not None and abs(float(y2_ax.major_step)) > 0 and not y2_is_log)
-                    else (abs(float(ob.compute_nice_linear_step(y2_b[0], y2_b[1], max_ticks=4) or 0.0)) if not y2_is_log else 0.0)
-                )
-                inc_pre_cmd = f" layer.y.inc={-step_y2_pre};" if step_y2_pre > 0.0 else ""
-                gl_y2.lt_exec(f"layer.y.from={yf_y2}; layer.y.to={yt_y2};{inc_pre_cmd}")
-                gl_y2.set_ylim(yf_y2, yt_y2)
-            else:
+            has_custom_y2_comp = bool(getattr(y2_ax, "tick_positions", None)) and not y2_is_log
+            if has_custom_y2_comp and y2_ax.tick_positions:
                 gl_y2.set_ylim(yf_y2, yt_y2)
                 gl_y2.lt_exec(f"layer.y.from={yf_y2}; layer.y.to={yt_y2};")
+                wb, used_sheets = _apply_custom_quantitative_ticks(
+                    op,
+                    gp,
+                    gl_y2,
+                    y2_lay_num,
+                    axis="y",
+                    tick_positions=y2_ax.tick_positions,
+                    tick_labels=y2_ax.tick_labels,
+                    wb=wb,
+                    used_sheets=used_sheets,
+                    comp_tick_pt=comp_tk_y2,
+                    font_id=f_id,
+                    bold_i=bold_i,
+                    ink_int=c_y2_int,
+                    show_labels=True,
+                    show_ticks=(getattr(y2_ax, "show_ticks", None) is not False),
+                    label_show_code=2,
+                )
+            else:
+                if y2_inv:
+                    step_y2_pre = (
+                        abs(float(y2_ax.major_step))
+                        if (y2_ax.major_step is not None and abs(float(y2_ax.major_step)) > 0 and not y2_is_log)
+                        else (abs(float(ob.compute_nice_linear_step(y2_b[0], y2_b[1], max_ticks=4) or 0.0)) if not y2_is_log else 0.0)
+                    )
+                    inc_pre_cmd = f" layer.y.inc={-step_y2_pre};" if step_y2_pre > 0.0 else ""
+                    gl_y2.lt_exec(f"layer.y.from={yf_y2}; layer.y.to={yt_y2};{inc_pre_cmd}")
+                    gl_y2.set_ylim(yf_y2, yt_y2)
+                else:
+                    gl_y2.set_ylim(yf_y2, yt_y2)
+                    gl_y2.lt_exec(f"layer.y.from={yf_y2}; layer.y.to={yt_y2};")
 
-            step_y2: Optional[float] = None
-            if y2_ax.major_step is not None and abs(float(y2_ax.major_step)) > 0 and not y2_is_log:
-                step_y2 = abs(float(y2_ax.major_step))
-            elif not y2_is_log:
-                auto_y2 = ob.compute_nice_linear_step(y2_b[0], y2_b[1], max_ticks=4)
-                if auto_y2:
-                    step_y2 = abs(float(auto_y2))
-            if step_y2 is not None and step_y2 > 0:
-                eff_y2_inc = -step_y2 if y2_inv else step_y2
-                gl_y2.lt_exec(f"layer.y.inc={eff_y2_inc};")
+                step_y2: Optional[float] = None
+                if y2_ax.major_step is not None and abs(float(y2_ax.major_step)) > 0 and not y2_is_log:
+                    step_y2 = abs(float(y2_ax.major_step))
+                elif not y2_is_log:
+                    auto_y2 = ob.compute_nice_linear_step(y2_b[0], y2_b[1], max_ticks=4)
+                    if auto_y2:
+                        step_y2 = abs(float(auto_y2))
+                if step_y2 is not None and step_y2 > 0:
+                    eff_y2_inc = -step_y2 if y2_inv else step_y2
+                    gl_y2.lt_exec(f"layer.y.inc={eff_y2_inc};")
 
             gl_y2.lt_exec(
                 f"layer.unit=2; layer.left={li2}; layer.top={ti2}; layer.width={wi2}; layer.height={hi2};"
@@ -9704,6 +9729,13 @@ def _render_multi_panel_composite_page(
             _rebind_custom_quantitative_ticks(op, gp, gl_p, cur_lay_num, panel=panel)
         else:
             _rebind_custom_quantitative_ticks(op, gp, gl_p, cur_lay_num, panel=panel)
+        if y2_lay_num_opt is not None and gl_y2_opt is not None:
+            if y2_b_rendered is not None:
+                ob.activate_layer(op, gp, y2_lay_num_opt)
+                _yf2_m0, _yf2_m1 = (y2_b_rendered[1], y2_b_rendered[0]) if y2_inv_opt else (y2_b_rendered[0], y2_b_rendered[1])
+                gl_y2_opt.set_ylim(_yf2_m0, _yf2_m1)
+                gl_y2_opt.lt_exec(f"layer.y.from={_yf2_m0}; layer.y.to={_yf2_m1};")
+            _rebind_custom_quantitative_ticks(op, gp, gl_y2_opt, y2_lay_num_opt, panel=None)
 
         has_st = any(ly.mark in ("bar_stacked", "bar_stacked_100pct") for ly in y1_layers)
         if legend_mode in ("shared_top", "shared_bottom"):

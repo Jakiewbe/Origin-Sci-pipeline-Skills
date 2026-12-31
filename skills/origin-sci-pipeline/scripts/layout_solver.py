@@ -1111,6 +1111,16 @@ def solve_figure_layout_inches(
             explicit_step = None
         if explicit_lims:
             lo_f, hi_f = explicit_lims[0]
+            if grp_tpos is not None:
+                m_span = abs(hi_f - lo_f)
+                m_mag = max(abs(lo_f), abs(hi_f))
+                m_tol = max(1e-7 * m_span, 1e-14 * m_mag) if m_span > 0.0 else max(1e-14 * m_mag, 1e-15)
+                for idx_tp, pv in enumerate(grp_tpos):
+                    if pv < lo_f - m_tol or pv > hi_f + m_tol:
+                        raise ValueError(
+                            f"ERR_SHARED_AXIS_CONFLICT: Shared {ax_label} group {p_ids} tick_positions[{idx_tp}]={pv} "
+                            f"lies outside merged limits [{lo_f}, {hi_f}]."
+                        )
             step_out = explicit_step
             if step_out is None and grp_tpos is None and scale == "linear" and kind != "categorical":
                 rng = ot.compute_nice_axis_range(lo_f, hi_f, axis_kind="quantitative")

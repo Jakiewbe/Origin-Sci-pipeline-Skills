@@ -1034,3 +1034,161 @@ def test_round2_invariants_alignment_propose_precision_tolerance_strict_int_and_
     assert any((isinstance(a, (int, float)) and float(a) == 5.0) for a, _b in fill_calls)
     assert [0.0, 1.5, 4.0] in loc_calls
     assert ["0", "Mid", "Max"] in fmt_calls
+
+
+def test_round3_invariants_external_k_phonon_units_mono_shared_merge_and_offline_callouts(tmp_path: Path, monkeypatch):
+    import matplotlib.axes
+    import plotter
+
+    # 1. External group CSV with leading row_idx + mismatched k_dist and omitted cols MUST reject (not mistake row_idx for k!)
+    p_main = tmp_path / "m_k.csv"
+    p_tricky = tmp_path / "tricky_k.csv"
+    p_pure = tmp_path / "pure_bands.csv"
+    pd.DataFrame({"k": [0.0, 1.0, 2.0], "up_1": [-1.0, 0.0, 1.0]}).to_csv(p_main, index=False)
+    pd.DataFrame({"row_idx": [0.0, 1.0, 2.0], "k_dist": [0.0, 1.9, 2.0], "dn_1": [-1.2, 0.2, 1.2]}).to_csv(p_tricky, index=False)
+    pd.DataFrame({"dn_a": [-1.1, 0.1, 1.1], "dn_b": [-0.5, 0.5, 1.5]}).to_csv(p_pure, index=False)
+
+    with pytest.raises(ValueError, match="does not match primary k-path"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_tricky"),
+                "input_file": str(p_main),
+                "k_col": "k",
+                "band_groups": [{"name": "Up", "cols": ["up_1"]}, {"name": "Dn", "file": str(p_tricky)}],
+            },
+            [],
+        )
+
+    # String "false" for assume_same_k MUST be rejected (strict bool)
+    with pytest.raises(ValueError, match="must be a boolean"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_ask_str"),
+                "input_file": str(p_main),
+                "k_col": "k",
+                "band_groups": [{"name": "Up", "cols": ["up_1"]}, {"name": "Dn", "file": str(p_pure), "assume_same_k": "false"}],
+            },
+            [],
+        )
+
+    # Pure band-only file with explicit assume_same_k=True and omitted cols succeeds and loads all band columns
+    pre_pure, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_pure"),
+            "input_file": str(p_main),
+            "k_col": "k",
+            "band_groups": [{"name": "Up", "cols": ["up_1"]}, {"name": "Dn", "file": str(p_pure), "assume_same_k": True}],
+        },
+        [],
+    )
+    assert set(pre_pure["band_groups"][1]["bands"].keys()) == {"dn_a", "dn_b"}
+
+    # 2. Phonon THz table -> Frequency (THz), conflicting y_unit vs energy_unit rejected, mixed unitful/unitless rejected from band_structure
+    k_vec = np.linspace(0.0, 2.0, 20)
+    p_ph = tmp_path / "phonon_disp.csv"
+    pd.DataFrame(
+        {"k_dist": k_vec, **{f"Branch{i} (THz)": i + 0.4 * k_vec for i in range(1, 5)}}
+    ).to_csv(p_ph, index=False)
+    ns_ph = type("Args", (), {"target": str(p_ph), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    st_ph = rp.cmd_propose(ns_ph)["chart_recommendation"]["starter_config"]
+    st_ph["input_file"] = str(p_ph)
+    st_ph["output_dir"] = str(tmp_path / "o_ph")
+    pre_ph, _, _, _ = rp._preload_grammar_config_data(st_ph, [])
+    fig_ph = cg.compile_config_to_figure_spec(pre_ph)
+    assert fig_ph.panels[0].y1_axis.label == "Frequency"
+    assert fig_ph.panels[0].y1_axis.unit == "THz"
+
+    with pytest.raises(ValueError, match="conflicting y_unit"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "energy_reference": "fermi_relative",
+                "energy_unit": "meV",
+                "y_label": "Energy",
+                "y_unit": "eV",
+                "k": [0.0, 0.5, 1.0],
+                "bands": [[-100.0, -50.0, -100.0], [200.0, 200.0, 200.0]],
+            }
+        )
+
+    p_mix_u = tmp_path / "mixed_unit_unitless.csv"
+    pd.DataFrame(
+        {
+            "k_dist": k_vec,
+            "B1 (eV)": -1.0 + 0.1 * k_vec,
+            "B2 (eV)": -0.5 + 0.1 * k_vec,
+            "B3": 0.5 + 0.1 * k_vec,
+            "B4": 1.0 + 0.1 * k_vec,
+        }
+    ).to_csv(p_mix_u, index=False)
+    ns_mu = type("Args", (), {"target": str(p_mix_u), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    rec_mu = rp.cmd_propose(ns_mu)["chart_recommendation"]
+    assert rec_mu["mode"] != "band_structure"
+
+    # 3. Tiny-scale non-monotonic k = [0, 2e-10, 1e-10] rejected (no 1e-9 fixed floor)
+    with pytest.raises(ValueError, match="monotonic non-decreasing"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "energy_reference": "fermi_relative",
+                "k": [0.0, 2e-10, 1e-10],
+                "bands": [[-1.0, 0.0, 1.0]],
+            }
+        )
+
+    # 4. Shared axis post-merge validation rejects explicit limits [0,1] combined with tick_positions [0,1,2]
+    pa = cg.PanelSpec(
+        panel_id="a",
+        row=0,
+        col=0,
+        x_axis=cg.AxisSpec(which="x", limits=(0.0, 1.0)),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 1.0)),
+        layers=[cg.LayerSpec(layer_id="la", mark="line_scatter", series=[cg.SeriesSpec(name="a", x=[0.0, 1.0], y=[0.1, 0.9])])],
+    )
+    pb = cg.PanelSpec(
+        panel_id="b",
+        row=1,
+        col=0,
+        x_axis=cg.AxisSpec(which="x", limits=None, tick_positions=[0.0, 1.0, 2.0], tick_labels=["A", "B", "C"]),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 1.0)),
+        layers=[cg.LayerSpec(layer_id="lb", mark="line_scatter", series=[cg.SeriesSpec(name="b", x=[0.0, 2.0], y=[0.2, 0.8])])],
+    )
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        ls.solve_figure_layout_inches(
+            cg.FigureSpec(
+                title="MergeTickConflict",
+                mode="chart_grammar",
+                nrows=2,
+                ncols=1,
+                panels=[pa, pb],
+                layout=cg.LayoutSpec(type="grid", nrows=2, ncols=1, share_x="all"),
+            ),
+            ot.resolve_runtime_spec("style_publication_minimal"),
+        )
+
+    # 5. Offline plotter renders indirect bandgap point_callouts text
+    fig_ind = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "title": "Indirect_Callout_Offline",
+            "energy_reference": "fermi_relative",
+            "k": [0.0, 0.5, 1.0],
+            "bands": [[-0.2, -0.8, -0.6], [1.4, 0.9, 1.6]],
+            "k_path": {"tick_positions": [0.0, 0.5, 1.0], "tick_labels": ["Γ", "X", "M"]},
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 0}, "cbm": {"band": 1, "row": 1}},
+        }
+    )
+    drawn_texts: list[str] = []
+    orig_text = matplotlib.axes.Axes.text
+
+    def _spy_text(self, x, y, s, *a, **kw):
+        drawn_texts.append(str(s))
+        return orig_text(self, x, y, s, *a, **kw)
+
+    monkeypatch.setattr(matplotlib.axes.Axes, "text", _spy_text)
+    prev_ind = plotter.render_figure_spec_offline_preview(fig_ind, tmp_path / "off_ind")
+    assert Path(prev_ind["qa_preview_jpg"]).is_file()
+    assert any("1.10 eV" in t for t in drawn_texts)

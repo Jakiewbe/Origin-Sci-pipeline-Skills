@@ -76,7 +76,9 @@ def test_server_static_contracts_18_tools_and_safe_worker_routing():
         '"sync-layout"',
         '"run-batch"',
         "_STATIC_CLI_CACHE",
-        "opju_on_disk",
+        "_recover_committed_sync_payload",
+        "stage_dir_created",
+        "_verify_open_fd_under_roots",
         "_stage_verified_opju_copy",
         '"--expected-src-sha256"',
         '"ERR_REVISION_TAMPERED"',
@@ -294,14 +296,12 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
     monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
 
     for idx, err_code in enumerate(("ERR_MCP_WORKER", "ERR_MCP_TIMEOUT", "ERR_MCP_BAD_CLI_OUTPUT")):
-        def _fake_run_cli(cli_args, **kw):
+        def _fake_run_cli_post_opju(cli_args, **kw):
             out_opju = Path(cli_args[cli_args.index("-o") + 1])
-            out_tif = Path(cli_args[cli_args.index("--export-tif") + 1])
             out_opju.write_bytes(b"COMMITTED_SYNCED_OPJU_CONTENT")
-            out_tif.write_bytes(b"PARTIAL_CORRUPT_TIF")
             return {"status": "error", "error_code": err_code, "detail": f"simulated {err_code}"}
 
-        monkeypatch.setattr(srv, "_run_cli", _fake_run_cli)
+        monkeypatch.setattr(srv, "_run_cli", _fake_run_cli_post_opju)
         eid = f"sync-crash-{idx}"
         res = srv.sync_layout(
             reference_project_path="ref.opju",
@@ -317,9 +317,88 @@ def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_js
         preserved = ws_root / pay["output_opju_rel"]
         assert preserved.is_file()
         assert preserved.read_bytes() == b"COMMITTED_SYNCED_OPJU_CONTENT"
-        assert not preserved.with_suffix(".tif").exists()
+
+    # Explicit export_failed deletes uncommitted TIFF while preserving committed .opju
+    def _fake_export_failed(cli_args, **kw):
+        out_opju = Path(cli_args[cli_args.index("-o") + 1])
+        out_tif = Path(cli_args[cli_args.index("--export-tif") + 1])
+        out_opju.write_bytes(b"COMMITTED_OPJU_EXPFAIL")
+        out_tif.write_bytes(b"STALE_TIF")
+        return {"status": "error", "error_code": "ERR_SYNC_LAYOUT_EXPORT_FAILED", "opju_committed": True, "export_failed": True}
+
+    monkeypatch.setattr(srv, "_run_cli", _fake_export_failed)
+    res_ef = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_tif=True,
+        export_id="sync-expfail",
+    )
+    pay_ef = _json.loads(res_ef.content[0].text)
+    assert pay_ef["opju_committed"] is True and pay_ef["partial_success"] is True
+    assert (ws_root / pay_ef["output_opju_rel"]).is_file()
+    assert not (ws_root / pay_ef["output_opju_rel"]).with_suffix(".tif").exists()
+
+    # Atomically committed .tif BEFORE crash/timeout MUST NOT be deleted when export_failed is absent
+    def _fake_crash_after_both_committed(cli_args, **kw):
+        out_opju = Path(cli_args[cli_args.index("-o") + 1])
+        out_tif = Path(cli_args[cli_args.index("--export-tif") + 1])
+        out_opju.write_bytes(b"COMMITTED_OPJU_BOTH")
+        out_tif.write_bytes(b"COMMITTED_ATOMIC_TIF")
+        return {"status": "error", "error_code": "ERR_MCP_WORKER", "detail": "worker exited after atomic tif commit"}
+
+    monkeypatch.setattr(srv, "_run_cli", _fake_crash_after_both_committed)
+    res_both = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_tif=True,
+        export_id="sync-both-committed",
+    )
+    pay_both = _json.loads(res_both.content[0].text)
+    assert pay_both["opju_committed"] is True and pay_both["tif_committed"] is True and pay_both["partial_success"] is True
+    assert (ws_root / pay_both["output_opju_rel"]).read_bytes() == b"COMMITTED_OPJU_BOTH"
+    assert (ws_root / pay_both["export_tif_rel"]).read_bytes() == b"COMMITTED_ATOMIC_TIF"
+
+    # Unexpected Python exception raised AFTER .opju commit STILL returns structured partial_success payload
+    def _fake_raise_after_commit(cli_args, **kw):
+        out_opju = Path(cli_args[cli_args.index("-o") + 1])
+        out_opju.write_bytes(b"COMMITTED_BEFORE_RAISE")
+        raise RuntimeError("boom after commit")
+
+    monkeypatch.setattr(srv, "_run_cli", _fake_raise_after_commit)
+    res_exc = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_tif=True,
+        export_id="sync-exc-after-commit",
+    )
+    pay_exc = _json.loads(res_exc.content[0].text)
+    assert res_exc.is_error is True
+    assert pay_exc["error_code"] == "ERR_MCP_INTERNAL"
+    assert pay_exc["opju_committed"] is True
+    assert pay_exc["partial_success"] is True
+    assert pay_exc["export_id"] == "sync-exc-after-commit"
+    assert (ws_root / pay_exc["output_opju_rel"]).read_bytes() == b"COMMITTED_BEFORE_RAISE"
+
+    # Stage directory ownership guard: pre-existing colliding stage_dir MUST NOT be deleted by finally
+    eroot = ws_root / "_exports"
+    eroot.mkdir(parents=True, exist_ok=True)
+    fixed_hex = "aabbccddeeff00112233445566778899"
+    for prefix, fn_call in (
+        (".stage_compose_", lambda: srv.export_compose(project_path="ref.opju", export_id="ec-stage-collide")),
+        (".stage_sync_", lambda: srv.sync_layout(reference_project_path="ref.opju", target_project_path="tgt.opju", export_id="sl-stage-collide")),
+        (".stage_ppt_", lambda: srv.export_ppt(project_path="ref.opju", export_id="pp-stage-collide")),
+    ):
+        colliding = eroot / f"{prefix}{fixed_hex[:10]}"
+        colliding.mkdir(parents=False, exist_ok=True)
+        sentinel = colliding / "do_not_delete.txt"
+        sentinel.write_text("owned-by-other", encoding="utf-8")
+        monkeypatch.setattr(srv.uuid, "uuid4", lambda: type("U", (), {"hex": fixed_hex})())
+        res_col = fn_call()
+        assert res_col.is_error is True
+        assert sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "owned-by-other"
 
     # Pre-commit failure (no .opju written) MUST clean up empty export directory
+    monkeypatch.setattr(srv.uuid, "uuid4", __import__("uuid").uuid4)
     monkeypatch.setattr(srv, "_run_cli", lambda args, **kw: {"status": "error", "error_code": "ERR_MCP_WORKER"})
     res_pre = srv.sync_layout(
         reference_project_path="ref.opju",

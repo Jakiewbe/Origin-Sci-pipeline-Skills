@@ -6589,8 +6589,19 @@ def _compile_roc_pr_curve(
                     best_auc = auroc
                     best_opt = (float(opt_d["fpr"]), float(opt_d["tpr"]), c_hex, m_nm)
 
+        has_real_pr = bool(
+            auprc is not None
+            and c_rec.get("recall") is not None
+            and c_rec.get("precision") is not None
+        )
+        manual_fill_req = bool(norm_models[idx].get("fill_to_baseline"))
+        if curve_kind == "pr" and manual_fill_req and not has_real_pr:
+            raise ValueError(
+                f"roc_pr_curve(curve_kind='pr'): model {m_nm!r} sets fill_to_baseline=True "
+                "but has no precision-recall curve data (only ROC fpr/tpr); refusing to shade ROC fallback as PR."
+            )
         fill_flag = bool(
-            norm_models[idx].get("fill_to_baseline")
+            manual_fill_req
             or (best_fill_idx is not None and idx == best_fill_idx)
         )
         raw_fa = norm_models[idx].get("fill_alpha", cfg.get("fill_alpha") if fill_flag else None)
@@ -8744,7 +8755,12 @@ def _compile_parity_residual_plot(
         raw_mref = str(cfg.get("metrics_reference", "auto") or "auto").strip().lower()
         if raw_mref not in ("auto", "y", "y_fit", "x"):
             raise ValueError(f"parity_residual_plot metrics_reference must be 'auto', 'y', 'y_fit', or 'x', got {raw_mref!r}.")
-        is_identity_parity = bool(x_m_a is not None and _np.allclose(y_f_a, x_m_a, rtol=1e-9, atol=1e-12))
+        is_identity_parity = False
+        if x_m_a is not None and x_m_a.size > 0:
+            x_span_p = float(_np.max(x_m_a) - _np.min(x_m_a))
+            x_mag_p = float(_np.max(_np.abs(x_m_a)))
+            id_tol_p = max(1e-9 * x_span_p, 1e-14 * x_mag_p) if x_span_p > 0.0 else max(1e-12, 1e-14 * x_mag_p)
+            is_identity_parity = bool(float(_np.max(_np.abs(y_f_a - x_m_a))) <= id_tol_p)
         if raw_mref == "x":
             if x_m_a is None or not is_identity_parity:
                 raise ValueError(
@@ -8759,24 +8775,42 @@ def _compile_parity_residual_plot(
             # Curve-fit residual plot (y = Observed ground truth, y_fit = Model prediction): SS_tot uses Observed!
             y_ref_a = y_m_a
         pair_err_a = y_m_a - y_f_a
+        err_scale_p = max(
+            float(_np.max(_np.abs(pair_err_a))) if pair_err_a.size else 0.0,
+            float(_np.max(_np.abs(res_arr))) if res_arr.size else 0.0,
+        )
+        val_mag_p = max(
+            float(_np.max(_np.abs(y_m_a))) if y_m_a.size else 0.0,
+            float(_np.max(_np.abs(y_f_a))) if y_f_a.size else 0.0,
+        )
+        res_cmp_tol_p = max(1e-6 * err_scale_p, 1e-14 * val_mag_p)
         ext_res_consistent = (
             cfg.get("y_residual") is None
             or (
                 res_arr.shape == pair_err_a.shape
                 and (
-                    bool(_np.allclose(res_arr, pair_err_a, rtol=1e-6, atol=1e-9))
-                    or bool(_np.allclose(res_arr, -pair_err_a, rtol=1e-6, atol=1e-9))
+                    (res_arr.size == 0)
+                    or float(_np.max(_np.abs(res_arr - pair_err_a))) <= res_cmp_tol_p
+                    or float(_np.max(_np.abs(res_arr + pair_err_a))) <= res_cmp_tol_p
                 )
             )
         )
         if ext_res_consistent:
             ss_tot = float(_np.sum((y_ref_a - float(_np.mean(y_ref_a))) ** 2))
             ss_res = float(_np.sum(res_arr * res_arr))
-            if ss_tot > 1e-12:
+            if ss_tot > 0.0:
                 r2_val = 1.0 - (ss_res / ss_tot)
     if bool(cfg.get("show_metrics", False)) and len(all_xs) >= 2:
         all_ys_top = [float(v) for s in top_series for v in (s.y or []) if isinstance(v, (int, float))]
         if all_ys_top:
+            def _fmt_parity_scalar(v_sc: float) -> str:
+                av_sc = abs(v_sc)
+                if av_sc == 0.0:
+                    return "0.00"
+                if 0.05 <= av_sc < 1e4:
+                    return f"{v_sc:.2f}"
+                return f"{v_sc:.3g}"
+
             ylo_m = float(y_lims_top[0]) if y_lims_top is not None else min(all_ys_top)
             yhi_m = float(y_lims_top[1]) if y_lims_top is not None else max(all_ys_top)
             x_txt = float(x_lim[0]) + 0.78 * (float(x_lim[1]) - float(x_lim[0]))
@@ -8784,8 +8818,8 @@ def _compile_parity_residual_plot(
             m_lines: List[str] = []
             if r2_val is not None:
                 m_lines.append(f"R^2 = {r2_val:.3f}")
-            m_lines.append(f"RMSE = {rmse_val:.2f}")
-            m_lines.append(f"MAE = {mae_val:.2f}")
+            m_lines.append(f"RMSE = {_fmt_parity_scalar(rmse_val)}")
+            m_lines.append(f"MAE = {_fmt_parity_scalar(mae_val)}")
             top_guides.append(
                 GuideSpec(
                     kind="text",
@@ -8837,9 +8871,9 @@ def _compile_parity_residual_plot(
         build_opju=bool(cfg.get("build_opju", True)),
         summary_metrics={
             "n_points": len(res_y),
-            "rmse": round(rmse_val, 5),
-            "mae": round(mae_val, 5),
-            **({"r2": round(r2_val, 6)} if r2_val is not None else {}),
+            "rmse": float(f"{rmse_val:.12g}"),
+            "mae": float(f"{mae_val:.12g}"),
+            **({"r2": float(f"{r2_val:.12g}")} if r2_val is not None else {}),
         },
         meta=fig_meta,
     )
@@ -9041,13 +9075,36 @@ def _compile_band_structure(
                     f"non-zero fermi_energy={raw_ef!r}. Use energy_reference='absolute' to subtract E_F once, or omit fermi_energy."
                 )
 
-    energy_unit = str(cfg.get("energy_unit", "eV")).strip()
+    raw_energy_unit = cfg.get("energy_unit")
+    raw_y_unit = cfg.get("y_unit")
+    y_unit_explicit = str(raw_y_unit).strip() if (raw_y_unit is not None and str(raw_y_unit).strip()) else ""
+    if raw_energy_unit is not None:
+        energy_unit = str(raw_energy_unit).strip()
+    elif y_unit_explicit:
+        energy_unit = y_unit_explicit
+    else:
+        energy_unit = "eV"
+    if y_unit_explicit and energy_unit and y_unit_explicit != energy_unit:
+        raise ValueError(
+            f"band_structure conflicting y_unit ({y_unit_explicit!r}) and energy_unit ({energy_unit!r}); units must match exactly."
+        )
     raw_y_lbl = cfg.get("y_label")
     if raw_y_lbl is not None and str(raw_y_lbl).strip():
         y_label_str = str(raw_y_lbl).strip()
-        y_unit_str = cfg.get("y_unit")
+        # Preserve explicit y_unit; otherwise attach energy_unit unless y_label already embeds a bracketed unit
+        _lbl_has_unit = bool(re.search(r"[\(\[][^()\[\]]+[\)\]]\s*$", y_label_str))
+        y_unit_str = (y_unit_explicit or (None if _lbl_has_unit else (energy_unit or None)))
     else:
-        y_label_str = "E - E_F" if raw_ref in ("fermi_relative", "absolute") else "Energy"
+        if raw_ref in ("fermi_relative", "absolute"):
+            y_label_str = "E - E_F"
+        elif energy_unit in ("THz", "GHz", "MHz", "kHz", "Hz"):
+            y_label_str = "Frequency"
+        elif energy_unit in ("cm^-1", "cm-1", "cm⁻¹"):
+            y_label_str = "Wavenumber"
+        elif energy_unit in ("", "eV", "meV", "keV", "µeV", "μeV", "ueV", "J", "mJ", "Ry", "Ha", "Hartree", "kcal/mol", "kJ/mol"):
+            y_label_str = "Energy"
+        else:
+            y_label_str = "Value"
         y_unit_str = energy_unit or None
 
     # 2. Extract shared k-path coordinates & band groups
@@ -9059,14 +9116,17 @@ def _compile_band_structure(
         k_vals = [float(v) for v in cfg["series"][0]["x"]]
     if len(k_vals) < 2 or not all(math.isfinite(v) for v in k_vals):
         raise ValueError("band_structure requires a finite numeric 'k' (or 'x') array of length >= 2.")
+    k_min, k_max = float(min(k_vals)), float(max(k_vals))
+    k_span_raw = k_max - k_min
+    if k_span_raw <= 0.0:
+        raise ValueError(f"band_structure 'k' span must be positive, got [{k_min}, {k_max}].")
+    k_mag_raw = max(abs(k_min), abs(k_max))
+    k_mono_tol = max(1e-12 * k_span_raw, 1e-14 * k_mag_raw)
     for idx_k in range(len(k_vals) - 1):
-        if k_vals[idx_k + 1] < k_vals[idx_k] - 1e-9:
+        if k_vals[idx_k + 1] < k_vals[idx_k] - k_mono_tol:
             raise ValueError(
                 f"band_structure 'k' coordinates must be monotonic non-decreasing (k[{idx_k}]={k_vals[idx_k]} > k[{idx_k+1}]={k_vals[idx_k+1]})."
             )
-    k_min, k_max = float(k_vals[0]), float(k_vals[-1])
-    if k_max <= k_min:
-        raise ValueError(f"band_structure 'k' span must be positive, got [{k_min}, {k_max}].")
 
     def _normalize_band_matrix(raw_bands: Any, grp_label: str) -> List[Tuple[str, List[float]]]:
         out_b: List[Tuple[str, List[float]]] = []

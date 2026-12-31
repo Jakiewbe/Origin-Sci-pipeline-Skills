@@ -466,11 +466,11 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 <a id="gallery"></a>
 
-## Live-Rendered Gallery (13 Native Plates, 101 Subfigures)
+## Live-Rendered Gallery (13 Showcase Plates, 101 Subfigures)
 
 All 13 synthetic plates were rendered in headless OriginPro 2024 and grouped into two font conventions: **Times New Roman (bold lowercase `(a), (b), ...`, Plates 1–5, 8–9)** and **Arial (bold uppercase `A, B, ...`, Plates 6–7, 10–13)**.
 
-Twelve plates were assembled via `compose_figure` on native `LayoutPage` with frame-aligned slots (`margin = 1.2 mm`, `gap = 1.6 / 2.0 mm`), plus one `model_sensitivity` 2×2 shared-legend audit plate. Plates 8–11 (36 subfigures, including 7 newer modes such as 4D surfaces and L-shape linked views) were produced by OpenCode (`opencode-go/deepseek-v4.1-flash`) through OriginSci MCP (`v0.2.0`) via `validate_plot_config` and `render_plot`; Plates 12–13 (18 subfigures) showcase modern sans-serif CS / LLM / Systems aesthetics (open-L axes, subtle dashed gridlines, borderless flat bars, 95% CI bands, shaded ROC gain, and translucent radars; showcase plates are raster-assembled for repo size, while setting `build_opju: true` on any subfigure outputs a curve-editable native `.opju` project). All plates pass visual collision audits.
+Twelve plates were assembled via `compose_figure` on Origin `LayoutPage` with frame-aligned slots (`margin = 1.2 mm`, `gap = 1.6 / 2.0 mm`; showcase plates composite high-resolution rendered tiles for repo size, while setting `build_opju: true` on any subfigure outputs a curve-editable native `.opju` project), plus one `model_sensitivity` 2×2 native shared-legend audit plate. Plates 8–11 (36 subfigures, including 7 newer modes such as 4D surfaces and L-shape linked views) were produced by OpenCode (`opencode-go/deepseek-v4.1-flash`) through OriginSci MCP (`v0.2.0`) via `validate_plot_config` and `render_plot`; Plates 12–13 (18 subfigures) showcase modern sans-serif CS / LLM / Systems aesthetics (open-L axes, subtle dashed gridlines, borderless flat bars, 5-seed synthetic Student-*t* 95% CI bands, shaded ROC gain, and translucent radars). All plates pass visual collision audits.
 
 | Plate | Font & Tag Style | Grid & Size (mm) | Topics |
 | :--- | :--- | :---: | :--- |
@@ -485,7 +485,7 @@ Twelve plates were assembled via `compose_figure` on native `LayoutPage` with fr
 | [Plate 7 · Ultrafast Physics &amp; Font Comparison](#plate-7) | Arial Bold · A–D | `2×2` · `183.0 × 124.1` | Broken-axis TAS, polar radiation pattern, plus Arial counterparts of Nyquist and dual-Y bars |
 | [Plate 10 · AI4S Open-L, Flow &amp; Attribution](#plate-10) | Arial Bold · A–I | `3×3` · `183.0 × 137.4` | 2D PDE quiver, 4D Pareto bubble, strong-scaling residuals, confusion matrix, shaded PR curves, SHAP lollipop, ablation forest, translucent radar, borderless stacked bars |
 | [Plate 11 · Biomed &amp; Climate Open-L Set](#plate-11) | Arial Bold · A–I | `3×3` · `183.0 × 130.9` | 3-arm KM + risk table, 4PL IC<sub>50</sub>, single-cell violin, bar-dot significance, volcano, Bland-Altman, CTD 3-track, monsoon polar, SSP warming bands |
-| [Plate 12 · CS / LLM Modern Sans-Serif](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 141.7` | LLM loss + 95% CI, Scaling Law fit, borderless grouped bars, shaded ROC, CKA heatmap, hyperparameter 2D contour, serving-latency violin, quantization dumbbell, 6-axis radar |
+| [Plate 12 · CS / LLM Modern Sans-Serif](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 142.0` | LLM loss + 95% CI, Scaling Law fit, borderless grouped bars, shaded ROC, CKA heatmap, hyperparameter 2D contour, serving-latency violin, quantization dumbbell, 6-axis radar |
 | [Plate 13 · Systems, RL &amp; Algorithms Modern Set](#plate-13) | Arial Bold · A–I | `3×3` · `183.0 × 143.2` | Throughput–P99 inset, 100% borderless step breakdown, multi-seed RL CI bands, ANN 4D Pareto bubble, compiler speedup forest, embedding L-shape KDE, GPU box+jitter, broken-X RPC tail, activation ridge |
 
 ### Times New Roman Plates (`style_publication_minimal` · bold `(a), (b), ...`)
@@ -617,7 +617,7 @@ Twelve plates were assembled via `compose_figure` on native `LayoutPage` with fr
 <a id="plate-12"></a>
 
 #### Plate 12 · CS / LLM / Deep Learning Modern Style (NeurIPS / ICLR Aesthetic · OriginPro 2024 Live Renders)
-<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 141.7 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless flat bars + 95% CI &amp; shaded ROC gain; showcase plates composite rendered figures for repo size—set <code>build_opju: true</code> per figure for curve-editable `.opju` projects)</sub>
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 142.0 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless flat bars + 95% CI &amp; shaded ROC gain; showcase plates composite rendered figures for repo size—set <code>build_opju: true</code> per figure for curve-editable `.opju` projects)</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_cs_neurips.jpg" alt="Arial modern NeurIPS/ICLR CS and LLM 9-panel composite plate A-I" width="96%" />

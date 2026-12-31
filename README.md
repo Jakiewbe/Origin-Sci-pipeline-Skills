@@ -466,11 +466,11 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 <a id="gallery"></a>
 
-## 实机出图样例（13 组原生拼版，共 101 幅子图）
+## 实机出图样例（13 组展示拼版，共 101 幅子图）
 
 下面 13 组样图全部由无头 OriginPro 2024 用合成数据渲染。按字体分成两组：**Times New Roman（加粗小写 `(a), (b), ...`，拼版 1–5、8–9）** 和 **Arial（加粗大写 `A, B, ...`，拼版 6–7、10–13）**。
 
-其中 12 组由 `compose_figure` 在原生 `LayoutPage` 里按画框四边对齐拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`）。另有 1 组为 `model_sensitivity` 2×2 共享图例审计拼版。拼版 8–11 共 36 幅子图（含 4D 曲面与 L 型联动等 7 个新增图型），由 OpenCode（`opencode-go/deepseek-v4.1-flash`）通过 OriginSci MCP（`v0.2.0`）直接调 `validate_plot_config` 和 `render_plot` 生成；拼版 12–13 共 18 幅为面向 CS / LLM / 系统与算法的现代无衬线极简风示范（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代柱 + 95% CI 阴影带 + 增益阴影 ROC + 雷达真半透明面；展示拼版为画框对齐栅格版以控制仓库体积，各子图设 `build_opju: true` 即可输出曲线级可双击编辑的原生 `.opju`）。全部通过视觉检查。
+其中 12 组由 `compose_figure` 在 Origin `LayoutPage` 里按画框四边对齐拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`；展示图采用子图高分辨率栅格拼版以控制仓库体积，各子图设 `build_opju: true` 即可输出曲线级可双击编辑的原生 `.opju`）。另有 1 组为 `model_sensitivity` 2×2 原生共享图例审计拼版。拼版 8–11 共 36 幅子图（含 4D 曲面与 L 型联动等 7 个新增图型），由 OpenCode（`opencode-go/deepseek-v4.1-flash`）通过 OriginSci MCP（`v0.2.0`）直接调 `validate_plot_config` 和 `render_plot` 生成；拼版 12–13 共 18 幅为面向 CS / LLM / 系统与算法的现代无衬线极简风示范（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代柱 + 5 随机种子合成 Student-*t* 95% CI 阴影带 + 增益阴影 ROC + 雷达真半透明面）。全部通过视觉检查。
 
 | 拼版 | 预设与标注规范 | 排布与物理尺寸（mm） | 覆盖主题 |
 | :--- | :--- | :---: | :--- |
@@ -485,7 +485,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 | [拼版 7 · 物理与双预设对照](#plate-7) | Arial Bold · A–D | `2×2` · `183.0 × 124.1` | 断轴瞬态吸收、极坐标辐射图，及 Nyquist / 双 Y 轴与 TNR 同源预设对照 |
 | [拼版 10 · AI4S 开放 L 轴、流场与归因](#plate-10) | Arial Bold · A–I | `3×3` · `183.0 × 137.4` | PDE 矢量流场、4D Pareto 气泡、强扩展残差、多晶型混淆矩阵、PR 增益阴影曲线、SHAP 棒棒糖、消融森林图、半透明雷达、无边堆叠柱 |
 | [拼版 11 · 生医与气候开放 L 轴合集](#plate-11) | Arial Bold · A–I | `3×3` · `183.0 × 130.9` | 三臂生存曲线+风险表、4PL IC<sub>50</sub>、单细胞小提琴、显著性柱点、基因火山图、Bland-Altman、三道 CTD 剖面、季风极坐标、SSP 温升置信带 |
-| [拼版 12 · CS / LLM 顶会现代无衬线风](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 141.7` | LLM 预训练损失带、Scaling Law 拟合、多基准无边分组柱、增益阴影 ROC、层级 CKA 热图、超参 2D 等高面、推理延迟小提琴、量化哑铃、六维能力雷达 |
+| [拼版 12 · CS / LLM 顶会现代无衬线风](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 142.0` | LLM 预训练损失带、Scaling Law 拟合、多基准无边分组柱、增益阴影 ROC、层级 CKA 热图、超参 2D 等高面、推理延迟小提琴、量化哑铃、六维能力雷达 |
 | [拼版 13 · 系统、强化学习与算法现代风](#plate-13) | Arial Bold · A–I | `3×3` · `183.0 × 143.2` | 吞吐–P99 膝点插图、分布式 100% 无边堆叠柱、多算法 RL 置信带、ANN 4D Pareto 气泡、编译优化森林图、嵌入 L 型 KDE、跨 GPU 箱线抖动、RPC 断轴长尾、层激活山脊 |
 
 ### Times New Roman 预设合集（`style_publication_minimal` · 加粗小写括号 `(a), (b), ...`）
@@ -617,7 +617,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 <a id="plate-12"></a>
 
 #### 拼版 12 · CS / LLM / 深度学习现代顶会风（NeurIPS / ICLR 审美 · OriginPro 2024 实机渲染）
-<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 141.7 mm</code> · Arial Bold <code>A–I</code>（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代扁平柱 + 95% CI 与增益阴影；展示版为单图栅格拼版以控制仓库体积，各子图设 <code>build_opju: true</code> 即可输出曲线级可编辑 `.opju`）</sub>
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 142.0 mm</code> · Arial Bold <code>A–I</code>（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代扁平柱 + 95% CI 与增益阴影；展示版为单图栅格拼版以控制仓库体积，各子图设 <code>build_opju: true</code> 即可输出曲线级可编辑 `.opju`）</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_cs_neurips.jpg" alt="Arial modern NeurIPS/ICLR CS and LLM 9-panel composite plate A-I" width="96%" />

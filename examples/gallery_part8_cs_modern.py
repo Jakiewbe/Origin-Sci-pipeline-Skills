@@ -99,23 +99,55 @@ def build_part8_entries() -> List[Dict[str, Any]]:
     # PLATE 12: CS / LLM / Deep Learning Modern NeurIPS/ICLR Style (A-I)
     # =========================================================================
 
-    # p12_a: LLM Pretraining Loss Curves + 95% CI Shaded Bands
+    # p12_a: LLM Pretraining Loss Curves + 5-Seed Synthetic Replicate Student-t 95% CI Bands
+    # Exact two-sided 95% Student-t critical value for df = 4 (n_seeds = 5): t_{0.975, 4} = 2.7764451051977987
+    _T95_DF4 = 2.7764451051977987
+
+    def _simulate_seed_mean_ci95(
+        base_curve: np.ndarray,
+        noise_scale: np.ndarray,
+        *,
+        n_seeds: int = 5,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Generate `n_seeds` correlated synthetic seed trajectories and compute sample mean +/- exact Student-t 95% CI."""
+        n_pts = base_curve.size
+        runs = np.empty((n_seeds, n_pts), dtype=float)
+        for s_i in range(n_seeds):
+            # Smooth AR(1)-correlated seed perturbation so replicate curves mimic realistic training runs
+            eps = rng.normal(0.0, 1.0, size=n_pts)
+            ar = np.empty(n_pts, dtype=float)
+            ar[0] = eps[0]
+            for t_i in range(1, n_pts):
+                ar[t_i] = 0.72 * ar[t_i - 1] + np.sqrt(1.0 - 0.72 * 0.72) * eps[t_i]
+            seed_offset = rng.normal(0.0, 0.45)
+            runs[s_i] = base_curve + noise_scale * (0.65 * ar + seed_offset)
+        mean_c = runs.mean(axis=0)
+        sem_c = runs.std(axis=0, ddof=1) / np.sqrt(float(n_seeds))
+        ci_hw = _T95_DF4 * sem_c
+        return mean_c, mean_c - ci_hw, mean_c + ci_hw
+
     toks = np.linspace(20.0, 1000.0, 42)
-    loss_moe = 1.62 + 1.55 * np.power(toks / 20.0, -0.44) + 0.012 * np.sin(toks / 90.0)
-    loss_d7 = 1.76 + 1.62 * np.power(toks / 20.0, -0.41) + 0.010 * np.cos(toks / 80.0)
-    loss_d3 = 1.98 + 1.68 * np.power(toks / 20.0, -0.38) + 0.011 * np.sin(toks / 70.0)
-    ci_moe = 0.025 + 0.045 * np.exp(-toks / 220.0)
-    ci_d7 = 0.028 + 0.050 * np.exp(-toks / 240.0)
-    ci_d3 = 0.032 + 0.055 * np.exp(-toks / 250.0)
+    moe_m, moe_lo, moe_hi = _simulate_seed_mean_ci95(
+        1.62 + 1.55 * np.power(toks / 20.0, -0.44) + 0.012 * np.sin(toks / 90.0),
+        0.022 + 0.036 * np.exp(-toks / 220.0),
+    )
+    d7_m, d7_lo, d7_hi = _simulate_seed_mean_ci95(
+        1.76 + 1.62 * np.power(toks / 20.0, -0.41) + 0.010 * np.cos(toks / 80.0),
+        0.024 + 0.040 * np.exp(-toks / 240.0),
+    )
+    d3_m, d3_lo, d3_hi = _simulate_seed_mean_ci95(
+        1.98 + 1.68 * np.power(toks / 20.0, -0.38) + 0.011 * np.sin(toks / 70.0),
+        0.028 + 0.045 * np.exp(-toks / 250.0),
+    )
     add(
         "p12_a", 12, "demo_cs_llm_pretrain_loss.jpg",
         {
             "layers": [{
                 "layer_id": "pretrain_loss", "mark": "line_scatter",
                 "series": [
-                    {"name": "MoE-7B (Ours)", "x": np.round(toks, 1).tolist(), "y": np.round(loss_moe, 4).tolist(), "y_low": np.round(loss_moe - ci_moe, 4).tolist(), "y_high": np.round(loss_moe + ci_moe, 4).tolist(), "color": "#2563EB", "line_width_pt": 2.6, "marker_style": "none"},
-                    {"name": "Dense-7B", "x": np.round(toks, 1).tolist(), "y": np.round(loss_d7, 4).tolist(), "y_low": np.round(loss_d7 - ci_d7, 4).tolist(), "y_high": np.round(loss_d7 + ci_d7, 4).tolist(), "color": "#0D9488", "line_width_pt": 2.4, "marker_style": "none"},
-                    {"name": "Dense-3B", "x": np.round(toks, 1).tolist(), "y": np.round(loss_d3, 4).tolist(), "y_low": np.round(loss_d3 - ci_d3, 4).tolist(), "y_high": np.round(loss_d3 + ci_d3, 4).tolist(), "color": "#E11D48", "line_width_pt": 2.4, "marker_style": "none"},
+                    {"name": "MoE-7B (Ours)", "x": np.round(toks, 1).tolist(), "y": np.round(moe_m, 4).tolist(), "y_low": np.round(moe_lo, 4).tolist(), "y_high": np.round(moe_hi, 4).tolist(), "color": "#2563EB", "line_width_pt": 2.6, "marker_style": "none"},
+                    {"name": "Dense-7B", "x": np.round(toks, 1).tolist(), "y": np.round(d7_m, 4).tolist(), "y_low": np.round(d7_lo, 4).tolist(), "y_high": np.round(d7_hi, 4).tolist(), "color": "#0D9488", "line_width_pt": 2.4, "marker_style": "none"},
+                    {"name": "Dense-3B", "x": np.round(toks, 1).tolist(), "y": np.round(d3_m, 4).tolist(), "y_low": np.round(d3_lo, 4).tolist(), "y_high": np.round(d3_hi, 4).tolist(), "color": "#E11D48", "line_width_pt": 2.4, "marker_style": "none"},
                 ],
             }],
         },
@@ -342,22 +374,34 @@ def build_part8_entries() -> List[Dict[str, Any]]:
         },
     )
 
-    # p13_c: Multi-Seed RL Episodic Return Curves + 95% CI Bands
+    # p13_c: Multi-Seed RL Episodic Return Curves + 5-Seed Synthetic Student-t 95% CI Bands
     steps_m = np.linspace(0.0, 2.0, 41)
-    sac_m = 4600.0 * (1.0 - np.exp(-steps_m / 0.42)) + 160.0 * np.sin(steps_m * 3.1)
-    ppo_m = 3950.0 * (1.0 - np.exp(-steps_m / 0.58)) + 120.0 * np.cos(steps_m * 2.8)
-    td3_m = 3550.0 * (1.0 - np.exp(-steps_m / 0.66)) + 110.0 * np.sin(steps_m * 2.4)
-    dqn_m = 2450.0 * (1.0 - np.exp(-steps_m / 0.78)) + 90.0 * np.cos(steps_m * 2.1)
+    sac_m, sac_lo, sac_hi = _simulate_seed_mean_ci95(
+        4600.0 * (1.0 - np.exp(-steps_m / 0.42)) + 160.0 * np.sin(steps_m * 3.1),
+        155.0 + 135.0 * np.exp(-steps_m),
+    )
+    ppo_m, ppo_lo, ppo_hi = _simulate_seed_mean_ci95(
+        3950.0 * (1.0 - np.exp(-steps_m / 0.58)) + 120.0 * np.cos(steps_m * 2.8),
+        175.0 + 125.0 * np.exp(-steps_m),
+    )
+    td3_m, td3_lo, td3_hi = _simulate_seed_mean_ci95(
+        3550.0 * (1.0 - np.exp(-steps_m / 0.66)) + 110.0 * np.sin(steps_m * 2.4),
+        180.0 + 115.0 * np.exp(-steps_m),
+    )
+    dqn_m, dqn_lo, dqn_hi = _simulate_seed_mean_ci95(
+        2450.0 * (1.0 - np.exp(-steps_m / 0.78)) + 90.0 * np.cos(steps_m * 2.1),
+        140.0 + 100.0 * np.exp(-steps_m),
+    )
     add(
         "p13_c", 13, "demo_cs_rl_reward_bands.jpg",
         {
             "layers": [{
                 "layer_id": "rl_curves", "mark": "line_scatter",
                 "series": [
-                    {"name": "SAC", "x": np.round(steps_m, 3).tolist(), "y": np.round(sac_m, 1).tolist(), "y_low": np.round(sac_m - (180 + 160 * np.exp(-steps_m)), 1).tolist(), "y_high": np.round(sac_m + (180 + 160 * np.exp(-steps_m)), 1).tolist(), "color": "#0F766E", "line_width_pt": 2.5, "marker_style": "none"},
-                    {"name": "PPO", "x": np.round(steps_m, 3).tolist(), "y": np.round(ppo_m, 1).tolist(), "y_low": np.round(ppo_m - (210 + 150 * np.exp(-steps_m)), 1).tolist(), "y_high": np.round(ppo_m + (210 + 150 * np.exp(-steps_m)), 1).tolist(), "color": "#4F46E5", "line_width_pt": 2.4, "marker_style": "none"},
-                    {"name": "TD3", "x": np.round(steps_m, 3).tolist(), "y": np.round(td3_m, 1).tolist(), "y_low": np.round(td3_m - (220 + 140 * np.exp(-steps_m)), 1).tolist(), "y_high": np.round(td3_m + (220 + 140 * np.exp(-steps_m)), 1).tolist(), "color": "#EA580C", "line_width_pt": 2.3, "marker_style": "none"},
-                    {"name": "DQN", "x": np.round(steps_m, 3).tolist(), "y": np.round(dqn_m, 1).tolist(), "y_low": np.round(dqn_m - (170 + 120 * np.exp(-steps_m)), 1).tolist(), "y_high": np.round(dqn_m + (170 + 120 * np.exp(-steps_m)), 1).tolist(), "color": "#BE185D", "line_width_pt": 2.2, "marker_style": "none"},
+                    {"name": "SAC", "x": np.round(steps_m, 3).tolist(), "y": np.round(sac_m, 1).tolist(), "y_low": np.round(np.maximum(0.0, sac_lo), 1).tolist(), "y_high": np.round(sac_hi, 1).tolist(), "color": "#0F766E", "line_width_pt": 2.5, "marker_style": "none"},
+                    {"name": "PPO", "x": np.round(steps_m, 3).tolist(), "y": np.round(ppo_m, 1).tolist(), "y_low": np.round(np.maximum(0.0, ppo_lo), 1).tolist(), "y_high": np.round(ppo_hi, 1).tolist(), "color": "#4F46E5", "line_width_pt": 2.4, "marker_style": "none"},
+                    {"name": "TD3", "x": np.round(steps_m, 3).tolist(), "y": np.round(td3_m, 1).tolist(), "y_low": np.round(np.maximum(0.0, td3_lo), 1).tolist(), "y_high": np.round(td3_hi, 1).tolist(), "color": "#EA580C", "line_width_pt": 2.3, "marker_style": "none"},
+                    {"name": "DQN", "x": np.round(steps_m, 3).tolist(), "y": np.round(dqn_m, 1).tolist(), "y_low": np.round(np.maximum(0.0, dqn_lo), 1).tolist(), "y_high": np.round(dqn_hi, 1).tolist(), "color": "#BE185D", "line_width_pt": 2.2, "marker_style": "none"},
                 ],
             }],
         },
