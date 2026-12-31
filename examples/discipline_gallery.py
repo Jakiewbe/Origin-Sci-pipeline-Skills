@@ -105,11 +105,12 @@ def configurations():
             )
         ],
     }
-    reference = np.linspace(1, 24, 38)
+    reference = np.linspace(1, 24, 52)
     configs["machine_learning"] = {
         "mode": "parity_residual_plot", "x_label": "Reference (MPa)", "y_label": "Prediction (MPa)",
         "obs_name": "Prediction", "fit_name": "Identity", "residual_label": "Error (MPa)",
-        "x": _values(reference), "y": _values(reference + np.random.default_rng(46).normal(0, 0.9, len(reference))),
+        "show_metrics": True,
+        "x": _values(reference), "y": _values(reference + np.random.default_rng(46).normal(0, 0.85, len(reference))),
         "y_fit": _values(reference),
     }
     configs["biomedicine"] = {
@@ -121,16 +122,17 @@ def configurations():
         },
     }
     rng = np.random.default_rng(117)
-    labels = np.repeat([0, 1], 80)
+    labels = np.repeat([0, 1], 220)
     configs["ai_classification"] = {
         "mode": "roc_pr_curve", "curve_kind": "roc", "show_optimal_point": False,
+        "fill_top_model": True, "fill_alpha": 0.14,
         "x_label": "False-positive rate", "y_label": "True-positive rate",
         "x_limits": [-0.05, 1.1], "y_limits": [-0.05, 1.1],
         "models": [
             {"name": name, "y_true": labels.tolist(),
              "line_style": "solid" if name == "Ensemble" else "dashed",
              "y_score": _values(1 / (1 + np.exp(-rng.normal((labels - 0.5) * separation, 1))))}
-            for name, separation in (("Ensemble", 1.8), ("Baseline", 0.85))
+            for name, separation in (("Ensemble", 1.95), ("Baseline", 0.90))
         ],
     }
     configs["environment"] = {

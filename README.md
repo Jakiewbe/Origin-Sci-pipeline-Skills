@@ -4,7 +4,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-9.7.3-1D4ED8?style=flat-square" alt="Version 9.7.3" />
   <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
-  <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
+  <img src="https://img.shields.io/badge/modes-52%20canonical%20%C2%B7%2035%20grammar-334155?style=flat-square" alt="52 canonical modes / 35 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
   <img src="https://img.shields.io/badge/agents-WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
   <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License" />
@@ -21,7 +21,7 @@
   <a href="#prompts"><strong>开箱 Prompt</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>核心能力</strong></a> &nbsp;·&nbsp;
   <a href="#discipline-styles"><strong>学科预设（13 图）</strong></a> &nbsp;·&nbsp;
-  <a href="#gallery"><strong>实机拼版（11 组 / 83 图）</strong></a> &nbsp;·&nbsp;
+  <a href="#gallery"><strong>实机拼版（13 组 / 101 图）</strong></a> &nbsp;·&nbsp;
   <a href="#compatibility"><strong>版本支持</strong></a> &nbsp;·&nbsp;
   <a href="#structure"><strong>目录结构</strong></a> &nbsp;·&nbsp;
   <a href="#edit-workspace"><strong>局部编辑与 MCP</strong></a>
@@ -322,9 +322,9 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ### 4. 内置模式与模块分层
 
-原始 v9.4.0 安装包提供 44 种模式，当前源码新增 7 种，可运行 `list-modes` 核对本机支持的图型。
+原始 v9.4.0 安装包提供 44 种模式，当前源码新增 8 种（含原生能带与 Band+PDOS `band_structure`），可运行 `list-modes` 核对本机支持的图型。
 
-- **模式入口**：`34` 种通用语法模式 + `58` 条简写别名 = `92` 个语法路由键；加上 `17` 种原生工作流与领域分析模式，共 `51` 种规范模式、 `109` 个 CLI `mode` 入口（如 `km`、`volcano`、`radar` 可直接传给 `init-template`、`validate` 和 `run`）。
+- **模式入口**：`35` 种通用语法模式 + `63` 条简写别名 = `98` 个语法路由键；加上 `17` 种原生工作流与领域分析模式，共 `52` 种规范模式、 `115` 个 CLI `mode` 入口（如 `band`、`km`、`volcano`、`radar` 可直接传给 `init-template`、`validate` 和 `run`）。
 - **4 层无环代码结构**：底层拆出零学科表格底座 [`tabular_core.py`](./skills/origin-sci-pipeline/scripts/tabular_core.py)、排版求解器 [`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py)、工程读写层 [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py)、受控扩展层 [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py)，以及 [`native_workflows.py`](./skills/origin-sci-pipeline/scripts/native_workflows.py) / [`domain_workflows.py`](./skills/origin-sci-pipeline/scripts/domain_workflows.py) 编排层。跑 `doctor`、`validate`、`compose_figure`、`render_template` 和 `update_existing` 时，6 个学科包完全不加载。
 
 ---
@@ -466,11 +466,11 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 <a id="gallery"></a>
 
-## 实机出图样例（11 组原生拼版，共 83 幅子图）
+## 实机出图样例（13 组原生拼版，共 101 幅子图）
 
-下面 11 组样图全部由无头 OriginPro 2024 用合成数据渲染。按字体分成两组：**Times New Roman（加粗小写 `(a), (b), ...`，拼版 1–5、8–9）** 和 **Arial（加粗大写 `A, B, ...`，拼版 6–7、10–11）**。
+下面 13 组样图全部由无头 OriginPro 2024 用合成数据渲染。按字体分成两组：**Times New Roman（加粗小写 `(a), (b), ...`，拼版 1–5、8–9）** 和 **Arial（加粗大写 `A, B, ...`，拼版 6–7、10–13）**。
 
-其中 10 组由 `compose_figure` 在原生 `LayoutPage` 里按画框四边对齐拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`）。另有 1 组为 `model_sensitivity` 2×2 共享图例审计拼版。拼版 8–11 共 36 幅子图（含 4D 曲面与 L 型联动等 7 个新增图型），由 OpenCode（`opencode-go/deepseek-v4.1-flash`）通过 OriginSci MCP（`v0.2.0`）直接调 `validate_plot_config` 和 `render_plot` 生成。全部通过视觉检查。
+其中 12 组由 `compose_figure` 在原生 `LayoutPage` 里按画框四边对齐拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`）。另有 1 组为 `model_sensitivity` 2×2 共享图例审计拼版。拼版 8–11 共 36 幅子图（含 4D 曲面与 L 型联动等 7 个新增图型），由 OpenCode（`opencode-go/deepseek-v4.1-flash`）通过 OriginSci MCP（`v0.2.0`）直接调 `validate_plot_config` 和 `render_plot` 生成；拼版 12–13 共 18 幅为面向 CS / LLM / 系统与算法的现代无衬线极简风示范（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代柱 + 95% CI 阴影带 + 增益阴影 ROC + 雷达真半透明面，全部仍为可双击编辑的原生 `.opju`）。全部通过视觉检查。
 
 | 拼版 | 预设与标注规范 | 排布与物理尺寸（mm） | 覆盖主题 |
 | :--- | :--- | :---: | :--- |
@@ -483,8 +483,10 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 | [拼版 9 · 开放 L 轴、催化相图与谱学](#plate-9) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 139.7` | 三元催化剂相图、MLIP-DFT L 型 KDE、2D 催化 PES 等高线、SEIRAS 峰脊、合金凸包、固体 <sup>13</sup>C NMR、UV-Vis 双 X 轴、断轴 TAS、PCE 渐变柱 |
 | [拼版 6 · 生医、AI4S 与地学](#plate-6) | Arial Bold · A–F | `2×3` · `183.0 × 89.7` | Kaplan–Meier 生存+风险表、小提琴、火山图、消融森林图、雷达图、三道深度剖面 |
 | [拼版 7 · 物理与双预设对照](#plate-7) | Arial Bold · A–D | `2×2` · `183.0 × 124.1` | 断轴瞬态吸收、极坐标辐射图，及 Nyquist / 双 Y 轴与 TNR 同源预设对照 |
-| [拼版 10 · AI4S 开放 L 轴、流场与归因](#plate-10) | Arial Bold · A–I | `3×3` · `183.0 × 135.9` | PDE 矢量流场、4D Pareto 气泡、强扩展残差、多晶型混淆矩阵、PR 曲线、SHAP 棒棒糖、消融森林图、能力雷达、推理延迟堆叠柱 |
+| [拼版 10 · AI4S 开放 L 轴、流场与归因](#plate-10) | Arial Bold · A–I | `3×3` · `183.0 × 137.4` | PDE 矢量流场、4D Pareto 气泡、强扩展残差、多晶型混淆矩阵、PR 增益阴影曲线、SHAP 棒棒糖、消融森林图、半透明雷达、无边堆叠柱 |
 | [拼版 11 · 生医与气候开放 L 轴合集](#plate-11) | Arial Bold · A–I | `3×3` · `183.0 × 130.9` | 三臂生存曲线+风险表、4PL IC<sub>50</sub>、单细胞小提琴、显著性柱点、基因火山图、Bland-Altman、三道 CTD 剖面、季风极坐标、SSP 温升置信带 |
+| [拼版 12 · CS / LLM 顶会现代无衬线风](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 141.7` | LLM 预训练损失带、Scaling Law 拟合、多基准无边分组柱、增益阴影 ROC、层级 CKA 热图、超参 2D 等高面、推理延迟小提琴、量化哑铃、六维能力雷达 |
+| [拼版 13 · 系统、强化学习与算法现代风](#plate-13) | Arial Bold · A–I | `3×3` · `183.0 × 143.2` | 吞吐–P99 膝点插图、分布式 100% 无边堆叠柱、多算法 RL 置信带、ANN 4D Pareto 气泡、编译优化森林图、嵌入 L 型 KDE、跨 GPU 箱线抖动、RPC 断轴长尾、层激活山脊 |
 
 ### Times New Roman 预设合集（`style_publication_minimal` · 加粗小写括号 `(a), (b), ...`）
 
@@ -590,8 +592,8 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 <a id="plate-10"></a>
 
-#### 拼版 10 · AI4S 开放 L 轴、流场与多维归因（OpenCode MCP 零重复版）
-<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 135.9 mm</code> · Arial Bold <code>A–I</code>（含 6 张开放 L 轴）</sub>
+#### 拼版 10 · AI4S 开放 L 轴、流场与多维归因（现代无衬线精修版）
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 137.4 mm</code> · Arial Bold <code>A–I</code>（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代堆叠柱）</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_ai4s_4d_lshape.jpg" alt="Arial 2D PDE quiver flow, open L-axis 4D Pareto bubble, confusion matrix and SHAP attribution 9-panel composite plate A-I" width="96%" />
@@ -612,14 +614,38 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
   <sub><strong>第 1 行</strong>：A. 开放 L 轴三臂生存曲线+风险表（<code>kaplan_meier_plot</code>） · B. 开放 L 轴 4PL IC<sub>50</sub> 曲线（<code>dose_response_4pl</code>） · C. 开放 L 轴单细胞小提琴（<code>stat_violin_raincloud</code>）<br/><strong>第 2 行</strong>：D. 开放 L 轴生物标志物柱点显著性（<code>stat_bar_dot_sig</code>） · E. 开放 L 轴差异基因火山图（<code>volcano_plot</code>） · F. 开放 L 轴 Bland-Altman 一致性（<code>chart_grammar</code>）<br/><strong>第 3 行</strong>：G. 海洋 CTD 三道深度剖面（<code>multi_track_profile</code>） · H. 季风风向极坐标辐射图（<code>polar_radar_plot</code>） · I. 开放 L 轴 SSP 温升不确定度带（<code>chart_grammar</code>）</sub>
 </p>
 
-<details>
-<summary><strong>展开：全部 51 种模式索引、6 个可选学科包与 9 种期刊栏宽规格</strong></summary>
+<a id="plate-12"></a>
 
-### 34 种通用图型语法模式（`chart_grammar`）
+#### 拼版 12 · CS / LLM / 深度学习现代顶会风（NeurIPS / ICLR 审美 · 原生 `.opju` 可编辑）
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 141.7 mm</code> · Arial Bold <code>A–I</code>（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代扁平柱 + 95% CI 与增益阴影）</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_cs_neurips.jpg" alt="Arial modern NeurIPS/ICLR CS and LLM 9-panel composite plate A-I" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>第 1 行</strong>：A. LLM 预训练收敛曲线与 95% CI 带（<code>chart_grammar</code>） · B. Scaling Law 幂律拟合与 95% CI（<code>xy_fit_and_band</code>） · C. 多基准无边现代分组柱（<code>bar_grouped_gradient</code>）<br/><strong>第 2 行</strong>：D. 幻觉检测 ROC + 增益阴影与最优阈值（<code>roc_pr_curve</code>） · E. 层级 CKA 表征相似度热图（<code>matrix_heatmap</code>） · F. 超参数 2D 灵敏度等高面（<code>contour_pseudocolor_2d</code>）<br/><strong>第 3 行</strong>：G. 推理引擎延迟分布小提琴与显著性（<code>stat_violin_raincloud</code>） · H. 量化前后精度变化哑铃图（<code>dumbbell_slope_plot</code>） · I. 大模型六维能力半透明雷达（<code>polar_radar_plot</code>）</sub>
+</p>
+
+<a id="plate-13"></a>
+
+#### 拼版 13 · 系统架构、强化学习与算法现代顶会风（OSDI / SIGCOMM / ICML 审美 · 原生 `.opju` 可编辑）
+<sub>画框对齐 <code>3×3</code> 网格 · <code>183.0 × 143.2 mm</code> · Arial Bold <code>A–I</code>（开放 L 轴 + 淡灰虚线网格 + 无粗黑边 100% 堆叠柱 + 膝点插图与 L 型 KDE）</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_cs_systems.jpg" alt="Arial modern OSDI/SIGCOMM systems, RL and algorithms 9-panel composite plate A-I" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>第 1 行</strong>：A. 推理吞吐–P99 尾延迟膝点与放大插图（<code>curve_with_inset</code>） · B. 分布式训练 100% 无边耗时拆解（<code>bar_stacked_100pct</code>） · C. 多算法 RL 回报与 95% CI 阴影带（<code>chart_grammar</code>）<br/><strong>第 2 行</strong>：D. 向量检索 ANN 4D Pareto 气泡前沿（<code>bubble_4d_scatter</code>） · E. 算子与编译优化加速比森林图（<code>forest_ablation_plot</code>） · F. 语义嵌入空间 L 型联合边缘 KDE（<code>marginal_joint_lshape</code>）<br/><strong>第 3 行</strong>：G. 跨 GPU 解码吞吐箱线抖动分布（<code>stat_distribution</code>） · H. RPC 尾延迟断轴衰减曲线（<code>broken_axis_plot</code>） · I. Transformer 层激活分布山脊图（<code>ridge_joyplot</code>）</sub>
+</p>
+
+<details>
+<summary><strong>展开：全部 52 种模式索引、6 个可选学科包与 9 种期刊栏宽规格</strong></summary>
+
+### 35 种通用图型语法模式（`chart_grammar`）
 - **基础与组合**：`chart_grammar`、`xy_fit_and_band`、`bar_grouped_gradient`、`bar_stacked`、`bar_stacked_100pct`、`dual_y_combo`、`curve_with_inset`、`broken_axis_plot`、`dual_x_optical_spectrum`、`parity_residual_plot`
 - **统计与生信/机器学习**：`stat_distribution`、`stat_bar_dot_sig`、`stat_violin_raincloud`、`volcano_plot`、`dose_response_4pl`、`kaplan_meier_plot`、`roc_pr_curve`、`forest_ablation_plot`、`dumbbell_slope_plot`
 - **多维 4D、L 型与非笛卡尔**：`surface_4d_colormap`、`marginal_joint_lshape`、`lshape_operando_triple`、`ridge_joyplot`、`bubble_4d_scatter`、`contour_pseudocolor_2d`、`matrix_heatmap`、`vector_quiver_field`、`ternary_diagram`、`polar_radar_plot`（含别名 `polar_plot` / `radar_plot`）、`multi_track_profile`
-- **谱学与物理化学**：`bode_dual_panel`、`electrochem_kinetics`（含子类型 `pulse_align` / `galvanostatic_dqdv` / `ragone`）、`free_energy_diagram`、`nmr_spectrum`
+- **谱学、凝聚态与物理化学**：`band_structure`（含别名 `band` / `bands` / `band_dos` / `band_pdos`，支持原生非均匀高对称 k 点刻度、自旋极化、`X|U` 断线、显式带隙与耦合右置 PDOS）、`bode_dual_panel`、`electrochem_kinetics`（含子类型 `pulse_align` / `galvanostatic_dqdv` / `ragone`）、`free_energy_diagram`、`nmr_spectrum`
 
 ### 17 种原生工程与领域分析模式
 - **零学科包原生工作流（3 种）**：`render_template`（模板/主题复用）、`update_existing`（副本优先工程更新）、`compose_figure`（跨 OPJU 原生 `LayoutPage` 组图）
@@ -644,7 +670,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 | `acs_single_3.25in` | ACS 单栏（3.25 in） | `82.6 × 61.9` | `8.5 / 7.5 / 7.0` | a, b, c |
 | `ieee_single_3.5in` | IEEE 单栏（3.50 in） | `88.9 × 66.7` | `8.5 / 7.5 / 7.0` | (a), (b), (c) |
 
-在仓库里运行 `python .\examples\generate_synthetic_gallery.py --part all` 可在本地复现拼版 1–7。运行 `python .\examples\gallery_part7_v95_new_modes.py --reuse-session` 可复现拼版 8–11 的 36 幅子图。再跑 `python .\examples\gallery_part6_v90_composites.py --reuse-session` 即可拼齐全部 11 组展示拼版（共 83 幅）。
+在仓库里运行 `python .\examples\generate_synthetic_gallery.py --part all` 可在本地复现拼版 1–7。运行 `python .\examples\gallery_part7_v95_new_modes.py --reuse-session` 可复现拼版 8–11 的 36 幅子图，运行 `python .\examples\gallery_part8_cs_modern.py --reuse-session` 可复现拼版 12–13 的 18 幅 CS/系统现代风子图。再跑 `python .\examples\gallery_part6_v90_composites.py --reuse-session` 即可拼齐全部 13 组展示拼版（共 101 幅）。
 
 </details>
 
@@ -686,7 +712,7 @@ origin-sci-pipeline/
 ├── pyproject.toml                                  # 可选 MCP CLI 打包清单（uvx originsci-mcp serve|init|doctor）
 ├── README.md                                       # 中文文档（默认首页）
 ├── README_EN.md                                    # English documentation
-├── integrations/originsci_mcp/                     # 可选 MCP 适配器（v0.3.0 · 15 工具 · stdio & Streamable HTTP · 默认常驻 Worker）
+├── integrations/originsci_mcp/                     # 可选 MCP 适配器（v0.4.0 · 18 工具 · stdio & Streamable HTTP · 默认常驻 Worker）
 ├── assets/
 │   ├── hero_banner.jpg                             # README 顶部宽幅门头图（v9.7 瑞士学术期刊极简实体风）
 │   ├── hero_banner.svg                             # 顶部门头图纯矢量版本（v9.4）
@@ -702,7 +728,7 @@ origin-sci-pipeline/
         ├── run_pipeline.py                         # [L3] CLI 编排入口（doctor/propose/inspect/extract-style/audit-opju/audit-paper/validate/run/run-batch/deploy/rollback）
         ├── native_workflows.py                     # [L3] 语法出图、render_template、update_existing 与 compose_figure 编排
         ├── domain_workflows.py                     # [L3] 14 种可选表征/谱学/电化学领域工作流编排
-        ├── chart_grammar.py                        # [L2] 34 种声明式图型编译器与多维/L 型语法路由
+        ├── chart_grammar.py                        # [L2] 35 种声明式图型编译器与多维/L 型/能带语法路由
         ├── validator.py                            # [L2] data 契约、audit_rendered_deliverables 视觉/OPJU 审计、visual_report 与 audit-paper
         ├── plotter.py                              # [L2] 无 Origin 高质量离线预览渲染器（mathtext 零缺字告警）
         ├── origin_extension.py                     # [L2] 受控 L3 扩展沙箱（SHA-256 锁定、17 项白名单、-I -S 隔离）
@@ -753,7 +779,7 @@ python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspa
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py export-ppt "D:\Data\Figure.opju" -o "D:\Work\Slides.pptx"
 ```
 
-需要对接 MCP 客户端（Claude Desktop / Cursor / VS Code / Cline 等）时，支持直接用 `uvx --from . originsci-mcp init` / `doctor` / `serve` 零配置接入，详见 [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md)（`v0.3.0`）。它暴露 15 个受限工具：绘图与审计 9 个（`list_plot_catalog`、`inspect_data`、`propose_plot`、`extract_style`、`scaffold_plot_config`、`validate_plot_config`、`render_plot`、`audit_opju`、`audit_paper`）、`.opju` 编辑 5 个（`inspect_project`、`preview_graph`、`plan_edit`、`apply_edit`、`undo_edit`）以及 PPT OLE 导出 1 个（`export_ppt`）。
+需要对接 MCP 客户端（Claude Desktop / Cursor / VS Code / Cline 等）时，支持直接用 `uvx --from . originsci-mcp init` / `doctor` / `serve` 零配置接入，详见 [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md)（`v0.4.0`）。它暴露 18 个受限工具：绘图、批量出图、拼版重导与审计 13 个（`list_plot_catalog`、`inspect_data`、`propose_plot`、`extract_style`、`scaffold_plot_config`、`validate_plot_config`、`render_plot`、`render_batch`、`audit_opju`、`audit_paper`、`export_ppt`、`export_compose`、`sync_layout`）以及 `.opju` 局部编辑 5 个（`inspect_project`、`preview_graph`、`plan_edit`、`apply_edit`、`undo_edit`）。
 
 `v0.3.0` 默认懒启动空闲自动退出的常驻原生 Worker（`ORIGINSCI_MCP_PERSISTENT_WORKER=1`），并在空闲时通过跨进程让锁信号在 0.25 秒内自动让出 Origin COM 锁，避免阻塞 CLI 或多实例；支持 `--transport streamable-http`（非本机绑定强制 Bearer Token 鉴权）。平时只用 CLI 不需要安装 `mcp`。样例生成脚本见 `examples\build_edit_samples.py`，回归测试见 `tests/originsci_edit/run_edit_tests.py` 与 `tests/test_v96_phase1.py` / `tests/test_v96_phase2.py`。
 

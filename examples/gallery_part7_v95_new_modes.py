@@ -86,6 +86,41 @@ def _open_l(lw_pt: float, palette: List[str] | None = None) -> Dict[str, Any]:
     return ov
 
 
+def _cs_modern(
+    lw_pt: float = 1.5,
+    palette: List[str] | None = None,
+    *,
+    grid: str = "xy",
+    bar_border_lw_pt: float | None = None,
+    pastel_fill_weight: float | None = None,
+    extra_typo: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    ov: Dict[str, Any] = {
+        "axes": {
+            "frame": "open_l",
+            "tick_direction": "out",
+            "box_lw_pt": float(lw_pt),
+            "ink_color": "#1E293B",
+            "show_grid": grid,
+            "grid_color": "#DCE3EC",
+            "grid_style": "dashed",
+            "grid_lw_pt": 0.75,
+        }
+    }
+    if palette:
+        ov["colors"] = {"palette": list(palette)}
+    plots_d: Dict[str, Any] = {}
+    if bar_border_lw_pt is not None:
+        plots_d["bar_border_lw_pt"] = float(bar_border_lw_pt)
+    if pastel_fill_weight is not None:
+        plots_d["pastel_fill_weight"] = float(pastel_fill_weight)
+    if plots_d:
+        ov["plots"] = plots_d
+    if extra_typo:
+        ov["typography"] = dict(extra_typo)
+    return ov
+
+
 def build_part7_entries() -> List[Dict[str, Any]]:
     """Build deterministic `(id, plate, jpg, data, cfg)` entries for all 36 zero-repetition panels."""
     rng = np.random.default_rng(20260417)
@@ -562,32 +597,34 @@ def build_part7_entries() -> List[Dict[str, Any]]:
             "size": [48.0, 92.0, 160.0, 280.0, 440.0, 680.0],
             "color_value": [8.6, 7.9, 6.8, 5.4, 4.1, 2.8],
             "labels": ["Tiny", "Lite", "Equi-S", "Equi-M", "Equi-L", "Giga"],
-            "label_offsets": [[0.045, -0.025], [0.050, -0.025], [0.050, -0.030], [-0.015, 0.058], [0.015, -0.072], [-0.075, -0.072]],
+            "label_offsets": [[0.045, -0.025], [0.050, -0.025], [0.050, -0.030], [-0.015, 0.085], [0.015, -0.080], [-0.075, -0.080]],
             "pareto_frontier": {"name": "Pareto Front", "x": [1.8, 3.4, 6.2, 10.5, 24.5], "y": [87.4, 92.8, 95.3, 96.4, 97.5]},
         },
         {
             "mode": "bubble_4d_scatter", "style_preset": "style_arial_clean",
-            "style_overrides": _open_l(1.8),
+            "style_overrides": _cs_modern(1.5, grid="xy"),
             "title": "P10B_AI4S_Pareto_4DBubble_OpenL", "locale": "en",
             "x_label": "Latency (ms)", "y_label": "Force Acc. (%)",
-            "c_label": "Speedup (x)", "c_limits": [2.0, 9.0], "color_scheme": "batlow",
+            "c_label": "Speedup (x)", "c_limits": [2.0, 9.0], "color_scheme": "viridis",
             "x_limits": [0.0, 29.0], "y_limits": [85.0, 99.8], "legend_style": "corner_lower_right",
         },
     )
 
     # p10_c: parity_residual_plot (Open-L Distributed strong-scaling residual)
-    ngpus = np.array([8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0])
+    ngpus = np.array([8.0, 16.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0, 512.0, 768.0, 1024.0])
     ideal_t = ngpus / 8.0
-    meas_t = np.round(ideal_t * np.array([1.0, 0.99, 0.98, 0.96, 0.935, 0.905, 0.865, 0.815]), 2)
+    eff_fac = np.array([1.0, 0.992, 0.984, 0.974, 0.964, 0.950, 0.938, 0.922, 0.908, 0.888, 0.870, 0.844, 0.820])
+    meas_t = np.round(ideal_t * eff_fac, 2)
     add(
         "p10_c", 10, "demo_v95_distributed_scaling_residual.jpg",
         {"x": ngpus.tolist(), "y": meas_t.tolist(), "y_fit": ideal_t.tolist()},
         {
             "mode": "parity_residual_plot", "style_preset": "style_arial_clean",
-            "style_overrides": _open_l(1.8, ["#2563EB", "#0891B2"]),
+            "style_overrides": _cs_modern(1.5, ["#2563EB", "#0891B2"], grid="xy"),
             "title": "P10C_Scaling_Residual_OpenL", "locale": "en",
             "x_label": "Accelerators (GPUs)", "y_label": "Speedup (x)", "residual_label": "Loss",
             "obs_name": "Measured", "fit_name": "Ideal Linear",
+            "marker_size_pt": 7.5, "residual_marker_pt": 6.5,
         },
     )
 
@@ -595,8 +632,8 @@ def build_part7_entries() -> List[Dict[str, Any]]:
     add(
         "p10_d", 10, "demo_v95_polymorph_confusion_matrix.jpg",
         {
-            "x_labels": ["FCC", "BCC", "HCP", "Diam.", "Perov."],
-            "y_labels": ["FCC", "BCC", "HCP", "Diam.", "Perov."],
+            "x_labels": ["FCC", "BCC", "HCP", "Diam", "Perov"],
+            "y_labels": ["FCC", "BCC", "HCP", "Diam", "Perov"],
             "matrix_z": [
                 [0.95, 0.02, 0.02, 0.01, 0.00],
                 [0.03, 0.93, 0.01, 0.02, 0.01],
@@ -607,6 +644,7 @@ def build_part7_entries() -> List[Dict[str, Any]]:
         },
         {
             "mode": "matrix_heatmap", "style_preset": "style_arial_clean",
+            "style_overrides": {"axes": {"ink_color": "#1E293B", "box_lw_pt": 1.2}},
             "title": "P10D_Polymorph_Confusion_Matrix", "locale": "en",
             "x_label": "Predicted", "y_label": "True", "z_label": "",
             "color_stops": ["#F8FAFC", "#BFDBFE", "#60A5FA", "#2563EB", "#1E3A8A"],
@@ -628,8 +666,9 @@ def build_part7_entries() -> List[Dict[str, Any]]:
         {"models": pr_models},
         {
             "mode": "roc_pr_curve", "curve_kind": "pr", "style_preset": "style_arial_clean",
-            "style_overrides": _open_l(1.8),
+            "style_overrides": _cs_modern(1.5, grid="xy", extra_typo={"legend_pt": 17.5}),
             "title": "P10E_Multimodel_PR_OpenL", "locale": "en",
+            "fill_top_model": True, "fill_alpha": 0.09,
             "show_optimal_point": True, "legend_style": "corner_lower_left",
         },
     )
@@ -640,7 +679,7 @@ def build_part7_entries() -> List[Dict[str, Any]]:
         {"categories": ["Band Gap", "Electroneg.", "Vol./Atom", "Coordination", "d-Band Ctr.", "M-O Bond"], "values": [-0.26, 0.34, -0.14, 0.28, 0.43, -0.21]},
         {
             "mode": "dumbbell_slope_plot", "variant": "lollipop", "style_preset": "style_arial_clean",
-            "style_overrides": _open_l(1.8, ["#C026D3", "#059669"]),
+            "style_overrides": _cs_modern(1.5, ["#C026D3", "#059669"], grid="x"),
             "title": "P10F_SHAP_Lollipop_OpenL", "locale": "en",
             "x_label": "Mean |SHAP| Impact", "x_limits": [-0.46, 0.70],
         },
@@ -659,7 +698,7 @@ def build_part7_entries() -> List[Dict[str, Any]]:
         ]},
         {
             "mode": "forest_ablation_plot", "style_preset": "style_arial_clean",
-            "style_overrides": _open_l(1.8),
+            "style_overrides": _cs_modern(1.5, grid="x"),
             "title": "P10G_Ablation_Forest_OpenL", "locale": "en",
             "x_label": "\\g(D)R^2 (95% CI)", "x_limits": [-0.132, 0.165], "y_label": "",
             "null_value": 0.0, "value_format": "{:+.3f}", "show_ci_text": True,
@@ -672,18 +711,18 @@ def build_part7_entries() -> List[Dict[str, Any]]:
         {
             "categories": ["Force Acc.", "OOD Gen.", "Throughput", "Calib.", "Data Eff.", "Symmetry"],
             "series": [
-                {"name": "EquiNet (Ours)", "y": [0.95, 0.90, 0.85, 0.92, 0.89, 0.96], "color": "#2563EB"},
-                {"name": "SchNet++", "y": [0.82, 0.71, 0.88, 0.76, 0.69, 0.74], "color": "#0891B2"},
-                {"name": "GNN Base", "y": [0.68, 0.55, 0.75, 0.64, 0.53, 0.52], "color": "#D97706"},
+                {"name": "EquiNet (Ours)", "y": [0.95, 0.90, 0.85, 0.92, 0.89, 0.96], "color": "#2563EB", "fill_alpha": 0.26},
+                {"name": "SchNet++", "y": [0.82, 0.71, 0.88, 0.76, 0.69, 0.74], "color": "#0891B2", "fill_alpha": 0.22},
+                {"name": "GNN Base", "y": [0.68, 0.55, 0.75, 0.64, 0.53, 0.52], "color": "#D97706", "fill_alpha": 0.18},
             ],
         },
         {
             "mode": "polar_radar_plot", "subtype": "radar", "style_preset": "style_arial_clean",
-            "title": "P10H_Multimodel_Radar", "locale": "en", "r_limits": [0.0, 1.0], "fill_alpha": 0.18,
+            "title": "P10H_Multimodel_Radar", "locale": "en", "r_limits": [0.0, 1.0], "fill_alpha": 0.24,
         },
     )
 
-    # p10_i: bar_stacked (Open-L Inference Latency Breakdown Stacked Bar)
+    # p10_i: bar_stacked (Open-L Inference Latency Breakdown Stacked Bar — clean borderless modern bars)
     add(
         "p10_i", 10, "demo_v95_inference_latency_stack.jpg",
         {
@@ -697,7 +736,7 @@ def build_part7_entries() -> List[Dict[str, Any]]:
         },
         {
             "mode": "bar_stacked", "style_preset": "style_arial_clean",
-            "style_overrides": _open_l(1.8),
+            "style_overrides": _cs_modern(1.5, grid="y", bar_border_lw_pt=0.0, pastel_fill_weight=0.86),
             "title": "P10I_Inference_Latency_Stack_OpenL", "locale": "en",
             "x_label": "Model Variant", "y_label": "Latency (ms)", "legend_style": "interior_top",
         },

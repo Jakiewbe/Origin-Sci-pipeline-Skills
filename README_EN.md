@@ -4,7 +4,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-9.7.3-1D4ED8?style=flat-square" alt="Version 9.7.3" />
   <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
-  <img src="https://img.shields.io/badge/modes-51%20canonical%20%C2%B7%2034%20grammar-334155?style=flat-square" alt="51 canonical modes / 34 grammar modes" />
+  <img src="https://img.shields.io/badge/modes-52%20canonical%20%C2%B7%2035%20grammar-334155?style=flat-square" alt="52 canonical modes / 35 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
   <img src="https://img.shields.io/badge/agents-WorkBuddy%20%2F%20Trae%20%2F%20Doubao-4338CA?style=flat-square" alt="Multi-Agent Ready" />
   <img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License" />
@@ -21,7 +21,7 @@
   <a href="#prompts"><strong>Ready-to-Use Prompts</strong></a> &nbsp;·&nbsp;
   <a href="#capabilities"><strong>Capabilities</strong></a> &nbsp;·&nbsp;
   <a href="#discipline-styles"><strong>Discipline Presets (13)</strong></a> &nbsp;·&nbsp;
-  <a href="#gallery"><strong>Live Plates (11 / 83 Figs)</strong></a> &nbsp;·&nbsp;
+  <a href="#gallery"><strong>Live Plates (13 / 101 Figs)</strong></a> &nbsp;·&nbsp;
   <a href="#compatibility"><strong>Compatibility</strong></a> &nbsp;·&nbsp;
   <a href="#structure"><strong>Repository Layout</strong></a> &nbsp;·&nbsp;
   <a href="#edit-workspace"><strong>Local Edits &amp; MCP</strong></a>
@@ -322,9 +322,9 @@ First summarize the "Batch & Shared Style Manifest", validate every config, and 
 
 ### 4. Modes & Module Layout
 
-The original v9.4.0 archive shipped 44 modes; current source adds 7 more. Run `list-modes` to inspect what your installation supports.
+The original v9.4.0 archive shipped 44 modes; current source adds 8 more (including native electronic band & Band+PDOS `band_structure`). Run `list-modes` to inspect what your installation supports.
 
-- **Mode inventory**: `34` canonical grammar modes + `58` shorthand/subtype aliases = `92` grammar route keys; combined with `17` native and domain workflows, there are `51` canonical modes and `109` CLI `mode` entries (`km`, `volcano`, `radar`, etc. work directly in `init-template`, `validate`, and `run`).
+- **Mode inventory**: `35` canonical grammar modes + `63` shorthand/subtype aliases = `98` grammar route keys; combined with `17` native and domain workflows, there are `52` canonical modes and `115` CLI `mode` entries (`band`, `km`, `volcano`, `radar`, etc. work directly in `init-template`, `validate`, and `run`).
 - **4-layer acyclic modules**: Splits out zero-discipline table I/O [`tabular_core.py`](./skills/origin-sci-pipeline/scripts/tabular_core.py), [`layout_solver.py`](./skills/origin-sci-pipeline/scripts/layout_solver.py), [`origin_project_io.py`](./skills/origin-sci-pipeline/scripts/origin_project_io.py), [`origin_extension.py`](./skills/origin-sci-pipeline/scripts/origin_extension.py), and [`native_workflows.py`](./skills/origin-sci-pipeline/scripts/native_workflows.py) / [`domain_workflows.py`](./skills/origin-sci-pipeline/scripts/domain_workflows.py). Running `doctor`, `validate`, `compose_figure`, `render_template`, or `update_existing` loads `0/6` discipline packs.
 
 ---
@@ -466,11 +466,11 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 <a id="gallery"></a>
 
-## Live-Rendered Gallery (11 Native Plates, 83 Subfigures)
+## Live-Rendered Gallery (13 Native Plates, 101 Subfigures)
 
-All 11 synthetic plates were rendered in headless OriginPro 2024 and grouped into two font conventions: **Times New Roman (bold lowercase `(a), (b), ...`, Plates 1–5, 8–9)** and **Arial (bold uppercase `A, B, ...`, Plates 6–7, 10–11)**.
+All 13 synthetic plates were rendered in headless OriginPro 2024 and grouped into two font conventions: **Times New Roman (bold lowercase `(a), (b), ...`, Plates 1–5, 8–9)** and **Arial (bold uppercase `A, B, ...`, Plates 6–7, 10–13)**.
 
-Ten plates were assembled via `compose_figure` on native `LayoutPage` with frame-aligned slots (`margin = 1.2 mm`, `gap = 1.6 / 2.0 mm`), plus one `model_sensitivity` 2×2 shared-legend audit plate. Plates 8–11 (36 subfigures, including 7 newer modes such as 4D surfaces and L-shape linked views) were produced by OpenCode (`opencode-go/deepseek-v4.1-flash`) through OriginSci MCP (`v0.2.0`) via `validate_plot_config` and `render_plot`, passing all visual collision checks.
+Twelve plates were assembled via `compose_figure` on native `LayoutPage` with frame-aligned slots (`margin = 1.2 mm`, `gap = 1.6 / 2.0 mm`), plus one `model_sensitivity` 2×2 shared-legend audit plate. Plates 8–11 (36 subfigures, including 7 newer modes such as 4D surfaces and L-shape linked views) were produced by OpenCode (`opencode-go/deepseek-v4.1-flash`) through OriginSci MCP (`v0.2.0`) via `validate_plot_config` and `render_plot`; Plates 12–13 (18 subfigures) showcase modern sans-serif CS / LLM / Systems aesthetics (open-L axes, subtle dashed gridlines, borderless flat bars, 95% CI bands, shaded ROC gain, and translucent radars—still delivered as double-click editable `.opju` projects). All plates pass visual collision audits.
 
 | Plate | Font & Tag Style | Grid & Size (mm) | Topics |
 | :--- | :--- | :---: | :--- |
@@ -483,8 +483,10 @@ Ten plates were assembled via `compose_figure` on native `LayoutPage` with frame
 | [Plate 9 · Open-L, Catalysis &amp; Spectroscopy](#plate-9) | Times New Roman Bold · `(a)–(i)` | `3×3` · `183.0 × 139.7` | Ternary catalyst phase, MLIP-DFT L-shape KDE, 2D PES contour, SEIRAS ridge, alloy convex hull, solid <sup>13</sup>C NMR, UV-Vis dual-X, broken-axis TAS, PCE bars |
 | [Plate 6 · Biomedicine, AI4S &amp; Geo](#plate-6) | Arial Bold · A–F | `2×3` · `183.0 × 89.7` | Kaplan–Meier + risk table, violin KDE, volcano, ablation forest, 6-axis radar, 3-track depth log |
 | [Plate 7 · Ultrafast Physics &amp; Font Comparison](#plate-7) | Arial Bold · A–D | `2×2` · `183.0 × 124.1` | Broken-axis TAS, polar radiation pattern, plus Arial counterparts of Nyquist and dual-Y bars |
-| [Plate 10 · AI4S Open-L, Flow &amp; Attribution](#plate-10) | Arial Bold · A–I | `3×3` · `183.0 × 135.9` | 2D PDE quiver, 4D Pareto bubble, strong-scaling residuals, confusion matrix, PR curves, SHAP lollipop, ablation forest, radar, latency stacked bars |
+| [Plate 10 · AI4S Open-L, Flow &amp; Attribution](#plate-10) | Arial Bold · A–I | `3×3` · `183.0 × 137.4` | 2D PDE quiver, 4D Pareto bubble, strong-scaling residuals, confusion matrix, shaded PR curves, SHAP lollipop, ablation forest, translucent radar, borderless stacked bars |
 | [Plate 11 · Biomed &amp; Climate Open-L Set](#plate-11) | Arial Bold · A–I | `3×3` · `183.0 × 130.9` | 3-arm KM + risk table, 4PL IC<sub>50</sub>, single-cell violin, bar-dot significance, volcano, Bland-Altman, CTD 3-track, monsoon polar, SSP warming bands |
+| [Plate 12 · CS / LLM Modern Sans-Serif](#plate-12) | Arial Bold · A–I | `3×3` · `183.0 × 141.7` | LLM loss + 95% CI, Scaling Law fit, borderless grouped bars, shaded ROC, CKA heatmap, hyperparameter 2D contour, serving-latency violin, quantization dumbbell, 6-axis radar |
+| [Plate 13 · Systems, RL &amp; Algorithms Modern Set](#plate-13) | Arial Bold · A–I | `3×3` · `183.0 × 143.2` | Throughput–P99 inset, 100% borderless step breakdown, multi-seed RL CI bands, ANN 4D Pareto bubble, compiler speedup forest, embedding L-shape KDE, GPU box+jitter, broken-X RPC tail, activation ridge |
 
 ### Times New Roman Plates (`style_publication_minimal` · bold `(a), (b), ...`)
 
@@ -590,8 +592,8 @@ Ten plates were assembled via `compose_figure` on native `LayoutPage` with frame
 
 <a id="plate-10"></a>
 
-#### Plate 10 · AI4S Open-L Axes, Flow Fields &amp; Attribution (OpenCode MCP)
-<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 135.9 mm</code> · Arial Bold <code>A–I</code> (6 open-L panels)</sub>
+#### Plate 10 · AI4S Open-L Axes, Flow Fields &amp; Attribution (Modern Sans-Serif Polish)
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 137.4 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed grids + borderless flat stacked bars)</sub>
 
 <p align="center">
   <img src="assets/gallery/composite_arial_ai4s_4d_lshape.jpg" alt="Arial 2D PDE quiver flow, open L-axis 4D Pareto bubble, confusion matrix and SHAP attribution 9-panel composite plate A-I" width="96%" />
@@ -612,14 +614,38 @@ Ten plates were assembled via `compose_figure` on native `LayoutPage` with frame
   <sub><strong>Row 1</strong>: A. Open-L 3-arm survival + risk table (<code>kaplan_meier_plot</code>) · B. Open-L 4PL IC<sub>50</sub> (<code>dose_response_4pl</code>) · C. Open-L single-cell violin (<code>stat_violin_raincloud</code>)<br/><strong>Row 2</strong>: D. Open-L biomarker bar-dot significance (<code>stat_bar_dot_sig</code>) · E. Open-L gene volcano (<code>volcano_plot</code>) · F. Open-L Bland-Altman agreement (<code>chart_grammar</code>)<br/><strong>Row 3</strong>: G. Ocean CTD 3-track depth profile (<code>multi_track_profile</code>) · H. Monsoon wind polar pattern (<code>polar_radar_plot</code>) · I. Open-L SSP warming uncertainty bands (<code>chart_grammar</code>)</sub>
 </p>
 
-<details>
-<summary><strong>Expand: All 51 Modes, 6 Optional Discipline Packs &amp; 9 Journal Width Specs</strong></summary>
+<a id="plate-12"></a>
 
-### 34 Declarative Grammar Modes (`chart_grammar`)
+#### Plate 12 · CS / LLM / Deep Learning Modern Style (NeurIPS / ICLR Aesthetic · Native Editable `.opju`)
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 141.7 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless flat bars + 95% CI &amp; shaded ROC gain)</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_cs_neurips.jpg" alt="Arial modern NeurIPS/ICLR CS and LLM 9-panel composite plate A-I" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: A. LLM pretraining loss + 95% CI bands (<code>chart_grammar</code>) · B. Compute-optimal Scaling Law fit + 95% CI (<code>xy_fit_and_band</code>) · C. Borderless multi-benchmark grouped bars (<code>bar_grouped_gradient</code>)<br/><strong>Row 2</strong>: D. Hallucination ROC + shaded gain &amp; cutoff (<code>roc_pr_curve</code>) · E. Layer-wise CKA similarity heatmap (<code>matrix_heatmap</code>) · F. Hyperparameter 2D contour (<code>contour_pseudocolor_2d</code>)<br/><strong>Row 3</strong>: G. Serving engine latency violin + significance (<code>stat_violin_raincloud</code>) · H. Quantization FP16→INT4 dumbbell (<code>dumbbell_slope_plot</code>) · I. Six-axis LLM capability radar (<code>polar_radar_plot</code>)</sub>
+</p>
+
+<a id="plate-13"></a>
+
+#### Plate 13 · Systems, Reinforcement Learning &amp; Algorithms Modern Style (OSDI / SIGCOMM / ICML Aesthetic · Native Editable `.opju`)
+<sub>Frame-aligned <code>3×3</code> grid · <code>183.0 × 143.2 mm</code> · Arial Bold <code>A–I</code> (open-L axes + subtle dashed gridlines + borderless 100% stacked bars + knee inset &amp; L-shape KDE)</sub>
+
+<p align="center">
+  <img src="assets/gallery/composite_arial_cs_systems.jpg" alt="Arial modern OSDI/SIGCOMM systems, RL and algorithms 9-panel composite plate A-I" width="96%" />
+</p>
+<p align="center">
+  <sub><strong>Row 1</strong>: A. Serving throughput–P99 latency knee + zoom inset (<code>curve_with_inset</code>) · B. Distributed 100% step breakdown (<code>bar_stacked_100pct</code>) · C. Multi-seed RL returns + 95% CI bands (<code>chart_grammar</code>)<br/><strong>Row 2</strong>: D. Vector search ANN 4D Pareto bubble (<code>bubble_4d_scatter</code>) · E. Compiler &amp; kernel pass speedup forest (<code>forest_ablation_plot</code>) · F. Embedding clusters L-shape marginal KDE (<code>marginal_joint_lshape</code>)<br/><strong>Row 3</strong>: G. Cross-GPU decode throughput box+jitter (<code>stat_distribution</code>) · H. Broken-X RPC tail exceedance (<code>broken_axis_plot</code>) · I. Transformer layer activation ridge evolution (<code>ridge_joyplot</code>)</sub>
+</p>
+
+<details>
+<summary><strong>Expand: All 52 Modes, 6 Optional Discipline Packs &amp; 9 Journal Width Specs</strong></summary>
+
+### 35 Declarative Grammar Modes (`chart_grammar`)
 - **Core & Combos**: `chart_grammar`, `xy_fit_and_band`, `bar_grouped_gradient`, `bar_stacked`, `bar_stacked_100pct`, `dual_y_combo`, `curve_with_inset`, `broken_axis_plot`, `dual_x_optical_spectrum`, `parity_residual_plot`
 - **Statistics, Omics & ML**: `stat_distribution`, `stat_bar_dot_sig`, `stat_violin_raincloud`, `volcano_plot`, `dose_response_4pl`, `kaplan_meier_plot`, `roc_pr_curve`, `forest_ablation_plot`, `dumbbell_slope_plot`
 - **4D, L-Shape & Non-Cartesian**: `surface_4d_colormap`, `marginal_joint_lshape`, `lshape_operando_triple`, `ridge_joyplot`, `bubble_4d_scatter`, `contour_pseudocolor_2d`, `matrix_heatmap`, `vector_quiver_field`, `ternary_diagram`, `polar_radar_plot` (aliases `polar_plot` / `radar_plot`), `multi_track_profile`
-- **Spectroscopy & Physical Chemistry**: `bode_dual_panel`, `electrochem_kinetics` (subtypes `pulse_align` / `galvanostatic_dqdv` / `ragone`), `free_energy_diagram`, `nmr_spectrum`
+- **Spectroscopy, Condensed Matter & Physical Chemistry**: `band_structure` (aliases `band` / `bands` / `band_dos` / `band_pdos`; native non-uniform high-symmetry k-point ticks, spin-polarized groups, `X|U` path breaks, explicit bandgap highlight, and coupled right-hand PDOS), `bode_dual_panel`, `electrochem_kinetics` (subtypes `pulse_align` / `galvanostatic_dqdv` / `ragone`), `free_energy_diagram`, `nmr_spectrum`
 
 ### 17 Native Project & Domain Workflows
 - **Zero-discipline native workflows (3)**: `render_template`, `update_existing`, `compose_figure`
@@ -644,7 +670,7 @@ Ten plates were assembled via `compose_figure` on native `LayoutPage` with frame
 | `acs_single_3.25in` | ACS single column (3.25 in) | `82.6 × 61.9` | `8.5 / 7.5 / 7.0` | a, b, c |
 | `ieee_single_3.5in` | IEEE single column (3.50 in) | `88.9 × 66.7` | `8.5 / 7.5 / 7.0` | (a), (b), (c) |
 
-Reproduce Plates 1–7 locally with `python .\examples\generate_synthetic_gallery.py --part all`. Reproduce Plates 8–11 (36 subfigures) and all 11 composite plates (83 subfigures) with `python .\examples\gallery_part7_v95_new_modes.py --reuse-session` followed by `python .\examples\gallery_part6_v90_composites.py --reuse-session`.
+Reproduce Plates 1–7 locally with `python .\examples\generate_synthetic_gallery.py --part all`. Reproduce Plates 8–11 (36 subfigures) with `python .\examples\gallery_part7_v95_new_modes.py --reuse-session`, Plates 12–13 (18 modern CS/Systems subfigures) with `python .\examples\gallery_part8_cs_modern.py --reuse-session`, and assemble all 13 composite plates (101 subfigures) with `python .\examples\gallery_part6_v90_composites.py --reuse-session`.
 
 </details>
 
@@ -686,7 +712,7 @@ origin-sci-pipeline/
 ├── pyproject.toml                                  # Optional MCP CLI package (uvx originsci-mcp serve|init|doctor)
 ├── README.md                                       # Chinese documentation (default landing page)
 ├── README_EN.md                                    # English documentation
-├── integrations/originsci_mcp/                     # Optional MCP adapter (v0.3.0 · 15 tools · stdio & Streamable HTTP · default persistent worker)
+├── integrations/originsci_mcp/                     # Optional MCP adapter (v0.4.0 · 18 tools · stdio & Streamable HTTP · default persistent worker)
 ├── assets/
 │   ├── hero_banner.jpg                             # Top hero banner (v9.7 Swiss editorial monograph)
 │   ├── hero_banner.svg                             # Vector hero banner (v9.4)
@@ -702,7 +728,7 @@ origin-sci-pipeline/
         ├── run_pipeline.py                         # [L3] CLI entrypoint (doctor/propose/inspect/extract-style/audit-opju/audit-paper/validate/run/run-batch/deploy/rollback)
         ├── native_workflows.py                     # [L3] Declarative plotting, render_template, update_existing, and compose_figure
         ├── domain_workflows.py                     # [L3] 14 optional characterization/spectroscopy/electrochemistry workflows
-        ├── chart_grammar.py                        # [L2] 34 declarative chart compilers and mode/alias routing
+        ├── chart_grammar.py                        # [L2] 35 declarative chart compilers and mode/alias routing
         ├── validator.py                            # [L2] Data contracts, audit_rendered_deliverables, visual_report, and audit-paper
         ├── plotter.py                              # [L2] Offline Matplotlib preview renderer
         ├── origin_extension.py                     # [L2] Controlled L3 extension sandbox (SHA-256 lock, 17-property allowlist, python -I -S)
@@ -753,7 +779,7 @@ python -B skills\origin-sci-pipeline\scripts\run_pipeline.py undo-edit --workspa
 python -B skills\origin-sci-pipeline\scripts\run_pipeline.py export-ppt "D:\Data\Figure.opju" -o "D:\Work\Slides.pptx"
 ```
 
-For MCP clients (Claude Desktop, Cursor, VS Code, Cline), install and configure via `uvx --from . originsci-mcp init` / `doctor` / `serve` (see [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md), `v0.3.0`). It exposes **15 constrained tools**: 9 plotting & audit tools (`list_plot_catalog`, `inspect_data`, `propose_plot`, `extract_style`, `scaffold_plot_config`, `validate_plot_config`, `render_plot`, `audit_opju`, `audit_paper`), 5 `.opju` editing tools (`inspect_project`, `preview_graph`, `plan_edit`, `apply_edit`, `undo_edit`), and 1 PowerPoint OLE tool (`export_ppt`).
+For MCP clients (Claude Desktop, Cursor, VS Code, Cline), install and configure via `uvx --from . originsci-mcp init` / `doctor` / `serve` (see [`integrations/originsci_mcp/README.md`](integrations/originsci_mcp/README.md), `v0.4.0`). It exposes **18 constrained tools**: 13 plotting, batch, compose & audit tools (`list_plot_catalog`, `inspect_data`, `propose_plot`, `extract_style`, `scaffold_plot_config`, `validate_plot_config`, `render_plot`, `render_batch`, `audit_opju`, `audit_paper`, `export_ppt`, `export_compose`, `sync_layout`) and 5 `.opju` editing tools (`inspect_project`, `preview_graph`, `plan_edit`, `apply_edit`, `undo_edit`).
 
 `v0.3.0` enables the idle-auto-shutdown persistent native worker by default (`ORIGINSCI_MCP_PERSISTENT_WORKER=1`) with a cross-process COM lock yield doorbell (~0.25s handover to CLI or another MCP process), and adds `--transport streamable-http` (mandatory Bearer auth for non-loopback binds). Standard CLI usage requires no `mcp` package. Sample builders live at `examples\build_edit_samples.py`, and regression tests live at `tests/originsci_edit/run_edit_tests.py`, `tests/test_v96_phase1.py`, and `tests/test_v96_phase2.py`.
 

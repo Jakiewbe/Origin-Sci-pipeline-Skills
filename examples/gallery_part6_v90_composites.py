@@ -41,6 +41,8 @@ _NON_RECT_PANELS = {
     "demo_v95_catalytic_pes_4d.jpg",
     "demo_v95_scaling_law_4d_surface.jpg",
     "demo_v95_watershed_nitrate_4d_surface.jpg",
+    "demo_v95_multimodel_radar.jpg",
+    "demo_cs_llm_capability_radar.jpg",
 }
 
 _COLORBAR_2D_PANELS = {
@@ -57,6 +59,9 @@ _COLORBAR_2D_PANELS = {
     "demo_v95_sst_hovmoller_lshape.jpg",
     "demo_v95_drug_bliss_synergy_matrix.jpg",
     "demo_v95_pathway_enrichment_4d_bubble.jpg",
+    "demo_cs_attention_similarity_heatmap.jpg",
+    "demo_cs_hparam_contour.jpg",
+    "demo_cs_ann_pareto_bubble.jpg",
 }
 
 V90_COMPOSITE_PLATES: List[Dict[str, Any]] = [
@@ -312,6 +317,60 @@ V90_COMPOSITE_PLATES: List[Dict[str, Any]] = [
             {"file": "demo_v95_ocean_multitrack.jpg"},
             {"file": "demo_v95_monsoon_polar.jpg"},
             {"file": "demo_v95_ssp_climate_bands_openl.jpg"},
+        ],
+    },
+    {
+        "output_jpg": "composite_arial_cs_neurips.jpg",
+        "title": "Arial_CS_LLM_NeurIPS_9Panel",
+        "tag_spec": {
+            "enabled": True, "auto": True, "style": "upper",
+            "font": "Arial", "bold": True, "size_pt": 11.5,
+            "color": "#1E293B", "anchor": "slot_top_left", "offset_mm": [0.0, 0.0],
+        },
+        "width_mm": 183.0,
+        "margin_mm": 1.2,
+        "gap_mm": {"x": 1.6, "y": 2.0},
+        "pad_mm": {"left": 4.4, "right": 0.5, "top": 0.5, "bottom": 0.5},
+        "nrows": 3,
+        "ncols": 3,
+        "row_frame_align": ["bottom", "top", "top"],
+        "panels": [
+            {"file": "demo_cs_llm_pretrain_loss.jpg"},
+            {"file": "demo_cs_scaling_law_fit.jpg"},
+            {"file": "demo_cs_benchmark_grouped_bar.jpg"},
+            {"file": "demo_cs_roc_shaded.jpg"},
+            {"file": "demo_cs_attention_similarity_heatmap.jpg"},
+            {"file": "demo_cs_hparam_contour.jpg"},
+            {"file": "demo_cs_latency_violin.jpg"},
+            {"file": "demo_cs_quantization_dumbbell.jpg"},
+            {"file": "demo_cs_llm_capability_radar.jpg"},
+        ],
+    },
+    {
+        "output_jpg": "composite_arial_cs_systems.jpg",
+        "title": "Arial_CS_Systems_RL_9Panel",
+        "tag_spec": {
+            "enabled": True, "auto": True, "style": "upper",
+            "font": "Arial", "bold": True, "size_pt": 11.5,
+            "color": "#1E293B", "anchor": "slot_top_left", "offset_mm": [0.0, 0.0],
+        },
+        "width_mm": 183.0,
+        "margin_mm": 1.2,
+        "gap_mm": {"x": 1.6, "y": 2.0},
+        "pad_mm": {"left": 4.4, "right": 0.5, "top": 0.5, "bottom": 0.5},
+        "nrows": 3,
+        "ncols": 3,
+        "row_frame_align": ["bottom", "top", "top"],
+        "panels": [
+            {"file": "demo_cs_throughput_p99_inset.jpg"},
+            {"file": "demo_cs_comm_compute_100pct.jpg"},
+            {"file": "demo_cs_rl_reward_bands.jpg"},
+            {"file": "demo_cs_ann_pareto_bubble.jpg"},
+            {"file": "demo_cs_compiler_ablation_forest.jpg"},
+            {"file": "demo_cs_embedding_lshape_kde.jpg"},
+            {"file": "demo_cs_gpu_box_jitter.jpg"},
+            {"file": "demo_cs_tail_latency_brokenx.jpg"},
+            {"file": "demo_cs_layer_activation_ridge.jpg"},
         ],
     },
 ]
