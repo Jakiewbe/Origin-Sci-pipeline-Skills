@@ -2645,3 +2645,259 @@ def test_round11_invariants_bracket_qualifiers_unicode_minus_errbar_units_and_x_
     assert fig_knm.panels[0].x_axis.label == "k"
     assert fig_knm.panels[0].x_axis.unit == "1/nm"
     assert ls_mod.compose_axis_title_unit(fig_knm.panels[0].x_axis.label, fig_knm.panels[0].x_axis.unit) == "k (1/nm)"
+
+
+def test_round12_errbar_cross_quantity_bar_units_wavenumber_unicode_dos_energy_ef_panel_mode_and_cat_breaks(
+    tmp_path: Path, monkeypatch
+):
+    """Regression suite for Round-12 blockers #3, #4, #5, #6, and #7."""
+    import math
+    import pandas as pd
+    import chart_grammar as cg
+    import origin_renderer as ornd
+    import run_pipeline as rp
+
+    # 1. Blocker #3 Path A [high]: `Energy_SD_eV` MUST NOT fall through to `EnergyLoss_eV` when exact `Energy_meV` fails unit check!
+    p_cross = tmp_path / "cross_qty_err.csv"
+    pd.DataFrame(
+        {
+            "Time (s)": [0.0, 1.0, 2.0],
+            "Energy_meV": [100.0, 200.0, 300.0],
+            "EnergyLoss_eV": [1.0, 2.0, 3.0],
+            "Energy_SD_eV": [0.05, 0.05, 0.05],
+        }
+    ).to_csv(p_cross, index=False)
+    ns_cross = type("Args", (), {"target": str(p_cross), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    st_cross = rp.cmd_propose(ns_cross)["chart_recommendation"]["starter_config"]
+    all_ser_c = [
+        s
+        for pn in (st_cross.get("panels") or [])
+        for ly in (pn.get("layers") or [])
+        for s in (ly.get("series") or [])
+    ]
+    assert not any(s.get("y_err_col") == "Energy_SD_eV" for s in all_ser_c)
+
+    # 2. Blocker #3 Path B [high]: `bar_grouped_gradient` fast path, slow aggregation path, AND direct loaded_tables ALL reject ERR_UNIT_MISMATCH!
+    p_bar_fast = tmp_path / "bar_err_fast.csv"
+    pd.DataFrame(
+        {"Sample": ["A", "B", "C"], "Energy_meV": [100.0, 200.0, 300.0], "SD (eV)": [0.01, 0.02, 0.03]}
+    ).to_csv(p_bar_fast, index=False)
+    with pytest.raises(ValueError, match="ERR_UNIT_MISMATCH"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "bar_grouped_gradient",
+                "output_dir": str(tmp_path / "o_bf"),
+                "input_file": str(p_bar_fast),
+                "x_col": "Sample",
+                "series": [{"name": "E", "y_col": "Energy_meV", "y_err_col": "SD (eV)"}],
+            },
+            [],
+        )
+    p_bar_agg = tmp_path / "bar_err_agg.csv"
+    pd.DataFrame(
+        {"Sample": ["A", "A", "B", "B"], "Energy_meV": [100.0, 110.0, 200.0, 210.0], "SD (eV)": [0.01, 0.01, 0.02, 0.02]}
+    ).to_csv(p_bar_agg, index=False)
+    with pytest.raises(ValueError, match="ERR_UNIT_MISMATCH"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "bar_grouped_gradient",
+                "output_dir": str(tmp_path / "o_ba"),
+                "input_file": str(p_bar_agg),
+                "x_col": "Sample",
+                "series": [{"name": "E", "y_col": "Energy_meV", "y_err_col": "SD (eV)"}],
+            },
+            [],
+        )
+    df_direct = pd.read_csv(p_bar_fast)
+    with pytest.raises(ValueError, match="ERR_UNIT_MISMATCH"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "bar_grouped_gradient",
+                "categories": ["A", "B", "C"],
+                "table_key": "t1",
+                "series": [{"name": "E", "y_col": "Energy_meV", "y_err_col": "SD (eV)"}],
+            },
+            loaded_tables={"t1": df_direct},
+        )
+
+    # 3. Blocker #4 [high]: `VB (cm−1)` (Unicode minus U+2212) uses canonicalized unit -> Wavenumber / as_provided, NO Fermi line, rejects absolute!
+    p_wn = tmp_path / "band_cm_uminus.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (cm\u22121)": [100.0, 250.0, 400.0]}).to_csv(p_wn, index=False)
+    pre_wn, _, _, _ = rp._preload_grammar_config_data(
+        {"mode": "band_structure", "output_dir": str(tmp_path / "o_wn"), "input_file": str(p_wn)},
+        [],
+    )
+    fig_wn = cg.compile_config_to_figure_spec(pre_wn)
+    assert fig_wn.panels[0].y1_axis.label == "Wavenumber"
+    assert not any(g.orientation == "horizontal" and abs(float(g.value)) < 1e-9 for g in fig_wn.panels[0].guides)
+    with pytest.raises(ValueError, match="non-energy dispersion"):
+        pre_wn_abs = dict(pre_wn, energy_reference="absolute", fermi_energy=5.0)
+        cg.compile_config_to_figure_spec(pre_wn_abs)
+
+    # 4. Blocker #5 [high]: Explicit `dos.energy_col="Energy−E_F (eV)"` infers `fermi_relative` (never double-shifted!) and rejects explicit `absolute`!
+    p_b12 = tmp_path / "b12_abs.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (eV)": [4.0, 4.5, 4.0], "CB (eV)": [5.5, 6.0, 5.5]}).to_csv(p_b12, index=False)
+    p_d12 = tmp_path / "d12_energy_ef.csv"
+    pd.DataFrame({"Energy\u2212E_F (eV)": [-1.0, 0.0, 1.0], "Total": [0.5, 2.0, 0.8]}).to_csv(p_d12, index=False)
+    pre_d12, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_d12"),
+            "input_file": str(p_b12),
+            "energy_reference": "absolute",
+            "fermi_energy": 5.0,
+            "dos": {"input_file": str(p_d12), "energy_col": "Energy\u2212E_F (eV)"},
+        },
+        [],
+    )
+    assert pre_d12["dos"]["energy_reference"] == "fermi_relative"
+    fig_d12 = cg.compile_config_to_figure_spec(pre_d12)
+    assert np.allclose(fig_d12.panels[1].layers[0].series[0].y, [-1.0, 0.0, 1.0])
+    with pytest.raises(ValueError, match="Fermi-relative"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_d12_bad"),
+                "input_file": str(p_b12),
+                "energy_reference": "absolute",
+                "fermi_energy": 5.0,
+                "dos": {"input_file": str(p_d12), "energy_col": "Energy\u2212E_F (eV)", "energy_reference": "absolute"},
+            },
+            [],
+        )
+
+    # 5. Blocker #6 [high]: `panel_mode="band_structure"` carrying `dos` MUST fail loudly instead of silently dropping DOS!
+    with pytest.raises(ValueError, match="ERR_PANEL_MODE_MULTIPANEL"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "chart_grammar",
+                "title": "EmbedBandDos",
+                "panels": [
+                    {
+                        "panel_id": "p1",
+                        "panel_mode": "band_structure",
+                        "k": [0.0, 0.5, 1.0],
+                        "bands": [[-1.0, -0.5, -1.0], [1.0, 0.5, 1.0]],
+                        "dos": {"energy": [-1.0, 0.0, 1.0], "series": [{"name": "Total", "dos": [0.5, 2.0, 0.8]}]},
+                    }
+                ],
+            }
+        )
+
+    # 6. Blocker #7 [medium]: Categorical `break_before_rows=[2]` inserts NaN breaks in Origin native renderer (both `categorical_linked_x=True` AND single-layer categorical string X)!
+    class _FakeWksBrk:
+        def __init__(self):
+            self.name = ""
+            self.cols = 0
+            self.data: dict[int, list[Any]] = {}
+            self.col_types: dict[int, str] = {}
+
+        def from_list(self, idx: int, vals, lname: str = "", axis: str = "Y"):
+            self.data[idx] = list(vals)
+            self.col_types[idx] = axis
+
+        def cols_axis(self, spec: str):
+            pass
+
+        def lt_exec(self, cmd: str):
+            pass
+
+    class _FakeBookBrk:
+        def __init__(self):
+            self.sheets: list[_FakeWksBrk] = [_FakeWksBrk()]
+
+        def __getitem__(self, idx: int):
+            return self.sheets[idx]
+
+        def add_sheet(self, name: str = ""):
+            w = _FakeWksBrk()
+            w.name = name
+            self.sheets.append(w)
+            return w
+
+    class _FakePlotBrk:
+        def __init__(self):
+            self.color = 0
+            self.transparency = 0
+            self.symbol_size = 5
+            self.symbol_kind = 0
+            self.symbol_interior = 0
+            self.symbol_edge_color = 0
+            self.symbol_fill_color = 0
+
+        def set_fill_area(self, **kw):
+            pass
+
+        def set_int(self, *a, **kw):
+            pass
+
+        def set_str(self, *a, **kw):
+            pass
+
+    class _FakeGLBrk:
+        def __init__(self):
+            self.plots: list[_FakePlotBrk] = []
+
+        def add_plot(self, wks, *a, **kw):
+            p = _FakePlotBrk()
+            self.plots.append(p)
+            return p
+
+        def plot_list(self):
+            return self.plots
+
+        def lt_exec(self, cmd: str):
+            pass
+
+    monkeypatch.setattr(ornd.ob, "activate_layer", lambda op, gp, ln: None)
+    monkeypatch.setattr(ornd.ob, "get_tnr_face_dword", lambda op: 1)
+    monkeypatch.setattr(ornd.ob, "_hex_to_origin_color", lambda op, h: 1)
+    monkeypatch.setattr(ornd.oc, "get_session_capabilities", lambda: type("C", (), {"supports_missing_row_line_break": True})())
+
+    # 6a. Dual-Y right-axis line (`categorical_linked_x=True`)
+    fig_dy_brk = cg.compile_config_to_figure_spec(
+        {
+            "mode": "dual_y_combo",
+            "title": "CatDualBrk",
+            "categories": ["A", "B", "C", "D"],
+            "left_y": {"mark": "bar_grouped_gradient", "series": [{"name": "Bar", "values": [1.0, 2.0, 3.0, 4.0]}]},
+            "right_y": {"mark": "line_scatter", "series": [{"name": "LineR", "values": [10.0, 20.0, 30.0, 40.0], "break_before_rows": [2]}]},
+        }
+    )
+    wb_dy = _FakeBookBrk()
+    gl_dy = _FakeGLBrk()
+    right_ly = next(ly for ly in fig_dy_brk.panels[0].layers if ly.y_axis == "y2")
+    ornd._plot_layer_into_glayer(
+        None, type("GP", (), {"name": "G1"})(), gl_dy, 2, right_ly, fig_dy_brk.panels[0], wb_dy, set(), tmp_path, categorical_linked_x=True
+    )
+    wks_dy = wb_dy.sheets[0]
+    assert len(wks_dy.data[0]) == 5 and math.isnan(wks_dy.data[0][2]) and math.isnan(wks_dy.data[1][2])
+    assert [wks_dy.data[0][0], wks_dy.data[0][1], wks_dy.data[0][3], wks_dy.data[0][4]] == [1.0, 2.0, 3.0, 4.0]
+    assert [wks_dy.data[1][0], wks_dy.data[1][1], wks_dy.data[1][3], wks_dy.data[1][4]] == [10.0, 20.0, 30.0, 40.0]
+
+    # 6b. Single-layer categorical string-X line (`categorical_linked_x=False`)
+    fig_cat_s = cg.compile_config_to_figure_spec(
+        {
+            "mode": "chart_grammar",
+            "title": "CatSingleBrk",
+            "panels": [
+                {
+                    "panel_id": "p1",
+                    "x_axis": {"axis_kind": "categorical", "categories": ["A", "B", "C", "D"]},
+                    "layers": [
+                        {"mark": "line_scatter", "series": [{"name": "LineC", "x": ["A", "B", "C", "D"], "y": [1.0, 2.0, 3.0, 4.0], "break_before_rows": [2]}]}
+                    ],
+                }
+            ],
+        }
+    )
+    wb_cs = _FakeBookBrk()
+    gl_cs = _FakeGLBrk()
+    ornd._plot_layer_into_glayer(
+        None, type("GP", (), {"name": "G2"})(), gl_cs, 1, fig_cat_s.panels[0].layers[0], fig_cat_s.panels[0], wb_cs, set(), tmp_path, categorical_linked_x=False
+    )
+    wks_cs = wb_cs.sheets[0]
+    assert len(wks_cs.data[0]) == 5 and math.isnan(wks_cs.data[0][2]) and math.isnan(wks_cs.data[1][2])
+    assert fig_cat_s.panels[0].x_axis.tick_labels == ["A", "B", "C", "D"]
+    assert fig_cat_s.panels[0].x_axis.tick_positions == [1.0, 2.0, 3.0, 4.0]
+

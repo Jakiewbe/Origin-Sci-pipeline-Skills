@@ -1425,6 +1425,25 @@ class FigureSpec:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_table_column_name(table_obj: Any, col_spec: Any) -> Optional[str]:
+    """Return the actual column header string resolved from a DataFrame or dict-of-lists."""
+    if table_obj is None or col_spec is None:
+        return None
+    if hasattr(table_obj, "iloc") and hasattr(table_obj, "columns"):
+        if isinstance(col_spec, int):
+            if 0 <= col_spec < len(table_obj.columns):
+                return str(table_obj.columns[col_spec])
+            return None
+        col_str = str(col_spec).strip()
+        if col_str in table_obj.columns:
+            return col_str
+        trimmed_map = {str(c).strip(): str(c) for c in table_obj.columns}
+        return trimmed_map.get(col_str, col_str)
+    if isinstance(table_obj, dict):
+        return str(col_spec) if col_spec in table_obj else None
+    return None
+
+
 def _extract_column_from_table(table_obj: Any, col_spec: Any) -> Optional[List[Any]]:
     """Extract a column list from a pandas DataFrame or dict-of-lists if available."""
     if table_obj is None or col_spec is None:
@@ -1634,6 +1653,13 @@ def _compile_bar_grouped_gradient(
         errs = s_item.get("errors", s_item.get("y_err"))
         err_col_ref = s_item.get("y_err_col", s_item.get("yerr_col"))
         if errs is None and s_tbl is not None and err_col_ref is not None:
+            if s_item.get("y_col") is not None:
+                yc_nm_b = _resolve_table_column_name(s_tbl, s_item["y_col"])
+                ec_nm_b = _resolve_table_column_name(s_tbl, err_col_ref)
+                if yc_nm_b and ec_nm_b and not error_col_unit_compatible(ec_nm_b, yc_nm_b):
+                    raise ValueError(
+                        f"ERR_UNIT_MISMATCH: bar error column '{ec_nm_b}' physical unit conflicts with value column '{yc_nm_b}'."
+                    )
             errs = _extract_column_from_table(s_tbl, err_col_ref)
 
         c_hex = ot.normalize_hex(s_item["color"]) if s_item.get("color") else resolved_colors[idx]
@@ -2041,6 +2067,13 @@ def _compile_line_scatter_layer(
         yerr = s_item.get("y_err", s_item.get("errors"))
         s_yerr_col = s_item.get("y_err_col", s_item.get("yerr_col"))
         if yerr is None and s_tbl is not None and s_yerr_col is not None:
+            if s_item.get("y_col") is not None:
+                yc_nm_l = _resolve_table_column_name(s_tbl, s_item["y_col"])
+                ec_nm_l = _resolve_table_column_name(s_tbl, s_yerr_col)
+                if yc_nm_l and ec_nm_l and not error_col_unit_compatible(ec_nm_l, yc_nm_l):
+                    raise ValueError(
+                        f"ERR_UNIT_MISMATCH: error column '{ec_nm_l}' physical unit conflicts with value column '{yc_nm_l}'."
+                    )
             yerr = _extract_column_from_table(s_tbl, s_yerr_col)
 
         c_hex = ot.normalize_hex(s_item["color"]) if s_item.get("color") else resolved_colors[idx]
@@ -3668,7 +3701,15 @@ def _compile_universal_chart_grammar(
             has_panel_style_override = any(
                 k in p_cfg for k in ("paper_style", "style_preset", "journal_spec", "style_overrides")
             )
-            for inherited_k in ("paper_style", "style_preset", "journal_spec", "style_overrides", "_config_dir"):
+            for inherited_k in (
+                "paper_style",
+                "style_preset",
+                "journal_spec",
+                "style_overrides",
+                "_config_dir",
+                "_mcp_staged_sha256s",
+                "_mcp_verified_json_cache",
+            ):
                 if inherited_k in cfg and inherited_k not in sub_cfg:
                     sub_cfg[inherited_k] = copy.deepcopy(cfg[inherited_k])
             sub_fig = compile_config_to_figure_spec(
@@ -3676,6 +3717,12 @@ def _compile_universal_chart_grammar(
                 loaded_tables=loaded_tables,
                 resolved_theme=(None if has_panel_style_override else theme),
             )
+            if len(sub_fig.panels) != 1:
+                raise ValueError(
+                    f"ERR_PANEL_MODE_MULTIPANEL: panel '{pid}' with panel_mode={p_cfg.get('panel_mode')!r} compiles to "
+                    f"{len(sub_fig.panels)} panels and cannot be silently truncated into a single panel slot; "
+                    "render it as a top-level mode or compose separate panels."
+                )
             p_built = sub_fig.panels[0]
             p_built.panel_id = pid
             p_built.tag = tag
@@ -9354,16 +9401,16 @@ def normalize_header_dashes(text: str) -> str:
 # Case-insensitive energy/dispersion label prefix + optional ef/rel qualifier, paired with the EXACT
 # case-sensitive `_SUFFIX_UNIT_ALT_EXACT` suffix so DOS column selection and unit parsing NEVER diverge.
 _DOS_ENERGY_COL_HDR_RE = re.compile(
-    rf"^(?:(?i:e\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+(?i:ef|rel))?(?:[_\-\s]+(?:{_SUFFIX_UNIT_ALT_EXACT}))?)(?:\s*[\(\[（【［][^\)\]）】］]*[\)\]）】］])*$"
+    rf"^(?:(?i:e(?:nergy)?\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+(?i:ef|rel))?(?:[_\-\s]+(?:{_SUFFIX_UNIT_ALT_EXACT}))?)(?:\s*[\(\[（【［][^\)\]）】］]*[\)\]）】］])*$"
 )
 # Broader energy-like detector used strictly to catch unrecognized/wrong-case suffixes (e.g. `Energy_KJ`) instead of silently swapping axes.
 _DOS_ENERGY_LIKE_HDR_RE = re.compile(
-    r"^(?:e\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+[^\(\[（【［]+)?(?:\s*[\(\[（【［][^\)\]）】］]*[\)\]）】］])*$",
+    r"^(?:e(?:nergy)?\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+[^\(\[（【［]+)?(?:\s*[\(\[（【［][^\)\]）】］]*[\)\]）】］])*$",
     re.I,
 )
 # Explicit Fermi-relative energy headers (already shifted to E - E_F; must never be shifted again by -fermi_energy).
 _FERMI_REL_HDR_RE = re.compile(
-    r"^(?:e\s*-\s*e[_]?f|e(?:nergy)?[_\-\s]+ef)(?:$|[_\-\s\(\[（【［])",
+    r"^(?:e(?:nergy)?\s*-\s*e[_]?f|e(?:nergy)?[_\-\s]+ef)(?:$|[_\-\s\(\[（【［])",
     re.I,
 )
 # Common DOS intensity headers that must never be silently adopted as the energy coordinate via column-0 fallback.
@@ -9447,6 +9494,85 @@ def parse_header_label_unit(col_name: str, *, allow_physical_suffix: bool = Fals
         if suf is not None:
             return _reattach(suf[0]), suf[1], suf[2]
     return raw, None, ""
+
+
+_ERR_STANDALONE_RE = re.compile(
+    r"^(?:sd|se|sem|std|stdev|err|error|errbar|ci|ci95|uncertainty|±|\+/-|误差|标准差|标准误)$",
+    re.IGNORECASE,
+)
+_ERR_SUFFIX_RE = re.compile(
+    r"^(?P<base>.+?)(?:(?:[\s_\-\.]+(?P<kind_sep>sd|se|sem|std|stdev|err|error|errbar|ci95|uncertainty|\+/-|误差|标准差|标准误))|(?:\s*(?P<kind_sym>±|误差|标准差|标准误)))$",
+    re.IGNORECASE,
+)
+_ERR_PREFIX_RE = re.compile(
+    r"^(?P<kind>sd|se|sem|std|stdev|err|error|±|\+/-|误差|标准差|标准误)[\s_\-\.]+(?P<base>.+)$",
+    re.IGNORECASE,
+)
+_ERR_WRAP_RE = re.compile(
+    r"^(?P<kind>sd|se|sem|std|stdev|err|error|误差|标准差|标准误)\s*[\(（](?P<base>[^\)）]+)[\)）]$",
+    re.IGNORECASE,
+)
+
+
+def parse_error_col_stem_and_unit(col_name: str) -> Tuple[bool, Optional[str], str, str, bool]:
+    """Single source of truth returning `(is_error_col, clean_base_stem, err_kind, effective_unit_key, unit_conflict)`.
+    Extracts units placed EITHER after (`Energy_SD (eV)`, `Energy_SD_meV`) OR before (`Energy_eV_SD`) the error token."""
+    try:
+        base_no_unit, _, outer_uk = parse_header_label_unit(str(col_name), allow_physical_suffix=True)
+    except ValueError:
+        return True, None, "SD", "", True
+    cand = base_no_unit.strip()
+    if not cand:
+        return False, None, "", outer_uk, False
+    raw_stem: Optional[str] = None
+    kind = ""
+    if _ERR_STANDALONE_RE.fullmatch(cand):
+        return True, None, cand.upper(), outer_uk, False
+    m_wrap = _ERR_WRAP_RE.match(cand)
+    if m_wrap:
+        raw_stem, kind = m_wrap.group("base").strip(), m_wrap.group("kind").upper()
+    else:
+        m_suf = _ERR_SUFFIX_RE.match(cand)
+        if m_suf:
+            kind_tok = (m_suf.group("kind_sep") or m_suf.group("kind_sym") or "SD").strip()
+            raw_stem, kind = m_suf.group("base").strip(), kind_tok.upper()
+        else:
+            m_pre = _ERR_PREFIX_RE.match(cand)
+            if m_pre:
+                raw_stem, kind = m_pre.group("base").strip(), m_pre.group("kind").upper()
+            else:
+                return False, None, "", outer_uk, False
+    if raw_stem:
+        try:
+            stem_clean, _, inner_uk = parse_header_label_unit(raw_stem, allow_physical_suffix=True)
+        except ValueError:
+            return True, raw_stem, kind, "", True
+        if outer_uk and inner_uk and outer_uk != inner_uk:
+            return True, stem_clean, kind, "", True
+        return True, stem_clean, kind, (outer_uk or inner_uk), False
+    return True, raw_stem, kind, outer_uk, False
+
+
+def error_col_unit_compatible(err_col_name: str, val_col_name: str) -> bool:
+    """Reject error-bar pairing when physical units conflict or error column has an explicit unit absent on the value column."""
+    _, _, _, e_uk, e_conflict = parse_error_col_stem_and_unit(str(err_col_name))
+    if e_conflict:
+        return False
+    try:
+        _, _, v_uk = parse_header_label_unit(str(val_col_name), allow_physical_suffix=True)
+    except ValueError:
+        return False
+    if e_uk and v_uk:
+        return e_uk == v_uk
+    if e_uk and not v_uk:
+        return False
+    return True
+
+
+_NON_ENERGY_DISPERSION_UNIT_KEYS: FrozenSet[str] = frozenset(
+    {canonicalize_unit_key(u) for u in _NON_ENERGY_DISPERSION_UNITS} | {"mHz"}
+)
+_ENERGY_PHYSICAL_UNIT_KEYS: FrozenSet[str] = frozenset(canonicalize_unit_key(u) for u in _ENERGY_PHYSICAL_UNITS)
 
 
 def _compile_band_structure(
@@ -9558,7 +9684,8 @@ def _compile_band_structure(
         energy_unit = _lbl_u_tok if _lbl_u_tok else ""
     else:
         energy_unit = "eV"
-    is_non_energy_disp = energy_unit in _NON_ENERGY_DISPERSION_UNITS
+    energy_unit_key = canonicalize_unit_key(energy_unit)
+    is_non_energy_disp = energy_unit_key in _NON_ENERGY_DISPERSION_UNIT_KEYS
 
     # Strict energy reference & Fermi-shift contract (zero silent double-subtraction)
     if raw_ref_in is None:
@@ -9604,11 +9731,11 @@ def _compile_band_structure(
     else:
         if raw_ref in ("fermi_relative", "absolute"):
             y_label_str = "E - E_F"
-        elif energy_unit in ("THz", "GHz", "MHz", "kHz", "Hz"):
+        elif energy_unit_key in ("THz", "GHz", "MHz", "kHz", "Hz", "mHz"):
             y_label_str = "Frequency"
-        elif energy_unit in ("cm^-1", "cm-1", "cm⁻¹"):
+        elif energy_unit_key == "cm^-1":
             y_label_str = "Wavenumber"
-        elif energy_unit in ("", *_ENERGY_PHYSICAL_UNITS):
+        elif (not energy_unit_key) or (energy_unit_key in _ENERGY_PHYSICAL_UNIT_KEYS):
             y_label_str = "Energy"
         else:
             y_label_str = "Value"
@@ -10888,87 +11015,104 @@ _DATA_FILE_HYDRATE_KEYS: FrozenSet[str] = frozenset({
 })
 
 
-def hydrate_cfg_from_data_file(work_cfg: Dict[str, Any]) -> None:
-    """Safely populate pure-data array keys from a `.json` `data_file` when absent in `work_cfg`.
-    Honors MCP sandbox roots (`ORIGINSCI_MCP_ALLOWED_ROOTS`) and pinned digest receipts (`_mcp_staged_sha256s`)."""
+def hydrate_cfg_from_data_file(
+    work_cfg: Dict[str, Any],
+    *,
+    _depth: int = 0,
+    _visited: Optional[FrozenSet[str]] = None,
+) -> None:
+    """Safely populate pure-data array keys from a `.json` `data_file` (recursively up to depth 6, matching MCP validation).
+    Honors verified in-memory cache (`_mcp_verified_json_cache`), MCP sandbox roots (`ORIGINSCI_MCP_ALLOWED_ROOTS`),
+    and pinned digest receipts (`_mcp_staged_sha256s`)."""
     import hashlib
     import hmac
     import json
     import os
     import stat
 
-    raw_df = work_cfg.get("data_file")
-    if not isinstance(raw_df, str) or not raw_df.strip():
-        return
-    p = Path(raw_df.strip())
-    if p.suffix.lower() != ".json":
-        return
-    if not p.is_absolute():
-        base_hint = work_cfg.get("_config_dir") or work_cfg.get("_source_dir")
-        if base_hint:
-            p = Path(str(base_hint)) / p
-    p = p.resolve()
-    p_norm_key = os.path.normcase(str(p))
-    verified_cache = work_cfg.get("_mcp_verified_json_cache")
-    if isinstance(verified_cache, dict) and p_norm_key in verified_cache:
-        payload = verified_cache[p_norm_key]
-        if not isinstance(payload, dict):
-            raise ValueError(f"data_file JSON root must be a dict: {p}")
+    def _hydrate_from_path(raw_df_val: Any, base_hint_cur: Optional[str | Path], depth_cur: int, seen_cur: FrozenSet[str]) -> None:
+        if not isinstance(raw_df_val, str) or not raw_df_val.strip():
+            return
+        if depth_cur >= 6:
+            raise ValueError("data_file exceeds maximum JSON nesting depth (6).")
+        p = Path(raw_df_val.strip())
+        if p.suffix.lower() != ".json":
+            return
+        if not p.is_absolute() and base_hint_cur:
+            p = Path(str(base_hint_cur)) / p
+        p = p.resolve()
+        p_norm_key = os.path.normcase(str(p))
+        if p_norm_key in seen_cur:
+            raise ValueError(f"data_file contains a cyclic JSON reference: {p.name}")
+
+        verified_cache = work_cfg.get("_mcp_verified_json_cache")
+        if isinstance(verified_cache, dict) and p_norm_key in verified_cache:
+            payload = verified_cache[p_norm_key]
+            if not isinstance(payload, dict):
+                raise ValueError(f"data_file JSON root must be a dict: {p}")
+        else:
+            if os.environ.get("ORIGINSCI_MCP_CALL") == "1" and os.environ.get("ORIGINSCI_MCP_ALLOWED_ROOTS"):
+                roots_raw = [Path(r).resolve() for r in os.environ["ORIGINSCI_MCP_ALLOWED_ROOTS"].split(os.pathsep) if r.strip()]
+                if roots_raw:
+                    inside_any = False
+                    for r_ok in roots_raw:
+                        try:
+                            p.relative_to(r_ok)
+                            inside_any = True
+                            break
+                        except ValueError:
+                            continue
+                    if not inside_any:
+                        raise PermissionError(f"ERR_PATH_OUTSIDE_ROOT: data_file '{p}' escapes authorized MCP roots.")
+            if not p.is_file():
+                raise FileNotFoundError(f"data_file JSON not found: {p}")
+            open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(p), open_flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"ERR_CONFIG_TAMPERED: data_file '{p.name}' must be a regular file.")
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw_bytes = fh.read()
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            staged_map = work_cfg.get("_mcp_staged_sha256s")
+            if isinstance(staged_map, dict) and staged_map:
+                norm_staged = {
+                    os.path.normcase(str(Path(k_s).resolve())): str(v_s).strip().lower()
+                    for k_s, v_s in staged_map.items()
+                    if isinstance(k_s, str) and isinstance(v_s, str) and k_s.strip() and v_s.strip()
+                }
+                exp_sha = norm_staged.get(p_norm_key)
+                if not exp_sha:
+                    if os.environ.get("ORIGINSCI_MCP_CALL") == "1":
+                        raise ValueError(f"ERR_CONFIG_TAMPERED: unstaged data_file '{p.name}' missing from _mcp_staged_sha256s.")
+                else:
+                    actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+                    if not hmac.compare_digest(actual_sha, exp_sha):
+                        raise ValueError(f"ERR_CONFIG_TAMPERED: data_file '{p.name}' failed SHA-256 verification.")
+            payload = json.loads(raw_bytes.decode("utf-8-sig"))
+            if not isinstance(payload, dict):
+                raise ValueError(f"data_file JSON root must be a dict: {p}")
+
         for k, v in payload.items():
             if str(k) in _DATA_FILE_HYDRATE_KEYS and work_cfg.get(str(k)) is None:
                 work_cfg[str(k)] = copy.deepcopy(v)
-        return
-    if os.environ.get("ORIGINSCI_MCP_CALL") == "1" and os.environ.get("ORIGINSCI_MCP_ALLOWED_ROOTS"):
-        roots_raw = [Path(r).resolve() for r in os.environ["ORIGINSCI_MCP_ALLOWED_ROOTS"].split(os.pathsep) if r.strip()]
-        if roots_raw:
-            inside_any = False
-            for r_ok in roots_raw:
-                try:
-                    p.relative_to(r_ok)
-                    inside_any = True
-                    break
-                except ValueError:
-                    continue
-            if not inside_any:
-                raise PermissionError(f"ERR_PATH_OUTSIDE_ROOT: data_file '{p}' escapes authorized MCP roots.")
-    if not p.is_file():
-        raise FileNotFoundError(f"data_file JSON not found: {p}")
-    open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(p), open_flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"ERR_CONFIG_TAMPERED: data_file '{p.name}' must be a regular file.")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw_bytes = fh.read()
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-    staged_map = work_cfg.get("_mcp_staged_sha256s")
-    if isinstance(staged_map, dict) and staged_map:
-        norm_staged = {
-            os.path.normcase(str(Path(k_s).resolve())): str(v_s).strip().lower()
-            for k_s, v_s in staged_map.items()
-            if isinstance(k_s, str) and isinstance(v_s, str) and k_s.strip() and v_s.strip()
-        }
-        exp_sha = norm_staged.get(p_norm_key)
-        if not exp_sha:
-            if os.environ.get("ORIGINSCI_MCP_CALL") == "1":
-                raise ValueError(f"ERR_CONFIG_TAMPERED: unstaged data_file '{p.name}' missing from _mcp_staged_sha256s.")
-        else:
-            actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
-            if not hmac.compare_digest(actual_sha, exp_sha):
-                raise ValueError(f"ERR_CONFIG_TAMPERED: data_file '{p.name}' failed SHA-256 verification.")
-    payload = json.loads(raw_bytes.decode("utf-8-sig"))
-    if not isinstance(payload, dict):
-        raise ValueError(f"data_file JSON root must be a dict: {p}")
-    for k, v in payload.items():
-        if str(k) in _DATA_FILE_HYDRATE_KEYS and work_cfg.get(str(k)) is None:
-            work_cfg[str(k)] = copy.deepcopy(v)
+        nested_df = payload.get("data_file")
+        if isinstance(nested_df, str) and nested_df.strip():
+            _hydrate_from_path(nested_df, p.parent, depth_cur + 1, seen_cur | {p_norm_key})
+
+    _hydrate_from_path(
+        work_cfg.get("data_file"),
+        work_cfg.get("_config_dir") or work_cfg.get("_source_dir"),
+        _depth,
+        _visited or frozenset(),
+    )
 
 
 def compile_config_to_figure_spec(

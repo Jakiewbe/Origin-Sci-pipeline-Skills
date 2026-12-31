@@ -303,21 +303,65 @@ def collect_domain_config_file_refs(node: Any, *, prefix: str = "") -> List[Tupl
     return refs
 
 
-def _load_explicit_preset_and_regions(cfg: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Require an explicit `preset_file` or inline `regions_config`/`region_config`."""
+def _load_explicit_preset_and_regions(
+    cfg: Dict[str, Any],
+    *,
+    parent_cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Require an explicit `preset_file` (inline verified dict or path) or inline `regions_config`/`region_config`."""
+    import copy
+    import os
+    import stat
+
     preset_spec = cfg.get("preset_file")
     inline_regions = cfg.get("regions_config")
     if inline_regions is None and "region_config" in cfg and "region" in cfg:
         inline_regions = {cfg["region"]: cfg["region_config"]}
 
     preset_data: Dict[str, Any] = {}
-    if preset_spec and not str(preset_spec).startswith("<REQUIRED"):
-        pf = Path(preset_spec)
+    if isinstance(preset_spec, dict) and preset_spec:
+        preset_data = copy.deepcopy(preset_spec)
+    elif preset_spec and not str(preset_spec).startswith("<REQUIRED"):
+        pf = Path(str(preset_spec))
         if not pf.is_absolute():
             pf = PRESET_DIR / pf
-        if not pf.exists():
-            raise FileNotFoundError(f"Configured preset_file not found: {pf}")
-        preset_data = json.loads(pf.read_text(encoding="utf-8"))
+        pf_res = pf.resolve()
+        pf_norm = os.path.normcase(str(pf_res))
+        verified_cache = cfg.get("_mcp_verified_json_cache") or (parent_cfg or {}).get("_mcp_verified_json_cache")
+        if isinstance(verified_cache, dict) and pf_norm in verified_cache and isinstance(verified_cache[pf_norm], dict):
+            preset_data = copy.deepcopy(verified_cache[pf_norm])
+        else:
+            staged_map = cfg.get("_mcp_staged_sha256s") or (parent_cfg or {}).get("_mcp_staged_sha256s")
+            is_builtin_preset = False
+            try:
+                pf_res.relative_to(PRESET_DIR.resolve())
+                is_builtin_preset = True
+            except ValueError:
+                is_builtin_preset = False
+            if os.environ.get("ORIGINSCI_MCP_CALL") == "1" and isinstance(staged_map, dict) and staged_map and not is_builtin_preset:
+                raise ValueError(
+                    f"ERR_CONFIG_TAMPERED: unstaged preset_file '{pf_res.name}' missing from verified MCP cache."
+                )
+            if not pf_res.exists():
+                raise FileNotFoundError(f"Configured preset_file not found: {pf}")
+            open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(pf_res), open_flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"ERR_CONFIG_TAMPERED: preset_file '{pf_res.name}' must be a regular file.")
+                with os.fdopen(fd, "rb") as fh:
+                    fd = -1
+                    raw_b = fh.read()
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            preset_data = json.loads(raw_b.decode("utf-8-sig"))
+            if not isinstance(preset_data, dict):
+                raise ValueError(f"Configured preset_file must contain a JSON object: {pf_res}")
 
     merged_regions = dict(preset_data.get("regions", {}))
     if isinstance(inline_regions, dict):
@@ -587,11 +631,18 @@ def validate_domain_mode_config(
                 _require_nonempty_str(p_it, "input_file", f"composite_figure.panels[{idx_p}]")
                 _require_nonempty_str(p_it, "region", f"composite_figure.panels[{idx_p}]")
                 if not (p_it.get("regions_config") or p_it.get("region_config")):
-                    pf_p = str(p_it.get("preset_file") or "").strip()
-                    if not pf_p or _is_domain_placeholder_path(pf_p):
-                        raise ValueError(
-                            f"ERR_CONFIG_PLACEHOLDER: composite_figure.panels[{idx_p}] ('deconvolve') requires 'preset_file' or inline 'regions_config'."
-                        )
+                    pf_raw_p = p_it.get("preset_file")
+                    if isinstance(pf_raw_p, dict):
+                        if not pf_raw_p:
+                            raise ValueError(
+                                f"ERR_CONFIG_PLACEHOLDER: composite_figure.panels[{idx_p}] ('deconvolve') requires 'preset_file' or inline 'regions_config'."
+                            )
+                    else:
+                        pf_p = str(pf_raw_p or "").strip()
+                        if not pf_p or _is_domain_placeholder_path(pf_p):
+                            raise ValueError(
+                                f"ERR_CONFIG_PLACEHOLDER: composite_figure.panels[{idx_p}] ('deconvolve') requires 'preset_file' or inline 'regions_config'."
+                            )
             else:
                 _validate_series_list(p_it.get("series"), f"composite_figure.panels[{idx_p}]({raw_pt})")
     elif mode in ("raw_preview", "deconvolve", "replot_deconv", "model_sensitivity", "particle_size", "epr_spectrum", "conductivity"):
@@ -599,8 +650,13 @@ def validate_domain_mode_config(
 
     if mode in ("deconvolve", "batch_deconvolve", "model_sensitivity"):
         has_inline_reg = bool(cfg.get("regions_config") or cfg.get("region_config"))
-        pf_raw = str(cfg.get("preset_file") or "").strip()
-        if not has_inline_reg and (not pf_raw or _is_domain_placeholder_path(pf_raw)):
+        pf_val_top = cfg.get("preset_file")
+        if isinstance(pf_val_top, dict):
+            has_valid_pf_top = bool(pf_val_top)
+        else:
+            pf_raw = str(pf_val_top or "").strip()
+            has_valid_pf_top = bool(pf_raw) and not _is_domain_placeholder_path(pf_raw)
+        if not has_inline_reg and not has_valid_pf_top:
             raise ValueError(
                 f"ERR_CONFIG_PLACEHOLDER: Mode '{mode}' requires a valid 'preset_file' (or inline 'regions_config'/'region_config')."
             )
@@ -1870,7 +1926,7 @@ def run_domain_mode(
 
             if ptype == "deconvolve":
                 mod = p_cfg.get("modality", "XPS").upper()
-                pdata, merged_regs = _load_explicit_preset_and_regions(p_cfg)
+                pdata, merged_regs = _load_explicit_preset_and_regions(p_cfg, parent_cfg=cfg)
                 reg = p_cfg["region"]
                 if reg not in merged_regs:
                     raise KeyError(

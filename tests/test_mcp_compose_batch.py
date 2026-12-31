@@ -989,7 +989,7 @@ def test_round8_mcp_kernel_pinned_staging_o_excl_manifests_and_receipt_verificat
     assert seen_val_call["args"] == ["validate", "-"]
     val_sent = _json.loads(seen_val_call["stdin_text"])
     assert val_sent["style_preset"]["font_family"] == "Arial"
-    assert not any(p.name.startswith("_val_") for p in (ws_root / "_plots").iterdir())
+    assert not (ws_root / "_plots").exists()
 
     # 2. Blocker #1 [critical]: export_compose/sync_layout/export_ppt pin staged copies in kernel (no rmtree -> preserves concurrent file in stage_dir!)
     stage_checks: dict[str, Any] = {}
@@ -1666,19 +1666,143 @@ def test_round11_mcp_data_file_recursion_stdin_validate_sha_cli_and_no_export_re
         config={"mode": "chart_grammar", "title": "E2EStdin", "paper_style": "custom_paper.json", "data_file": "inline_data.json"}
     )
     assert r_val_e2e.is_error is False, r_val_e2e.content[0].text
-    assert not [p for p in (ws_root / "_plots").iterdir() if p.name.startswith("_val_")]
+    assert not ((ws_root / "_plots").exists() and [p for p in (ws_root / "_plots").iterdir() if p.name.startswith("_val_")])
     # Caller-supplied `_mcp_staged_sha256s` is forbidden!
     r_forb_sha = srv.validate_plot_config(
         config={"mode": "line_scatter", "title": "BadSha", "_mcp_staged_sha256s": {"x": "y"}, "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]}
     )
     assert r_forb_sha.is_error is True and _json.loads(r_forb_sha.content[0].text)["error_code"] == "ERR_FORBIDDEN_CONFIG_KEY"
 
-    # 3. Low Suggestion #2: writable export commands MUST NOT be auto-retried on persistent worker fault
-    assert "export-compose" not in srv._PERSISTENT_RETRY_READONLY_CMDS
-    assert "export-ppt" not in srv._PERSISTENT_RETRY_READONLY_CMDS
+    # 3. Low Suggestion #2: writable commands MUST NOT be auto-retried on persistent worker fault
+    assert srv._PERSISTENT_RETRY_READONLY_CMDS == frozenset({"inspect-project", "audit-opju"})
     rp_src = (REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts" / "run_pipeline.py").read_text(encoding="utf-8")
     idx_rt = rp_src.index("_retryable_cmds = {")
     rt_blk = rp_src[idx_rt : idx_rt + 220]
     assert '"export-compose"' not in rt_blk
     assert '"export-ppt"' not in rt_blk
+    assert '"extract-style"' not in rt_blk
     assert '"run"' not in rt_blk
+
+
+def test_round12_verified_cache_panel_mode_preset_file_recursive_data_file_and_propose_guard(tmp_path: Path, monkeypatch):
+    """Regression suite for Round-12 blockers #1/#2, Low #2, and stock `propose -o` overwrite guard."""
+    import hashlib
+    import json as _json
+
+    scripts_dir = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import chart_grammar as cg
+    import domain_workflows as dw
+    import run_pipeline as rp
+
+    srv = _import_server_module_for_offline_tests()
+    in_root = tmp_path / "inputs"
+    ws_root = tmp_path / "ws"
+    in_root.mkdir()
+    ws_root.mkdir()
+
+    # 1. Blocker #2 [high]: Recursive `A.json -> data_file: B.json -> panels` works identically across validate, render_plot, AND render_batch!
+    (in_root / "b.json").write_text(
+        _json.dumps(
+            {
+                "panels": [
+                    {
+                        "panel_id": "p1",
+                        "layers": [{"mark": "line_scatter", "series": [{"name": "CurveB", "x": [0.0, 1.0, 2.0], "y": [1.0, 2.0, 3.0]}]}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (in_root / "a.json").write_text(_json.dumps({"data_file": "b.json"}), encoding="utf-8")
+    monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_PERSISTENT_WORKER", "0")
+
+    cfg_rec = {"mode": "chart_grammar", "title": "RecDF", "data_file": "a.json"}
+    r_v = srv.validate_plot_config(config=cfg_rec)
+    assert r_v.is_error is False, r_v.content[0].text
+    r_rp = srv.render_plot(config=cfg_rec, job_id="r12-rec-rp", skip_origin=True, auto_heal=0, include_preview=False)
+    assert r_rp.is_error is False, r_rp.content[0].text
+    r_rb = srv.render_batch(configs=[cfg_rec], batch_id="r12-rec-rb", skip_origin=True, auto_heal=0)
+    assert r_rb.is_error is False, r_rb.content[0].text
+    rb_payload = _json.loads(r_rb.content[0].text)
+    assert rb_payload.get("succeeded") == 1
+
+    # 2. Blocker #1 [high]: Single-open verified cache flows through `panel_mode` AND `preset_file` (top-level + composite) with ZERO second disk open!
+    pm_b = tmp_path / "pm_b.json"
+    pm_a = tmp_path / "pm_a.json"
+    pm_b_txt = _json.dumps({"series": [{"name": "PMCurve", "x": [0.0, 1.0, 2.0], "y": [2.0, 4.0, 6.0]}]})
+    pm_b.write_text(pm_b_txt, encoding="utf-8")
+    pm_a_txt = _json.dumps({"data_file": str(pm_b.resolve())})
+    pm_a.write_text(pm_a_txt, encoding="utf-8")
+    sha_pmb = hashlib.sha256(pm_b_txt.encode("utf-8")).hexdigest()
+    sha_pma = hashlib.sha256(pm_a_txt.encode("utf-8")).hexdigest()
+
+    preset_p = tmp_path / "custom_xps_preset.json"
+    preset_txt = _json.dumps(
+        {"regions": {"C 1s": {"components": [{"name": "C-C", "center": 284.8, "fwhm": 1.2}]}}}
+    )
+    preset_p.write_text(preset_txt, encoding="utf-8")
+    sha_preset = hashlib.sha256(preset_txt.encode("utf-8")).hexdigest()
+
+    cfg_pm_p = tmp_path / "cfg_pm.json"
+    cfg_pm_txt = _json.dumps(
+        {
+            "mode": "chart_grammar",
+            "title": "PanelModeCache",
+            "output_dir": str(tmp_path / "o_pm"),
+            "panels": [{"panel_id": "p1", "panel_mode": "xy_fit_and_band", "data_file": str(pm_a.resolve())}],
+            "_mcp_staged_sha256s": {str(pm_a.resolve()): sha_pma, str(pm_b.resolve()): sha_pmb},
+        }
+    )
+    cfg_pm_p.write_text(cfg_pm_txt, encoding="utf-8")
+    cfg_loaded, _, _ = rp._load_preflight_config(cfg_pm_p, expected_sha256=hashlib.sha256(cfg_pm_txt.encode("utf-8")).hexdigest())
+    # Delete BOTH secondary files from disk AFTER single-open preflight verification — downstream MUST still succeed purely from memory!
+    pm_a.unlink()
+    pm_b.unlink()
+    pre_pm, lt_pm, _, _ = rp._preload_grammar_config_data(cfg_loaded, [])
+    fig_pm = cg.compile_config_to_figure_spec(pre_pm, loaded_tables=lt_pm)
+    assert len(fig_pm.panels) == 1
+    assert fig_pm.panels[0].layers[0].series[0].name == "PMCurve"
+
+    # Same single-open proof for `preset_file` in both top-level `deconvolve` and `composite_figure` panels
+    dummy_csv = tmp_path / "xps.csv"
+    dummy_csv.write_text("BE,Int\n284,10\n285,50\n", encoding="utf-8")
+    cfg_dom_p = tmp_path / "cfg_dom.json"
+    cfg_dom_txt = _json.dumps(
+        {
+            "mode": "deconvolve",
+            "input_file": str(dummy_csv),
+            "output_dir": str(tmp_path / "o_dom"),
+            "preset_file": str(preset_p.resolve()),
+            "_mcp_staged_sha256s": {str(preset_p.resolve()): sha_preset},
+        }
+    )
+    cfg_dom_p.write_text(cfg_dom_txt, encoding="utf-8")
+    dom_loaded, _, _ = rp._load_preflight_config(cfg_dom_p, expected_sha256=hashlib.sha256(cfg_dom_txt.encode("utf-8")).hexdigest())
+    preset_p.unlink()
+    pdata_mem, regs_mem = dw._load_explicit_preset_and_regions(dom_loaded)
+    assert "C 1s" in regs_mem and isinstance(pdata_mem, dict)
+    assert dw.validate_domain_mode_config(dom_loaded, "deconvolve")["checked_files"] >= 1
+
+    # Also verify `validate_plot_config` via stdin with an authorized `.json` preset_file leaves ZERO `_val_*` files
+    (in_root / "xps_in.csv").write_text("BE,Int\n284,10\n285,50\n", encoding="utf-8")
+    (in_root / "xps_pre.json").write_text(preset_txt, encoding="utf-8")
+    r_v_dom = srv.validate_plot_config(
+        config={"mode": "deconvolve", "input_file": "xps_in.csv", "preset_file": "xps_pre.json"}
+    )
+    assert r_v_dom.is_error is False, r_v_dom.content[0].text
+    assert not ((ws_root / "_plots").exists() and [p for p in (ws_root / "_plots").iterdir() if p.name.startswith("_val_")])
+
+    # 3. Stock high observation: `propose -o` MUST refuse to overwrite the raw input data file!
+    raw_csv = tmp_path / "raw_data.csv"
+    orig_body = "x,y\n0,1\n1,2\n2,3\n"
+    raw_csv.write_text(orig_body, encoding="utf-8")
+    ns_ow = type("Args", (), {"target": str(raw_csv), "output": str(raw_csv), "journal_spec": None, "style_preset": None, "sheet": 0, "output_dir": None})()
+    with pytest.raises(ValueError, match="ERR_OVERWRITE_INPUT"):
+        rp.cmd_propose(ns_ow)
+    assert raw_csv.read_text(encoding="utf-8") == orig_body
+

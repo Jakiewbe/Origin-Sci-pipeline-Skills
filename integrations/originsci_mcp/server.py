@@ -1413,7 +1413,7 @@ def _sanitize_style_or_paper_json_file(
         inline_json_assets=inline_json_assets,
     )
     if inline_json_assets:
-        return resolved if not require_dict else sanitized_obj
+        return sanitized_obj
     safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("._-") or "style"
     staged = job_dir / f"{safe_stem}_sanitized_{uuid.uuid4().hex[:8]}.json"
     serialized = json.dumps(sanitized_obj, indent=2, ensure_ascii=False)
@@ -3037,12 +3037,12 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
     try:
         ws_root = _workspace_root()
         roots = _input_roots()
-        plots_root = _plots_root(ws_root)
         if js:
             js = _validate_id(js, "journal_spec")
-        # Zero-disk stdin validation: inline sanitized JSON assets in memory and pass config over stdin (`validate -`),
-        # leaving ZERO temporary directories or files on disk on BOTH Windows and POSIX.
-        virtual_val_dir = plots_root / f"_val_{uuid.uuid4().hex[:10]}"
+        # Stdin validation: inline sanitized JSON assets in memory and pass config over stdin (`validate -`),
+        # writing ZERO temporary config or secondary asset files (`_val_*`) on BOTH Windows and POSIX
+        # (only normal MCP workspace call logging applies).
+        virtual_val_dir = ws_root / "_plots" / f"_val_{uuid.uuid4().hex[:10]}"
         sanitized_cfg = _sanitize_plot_config(config, job_dir=virtual_val_dir, inline_json_assets=True)
         cli_args = ["validate", "-"]
         if js:

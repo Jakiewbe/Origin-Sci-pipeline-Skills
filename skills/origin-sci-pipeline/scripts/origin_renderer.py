@@ -3490,7 +3490,16 @@ def _plot_layer_into_glayer(
         if s_breaks:
             if not bool(getattr(oc.get_session_capabilities(), "supports_missing_row_line_break", True)):
                 raise RuntimeError("ERR_ORIGIN_CAPABILITY: Active Origin version does not support missing-row line breaks.")
-        if s_breaks and not categorical_linked_x and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in xv):
+        if s_breaks and not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in xv):
+            # Single-layer categorical string X with explicit row breaks: plot on 1..N numeric slots with
+            # preserved category tick labels so Origin breaks the line without creating a blank category tick.
+            orig_cat_labels = [str(v) for v in xv]
+            if not getattr(panel.x_axis, "tick_positions", None):
+                panel.x_axis.tick_positions = [float(i + 1) for i in range(n_pts)]
+            if not getattr(panel.x_axis, "tick_labels", None):
+                panel.x_axis.tick_labels = orig_cat_labels
+            xv = [float(i + 1) for i in range(n_pts)]
+        if s_breaks and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in xv):
             pack_cols: List[List[Any]] = [xv, yv]
             if has_err_s:
                 pack_cols.append(list(s.y_err or []))

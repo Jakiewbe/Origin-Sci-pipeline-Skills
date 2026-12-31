@@ -518,7 +518,6 @@ def _run_mcp_worker() -> None:
                     exit_code, payload = _exec_worker_once()
                     _retryable_cmds = {
                         "inspect-project",
-                        "extract-style",
                         "audit-opju",
                     }
                     if (
@@ -619,22 +618,10 @@ def cmd_scan(args: argparse.Namespace) -> Dict[str, Any]:
 
 _HEADER_UNIT_RE = chart_grammar._HEADER_UNIT_RE
 _NON_UNIT_QUALIFIER_RE = chart_grammar._NON_UNIT_QUALIFIER_RE
-_ERR_STANDALONE_RE = re.compile(
-    r"^(?:sd|se|sem|std|stdev|err|error|errbar|ci|ci95|uncertainty|±|\+/-|误差|标准差|标准误)$",
-    re.IGNORECASE,
-)
-_ERR_SUFFIX_RE = re.compile(
-    r"^(?P<base>.+?)(?:(?:[\s_\-\.]+(?P<kind_sep>sd|se|sem|std|stdev|err|error|errbar|ci95|uncertainty|\+/-|误差|标准差|标准误))|(?:\s*(?P<kind_sym>±|误差|标准差|标准误)))$",
-    re.IGNORECASE,
-)
-_ERR_PREFIX_RE = re.compile(
-    r"^(?P<kind>sd|se|sem|std|stdev|err|error|±|\+/-|误差|标准差|标准误)[\s_\-\.]+(?P<base>.+)$",
-    re.IGNORECASE,
-)
-_ERR_WRAP_RE = re.compile(
-    r"^(?P<kind>sd|se|sem|std|stdev|err|error|误差|标准差|标准误)\s*[\(（](?P<base>[^\)）]+)[\)）]$",
-    re.IGNORECASE,
-)
+_ERR_STANDALONE_RE = chart_grammar._ERR_STANDALONE_RE
+_ERR_SUFFIX_RE = chart_grammar._ERR_SUFFIX_RE
+_ERR_PREFIX_RE = chart_grammar._ERR_PREFIX_RE
+_ERR_WRAP_RE = chart_grammar._ERR_WRAP_RE
 
 _DISCIPLINE_PRESET_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
@@ -820,42 +807,8 @@ def _strip_mean_suffix(label: str) -> str:
 
 
 def _parse_error_col_stem_and_unit(col_name: str) -> Tuple[bool, Optional[str], str, str, bool]:
-    """Return `(is_error_col, clean_base_stem, err_kind, effective_unit_key, unit_conflict)`.
-    Extracts units placed EITHER after (`Energy_SD (eV)`, `Energy_SD_meV`) OR before (`Energy_eV_SD`) the error token."""
-    try:
-        base_no_unit, _, outer_uk = _parse_header_label_unit(str(col_name), allow_physical_suffix=True)
-    except ValueError:
-        return True, None, "SD", "", True
-    cand = base_no_unit.strip()
-    if not cand:
-        return False, None, "", outer_uk, False
-    raw_stem: Optional[str] = None
-    kind = ""
-    if _ERR_STANDALONE_RE.fullmatch(cand):
-        return True, None, cand.upper(), outer_uk, False
-    m_wrap = _ERR_WRAP_RE.match(cand)
-    if m_wrap:
-        raw_stem, kind = m_wrap.group("base").strip(), m_wrap.group("kind").upper()
-    else:
-        m_suf = _ERR_SUFFIX_RE.match(cand)
-        if m_suf:
-            kind_tok = (m_suf.group("kind_sep") or m_suf.group("kind_sym") or "SD").strip()
-            raw_stem, kind = m_suf.group("base").strip(), kind_tok.upper()
-        else:
-            m_pre = _ERR_PREFIX_RE.match(cand)
-            if m_pre:
-                raw_stem, kind = m_pre.group("base").strip(), m_pre.group("kind").upper()
-            else:
-                return False, None, "", outer_uk, False
-    if raw_stem:
-        try:
-            stem_clean, _, inner_uk = _parse_header_label_unit(raw_stem, allow_physical_suffix=True)
-        except ValueError:
-            return True, raw_stem, kind, "", True
-        if outer_uk and inner_uk and outer_uk != inner_uk:
-            return True, stem_clean, kind, "", True
-        return True, stem_clean, kind, (outer_uk or inner_uk), False
-    return True, raw_stem, kind, outer_uk, False
+    """Delegate to unified `chart_grammar.parse_error_col_stem_and_unit`."""
+    return chart_grammar.parse_error_col_stem_and_unit(col_name)
 
 
 def _detect_error_column_stem(col_name: str) -> Tuple[bool, Optional[str], str]:
@@ -865,19 +818,8 @@ def _detect_error_column_stem(col_name: str) -> Tuple[bool, Optional[str], str]:
 
 
 def _error_col_unit_compatible(err_col_name: str, val_col_name: str) -> bool:
-    """Reject error-bar pairing when physical units conflict or error column has an explicit unit absent on the value column."""
-    _, _, _, e_uk, e_conflict = _parse_error_col_stem_and_unit(str(err_col_name))
-    if e_conflict:
-        return False
-    try:
-        _, _, v_uk = _parse_header_label_unit(str(val_col_name), allow_physical_suffix=True)
-    except ValueError:
-        return False
-    if e_uk and v_uk:
-        return e_uk == v_uk
-    if e_uk and not v_uk:
-        return False
-    return True
+    """Delegate to unified `chart_grammar.error_col_unit_compatible`."""
+    return chart_grammar.error_col_unit_compatible(err_col_name, val_col_name)
 
 
 def _pair_error_columns(
@@ -946,38 +888,45 @@ def _pair_error_columns(
         if stem:
             nk = _norm_match_key(stem)
             nk_sm = _norm_match_key(_strip_mean_suffix(stem))
+            exact_cands: List[Dict[str, Any]] = []
             for key_cand in (nk, nk_sm):
-                if matched_val is not None:
-                    break
                 for vc_cand in val_key_map.get(key_cand, ()):
+                    if vc_cand not in exact_cands:
+                        exact_cands.append(vc_cand)
+            if exact_cands:
+                # Exact stem match exists (e.g. `Energy_meV` for `Energy_SD_eV`): ONLY pair with a unit-compatible
+                # exact candidate; NEVER fall through to fuzzy prefix/token matching against a different quantity
+                # (e.g. `EnergyLoss_eV`).
+                for vc_cand in exact_cands:
                     if _can_pair(c, vc_cand):
                         matched_val = vc_cand
                         break
-            if (
-                matched_val is None
-                and _can_pair(c, last_val_col)
-                and last_val_col is not None
-                and _stem_matches_col(stem, last_val_col)
-            ):
-                matched_val = last_val_col
-            if matched_val is None:
-                # Global prefix match fallback (e.g., `Pristine_SD` matching `Pristine_Capacity (mAh/g)`)
-                for vc in value_cols:
-                    if not _can_pair(c, vc):
-                        continue
-                    v_base, _, _ = _parse_header_label_unit(vc["name"], allow_physical_suffix=True)
-                    v_nk = _norm_match_key(v_base)
-                    if nk and len(nk) >= 2 and (v_nk.startswith(nk) or nk.startswith(v_nk)):
-                        matched_val = vc
-                        break
-            if matched_val is None:
-                # Token-in-header fallback (e.g., `Coated_SD` -> `Al2O3-Coated NCM811 (mAh/g)`)
-                for vc in value_cols:
-                    if not _can_pair(c, vc):
-                        continue
-                    if _stem_matches_col(stem, vc):
-                        matched_val = vc
-                        break
+            else:
+                if (
+                    matched_val is None
+                    and _can_pair(c, last_val_col)
+                    and last_val_col is not None
+                    and _stem_matches_col(stem, last_val_col)
+                ):
+                    matched_val = last_val_col
+                if matched_val is None:
+                    # Global prefix match fallback (e.g., `Pristine_SD` matching `Pristine_Capacity (mAh/g)`)
+                    for vc in value_cols:
+                        if not _can_pair(c, vc):
+                            continue
+                        v_base, _, _ = _parse_header_label_unit(vc["name"], allow_physical_suffix=True)
+                        v_nk = _norm_match_key(v_base)
+                        if nk and len(nk) >= 2 and (v_nk.startswith(nk) or nk.startswith(v_nk)):
+                            matched_val = vc
+                            break
+                if matched_val is None:
+                    # Token-in-header fallback (e.g., `Coated_SD` -> `Al2O3-Coated NCM811 (mAh/g)`)
+                    for vc in value_cols:
+                        if not _can_pair(c, vc):
+                            continue
+                        if _stem_matches_col(stem, vc):
+                            matched_val = vc
+                            break
         elif _can_pair(c, last_val_col):
             matched_val = last_val_col
         elif len(value_cols) == 1 and _can_pair(c, value_cols[0]):
@@ -1771,6 +1720,10 @@ def cmd_propose(args: argparse.Namespace) -> Dict[str, Any]:
     out_p: Optional[Path] = None
     if out_path_raw:
         out_p = Path(out_path_raw).resolve()
+        if out_p == target_p.resolve():
+            raise ValueError(
+                f"ERR_OVERWRITE_INPUT: propose -o output path '{out_p}' must not overwrite the raw input data file."
+            )
         try:
             rel_s = os.path.relpath(str(target_p.resolve()), str(out_p.parent)).replace("\\", "/")
             data_ref = rel_s if rel_s.startswith(".") else f"./{rel_s}"
@@ -2380,6 +2333,15 @@ def _apply_tabular_series_extraction(
         err_col_tok = sp.get("y_err_col", sp.get("yerr_col"))
         if err_col_tok is not None and "y_err" not in sp:
             sp["y_err"] = err_col_tok
+        yc_chk_ref = sp.get("y_col", sp.get("col", sp.get("column", sp.get("value_col"))))
+        ye_chk_ref = sp.get("y_err")
+        if yc_chk_ref is not None and ye_chk_ref is not None and isinstance(ye_chk_ref, (str, int)):
+            yc_chk_nm = tc.resolve_column(df, yc_chk_ref)
+            ye_chk_nm = tc.resolve_column(df, ye_chk_ref)
+            if not _error_col_unit_compatible(str(ye_chk_nm), str(yc_chk_nm)):
+                raise ValueError(
+                    f"ERR_UNIT_MISMATCH: error column '{ye_chk_nm}' physical unit conflicts with value column '{yc_chk_nm}'."
+                )
         specs_for_ext.append(sp)
 
     norm_flag = bool(force_100 or block.get("normalize_100", False))
@@ -2855,12 +2817,14 @@ def _preload_grammar_config_data_impl(
                 continue
             if p_cfg.get("panel_mode"):
                 sub_c = copy.deepcopy(p_cfg)
-                if work_cfg.get("_config_dir"):
-                    sub_c.setdefault("_config_dir", work_cfg["_config_dir"])
+                for _meta_k in ("_config_dir", "_mcp_staged_sha256s", "_mcp_verified_json_cache"):
+                    if work_cfg.get(_meta_k) is not None:
+                        sub_c.setdefault(_meta_k, work_cfg[_meta_k])
                 sub_c["mode"] = sub_c.pop("panel_mode")
                 pre_sub, sub_lt, sub_st, sub_notes = _preload_grammar_config_data(sub_c, findings)
                 pre_sub["panel_mode"] = pre_sub.pop("mode")
-                pre_sub.pop("_config_dir", None)
+                for _meta_k in ("_config_dir", "_mcp_staged_sha256s", "_mcp_verified_json_cache"):
+                    pre_sub.pop(_meta_k, None)
                 p_cfg.clear()
                 p_cfg.update(pre_sub)
                 loaded_tables.update(sub_lt)
@@ -2869,8 +2833,9 @@ def _preload_grammar_config_data_impl(
                 audit_notes.extend(sub_notes)
             elif isinstance(p_cfg.get("data"), dict) and p_cfg["data"].get("source") and not p_cfg.get("layers"):
                 sub_c = {"mode": "chart_grammar", "data": copy.deepcopy(p_cfg["data"])}
-                if work_cfg.get("_config_dir"):
-                    sub_c["_config_dir"] = work_cfg["_config_dir"]
+                for _meta_k in ("_config_dir", "_mcp_staged_sha256s", "_mcp_verified_json_cache"):
+                    if work_cfg.get(_meta_k) is not None:
+                        sub_c[_meta_k] = work_cfg[_meta_k]
                 for passthrough_k in ("x_label", "y_label", "x_unit", "y_unit", "y1_unit", "mark"):
                     if passthrough_k in p_cfg:
                         sub_c[passthrough_k] = p_cfg[passthrough_k]
@@ -4605,24 +4570,35 @@ def _verify_staged_json_digests(cfg: Dict[str, Any]) -> None:
         verified_cache[os.path.normcase(str(p_res))] = parsed
     cfg["_mcp_verified_json_cache"] = verified_cache
 
-    def _bind_verified_style_refs(node: Any) -> Any:
+    def _bind_verified_style_refs(node: Any, depth: int = 0) -> Any:
+        if depth > 8:
+            return node
         if isinstance(node, dict):
-            for sk in ("style_preset", "paper_style", "theme", "base_theme"):
+            for sk in ("style_preset", "paper_style", "theme", "base_theme", "preset_file"):
                 sv = node.get(sk)
                 if isinstance(sv, str) and sv.strip():
                     k_norm = os.path.normcase(str(Path(sv.strip()).resolve()))
                     if k_norm in verified_cache and isinstance(verified_cache[k_norm], dict):
-                        node[sk] = _bind_verified_style_refs(copy.deepcopy(verified_cache[k_norm]))
+                        node[sk] = _bind_verified_style_refs(copy.deepcopy(verified_cache[k_norm]), depth + 1)
                 elif isinstance(sv, dict):
-                    _bind_verified_style_refs(sv)
+                    _bind_verified_style_refs(sv, depth + 1)
+            tf_v = node.get("theme_file")
+            if isinstance(tf_v, str) and tf_v.strip():
+                tf_norm = os.path.normcase(str(Path(tf_v.strip()).resolve()))
+                if tf_norm in verified_cache and isinstance(verified_cache[tf_norm], dict):
+                    node.setdefault("style_preset", _bind_verified_style_refs(copy.deepcopy(verified_cache[tf_norm]), depth + 1))
+                    node.pop("theme_file", None)
             for mk in ("panels", "layers", "subplots", "insets"):
                 mv = node.get(mk)
                 if isinstance(mv, list):
                     for item in mv:
-                        _bind_verified_style_refs(item)
+                        _bind_verified_style_refs(item, depth + 1)
         return node
 
-    _bind_verified_style_refs(cfg)
+    for v_cached in list(verified_cache.values()):
+        if isinstance(v_cached, dict):
+            _bind_verified_style_refs(v_cached, 0)
+    _bind_verified_style_refs(cfg, 0)
 
 
 def _load_preflight_config(
