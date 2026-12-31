@@ -208,7 +208,7 @@ def _compute_consistent_pdos(
         "x_unit": "states/eV",
         "x_limits": [0.0, 3.5],
         "x_major_step": 1.0,
-        "legend_style": "inside_br",
+        "legend_style": "auto",
         "series": [
             {"name": "Total", "values": dos_tot.tolist(), "color": "#1E293B", "line_width_pt": 1.50, "fill": False},
             {"name": "d", "values": dos_d.tolist(), "color": "#1D4ED8", "line_width_pt": 1.10, "fill": True, "fill_alpha": 0.28},
@@ -294,10 +294,8 @@ def build_band_pdos_config(output_dir: Path) -> Dict[str, Any]:
                 "font_family": "Arial",
                 "axis_title_pt": 11.0,
                 "tick_label_pt": 9.5,
-                "legend_pt": 8.5,
-                "callout_pt": 10.0,
-            },
-            "layout": {
+                "legend_pt": 8.0,
+                "callout_pt": 9.5,
                 "fixed_layer_scale": True,
                 "lock_legend_pt": True,
             },

@@ -912,6 +912,9 @@ def compute_real_measured_legend_placement(
             left_pct = max(1.2, min(98.8 - rw, left_pct))
     else:
         r_pad = 1.6 if w_p < 40.0 else 2.2
+        # OriginPro `Legend.width` systematically under-reports `\l(...)` line-swatch width by ~25% on
+        # right-anchored vertical legends; reserve extra right padding so labels never graze the right border.
+        r_pad_eff = r_pad + min(2.4, 0.28 * rw)
         l_pad = 1.6 if w_p < 40.0 else 2.4
         t_pad = 1.8 if h_p < 45.0 else 2.8
         b_pad = 2.0 if h_p < 45.0 else 3.0
@@ -919,13 +922,13 @@ def compute_real_measured_legend_placement(
             left_pct = max(l_p, min(98.2 - rw, l_p + w_p - rw - 0.8))
             top_pct = max(1.6, t_p)
         elif pmode == "corner_upper_right":
-            left_pct = l_p + w_p - rw - r_pad
+            left_pct = l_p + w_p - rw - r_pad_eff
             top_pct = t_p + t_pad
         elif pmode == "corner_lower_left":
             left_pct = l_p + l_pad
             top_pct = t_p + h_p - rh - b_pad
         elif pmode == "corner_lower_right":
-            left_pct = l_p + w_p - rw - r_pad
+            left_pct = l_p + w_p - rw - r_pad_eff
             top_pct = t_p + h_p - rh - b_pad
         else:
             left_pct = l_p + l_pad

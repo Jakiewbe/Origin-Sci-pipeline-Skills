@@ -143,6 +143,22 @@ class TestV95NativeObjectsOffline(unittest.TestCase):
             self.assertGreaterEqual(ty, frame[1] + 1.0, pm)
             self.assertLessEqual(ty + 16.0, frame[1] + frame[3] - 1.0, pm)
 
+        # Narrow secondary panel (e.g., PDOS w_p=27%, Origin under-reported Legend.width=6.45%):
+        # right-anchored vertical legend must keep >= 1.6% margin even after ~1.25x visual swatch width.
+        narrow = (69.5, 9.9, 27.0, 68.8)
+        lx_n, _ty_n = ob.compute_real_measured_legend_placement(
+            real_w_pct=6.45,
+            real_h_pct=15.0,
+            frame_rect_pct=narrow,
+            pos_mode="corner_lower_right",
+            horizontal=False,
+            is_interior_leg=True,
+            is_grid_hdr=False,
+            is_shared_band=False,
+            use_explicit_rect=False,
+        )
+        self.assertLessEqual(lx_n + 6.45 * 1.25, narrow[0] + narrow[2] - 1.5)
+
     def test_03_prepare_plot_label_rich_text_strips_any_inline_font_override(self):
         samples = [
             r"\f:Helvetica(\b(Wavenumber (cm\-(1))))",
