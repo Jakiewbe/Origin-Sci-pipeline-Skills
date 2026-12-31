@@ -2,7 +2,7 @@
   <img src="assets/hero_banner.jpg" alt="OriginSci v9.7 — Headless OriginPro scientific plotting, EMF-free cross-OPJU compose, and plot-frame alignment" width="100%" />
 </p>
 <p align="center">
-  <img src="https://img.shields.io/badge/version-9.8.0-1D4ED8?style=flat-square" alt="Version 9.8.0" />
+  <img src="https://img.shields.io/badge/version-9.7.4-1D4ED8?style=flat-square" alt="Version 9.7.4" />
   <img src="https://img.shields.io/badge/OriginPro-2021--2026%2B%20(2024%20live--verified)-0F766E?style=flat-square" alt="OriginPro 2021-2026+" />
   <img src="https://img.shields.io/badge/modes-52%20canonical%20%C2%B7%2035%20grammar-334155?style=flat-square" alt="52 canonical modes / 35 grammar modes" />
   <img src="https://img.shields.io/badge/architecture-4--Layer%20DAG%20%C2%B7%2031%20Modules-0369A1?style=flat-square" alt="4-Layer Architecture · 31 Modules" />
@@ -90,7 +90,7 @@ After cloning, use `install_skill.ps1` (stages into a temp directory and verifie
 | **Claude Code** | `.\install_skill.ps1 -Scope Workspace -Target ClaudeCode` (or `-Scope Global` into `.claude/skills/`) | Same as above; run `validate` before `run` |
 | **WorkBuddy / CodeBuddy (Tencent)** | `.\install_skill.ps1 -Scope Both -Target WorkBuddy` (or `-Target CodeBuddy`), or upload the generated `.zip` | Resolves script directory automatically via `${CODEBUDDY_SKILL_DIR}` |
 | **Trae (ByteDance)** | `.\install_skill.ps1 -Scope Workspace -Target Trae` (installs to `.trae/skills/`; use `-Target AllWorkspace` for all targets) | Native Origin output on Windows |
-| **Doubao Agent / Coze (Cloud / Desktop)** | Run `python .\package_skill_zip.py` to build `dist/origin-sci-pipeline-v9.8.0-skill.zip` and upload | Pass `--skip-origin` in Linux sandboxes, then rebuild `.opju` on Windows from `*_repro_config.json` |
+| **Doubao Agent / Coze (Cloud / Desktop)** | Run `python .\package_skill_zip.py` to build `dist/origin-sci-pipeline-v9.7.4-skill.zip` and upload | Pass `--skip-origin` in Linux sandboxes, then rebuild `.opju` on Windows from `*_repro_config.json` |
 
 ### Common Commands
 
@@ -708,7 +708,7 @@ powershell -ExecutionPolicy Bypass -File .\skills\origin-sci-pipeline\scripts\in
 
 ```text
 origin-sci-pipeline/
-├── plugin.json                                     # Plugin manifest (v9.8.0)
+├── plugin.json                                     # Plugin manifest (v9.7.4)
 ├── pyproject.toml                                  # Optional MCP CLI package (uvx originsci-mcp serve|init|doctor)
 ├── README.md                                       # Chinese documentation (default landing page)
 ├── README_EN.md                                    # English documentation
