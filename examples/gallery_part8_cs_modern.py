@@ -128,12 +128,12 @@ def build_part8_entries() -> List[Dict[str, Any]]:
         },
     )
 
-    # p12_b: Compute-Optimal Scaling Law Fit + 95% CI
+    # p12_b: Compute-Optimal Scaling Linear Fit vs log10(Compute) + 95% CI
     log_flops = np.linspace(19.0, 24.0, 15)
-    log_loss = 2.42 - 0.088 * (log_flops - 19.0) + rng.normal(0.0, 0.018, size=len(log_flops))
+    test_loss = 2.42 - 0.088 * (log_flops - 19.0) + rng.normal(0.0, 0.018, size=len(log_flops))
     add(
         "p12_b", 12, "demo_cs_scaling_law_fit.jpg",
-        {"x": np.round(log_flops, 3).tolist(), "y": np.round(log_loss, 4).tolist()},
+        {"x": np.round(log_flops, 3).tolist(), "y": np.round(test_loss, 4).tolist()},
         {
             "mode": "xy_fit_and_band", "style_preset": "style_arial_clean",
             "style_overrides": _cs_style(grid="xy"),

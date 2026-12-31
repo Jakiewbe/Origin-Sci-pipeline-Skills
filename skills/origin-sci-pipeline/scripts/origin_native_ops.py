@@ -20,12 +20,14 @@ import contextlib
 import errno
 import functools
 import hashlib
+import hmac
 import io
 import json
 import math
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -4329,6 +4331,57 @@ def _atomic_copy_verified_derived_file(
     return dst_checked
 
 
+def _copy_verified_source_to_work(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    expected_sha256: Optional[str] = None,
+    label: str = "source",
+) -> str:
+    """Single-pass symlink-checked copy + SHA-256 verification so the opened working copy matches the verified hash."""
+    checked_src = pio.assert_no_symlink_lineage(src_path, label=label)
+    in_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    out_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    h = hashlib.sha256()
+    fd_in = os.open(str(checked_src), in_flags)
+    dst_created = False
+    try:
+        st = os.fstat(fd_in)
+        if not stat.S_ISREG(st.st_mode):
+            raise FileNotFoundError(f"{label} is not a regular file: {checked_src}")
+        fd_out = os.open(str(dst_path), out_flags, 0o600)
+        dst_created = True
+        with os.fdopen(fd_in, "rb") as fin, os.fdopen(fd_out, "wb") as fout:
+            fd_in = -1
+            for chunk in iter(lambda: fin.read(262144), b""):
+                h.update(chunk)
+                fout.write(chunk)
+    except Exception:
+        if fd_in >= 0:
+            try:
+                os.close(fd_in)
+            except OSError:
+                pass
+        if dst_created:
+            try:
+                dst_path.unlink()
+            except OSError:
+                pass
+        raise
+    actual_sha = h.hexdigest().lower()
+    if expected_sha256 is not None and str(expected_sha256).strip():
+        exp = str(expected_sha256).strip().lower()
+        if not hmac.compare_digest(actual_sha, exp):
+            try:
+                dst_path.unlink()
+            except OSError:
+                pass
+            raise ValueError(
+                f"ERR_REVISION_TAMPERED: {label} working-copy hash mismatch ({actual_sha[:12]} != {exp[:12]})."
+            )
+    return actual_sha
+
+
 def export_compose_opju(
     source_opju: str | Path,
     output_path: str | Path,
@@ -4342,6 +4395,7 @@ def export_compose_opju(
     layout_backend: str = "auto",
     make_qa_preview: bool = False,
     overwrite: bool = False,
+    expected_src_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Strictly read-only copy-first re-exporter for a live-linked OriginPro `compose_figure` `.opju`
@@ -4408,12 +4462,21 @@ def export_compose_opju(
     crop_norm = str(crop or "tight_in_page").strip().lower().replace("-", "_")
     margin_mode = 2 if crop_norm == "page" else (1 if crop_norm == "tight" else 3)
     dpi_eff = max(72, int(dpi or 300))
-    src_sha_before = tc.sha256_file(src_p)
     s_state: Dict[str, bool] = {"entered": False}
     tmp_dir = Path(tempfile.mkdtemp(prefix="sciorigin_exp_compose_"))
     try:
         work_opju = tmp_dir / f"ro_{src_p.name}"
-        shutil.copy2(src_p, work_opju)
+        try:
+            src_sha_before = _copy_verified_source_to_work(
+                src_p, work_opju, expected_sha256=expected_src_sha256, label="source_opju"
+            )
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": _extract_error_code(exc, "ERR_REVISION_TAMPERED"),
+                "detail": str(exc),
+            }
         oc_dir = tmp_dir / "oc"
         oc_dir.mkdir(parents=True, exist_ok=True)
         out_stage = tmp_dir / "out"
@@ -4802,6 +4865,8 @@ def sync_compose_layout(
     crop: str = "tight_in_page",
     trim_pad_px: Optional[int] = 24,
     overwrite: bool = False,
+    expected_ref_sha256: Optional[str] = None,
+    expected_tgt_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Strict 1:1 copy-first layout synchronizer between two live-linked OriginPro `compose_figure` `.opju`s.
@@ -4880,8 +4945,6 @@ def sync_compose_layout(
                 "opju_committed": False,
             }
 
-    ref_sha_before = tc.sha256_file(ref_p)
-    tgt_sha_before = tc.sha256_file(tgt_p)
     # When overwrite=False, never adopt a concurrently created file into out_sha_before!
     if not overwrite:
         out_sha_before: Optional[str] = None
@@ -4903,8 +4966,21 @@ def sync_compose_layout(
     try:
         work_ref = tmp_dir / f"ref_{ref_p.name}"
         work_tgt = tmp_dir / f"tgt_{tgt_p.name}"
-        shutil.copy2(ref_p, work_ref)
-        shutil.copy2(tgt_p, work_tgt)
+        try:
+            ref_sha_before = _copy_verified_source_to_work(
+                ref_p, work_ref, expected_sha256=expected_ref_sha256, label="reference_opju"
+            )
+            tgt_sha_before = _copy_verified_source_to_work(
+                tgt_p, work_tgt, expected_sha256=expected_tgt_sha256, label="target_opju"
+            )
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": _extract_error_code(exc, "ERR_REVISION_TAMPERED"),
+                "detail": str(exc),
+                "opju_committed": False,
+            }
         oc_dir = tmp_dir / "oc"
         oc_dir.mkdir(parents=True, exist_ok=True)
 
@@ -5347,6 +5423,7 @@ def export_opju_to_ppt_ole(
     insert_into_pptx: Optional[str | Path] = None,
     slide_index: Optional[int] = None,
     ppt_mode: str = "origin_ole",
+    expected_src_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Copy-first export of OriginPro graph/layout pages into a Microsoft PowerPoint `.pptx`
@@ -5503,7 +5580,17 @@ def export_opju_to_ppt_ole(
     session_entered = False
 
     try:
-        shutil.copy2(src_p, work_opju)
+        try:
+            _copy_verified_source_to_work(
+                src_p, work_opju, expected_sha256=expected_src_sha256, label="source_opju"
+            )
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "execution_mode": "error",
+                "error_code": _extract_error_code(exc, "ERR_REVISION_TAMPERED"),
+                "detail": str(exc),
+            }
         work_tpl: Optional[Path] = None
         if tpl_p is not None:
             work_tpl = tmp_dir / f"tpl_{tpl_p.name}"

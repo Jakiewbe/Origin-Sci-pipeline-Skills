@@ -604,3 +604,433 @@ def test_custom_quantitative_ticks_right_spine_sets_y2_label_and_text_format_fir
     assert 'layer.y2.label.type=2; layer.y2.label.dataset$="[BookTicks]YTkL2!B";' in cmd
     assert "layer.y2.minorTicks=0; layer.y2.showMinorTicks=0;" in cmd
     assert "layer.y2.label.color=16711680;" in cmd
+
+    # Fault injection: Origin C set_axis_ticks_dataset returning False MUST raise and NEVER enter _CUSTOM_TICK_BINDINGS
+    ornd._CUSTOM_TICK_BINDINGS.pop(("GraphFail", 2, "y"), None)
+    monkeypatch.setattr(oc, "set_axis_ticks_dataset", lambda *a, **kw: False)
+    with pytest.raises(RuntimeError, match="ERR_ORIGIN_CUSTOM_TICKS_BIND_FAILED"):
+        ornd._apply_custom_quantitative_ticks(
+            op=object(),
+            gp=type("GP", (), {"name": "GraphFail"})(),
+            gl=_FakeGL(),
+            layer_num_1based=2,
+            axis="y",
+            tick_positions=[0.0, 1.5, 4.0],
+            tick_labels=["0", "Mid", "+4"],
+            wb=_FakeBook(),
+            used_sheets={"Data"},
+            comp_tick_pt=9.0,
+            font_id=1,
+            bold_i=0,
+            ink_int=16711680,
+            show_labels=True,
+            show_ticks=True,
+            label_show_code=2,
+        )
+    assert ("GraphFail", 2, "y") not in ornd._CUSTOM_TICK_BINDINGS
+
+    # Fault injection: rebind failure also raises ERR_ORIGIN_CUSTOM_TICKS_BIND_FAILED
+    ornd._CUSTOM_TICK_BINDINGS[("GraphRebindFail", 1, "x")] = ("[B]S!A", None, "layer.x.showLabels=1;")
+    try:
+        with pytest.raises(RuntimeError, match="ERR_ORIGIN_CUSTOM_TICKS_BIND_FAILED"):
+            ornd._rebind_custom_quantitative_ticks(
+                op=object(),
+                gp=type("GP", (), {"name": "GraphRebindFail"})(),
+                gl=_FakeGL(),
+                layer_num_1based=1,
+            )
+    finally:
+        ornd._CUSTOM_TICK_BINDINGS.pop(("GraphRebindFail", 1, "x"), None)
+
+
+def test_round2_invariants_alignment_propose_precision_tolerance_strict_int_and_fill_baseline(tmp_path: Path, monkeypatch):
+    import origin_compat as oc
+    import origin_renderer as ornd
+    import plotter
+
+    # 1. External band_groups[*].file with differently named k_dist mismatches primary k -> rejected
+    p_main = tmp_path / "k_main.csv"
+    p_alt = tmp_path / "k_alt.csv"
+    pd.DataFrame({"k": [0.0, 1.0, 2.0], "up_1": [-1.0, 0.0, 1.0]}).to_csv(p_main, index=False)
+    pd.DataFrame({"k_dist": [0.0, 1.9, 2.0], "dn_1": [-1.1, 0.1, 1.1]}).to_csv(p_alt, index=False)
+    with pytest.raises(ValueError, match="does not match primary k-path"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_kdist"),
+                "input_file": str(p_main),
+                "k_col": "k",
+                "band_groups": [
+                    {"name": "Up", "cols": ["up_1"]},
+                    {"name": "Dn", "file": str(p_alt), "cols": ["dn_1"]},
+                ],
+            },
+            [],
+        )
+
+    # Inline series.x with NaN MUST be rejected
+    with pytest.raises(ValueError, match="x-coordinates do not match"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "energy_reference": "fermi_relative",
+                "k": [0.0, 1.0, 2.0],
+                "series": [{"name": "b0", "x": [0.0, float("nan"), 2.0], "y": [-1.0, 0.0, 1.0]}],
+            }
+        )
+
+    # 2. Wide-table propose respects SI case (`meV` vs `MeV`), mixed units (`eV` vs `meV`), paired errors (`B4_SD`), and never hardcodes Energy (eV)
+    def _propose_rec(csv_p: Path) -> dict[str, Any]:
+        ns = type("Args", (), {"target": str(csv_p), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+        return rp.cmd_propose(ns)["chart_recommendation"]
+
+    k_vec = np.linspace(0.0, 2.0, 20)
+    p_si = tmp_path / "bands_mixed_si.csv"
+    pd.DataFrame(
+        {
+            "k_dist": k_vec,
+            "B1 (meV)": -1.0 + 0.1 * k_vec,
+            "B2 (meV)": -0.5 + 0.1 * k_vec,
+            "B3 (MeV)": 1.0 + 0.1 * k_vec,
+            "B4 (MeV)": 2.0 + 0.1 * k_vec,
+        }
+    ).to_csv(p_si, index=False)
+    prop_si = _propose_rec(p_si)
+    assert prop_si["mode"] != "band_structure"
+
+    p_mix = tmp_path / "bands_ev_mev.csv"
+    pd.DataFrame(
+        {
+            "k_dist": k_vec,
+            "B1 (eV)": -1.0 + 0.1 * k_vec,
+            "B2 (eV)": -0.5 + 0.1 * k_vec,
+            "B3 (meV)": 1.0 + 0.1 * k_vec,
+            "B4 (meV)": 2.0 + 0.1 * k_vec,
+        }
+    ).to_csv(p_mix, index=False)
+    prop_mix = _propose_rec(p_mix)
+    assert prop_mix["mode"] != "band_structure"
+
+    p_err = tmp_path / "bands_with_sd.csv"
+    pd.DataFrame(
+        {
+            "k_dist": k_vec,
+            "B1": -1.0 + 0.1 * k_vec,
+            "B2": -0.5 + 0.1 * k_vec,
+            "B3": 0.5 + 0.1 * k_vec,
+            "B4": 1.0 + 0.1 * k_vec,
+            "B4_SD": np.full_like(k_vec, 0.05),
+        }
+    ).to_csv(p_err, index=False)
+    prop_err = _propose_rec(p_err)
+    assert prop_err["mode"] != "band_structure"
+    all_ser = [s for p in prop_err["starter_config"].get("panels", []) for ly in p.get("layers", []) for s in ly.get("series", [])]
+    assert any(s.get("y_err_col") == "B4_SD" for s in all_ser)
+
+    p_thz = tmp_path / "phonon_bands.csv"
+    pd.DataFrame(
+        {
+            "k_dist": k_vec,
+            "Band1 (THz)": 1.0 + 0.5 * k_vec,
+            "Band2 (THz)": 2.0 + 0.5 * k_vec,
+            "Band3 (THz)": 3.0 + 0.5 * k_vec,
+            "Band4 (THz)": 4.0 + 0.5 * k_vec,
+        }
+    ).to_csv(p_thz, index=False)
+    prop_thz = _propose_rec(p_thz)
+    assert prop_thz["mode"] == "band_structure"
+    alt_y1 = prop_thz["alternatives"][0]["starter_config"]["panels"][0]["y1_axis"]
+    assert "eV" not in str(alt_y1)
+    assert alt_y1.get("unit") == "THz"
+
+    # 3. Precision for tiny bandgaps (0.25 µeV, 0.00002 eV) and tiny DOS ([0, 1e-7, 2e-7])
+    fig_uev = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "energy_reference": "fermi_relative",
+            "energy_unit": "µeV",
+            "k": [0.0, 0.5, 1.0],
+            "bands": [[-0.2, -0.1, -0.2], [0.2, 0.15, 0.2]],
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 1}, "cbm": {"band": 1, "row": 1}},
+            "dos": {
+                "energy": [-0.3, 0.0, 0.3],
+                "series": [{"name": "Total", "values": [0.0, 1e-7, 2e-7]}],
+            },
+        }
+    )
+    assert abs(fig_uev.summary_metrics["bandgap"] - 0.25) < 1e-12
+    assert abs(fig_uev.summary_metrics["bandgap_ev"] - 2.5e-7) < 1e-15
+    dos_xlim = fig_uev.panels[1].x_axis.limits
+    assert dos_xlim is not None and dos_xlim[1] > dos_xlim[0] and dos_xlim[1] > 2.0e-7
+
+    fig_tiny_ev = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "energy_reference": "fermi_relative",
+            "energy_unit": "eV",
+            "k": [0.0, 0.5, 1.0],
+            "bands": [[-1e-5, -1e-5, -1e-5], [1e-5, 1e-5, 1e-5]],
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 1}, "cbm": {"band": 1, "row": 1}},
+        }
+    )
+    assert abs(fig_tiny_ev.summary_metrics["bandgap"] - 2e-5) < 1e-12
+    gap_txt = [g.label for g in fig_tiny_ev.panels[0].guides if g.kind == "span_v"]
+    assert gap_txt and "0.00 eV" not in gap_txt[0] and "2e-05" in gap_txt[0]
+
+    # 4. Offset shared axis [1e9, 1e9+2] rejects 1e9+1.75 vs 1e9+1, and close distinct tick labels (5e-10) -> indirect gap
+    p_hi1 = cg.PanelSpec(
+        panel_id="h1",
+        row=0,
+        col=0,
+        x_axis=cg.AxisSpec(which="x", limits=(1e9, 1e9 + 2.0), tick_positions=[1e9, 1e9 + 1.0, 1e9 + 2.0]),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 1.0)),
+        layers=[cg.LayerSpec(layer_id="l1", mark="line_scatter", series=[cg.SeriesSpec(name="a", x=[1e9, 1e9 + 2.0], y=[0.1, 0.9])])],
+    )
+    p_hi2 = cg.PanelSpec(
+        panel_id="h2",
+        row=1,
+        col=0,
+        x_axis=cg.AxisSpec(which="x", limits=(1e9, 1e9 + 2.0), tick_positions=[1e9, 1e9 + 1.75, 1e9 + 2.0]),
+        y1_axis=cg.AxisSpec(which="y1", limits=(0.0, 1.0)),
+        layers=[cg.LayerSpec(layer_id="l2", mark="line_scatter", series=[cg.SeriesSpec(name="b", x=[1e9, 1e9 + 2.0], y=[0.2, 0.8])])],
+    )
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        ls.solve_figure_layout_inches(
+            cg.FigureSpec(
+                title="BigOffset",
+                mode="chart_grammar",
+                nrows=2,
+                ncols=1,
+                panels=[p_hi1, p_hi2],
+                layout=cg.LayoutSpec(type="grid", nrows=2, ncols=1, share_x="all"),
+            ),
+            ot.resolve_runtime_spec("style_publication_minimal"),
+        )
+
+    with pytest.raises(ValueError, match="lies outside limits"):
+        cg.AxisSpec(which="x", limits=(0.0, 1e-12), tick_positions=[0.0, 1e-8])
+
+    fig_close_sym = cg.compile_config_to_figure_spec(
+        {
+            "mode": "band_structure",
+            "energy_reference": "fermi_relative",
+            "k": [0.0, 5e-10, 1e-9],
+            "bands": [[-0.2, -0.5, -0.4], [0.8, 0.5, 0.9]],
+            "k_path": {"tick_positions": [0.0, 5e-10, 1e-9], "tick_labels": ["Γ", "M", "K"]},
+            "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 0}, "cbm": {"band": 1, "row": 1}},
+        }
+    )
+    assert fig_close_sym.summary_metrics["direct_gap"] is False
+    assert fig_close_sym.summary_metrics["gap_type"] == "indirect"
+
+    # 5. Strict integer checks reject floats (1.9) and bools (True) for break_before_rows & gap rows
+    for bad_br in ([1.9], [True]):
+        with pytest.raises(ValueError):
+            cg.compile_config_to_figure_spec(
+                {
+                    "mode": "band_structure",
+                    "energy_reference": "fermi_relative",
+                    "k": [0.0, 0.5, 1.0, 1.5],
+                    "bands": [[-1.0, -0.5, 0.2, 0.8]],
+                    "k_path": {"break_before_rows": bad_br},
+                }
+            )
+        with pytest.raises(ValueError):
+            cg.compile_config_to_figure_spec(
+                {
+                    "mode": "chart_grammar",
+                    "panels": [
+                        {
+                            "panel_id": "p",
+                            "layers": [{"mark": "line_scatter", "series": [{"name": "s", "x": [0, 1, 2], "y": [0, 1, 2], "break_before_rows": bad_br}]}],
+                        }
+                    ],
+                }
+            )
+    for bad_row in (1.9, True):
+        with pytest.raises(ValueError):
+            cg.compile_config_to_figure_spec(
+                {
+                    "mode": "band_structure",
+                    "energy_reference": "fermi_relative",
+                    "k": [0.0, 0.5, 1.0],
+                    "bands": [[-1.0, -0.5, -1.0], [1.0, 0.8, 1.0]],
+                    "gap": {"mode": "explicit", "vbm": {"band": 0, "row": 0}, "cbm": {"band": 1, "row": bad_row}},
+                }
+            )
+
+    # 6. Serial path (<6 curves) enforces supports_missing_row_line_break capability check
+    monkeypatch.setattr(ornd.ob, "activate_layer", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        oc,
+        "get_session_capabilities",
+        lambda: type("Caps", (), {"supports_missing_row_line_break": False, "supports_grouped_line_plotxy": True})(),
+    )
+    ser_brk_layer = cg.LayerSpec(
+        layer_id="l_brk",
+        mark="line_scatter",
+        series=[cg.SeriesSpec(name="s1", x=[0.0, 1.0, 1.0, 2.0], y=[0.0, 1.0, 2.0, 3.0], break_before_rows=[2])],
+    )
+    with pytest.raises(RuntimeError, match="ERR_ORIGIN_CAPABILITY"):
+        ornd._plot_layer_into_glayer(
+            op=object(),
+            gp=type("GP", (), {"name": "G1"})(),
+            gl=object(),
+            layer_num_1based=1,
+            layer=ser_brk_layer,
+            wb=type("WB", (), {"add_sheet": lambda self, nm: type("WS", (), {"name": nm})()})(),
+            used_sheets={"Seed"},
+            panel=cg.PanelSpec(panel_id="p", layers=[ser_brk_layer]),
+            pal_tmp_dir=tmp_path,
+        )
+
+    # 7. Non-zero vertical fill_baseline (`fill_axis="y", fill_baseline=5.0`) works in BOTH native renderer AND offline plotter + offline dual-Y custom ticks
+    monkeypatch.setattr(
+        oc,
+        "get_session_capabilities",
+        lambda: type("Caps", (), {"supports_missing_row_line_break": True, "supports_grouped_line_plotxy": True})(),
+    )
+    captured_cols: list[tuple[int, str, list[float]]] = []
+    captured_fills: list[dict[str, Any]] = []
+
+    class _MockPlot:
+        def __init__(self, coly: int):
+            self.coly = coly
+            self.color = None
+            self.transparency = 0
+
+        def set_fill_area(self, **kw):
+            captured_fills.append({"coly": self.coly, **kw})
+
+    class _MockWS:
+        def __init__(self, nm: str):
+            self.name = nm
+            self.cols = 0
+
+        def from_list(self, idx, vals, lname="", axis="Y"):
+            captured_cols.append((idx, lname, list(vals)))
+
+        def cols_axis(self, s):
+            pass
+
+    class _MockGL2:
+        def __init__(self):
+            self._plots: list[_MockPlot] = []
+
+        def add_plot(self, wks, coly=0, colx=0, colyerr=-1, type="l"):
+            p = _MockPlot(coly)
+            self._plots.append(p)
+            return p
+
+        def plot_list(self):
+            return list(self._plots)
+
+        def lt_exec(self, cmd):
+            pass
+
+    monkeypatch.setattr(ornd.ob, "_hex_to_origin_color", lambda op, hx: hx)
+    vf_layer = cg.LayerSpec(
+        layer_id="l_vf",
+        mark="line_scatter",
+        series=[
+            cg.SeriesSpec(
+                name="sig",
+                x=[0.0, 1.0, 2.0],
+                y=[6.0, 8.0, 7.0],
+                fill_to_baseline=True,
+                fill_axis="y",
+                fill_baseline=5.0,
+                fill_alpha=0.3,
+            )
+        ],
+    )
+    ornd._plot_layer_into_glayer(
+        op=object(),
+        gp=type("GP", (), {"name": "GVF"})(),
+        gl=_MockGL2(),
+        layer_num_1based=1,
+        layer=vf_layer,
+        wb=type("WB", (), {"add_sheet": lambda self, nm: _MockWS(nm)})(),
+        used_sheets={"Seed"},
+        panel=cg.PanelSpec(panel_id="p", layers=[vf_layer]),
+        pal_tmp_dir=tmp_path,
+    )
+    base_cols = [vals for _i, nm, vals in captured_cols if nm.endswith("_FillBaseY")]
+    assert base_cols == [[5.0, 5.0, 5.0]]
+    assert any(f.get("type") == 9 for f in captured_fills)
+
+    # Offline plotter: vertical fill_baseline=5.0 AND right-axis custom ticks on dual-Y
+    fig_off = cg.compile_config_to_figure_spec(
+        {
+            "mode": "chart_grammar",
+            "title": "Offline_VFill_DualY_Ticks",
+            "output_dir": str(tmp_path / "off_out"),
+            "panels": [
+                {
+                    "panel_id": "p1",
+                    "align_zero": False,
+                    "x_axis": {"label": "X", "limits": [0.0, 2.0]},
+                    "y_axis": {"label": "Y1", "limits": [0.0, 10.0]},
+                    "y2_axis": {
+                        "label": "Y2",
+                        "limits": [0.0, 4.0],
+                        "tick_positions": [0.0, 1.5, 4.0],
+                        "tick_labels": ["0", "Mid", "Max"],
+                    },
+                    "layers": [
+                        {
+                            "mark": "line_scatter",
+                            "y_axis": "y1",
+                            "series": [
+                                {
+                                    "name": "Curve1",
+                                    "x": [0.0, 1.0, 2.0],
+                                    "y": [6.0, 8.0, 7.0],
+                                    "fill_to_baseline": True,
+                                    "fill_axis": "y",
+                                    "fill_baseline": 5.0,
+                                }
+                            ],
+                        },
+                        {
+                            "mark": "line_scatter",
+                            "y_axis": "y2",
+                            "series": [{"name": "Curve2", "x": [0.0, 1.0, 2.0], "y": [0.5, 2.0, 3.5]}],
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+    import matplotlib.axes
+    import matplotlib.axis
+
+    fill_calls: list[Any] = []
+    loc_calls: list[list[float]] = []
+    fmt_calls: list[list[str]] = []
+    orig_fb = matplotlib.axes.Axes.fill_between
+    orig_sml = matplotlib.axis.YAxis.set_major_locator
+    orig_smf = matplotlib.axis.YAxis.set_major_formatter
+
+    def _spy_fb(self, x, y1, y2=0, *a, **kw):
+        fill_calls.append((y1, y2))
+        return orig_fb(self, x, y1, y2, *a, **kw)
+
+    def _spy_sml(self, locator):
+        if hasattr(locator, "locs"):
+            loc_calls.append([float(v) for v in locator.locs])
+        return orig_sml(self, locator)
+
+    def _spy_smf(self, formatter):
+        if hasattr(formatter, "seq"):
+            fmt_calls.append([str(v) for v in formatter.seq])
+        return orig_smf(self, formatter)
+
+    monkeypatch.setattr(matplotlib.axes.Axes, "fill_between", _spy_fb)
+    monkeypatch.setattr(matplotlib.axis.YAxis, "set_major_locator", _spy_sml)
+    monkeypatch.setattr(matplotlib.axis.YAxis, "set_major_formatter", _spy_smf)
+    prev_out = plotter.render_figure_spec_offline_preview(fig_off, tmp_path / "off_out")
+    assert Path(prev_out["qa_preview_jpg"]).is_file()
+    assert any((isinstance(a, (int, float)) and float(a) == 5.0) for a, _b in fill_calls)
+    assert [0.0, 1.5, 4.0] in loc_calls
+    assert ["0", "Mid", "Max"] in fmt_calls

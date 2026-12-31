@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -2345,6 +2346,63 @@ def _sha256_file_mcp(path: Path) -> str:
     return h.hexdigest()
 
 
+def _stage_verified_opju_copy(
+    src: Path,
+    stage_dir: Path,
+    *,
+    expected_sha256: Optional[str] = None,
+    label: str = "source project",
+) -> Tuple[Path, str]:
+    """Single-pass symlink-checked copy + SHA-256 verification into a private per-call staging file."""
+    _assert_no_symlink_components(src, label)
+    safe_lbl = re.sub(r"[^A-Za-z0-9_]+", "_", label).strip("_")[:24] or "src"
+    staged_dst = stage_dir / f"{safe_lbl}_{uuid.uuid4().hex[:8]}{src.suffix.lower()}"
+    in_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    out_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    h = hashlib.sha256()
+    try:
+        fd_in = os.open(str(src), in_flags)
+    except OSError as exc:
+        raise McpToolError("ERR_SOURCE_NOT_FOUND", f"cannot open {label}: {exc}") from exc
+    staged_created = False
+    try:
+        st = os.fstat(fd_in)
+        if not stat.S_ISREG(st.st_mode):
+            raise McpToolError("ERR_SOURCE_NOT_FOUND", f"{label} is not a regular file")
+        fd_out = os.open(str(staged_dst), out_flags, 0o600)
+        staged_created = True
+        with os.fdopen(fd_in, "rb") as fin, os.fdopen(fd_out, "wb") as fout:
+            fd_in = -1
+            for chunk in iter(lambda: fin.read(262144), b""):
+                h.update(chunk)
+                fout.write(chunk)
+    except Exception:
+        if fd_in >= 0:
+            try:
+                os.close(fd_in)
+            except OSError:
+                pass
+        if staged_created:
+            try:
+                staged_dst.unlink()
+            except OSError:
+                pass
+        raise
+    actual_sha = h.hexdigest().lower()
+    if expected_sha256 is not None:
+        exp_sha = str(expected_sha256).strip().lower()
+        if not exp_sha or not hmac.compare_digest(actual_sha, exp_sha):
+            try:
+                staged_dst.unlink()
+            except OSError:
+                pass
+            raise McpToolError(
+                "ERR_REVISION_TAMPERED",
+                f"{label} hash mismatch ({actual_sha[:12]} != {exp_sha[:12]})",
+            )
+    return staged_dst, actual_sha
+
+
 def _resolve_opju_source_arg(
     ws_root: Path,
     *,
@@ -2353,8 +2411,31 @@ def _resolve_opju_source_arg(
     workspace_id: str = "",
     revision: str = "",
     label_prefix: str = "",
+    stage_dir: Optional[Path] = None,
 ) -> Tuple[Path, str]:
-    """Resolve exactly one of `project_path`, `plot_job_id`, or `workspace_id` (+ optional `revision`) to a confined, ledger-verified `.opju/.opj`."""
+    staged_src, stem, _sha = _resolve_opju_source_staged(
+        ws_root,
+        project_path=project_path,
+        plot_job_id=plot_job_id,
+        workspace_id=workspace_id,
+        revision=revision,
+        label_prefix=label_prefix,
+        stage_dir=stage_dir,
+    )
+    return staged_src, stem
+
+
+def _resolve_opju_source_staged(
+    ws_root: Path,
+    *,
+    project_path: str = "",
+    plot_job_id: str = "",
+    workspace_id: str = "",
+    revision: str = "",
+    label_prefix: str = "",
+    stage_dir: Optional[Path] = None,
+) -> Tuple[Path, str, Optional[str]]:
+    """Resolve exactly one of `project_path`, `plot_job_id`, or `workspace_id` (+ optional `revision`) to a confined, ledger-verified `.opju/.opj`, optionally snapshotting via single-pass copy+hash into `stage_dir`."""
     pp = str(project_path or "").strip()
     pjid = str(plot_job_id or "").strip()
     wid_in = str(workspace_id or "").strip()
@@ -2368,7 +2449,10 @@ def _resolve_opju_source_arg(
         )
     if pp:
         src = _resolve_input_project(pp)
-        return src, Path(pp).stem
+        if stage_dir is not None:
+            staged, actual_sha = _stage_verified_opju_copy(src, stage_dir, label=f"{pfx}project")
+            return staged, Path(pp).stem, actual_sha
+        return src, Path(pp).stem, None
     if pjid:
         pjid = _validate_id(pjid, f"{pfx}plot_job_id")
         job_dir = _plots_root(ws_root) / pjid
@@ -2395,7 +2479,10 @@ def _resolve_opju_source_arg(
         if not cand.is_file():
             raise McpToolError("ERR_SOURCE_NOT_FOUND", f"plot job {pjid!r} .opju file is missing on disk")
         src = _assert_under_input_roots(str(cand))
-        return src, pjid
+        if stage_dir is not None:
+            staged, actual_sha = _stage_verified_opju_copy(src, stage_dir, label=f"{pfx}plot_job")
+            return staged, pjid, actual_sha
+        return src, pjid, None
     wid = _validate_id(wid_in, f"{pfx}workspace_id")
     ws_dir = _workspace_dir(wid, ws_root)
     _assert_no_symlink_components(ws_dir, "workspace directory")
@@ -2409,9 +2496,12 @@ def _resolve_opju_source_arg(
         raise McpToolError("ERR_WORKSPACE_CORRUPT", f"workspace {wid!r} metadata is unreadable: {exc}") from exc
     if not isinstance(wmeta, dict) or not isinstance(wmeta.get("revisions"), dict):
         raise McpToolError("ERR_WORKSPACE_CORRUPT", f"workspace {wid!r} metadata is malformed")
-    rev = _validate_rev(rev_in, f"{pfx}revision") if rev_in else str(wmeta.get("current_revision") or "").strip()
+    raw_rev = rev_in if rev_in else str(wmeta.get("current_revision") or "").strip()
+    if not raw_rev:
+        raise McpToolError("ERR_REVISION_MISSING", f"workspace {wid!r} has no current_revision")
+    rev = _validate_rev(raw_rev, f"{pfx}revision")
     revs_map = wmeta["revisions"]
-    if not rev or rev not in revs_map:
+    if rev not in revs_map:
         raise McpToolError("ERR_REVISION_MISSING", f"revision {rev!r} not found in workspace {wid!r}")
     rec = revs_map[rev]
     if not isinstance(rec, dict):
@@ -2431,25 +2521,34 @@ def _resolve_opju_source_arg(
     recorded_sha = str(rec.get("project_sha256") or "").strip().lower()
     if not recorded_sha:
         raise McpToolError("ERR_WORKSPACE_CORRUPT", f"revision {rev!r} ledger missing project_sha256")
+    man_rel = str(rec.get("manifest_rel") or "").strip()
+    man_sha = str(rec.get("manifest_sha256") or "").strip().lower()
+    if not man_rel or not man_sha:
+        raise McpToolError("ERR_WORKSPACE_CORRUPT", f"revision {rev!r} ledger missing manifest_rel or manifest_sha256")
+    if os.path.isabs(man_rel) or Path(man_rel).drive or ".." in man_rel.replace("\\", "/").split("/"):
+        raise McpToolError("ERR_WORKSPACE_CORRUPT", f"revision {rev!r} has invalid manifest_rel")
+    man_raw = ws_dir / man_rel
+    _assert_no_symlink_components(man_raw, "revision manifest")
+    man_real = man_raw.resolve()
+    if not _verify_real_under_root(man_real, rev_dir.resolve()) or not man_real.is_file():
+        raise McpToolError("ERR_REVISION_MISSING", f"revision {rev!r} manifest missing or outside revision directory")
+    if not hmac.compare_digest(_sha256_file_mcp(man_real).lower(), man_sha):
+        raise McpToolError("ERR_REVISION_TAMPERED", f"revision {rev!r} manifest hash mismatch")
+    if stage_dir is not None:
+        staged, actual_sha = _stage_verified_opju_copy(
+            src,
+            stage_dir,
+            expected_sha256=recorded_sha,
+            label=f"{pfx}revision_{rev}",
+        )
+        return staged, f"{wid}_{rev}", actual_sha
     actual_sha = _sha256_file_mcp(src).lower()
     if not hmac.compare_digest(actual_sha, recorded_sha):
         raise McpToolError(
             "ERR_REVISION_TAMPERED",
             f"revision {rev!r} project hash mismatch ({actual_sha[:12]} != {recorded_sha[:12]})",
         )
-    man_rel = str(rec.get("manifest_rel") or "").strip()
-    man_sha = str(rec.get("manifest_sha256") or "").strip().lower()
-    if man_rel and man_sha:
-        if os.path.isabs(man_rel) or Path(man_rel).drive or ".." in man_rel.replace("\\", "/").split("/"):
-            raise McpToolError("ERR_WORKSPACE_CORRUPT", f"revision {rev!r} has invalid manifest_rel")
-        man_raw = ws_dir / man_rel
-        _assert_no_symlink_components(man_raw, "revision manifest")
-        man_real = man_raw.resolve()
-        if not _verify_real_under_root(man_real, rev_dir.resolve()) or not man_real.is_file():
-            raise McpToolError("ERR_REVISION_MISSING", f"revision {rev!r} manifest missing or outside revision directory")
-        if not hmac.compare_digest(_sha256_file_mcp(man_real).lower(), man_sha):
-            raise McpToolError("ERR_REVISION_TAMPERED", f"revision {rev!r} manifest hash mismatch")
-    return src, f"{wid}_{rev}"
+    return src, f"{wid}_{rev}", actual_sha
 
 
 @server.tool(
@@ -2554,7 +2653,7 @@ def render_batch(
                 continue
             it_out = dict(it)
             cfg_key = str(Path(str(it_out.get("config") or "")).resolve()) if it_out.get("config") else ""
-            matched_idx = cfg_to_idx.get(cfg_key, -1) if cfg_key else idx
+            matched_idx = cfg_to_idx.get(cfg_key, -1) if cfg_key else -1
             if 0 <= matched_idx < len(item_dirs):
                 idir = item_dirs[matched_idx]
                 opju_abs = _resolve_opju_from_run_payload(idir, it_out)
@@ -2658,47 +2757,64 @@ def export_compose(
         if tag_size_pt is not None and (isinstance(tag_size_pt, bool) or not (4.0 <= float(tag_size_pt) <= 72.0)):
             raise McpToolError("ERR_INVALID_ARGUMENT", "tag_size_pt must be between 4 and 72 pt")
 
-        src, stem = _resolve_opju_source_arg(
-            ws_root,
-            project_path=project_path,
-            plot_job_id=plot_job_id,
-            workspace_id=workspace_id,
-            revision=revision,
-        )
         eid = _validate_id(eid_in, "export_id") if eid_in else f"compose_{uuid.uuid4().hex[:10]}"
         out_dir = eroot / eid
-        if out_dir.exists():
-            raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
-        _assert_no_symlink_components(out_dir, "export output directory")
-        out_dir.mkdir(parents=False, exist_ok=False)
-        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:48] or "composed_figure"
-        out_img = out_dir / f"{safe_stem}.{fmt}"
+        stage_dir = eroot / f".stage_compose_{uuid.uuid4().hex[:10]}"
+        out_dir_created = False
+        out_img: Optional[Path] = None
+        try:
+            with _native_lock(ws_root):
+                if out_dir.exists():
+                    raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
+                _assert_no_symlink_components(out_dir, "export output directory")
+                stage_dir.mkdir(parents=False, exist_ok=False)
+                src, stem, src_sha = _resolve_opju_source_staged(
+                    ws_root,
+                    project_path=project_path,
+                    plot_job_id=plot_job_id,
+                    workspace_id=workspace_id,
+                    revision=revision,
+                    stage_dir=stage_dir,
+                )
+                out_dir.mkdir(parents=False, exist_ok=False)
+                out_dir_created = True
+                safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:48] or "composed_figure"
+                out_img = out_dir / f"{safe_stem}.{fmt}"
 
-        cli_args = [
-            "export-compose",
-            str(src),
-            "-o",
-            str(out_img),
-            "--dpi",
-            str(dpi),
-            "--crop",
-            crop_m,
-            "--trim-pad-px",
-            str(trim_pad_px),
-            "--layout-backend",
-            backend,
-        ]
-        if ln:
-            cli_args.extend(["--layout-name", ln])
-        if width_mm is not None:
-            cli_args.extend(["--width-mm", str(float(width_mm))])
-        if tag_size_pt is not None:
-            cli_args.extend(["--tag-size-pt", str(float(tag_size_pt))])
-        if include_preview:
-            cli_args.append("--qa-preview")
+                cli_args = [
+                    "export-compose",
+                    str(src),
+                    "-o",
+                    str(out_img),
+                    "--dpi",
+                    str(dpi),
+                    "--crop",
+                    crop_m,
+                    "--trim-pad-px",
+                    str(trim_pad_px),
+                    "--layout-backend",
+                    backend,
+                ]
+                if src_sha:
+                    cli_args.extend(["--expected-src-sha256", src_sha])
+                if ln:
+                    cli_args.extend(["--layout-name", ln])
+                if width_mm is not None:
+                    cli_args.extend(["--width-mm", str(float(width_mm))])
+                if tag_size_pt is not None:
+                    cli_args.extend(["--tag-size-pt", str(float(tag_size_pt))])
+                if include_preview:
+                    cli_args.append("--qa-preview")
 
-        with _native_lock(ws_root):
-            payload = _run_cli(cli_args, use_persistent_worker=True)
+                payload = _run_cli(cli_args, use_persistent_worker=True)
+        except Exception:
+            if out_dir_created:
+                shutil.rmtree(out_dir, ignore_errors=True)
+            raise
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+        assert out_img is not None
 
         if payload.get("status") != "success":
             shutil.rmtree(out_dir, ignore_errors=True)
@@ -2811,69 +2927,109 @@ def sync_layout(
                 seen_vals.add(sv)
                 clean_pmap[sk] = sv
 
-        ref_src, _ = _resolve_opju_source_arg(
-            ws_root,
-            project_path=reference_project_path,
-            plot_job_id=reference_plot_job_id,
-            workspace_id=reference_workspace_id,
-            revision=reference_revision,
-            label_prefix="reference",
-        )
-        tgt_src, tgt_stem = _resolve_opju_source_arg(
-            ws_root,
-            project_path=target_project_path,
-            plot_job_id=target_plot_job_id,
-            workspace_id=target_workspace_id,
-            revision=target_revision,
-            label_prefix="target",
-        )
-
         eid = _validate_id(eid_in, "export_id") if eid_in else f"sync_{uuid.uuid4().hex[:10]}"
         out_dir = eroot / eid
-        if out_dir.exists():
-            raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
-        _assert_no_symlink_components(out_dir, "export output directory")
-        out_dir.mkdir(parents=False, exist_ok=False)
-        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tgt_stem).strip("._-")[:44] or "synced_layout"
-        out_opju = out_dir / f"{safe_stem}_synced.opju"
-        out_tif = out_dir / f"{safe_stem}_synced.tif"
+        stage_dir = eroot / f".stage_sync_{uuid.uuid4().hex[:10]}"
+        out_dir_created = False
+        out_opju: Optional[Path] = None
+        out_tif: Optional[Path] = None
+        try:
+            with _native_lock(ws_root):
+                if out_dir.exists():
+                    raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
+                _assert_no_symlink_components(out_dir, "export output directory")
+                stage_dir.mkdir(parents=False, exist_ok=False)
+                ref_src, _, ref_sha = _resolve_opju_source_staged(
+                    ws_root,
+                    project_path=reference_project_path,
+                    plot_job_id=reference_plot_job_id,
+                    workspace_id=reference_workspace_id,
+                    revision=reference_revision,
+                    label_prefix="reference",
+                    stage_dir=stage_dir,
+                )
+                tgt_src, tgt_stem, tgt_sha = _resolve_opju_source_staged(
+                    ws_root,
+                    project_path=target_project_path,
+                    plot_job_id=target_plot_job_id,
+                    workspace_id=target_workspace_id,
+                    revision=target_revision,
+                    label_prefix="target",
+                    stage_dir=stage_dir,
+                )
+                out_dir.mkdir(parents=False, exist_ok=False)
+                out_dir_created = True
+                safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", tgt_stem).strip("._-")[:44] or "synced_layout"
+                out_opju = out_dir / f"{safe_stem}_synced.opju"
+                out_tif = out_dir / f"{safe_stem}_synced.tif"
 
-        cli_args = [
-            "sync-layout",
-            "--from",
-            str(ref_src),
-            "--to",
-            str(tgt_src),
-            "-o",
-            str(out_opju),
-            "--dpi",
-            str(dpi),
-            "--crop",
-            crop_m,
-        ]
-        if ln:
-            cli_args.extend(["--layout-name", ln])
-        if not sync_tags:
-            cli_args.append("--no-sync-tags")
-        if tag_size_pt is not None:
-            cli_args.extend(["--tag-size-pt", str(float(tag_size_pt))])
-        if clean_pmap is not None:
-            cli_args.extend(["--panel-map", json.dumps(clean_pmap, ensure_ascii=False)])
-        if export_tif:
-            cli_args.extend(["--export-tif", str(out_tif)])
+                cli_args = [
+                    "sync-layout",
+                    "--from",
+                    str(ref_src),
+                    "--to",
+                    str(tgt_src),
+                    "-o",
+                    str(out_opju),
+                    "--dpi",
+                    str(dpi),
+                    "--crop",
+                    crop_m,
+                ]
+                if ref_sha:
+                    cli_args.extend(["--expected-from-sha256", ref_sha])
+                if tgt_sha:
+                    cli_args.extend(["--expected-to-sha256", tgt_sha])
+                if ln:
+                    cli_args.extend(["--layout-name", ln])
+                if not sync_tags:
+                    cli_args.append("--no-sync-tags")
+                if tag_size_pt is not None:
+                    cli_args.extend(["--tag-size-pt", str(float(tag_size_pt))])
+                if clean_pmap is not None:
+                    cli_args.extend(["--panel-map", json.dumps(clean_pmap, ensure_ascii=False)])
+                if export_tif:
+                    cli_args.extend(["--export-tif", str(out_tif)])
 
-        with _native_lock(ws_root):
-            payload = _run_cli(cli_args, use_persistent_worker=True)
+                payload = _run_cli(cli_args, use_persistent_worker=True)
+        except Exception:
+            if out_dir_created:
+                opju_safe = (
+                    out_opju is not None
+                    and out_opju.exists()
+                    and not out_opju.is_symlink()
+                    and out_opju.is_file()
+                    and out_opju.stat().st_size > 0
+                )
+                if not opju_safe:
+                    shutil.rmtree(out_dir, ignore_errors=True)
+            raise
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
+        assert out_opju is not None and out_tif is not None
         ws_real = ws_root.resolve()
+        opju_on_disk = (
+            out_opju.exists()
+            and not out_opju.is_symlink()
+            and out_opju.is_file()
+            and out_opju.stat().st_size > 0
+        )
         if payload.get("status") != "success":
-            if bool(payload.get("opju_committed")) and out_opju.is_file():
-                # Preserve committed synced .opju even when post-commit TIFF export fails!
-                if export_tif and bool(payload.get("export_failed")) and out_tif.is_file():
+            if opju_on_disk:
+                # Atomically committed .opju on disk MUST survive worker crash, timeout, bad JSON, or TIFF export failure.
+                if export_tif and out_tif.exists() and not out_tif.is_symlink() and out_tif.is_file():
                     try:
                         out_tif.unlink()
                     except OSError:
                         pass
+                for leftover in out_dir.iterdir():
+                    if leftover != out_opju and ".tmp" in leftover.name and leftover.is_file():
+                        try:
+                            leftover.unlink()
+                        except OSError:
+                            pass
+                payload["opju_committed"] = True
                 payload["export_id"] = eid
                 payload["output_opju_rel"] = out_opju.resolve().relative_to(ws_real).as_posix()
                 payload["partial_success"] = True
@@ -2956,41 +3112,56 @@ def export_ppt(
         if len(req_pages) > 64 or any(len(p) > 128 or "," in p or "\x00" in p for p in req_pages):
             raise McpToolError("ERR_INVALID_ARGUMENT", "pages must contain bounded Origin page names without commas")
 
-        src, stem = _resolve_opju_source_arg(
-            ws_root,
-            project_path=pp,
-            plot_job_id=pjid,
-            workspace_id=wid_in,
-            revision=rev_in,
-        )
-
-        tpl_resolved: Optional[Path] = None
-        if tpl_in:
-            tpl_resolved = _resolve_input_file(
-                tpl_in,
-                allowed_exts=frozenset({".pptx", ".potx"}),
-                label="template_path",
-            )
-
         eid = _validate_id(eid_in, "export_id") if eid_in else f"ppt_{uuid.uuid4().hex[:10]}"
         out_dir = eroot / eid
-        if out_dir.exists():
-            raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
-        _assert_no_symlink_components(out_dir, "export output directory")
-        out_dir.mkdir(parents=True, exist_ok=False)
-        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:48] or "origin_figures"
-        out_pptx = out_dir / f"{safe_stem}.pptx"
+        stage_dir = eroot / f".stage_ppt_{uuid.uuid4().hex[:10]}"
+        out_dir_created = False
+        out_pptx: Optional[Path] = None
+        try:
+            with _native_lock(ws_root):
+                if out_dir.exists():
+                    raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
+                _assert_no_symlink_components(out_dir, "export output directory")
+                stage_dir.mkdir(parents=False, exist_ok=False)
+                src, stem, src_sha = _resolve_opju_source_staged(
+                    ws_root,
+                    project_path=pp,
+                    plot_job_id=pjid,
+                    workspace_id=wid_in,
+                    revision=rev_in,
+                    stage_dir=stage_dir,
+                )
+                tpl_resolved: Optional[Path] = None
+                if tpl_in:
+                    tpl_resolved = _resolve_input_file(
+                        tpl_in,
+                        allowed_exts=frozenset({".pptx", ".potx"}),
+                        label="template_path",
+                    )
+                out_dir.mkdir(parents=False, exist_ok=False)
+                out_dir_created = True
+                safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:48] or "origin_figures"
+                out_pptx = out_dir / f"{safe_stem}.pptx"
 
-        cli_args = ["export-ppt", str(src), "-o", str(out_pptx), "--slide-size", ssz, "--ppt-mode", pmode]
-        if pref_lay:
-            cli_args.append("--prefer-layout")
-        if req_pages:
-            cli_args.extend(["--pages", ",".join(req_pages)])
-        if tpl_resolved is not None:
-            cli_args.extend(["--template-pptx", str(tpl_resolved)])
+                cli_args = ["export-ppt", str(src), "-o", str(out_pptx), "--slide-size", ssz, "--ppt-mode", pmode]
+                if src_sha:
+                    cli_args.extend(["--expected-src-sha256", src_sha])
+                if pref_lay:
+                    cli_args.append("--prefer-layout")
+                if req_pages:
+                    cli_args.extend(["--pages", ",".join(req_pages)])
+                if tpl_resolved is not None:
+                    cli_args.extend(["--template-pptx", str(tpl_resolved)])
 
-        with _native_lock(ws_root):
-            payload = _run_cli(cli_args, use_persistent_worker=True)
+                payload = _run_cli(cli_args, use_persistent_worker=True)
+        except Exception:
+            if out_dir_created:
+                shutil.rmtree(out_dir, ignore_errors=True)
+            raise
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+        assert out_pptx is not None
 
         if payload.get("status") != "success":
             shutil.rmtree(out_dir, ignore_errors=True)

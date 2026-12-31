@@ -1067,11 +1067,16 @@ def solve_figure_layout_inches(
         ]
         if len(custom_pos_list) >= 2:
             ref_tp = custom_pos_list[0]
-            ref_tp_span = max(abs(max(ref_tp) - min(ref_tp)), max((abs(v) for v in ref_tp), default=0.0))
-            tp_abs_tol = 1e-12 * ref_tp_span
+            ref_tp_span = abs(max(ref_tp) - min(ref_tp))
+            ref_tp_max_mag = max((abs(v) for v in ref_tp), default=0.0)
+            tp_tol = (
+                max(1e-9 * ref_tp_span, 1e-14 * ref_tp_max_mag)
+                if ref_tp_span > 0.0
+                else max(1e-12, 1e-12 * ref_tp_max_mag)
+            )
             for tp_other in custom_pos_list[1:]:
                 if len(tp_other) != len(ref_tp) or any(
-                    not math.isclose(a, b, rel_tol=1e-9, abs_tol=tp_abs_tol)
+                    abs(a - b) > tp_tol
                     for a, b in zip(ref_tp, tp_other)
                 ):
                     raise ValueError(

@@ -2438,6 +2438,16 @@ def render_figure_spec_offline_preview(
                             alpha=float(getattr(s, "fill_alpha", None) or 0.22),
                             linewidth=0.0,
                         )
+                    elif bool(getattr(s, "fill_to_baseline", False)) and not (y_low_arr is not None and y_high_arr is not None):
+                        fb_y = float(getattr(s, "fill_baseline", None) if getattr(s, "fill_baseline", None) is not None else 0.0)
+                        target_ax.fill_between(
+                            xv,
+                            fb_y,
+                            yv,
+                            color=c_hex,
+                            alpha=float(getattr(s, "fill_alpha", None) or 0.22),
+                            linewidth=0.0,
+                        )
 
                     if mark == "scatter":
                         xv_s = xv[::stride] if stride else xv
@@ -2752,6 +2762,16 @@ def render_figure_spec_offline_preview(
                     ax2.tick_params(axis="y", colors=getattr(y2_spec, "color", "#111111"), direction=prev_tdir, length=prev_maj)
                     if str(getattr(y2_spec, "scale", "linear")).startswith("log"):
                         ax2.set_yscale("log")
+                    y2_tpos = getattr(y2_spec, "tick_positions", None)
+                    y2_tlbl = getattr(y2_spec, "tick_labels", None)
+                    if y2_tpos:
+                        from matplotlib.ticker import FixedFormatter, FixedLocator
+                        ax2.yaxis.set_major_locator(FixedLocator([float(v) for v in y2_tpos]))
+                        if y2_tlbl and len(y2_tlbl) == len(y2_tpos):
+                            ax2.yaxis.set_major_formatter(FixedFormatter([_clean_mpl_text(str(lbl)) for lbl in y2_tlbl]))
+                        ax2.minorticks_off()
+                    if getattr(y2_spec, "show_ticks", None) is False:
+                        ax2.tick_params(axis="y", right=False)
                     _apply_mpl_axis_limits_and_invert(
                         ax2, "y", getattr(y2_spec, "limits", None), bool(getattr(y2_spec, "invert", False))
                     )

@@ -800,15 +800,18 @@ _UNIT_TO_QUANTITY_LABEL: Dict[str, str] = {
 
 
 def _canonicalize_unit_key(raw_unit: Optional[str]) -> str:
+    """Canonicalize physical unit formatting while strictly preserving SI prefix case (e.g. `meV` != `MeV`)."""
     if not raw_unit:
         return ""
-    u = str(raw_unit).strip().lower()
+    u = str(raw_unit).strip()
     u = u.replace("·", " ").replace("⋅", " ").replace("µ", "u").replace("μ", "u")
     u = u.replace("⁻¹", "^-1").replace("⁻²", "^-2").replace("²", "^2").replace("³", "^3")
-    u = re.sub(r"\s+([a-z0-9_]+)\s*\^\s*-1\b", r"/\1", u)
-    u = re.sub(r"\s+([a-z0-9_]+)-1\b", r"/\1", u)
+    u = re.sub(r"\s+([A-Za-z0-9_]+)\s*\^\s*-1\b", r"/\1", u)
+    u = re.sub(r"\s+([A-Za-z0-9_]+)-1\b", r"/\1", u)
     u = re.sub(r"\s*/\s*", "/", u)
     u = re.sub(r"\s+", " ", u).strip()
+    if u.lower() in ("a.u.", "au", "arb. unit", "arb. units", "percent", "pct", "wt%", "at%", "vol%"):
+        return u.lower()
     return u
 
 
@@ -1004,8 +1007,8 @@ def _derive_group_y_axis(series_cols: List[Dict[str, Any]]) -> Tuple[str, Option
         if len(prefix) >= 2 and not prefix.isdigit():
             return prefix, shared_unit
 
-    if shared_ukey and shared_ukey in _UNIT_TO_QUANTITY_LABEL:
-        return _UNIT_TO_QUANTITY_LABEL[shared_ukey], shared_unit
+    if shared_ukey and shared_ukey.lower() in _UNIT_TO_QUANTITY_LABEL:
+        return _UNIT_TO_QUANTITY_LABEL[shared_ukey.lower()], shared_unit
 
     if len(labels) <= 2:
         joined = " / ".join(labels)
@@ -1204,10 +1207,30 @@ def _recommend_table_chart(
     if log_axes:
         advice.append("Consider log10 on " + ", ".join(log_axes) + " after checking units (kept linear by default).")
 
+    # Group Y series by case-preserving normalized physical unit BEFORE domain heuristics so mixed SI scales
+    # (`meV` vs `MeV`, `eV` vs `meV`) and error-bar-paired datasets are never collapsed onto one axis.
+    unit_order: List[str] = []
+    unit_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for c in ys:
+        _, _, ukey = _parse_header_label_unit(c["name"])
+        if ukey not in unit_buckets:
+            unit_order.append(ukey)
+            unit_buckets[ukey] = []
+        unit_buckets[ukey].append(c)
+    distinct_nonempty_units = [uk for uk in unit_order if uk]
+    incompatible_units = len(distinct_nonempty_units) >= 2
+
     # Wide electronic/phonon band-structure table heuristic:
-    # Monotonic numeric k-coordinate + >=4 band columns (or >=6 band-like columns) -> propose first-class `band_structure`
-    # instead of a 40-series rainbow `line_scatter` with generic numeric X ticks and legend explosion.
-    if (not category) and (not group) and len(ys) >= 4 and len(df) >= 15:
+    # Monotonic numeric k-coordinate + >=4 band columns (or >=6 band-like columns) with compatible units
+    # and no paired error columns -> propose first-class `band_structure`.
+    if (
+        (not category)
+        and (not group)
+        and (not incompatible_units)
+        and (not paired_err_records)
+        and len(ys) >= 4
+        and len(df) >= 15
+    ):
         _x_hdr_clean = str(x_name).strip()
         _k_explicit_hdr = bool(
             re.match(r"^(?:k_?dist|k_?path|k_?coord|k_?point|kpt|wave_?vector)\b", _x_hdr_clean, re.I)
@@ -1237,7 +1260,10 @@ def _recommend_table_chart(
                 _dn_cols = [c["name"] for c in ys if re.match(r"^(?:spin_?dn|spin_?down|dn|down)[_\-\s]?\d*$", str(c["name"]).strip(), re.I)]
                 _band_preset = style_preset or "style_semiconductor"
                 _band_js = js_norm or "nature_single_89mm"
-                _, _inferred_y_unit = _derive_group_y_axis(ys)
+                _inferred_y_lbl, _inferred_y_unit = _derive_group_y_axis(ys)
+                _alt_y1_ax: Dict[str, Any] = {"label": _inferred_y_lbl}
+                if _inferred_y_unit:
+                    _alt_y1_ax["unit"] = _inferred_y_unit
                 _band_cfg: Dict[str, Any] = {
                     "mode": "band_structure",
                     "title": path.stem,
@@ -1288,8 +1314,8 @@ def _recommend_table_chart(
                                 "panels": [
                                     {
                                         "panel_id": "panel_a",
-                                        "x_axis": {"label": x_name},
-                                        "y1_axis": {"label": "Energy (eV)"},
+                                        "x_axis": {"label": x_name, **({"unit": x_unit} if x_unit else {})},
+                                        "y1_axis": _alt_y1_ax,
                                         "layers": [
                                             {
                                                 "mark": "line_scatter",
@@ -1311,18 +1337,6 @@ def _recommend_table_chart(
                         "Optionally add a 'dos' block (energy + PDOS series or dos.input_file) for a coupled Band+PDOS figure.",
                     ],
                 }
-
-    # Group Y series by normalized physical unit to prevent incompatible units colliding on one Y axis
-    unit_order: List[str] = []
-    unit_buckets: Dict[str, List[Dict[str, Any]]] = {}
-    for c in ys:
-        _, _, ukey = _parse_header_label_unit(c["name"])
-        if ukey not in unit_buckets:
-            unit_order.append(ukey)
-            unit_buckets[ukey] = []
-        unit_buckets[ukey].append(c)
-    distinct_nonempty_units = [uk for uk in unit_order if uk]
-    incompatible_units = len(distinct_nonempty_units) >= 2
 
     def _build_series_items(cols_subset: List[Dict[str, Any]], strip_unit_from_name: bool) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
@@ -2866,11 +2880,21 @@ def _preload_grammar_config_data_impl(
                 )
             df_bv = df_b.reset_index(drop=True)
             primary_k = k_num.astype(float).to_numpy(dtype=float)
+            if not bool(np.all(np.isfinite(primary_k))):
+                raise ValueError(f"band_structure k-column '{k_col_name}' contains non-finite values.")
+            k_span_p = float(np.max(primary_k) - np.min(primary_k)) if primary_k.size else 0.0
+            k_mag_p = float(np.max(np.abs(primary_k))) if primary_k.size else 0.0
+            k_cmp_tol_p = max(1e-9 * k_span_p, 1e-14 * k_mag_p) if k_span_p > 0.0 else max(1e-12, 1e-12 * k_mag_p)
+
             if work_cfg.get("k") is None:
                 work_cfg["k"] = primary_k.tolist()
             else:
                 inline_k = np.asarray([float(v) for v in work_cfg["k"]], dtype=float)
-                if len(inline_k) != len(primary_k) or not bool(np.allclose(inline_k, primary_k, rtol=1e-9, atol=1e-12)):
+                if (
+                    len(inline_k) != len(primary_k)
+                    or not bool(np.all(np.isfinite(inline_k)))
+                    or (primary_k.size > 0 and float(np.max(np.abs(inline_k - primary_k))) > k_cmp_tol_p)
+                ):
                     raise ValueError(
                         "band_structure specifies both inline 'k' and 'input_file' with mismatched k-coordinates."
                     )
@@ -2882,6 +2906,7 @@ def _preload_grammar_config_data_impl(
                         continue
                     g_df = df_bv
                     g_k_col_exclude: Optional[Any] = k_col_name
+                    col_specs_g = g_it.get("cols") if g_it.get("cols") is not None else g_it.get("band_cols")
                     if g_it.get("file"):
                         g_df_raw = _load_plain_tabular_sheet_cached(
                             g_it["file"],
@@ -2895,19 +2920,54 @@ def _preload_grammar_config_data_impl(
                                 f"band_structure external group file {g_it['file']!r} row count ({len(g_df)}) "
                                 f"does not match primary k-path length ({len(primary_k)})."
                             )
-                        g_k_spec = g_it.get("k_col") if g_it.get("k_col") is not None else (k_col_name if k_col_name in g_df.columns else None)
-                        if g_k_spec is not None:
+                        resolved_explicit_g = (
+                            [tc.resolve_column(g_df, cs) for cs in col_specs_g]
+                            if col_specs_g is not None
+                            else None
+                        )
+                        g_k_spec = g_it.get("k_col")
+                        if g_k_spec is None and k_col_name in g_df.columns:
+                            g_k_spec = k_col_name
+                        if g_k_spec is None:
+                            if resolved_explicit_g is not None:
+                                unselected_g = [c for c in g_df.columns if c not in resolved_explicit_g]
+                                k_named_g = [
+                                    c
+                                    for c in unselected_g
+                                    if re.match(
+                                        r"^(?:k(?:_?dist|_?path|_?coord|_?point)?|kpt|wave_?vector|x|coord)\b",
+                                        str(c).strip(),
+                                        re.I,
+                                    )
+                                ]
+                                if k_named_g:
+                                    g_k_spec = k_named_g[0]
+                                elif unselected_g:
+                                    g_k_spec = unselected_g[0]
+                            elif len(g_df.columns) > 0:
+                                g_k_spec = g_df.columns[0]
+                        if g_k_spec is None:
+                            if not bool(g_it.get("assume_same_k", False)):
+                                raise ValueError(
+                                    f"band_structure external group file {g_it['file']!r} has no verifiable "
+                                    f"k-coordinate column matching '{k_col_name}'; specify 'k_col', include matching "
+                                    "k-coordinates, or set 'assume_same_k': true."
+                                )
+                            g_k_col_exclude = None
+                        else:
                             g_k_nm = tc.resolve_column(g_df, g_k_spec)
                             g_k_num = pd.to_numeric(g_df[g_k_nm], errors="coerce")
-                            if g_k_num.isna().any() or not bool(np.allclose(g_k_num.to_numpy(dtype=float), primary_k, rtol=1e-9, atol=1e-12)):
+                            g_k_arr = g_k_num.to_numpy(dtype=float)
+                            if (
+                                g_k_num.isna().any()
+                                or not bool(np.all(np.isfinite(g_k_arr)))
+                                or (primary_k.size > 0 and float(np.max(np.abs(g_k_arr - primary_k))) > k_cmp_tol_p)
+                            ):
                                 raise ValueError(
                                     f"band_structure external group file {g_it['file']!r} k-column '{g_k_nm}' "
                                     "does not match primary k-path coordinates point-by-point."
                                 )
                             g_k_col_exclude = g_k_nm
-                        else:
-                            g_k_col_exclude = None
-                    col_specs_g = g_it.get("cols") if g_it.get("cols") is not None else g_it.get("band_cols")
                     if col_specs_g is None:
                         col_specs_g = [c for c in g_df.columns if c != g_k_col_exclude]
                     g_dict: Dict[str, List[float]] = {}
@@ -2942,11 +3002,20 @@ def _preload_grammar_config_data_impl(
                 )
             df_dv = df_d.reset_index(drop=True)
             file_dos_e = e_num.astype(float).to_numpy(dtype=float)
+            if not bool(np.all(np.isfinite(file_dos_e))):
+                raise ValueError(f"band_structure dos energy column '{e_col_nm}' contains non-finite values.")
             if dos_blk.get("energy") is None:
                 dos_blk["energy"] = file_dos_e.tolist()
             else:
                 inline_dos_e = np.asarray([float(v) for v in dos_blk["energy"]], dtype=float)
-                if len(inline_dos_e) != len(file_dos_e) or not bool(np.allclose(inline_dos_e, file_dos_e, rtol=1e-9, atol=1e-12)):
+                de_span = float(np.max(file_dos_e) - np.min(file_dos_e)) if file_dos_e.size else 0.0
+                de_mag = float(np.max(np.abs(file_dos_e))) if file_dos_e.size else 0.0
+                de_tol = max(1e-9 * de_span, 1e-14 * de_mag) if de_span > 0.0 else max(1e-12, 1e-12 * de_mag)
+                if (
+                    len(inline_dos_e) != len(file_dos_e)
+                    or not bool(np.all(np.isfinite(inline_dos_e)))
+                    or (file_dos_e.size > 0 and float(np.max(np.abs(inline_dos_e - file_dos_e))) > de_tol)
+                ):
                     raise ValueError(
                         "band_structure dos specifies both inline 'energy' and 'input_file' with mismatched energy grids."
                     )
@@ -5470,6 +5539,7 @@ def main() -> None:
     p_ppt.add_argument("--insert-into", dest="insert_into", default=None, help="Optional existing framework .pptx to update in-place/copy-first (use with --slide)")
     p_ppt.add_argument("--slide", dest="slide_index", type=int, default=None, help="1-based slide index inside --insert-into/--template-pptx to replace figure while preserving title & captions")
     p_ppt.add_argument("--ppt-mode", dest="ppt_mode", choices=["origin_ole", "image_300dpi"], default="origin_ole", help="Embedding mode: editable Origin OLE (default) or lossless EMF-free 300 dpi image")
+    p_ppt.add_argument("--expected-src-sha256", dest="expected_src_sha256", default=None, help="Optional expected SHA-256 of source .opju verified on the copied working file")
     p_ppt.add_argument("--overwrite", dest="overwrite", action="store_true", default=False, help="Allow overwriting an existing output .pptx (backs up into _backups/)")
 
     p_expc = sub.add_parser(
@@ -5486,6 +5556,7 @@ def main() -> None:
     p_expc.add_argument("--tag-size-pt", dest="tag_size_pt", type=float, default=None, help="Optional physical font size override (pt) for (a)-(f) panel tags")
     p_expc.add_argument("--layout-backend", dest="layout_backend", choices=["auto", "emf_free_direct", "native_expgraph"], default="auto", help="Export backend (default: auto -> EMF-free direct GraphPage compositor)")
     p_expc.add_argument("--qa-preview", dest="qa_preview", action="store_true", default=False, help="Also save a <=960 px JPEG preview under _qa_previews/")
+    p_expc.add_argument("--expected-src-sha256", dest="expected_src_sha256", default=None, help="Optional expected SHA-256 of source .opju verified on the copied working file")
     p_expc.add_argument("--overwrite", dest="overwrite", action="store_true", default=False, help="Allow overwriting existing output image")
 
     p_sync = sub.add_parser(
@@ -5502,6 +5573,8 @@ def main() -> None:
     p_sync.add_argument("--export-tif", dest="export_tif", default=None, help="Optional output .tif path (or 'auto' for <output>.tif) to re-export via EMF-free compositor")
     p_sync.add_argument("--dpi", dest="dpi", type=int, default=300, help="Export DPI when --export-tif is set (default: 300)")
     p_sync.add_argument("--crop", dest="crop", choices=["tight_in_page", "page", "tight"], default="tight_in_page", help="Crop mode when --export-tif is set")
+    p_sync.add_argument("--expected-from-sha256", dest="expected_from_sha256", default=None, help="Optional expected SHA-256 of reference .opju verified on the copied working file")
+    p_sync.add_argument("--expected-to-sha256", dest="expected_to_sha256", default=None, help="Optional expected SHA-256 of target .opju verified on the copied working file")
     p_sync.add_argument("--overwrite", dest="overwrite", action="store_true", default=False, help="Allow overwriting target .opju / export .tif (backs up into _backups/)")
 
     sub.add_parser("list-modes", help="List all supported pipeline & declarative chart grammar modes")
@@ -5731,6 +5804,7 @@ def main() -> None:
                 insert_into_pptx=getattr(args, "insert_into", None),
                 slide_index=getattr(args, "slide_index", None),
                 ppt_mode=str(getattr(args, "ppt_mode", "origin_ole") or "origin_ole"),
+                expected_src_sha256=getattr(args, "expected_src_sha256", None),
             )
         elif args.cmd == "export-compose":
             out = origin_renderer.export_compose_opju(
@@ -5745,6 +5819,7 @@ def main() -> None:
                 layout_backend=str(getattr(args, "layout_backend", "auto") or "auto"),
                 make_qa_preview=bool(getattr(args, "qa_preview", False)),
                 overwrite=bool(getattr(args, "overwrite", False)),
+                expected_src_sha256=getattr(args, "expected_src_sha256", None),
             )
         elif args.cmd == "sync-layout":
             parsed_panel_map = _parse_sync_panel_map_arg(getattr(args, "panel_map", None))
@@ -5760,6 +5835,8 @@ def main() -> None:
                 dpi=int(getattr(args, "dpi", 300) or 300),
                 crop=str(getattr(args, "crop", "tight_in_page") or "tight_in_page"),
                 overwrite=bool(getattr(args, "overwrite", False)),
+                expected_ref_sha256=getattr(args, "expected_from_sha256", None),
+                expected_tgt_sha256=getattr(args, "expected_to_sha256", None),
             )
         elif args.cmd == "deploy":
             out = origin_builder.deploy_staged_batch(

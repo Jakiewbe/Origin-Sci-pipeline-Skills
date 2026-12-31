@@ -128,6 +128,53 @@ def test_roc_fill_top_model_and_parity_show_metrics():
     )
     assert "r2" not in bad_res_spec.summary_metrics
 
+    # metrics_reference='x' MUST reject non-identity y_fit != x so summary never contradicts plotted y - y_fit residuals
+    with pytest.raises(ValueError, match="metrics_reference='x'"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "show_metrics": True,
+                "metrics_reference": "x",
+                "x": [1.0, 2.0, 3.0],
+                "y": [1.0, 2.0, 3.0],
+                "y_fit": [2.0, 3.0, 4.0],
+            }
+        )
+
+    # Identical explicit y_residual on identity parity plot gives identical RMSE, MAE, R^2
+    par_base_cfg = {
+        "mode": "parity_residual_plot",
+        "show_metrics": True,
+        "metrics_reference": "x",
+        "x": [1.0, 2.0, 3.0, 4.0],
+        "y": [1.2, 1.9, 3.1, 3.8],
+        "y_fit": [1.0, 2.0, 3.0, 4.0],
+    }
+    s_imp = cg.compile_config_to_figure_spec(par_base_cfg)
+    s_exp = cg.compile_config_to_figure_spec({**par_base_cfg, "y_residual": [0.2, -0.1, 0.1, -0.2]})
+    assert s_imp.summary_metrics == s_exp.summary_metrics
+
+    # PR fill_top_model MUST NOT mix ROC-only fallback AUROC=1.0 against genuine PR AUPRC=0.8
+    pr_mixed_spec = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "pr",
+            "fill_top_model": True,
+            "models": [
+                {
+                    "name": "RealPR",
+                    "fpr": [0.0, 0.2, 1.0],
+                    "tpr": [0.0, 0.75, 1.0],
+                    "recall": [0.0, 0.5, 1.0],
+                    "precision": [1.0, 0.8, 0.6],
+                },
+                {"name": "RocOnly", "fpr": [0.0, 0.0, 1.0], "tpr": [0.0, 1.0, 1.0]},
+            ],
+        }
+    )
+    assert pr_mixed_spec.panels[0].layers[0].series[0].y_low is not None
+    assert pr_mixed_spec.panels[0].layers[0].series[1].y_low is None
+
 
 @pytest.mark.parametrize("item", build_part8_specs(), ids=lambda it: it["jpg"])
 def test_part8_cs_modern_specs_compile_cleanly(item):

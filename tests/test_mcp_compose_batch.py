@@ -76,7 +76,9 @@ def test_server_static_contracts_18_tools_and_safe_worker_routing():
         '"sync-layout"',
         '"run-batch"',
         "_STATIC_CLI_CACHE",
-        'payload.get("opju_committed")',
+        "opju_on_disk",
+        "_stage_verified_opju_copy",
+        '"--expected-src-sha256"',
         '"ERR_REVISION_TAMPERED"',
         "not (0 <= auto_heal <= 3)",
         "duplicate target panel key",
@@ -193,3 +195,243 @@ def test_mcp_propose_band_render_batch_and_guardrails(tmp_path: Path):
         assert text_payload(r_sl_dup)["error_code"] == "ERR_INVALID_ARGUMENT"
     finally:
         c.close()
+
+
+def _import_server_module_for_offline_tests():
+    """Import `integrations/originsci_mcp/server.py` directly even in a Python env without `mcp` installed."""
+    import importlib.util
+    import types
+
+    injected: dict[str, Any] = {}
+    need_stubs = importlib.util.find_spec("mcp") is None
+    if need_stubs:
+        class _TextContent:
+            def __init__(self, *, type: str = "text", text: str = ""):
+                self.type = type
+                self.text = text
+
+        class _CallToolResult:
+            def __init__(self, *, content: list[Any], is_error: bool = False):
+                self.content = content
+                self.is_error = is_error
+
+        class _Image:
+            def __init__(self, *, path: str = ""):
+                self.path = path
+
+            def to_image_content(self):
+                return {"type": "image", "path": self.path}
+
+        class _MCPServer:
+            def __init__(self, *a, **kw):
+                pass
+
+            def tool(self, *a, **kw):
+                def _dec(fn):
+                    return fn
+                return _dec
+
+            def resource(self, *a, **kw):
+                def _dec(fn):
+                    return fn
+                return _dec
+
+            def prompt(self, *a, **kw):
+                def _dec(fn):
+                    return fn
+                return _dec
+
+        mcp_mod = types.ModuleType("mcp")
+        types_mod = types.ModuleType("mcp.types")
+        types_mod.CallToolResult = _CallToolResult
+        types_mod.TextContent = _TextContent
+        srv_pkg = types.ModuleType("mcp.server")
+        mcpsrv_mod = types.ModuleType("mcp.server.mcpserver")
+        mcpsrv_mod.Image = _Image
+        mcpsrv_mod.MCPServer = _MCPServer
+        for k, v in (
+            ("mcp", mcp_mod),
+            ("mcp.types", types_mod),
+            ("mcp.server", srv_pkg),
+            ("mcp.server.mcpserver", mcpsrv_mod),
+        ):
+            injected[k] = sys.modules.get(k)
+            sys.modules[k] = v
+
+    if importlib.util.find_spec("pydantic") is None:
+        pyd_mod = types.ModuleType("pydantic")
+        pyd_mod.BaseModel = object
+        pyd_mod.ConfigDict = dict
+        pyd_mod.Field = lambda *a, **kw: None
+        injected["pydantic"] = sys.modules.get("pydantic")
+        sys.modules["pydantic"] = pyd_mod
+
+    try:
+        spec = importlib.util.spec_from_file_location("_test_originsci_mcp_server", SERVER_PY)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        for k, prev in injected.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+
+def test_sync_layout_preserves_committed_opju_on_worker_crash_timeout_and_bad_json(tmp_path: Path, monkeypatch):
+    import json as _json
+
+    srv = _import_server_module_for_offline_tests()
+    in_root = tmp_path / "inputs"
+    ws_root = tmp_path / "ws"
+    in_root.mkdir()
+    ws_root.mkdir()
+    (in_root / "ref.opju").write_bytes(b"REF_OPJU_BYTES_12345")
+    (in_root / "tgt.opju").write_bytes(b"TGT_OPJU_BYTES_67890")
+    monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
+
+    for idx, err_code in enumerate(("ERR_MCP_WORKER", "ERR_MCP_TIMEOUT", "ERR_MCP_BAD_CLI_OUTPUT")):
+        def _fake_run_cli(cli_args, **kw):
+            out_opju = Path(cli_args[cli_args.index("-o") + 1])
+            out_tif = Path(cli_args[cli_args.index("--export-tif") + 1])
+            out_opju.write_bytes(b"COMMITTED_SYNCED_OPJU_CONTENT")
+            out_tif.write_bytes(b"PARTIAL_CORRUPT_TIF")
+            return {"status": "error", "error_code": err_code, "detail": f"simulated {err_code}"}
+
+        monkeypatch.setattr(srv, "_run_cli", _fake_run_cli)
+        eid = f"sync-crash-{idx}"
+        res = srv.sync_layout(
+            reference_project_path="ref.opju",
+            target_project_path="tgt.opju",
+            export_tif=True,
+            export_id=eid,
+        )
+        pay = _json.loads(res.content[0].text)
+        assert res.is_error is True
+        assert pay["opju_committed"] is True
+        assert pay["partial_success"] is True
+        assert pay["export_id"] == eid
+        preserved = ws_root / pay["output_opju_rel"]
+        assert preserved.is_file()
+        assert preserved.read_bytes() == b"COMMITTED_SYNCED_OPJU_CONTENT"
+        assert not preserved.with_suffix(".tif").exists()
+
+    # Pre-commit failure (no .opju written) MUST clean up empty export directory
+    monkeypatch.setattr(srv, "_run_cli", lambda args, **kw: {"status": "error", "error_code": "ERR_MCP_WORKER"})
+    res_pre = srv.sync_layout(
+        reference_project_path="ref.opju",
+        target_project_path="tgt.opju",
+        export_id="sync-precommit-fail",
+    )
+    assert res_pre.is_error is True
+    assert not (ws_root / "_exports" / "sync-precommit-fail").exists()
+
+
+def test_revision_toctou_manifest_validation_and_native_hash_guards(tmp_path: Path, monkeypatch):
+    import hashlib
+    import json as _json
+
+    scripts_dir = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import origin_native_ops as ono
+
+    srv = _import_server_module_for_offline_tests()
+    in_root = tmp_path / "inputs"
+    ws_root = tmp_path / "ws"
+    in_root.mkdir()
+    ws_root.mkdir()
+    monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
+    monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
+
+    def _make_edit_ws(wid: str, *, cur_rev: str = "r0", rev_key: str = "r0", drop_man_sha: bool = False):
+        wdir = ws_root / wid
+        rdir = wdir / "revisions" / rev_key
+        rdir.mkdir(parents=True, exist_ok=True)
+        opju = rdir / "project.opju"
+        man = rdir / "manifest.json"
+        opju.write_bytes(b"VERIFIED_REVISION_OPJU_BYTES")
+        man.write_text('{"schema_version": 1}', encoding="utf-8")
+        p_sha = hashlib.sha256(opju.read_bytes()).hexdigest()
+        m_sha = hashlib.sha256(man.read_bytes()).hexdigest()
+        rec = {
+            "project_rel": f"revisions/{rev_key}/project.opju",
+            "project_sha256": p_sha,
+            "manifest_rel": f"revisions/{rev_key}/manifest.json",
+        }
+        if not drop_man_sha:
+            rec["manifest_sha256"] = m_sha
+        (wdir / "workspace.json").write_text(
+            _json.dumps({"schema_version": 1, "current_revision": cur_rev, "revisions": {rev_key: rec}}),
+            encoding="utf-8",
+        )
+        return opju, p_sha
+
+    # 1. Invalid default current_revision rejected by _validate_rev
+    _make_edit_ws("ws_badrev", cur_rev="../escape", rev_key="r0")
+    res_badrev = srv.export_compose(workspace_id="ws_badrev", export_id="ec-badrev")
+    assert res_badrev.is_error is True
+    assert _json.loads(res_badrev.content[0].text)["error_code"] == "ERR_INVALID_ARGUMENT"
+
+    # 2. Missing manifest_sha256 rejected (cannot silently skip manifest verification)
+    _make_edit_ws("ws_noman", drop_man_sha=True)
+    res_noman = srv.export_compose(workspace_id="ws_noman", export_id="ec-noman")
+    assert res_noman.is_error is True
+    assert _json.loads(res_noman.content[0].text)["error_code"] == "ERR_WORKSPACE_CORRUPT"
+
+    # 3. Single-pass staged copy isolates CLI from post-staging live revision replacement & passes expected SHA
+    live_opju, verified_sha = _make_edit_ws("ws_toctou")
+    seen_cli: dict[str, Any] = {}
+
+    def _inspect_cli(cli_args, **kw):
+        staged_p = Path(cli_args[1])
+        # Simulate adversarial overwrite of live revision file AFTER staging!
+        live_opju.write_bytes(b"TAMPERED_LIVE_BYTES_AFTER_STAGE")
+        seen_cli["staged_path"] = staged_p
+        seen_cli["staged_bytes"] = staged_p.read_bytes()
+        seen_cli["exp_sha"] = cli_args[cli_args.index("--expected-src-sha256") + 1]
+        out_p = Path(cli_args[cli_args.index("-o") + 1])
+        out_p.write_bytes(b"OK_TIF")
+        return {"status": "success"}
+
+    monkeypatch.setattr(srv, "_run_cli", _inspect_cli)
+    res_ok = srv.export_compose(workspace_id="ws_toctou", export_id="ec-toctou")
+    assert res_ok.is_error is False
+    assert seen_cli["staged_path"] != live_opju
+    assert seen_cli["staged_bytes"] == b"VERIFIED_REVISION_OPJU_BYTES"
+    assert seen_cli["exp_sha"] == verified_sha
+    assert not seen_cli["staged_path"].exists()  # private stage dir cleaned up!
+
+    # 4. Subsequent call sees tampered live revision inside _native_lock and rejects with ERR_REVISION_TAMPERED
+    res_tamp = srv.export_compose(workspace_id="ws_toctou", export_id="ec-tamp")
+    assert res_tamp.is_error is True
+    assert _json.loads(res_tamp.content[0].text)["error_code"] == "ERR_REVISION_TAMPERED"
+
+    # 5. Native ops reject working-copy SHA mismatch BEFORE launching OriginPro
+    ref_p = tmp_path / "ref_native.opju"
+    tgt_p = tmp_path / "tgt_native.opju"
+    ref_p.write_bytes(b"NATIVE_REF_1")
+    tgt_p.write_bytes(b"NATIVE_TGT_2")
+    r_ec = ono.export_compose_opju(ref_p, tmp_path / "out.tif", expected_src_sha256="0" * 64)
+    assert r_ec["status"] == "error" and r_ec["error_code"] == "ERR_REVISION_TAMPERED"
+    r_sl = ono.sync_compose_layout(ref_p, tgt_p, output_opju=tmp_path / "out.opju", expected_tgt_sha256="0" * 64)
+    assert r_sl["status"] == "error" and r_sl["error_code"] == "ERR_REVISION_TAMPERED"
+
+    # 6. render_batch missing `config` key does NOT assign positional item_id/opju_rel fallback
+    monkeypatch.setattr(
+        srv,
+        "_run_cli",
+        lambda args, **kw: {"status": "success", "items": [{"status": "success"}]},
+    )
+    res_rb = srv.render_batch(
+        configs=[{"mode": "line_scatter", "title": "A", "series": [{"name": "s", "x": [0, 1], "y": [0, 1]}]}],
+        batch_id="batch-no-cfg-key",
+        skip_origin=True,
+        auto_heal=0,
+    )
+    pay_rb = _json.loads(res_rb.content[0].text)
+    assert "item_id" not in pay_rb["items"][0]
+    assert "opju_rel" not in pay_rb["items"][0]

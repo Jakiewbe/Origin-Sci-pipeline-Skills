@@ -3363,6 +3363,9 @@ def _plot_layer_into_glayer(
         has_err_s = s.y_err is not None and len(s.y_err) == n_pts and any(abs(v) > 0 for v in s.y_err)
         has_band_s = s.y_low is not None and s.y_high is not None and len(s.y_low) == n_pts and len(s.y_high) == n_pts
         s_breaks = getattr(s, "break_before_rows", None)
+        if s_breaks:
+            if not bool(getattr(oc.get_session_capabilities(), "supports_missing_row_line_break", True)):
+                raise RuntimeError("ERR_ORIGIN_CAPABILITY: Active Origin version does not support missing-row line breaks.")
         if s_breaks and not categorical_linked_x and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in xv):
             pack_cols: List[List[Any]] = [xv, yv]
             if has_err_s:
@@ -3391,6 +3394,7 @@ def _plot_layer_into_glayer(
             "lo": None,
             "hfill_x": None,
             "hfill_y": None,
+            "vfill_y": None,
         }
         col_specs.append(("X", f"{s.name}_X", xv))
         c_map["y"] = len(col_specs)
@@ -3422,6 +3426,25 @@ def _plot_layer_into_glayer(
                 col_specs.append(("X", f"{s.name}_FillX", px_hf))
                 c_map["hfill_y"] = len(col_specs)
                 col_specs.append(("Y", f"{s.name}_FillY", py_hf))
+
+        want_vfill_const = (
+            str(getattr(s, "fill_axis", "y") or "y").strip().lower() == "y"
+            and getattr(s, "fill_baseline", None) is not None
+            and str(s.role or "").strip().lower() != "baseline"
+            and not has_band_s
+            and (
+                bool(getattr(s, "fill_to_baseline", False))
+                or (s.fill_alpha is not None and float(s.fill_alpha) > 0.0)
+            )
+        )
+        if want_vfill_const:
+            y0_vf = float(s.fill_baseline)  # type: ignore[arg-type]
+            vfill_vals = [
+                (float("nan") if (isinstance(v, float) and math.isnan(v)) else y0_vf)
+                for v in yv
+            ]
+            c_map["vfill_y"] = len(col_specs)
+            col_specs.append(("Y", f"{s.name}_FillBaseY", vfill_vals))
 
         series_col_map.append(c_map)
 
@@ -3547,6 +3570,8 @@ def _plot_layer_into_glayer(
             s_grp_tok = str(getattr(s, "stack_group", None) or "").strip().casefold()
             if b_ref_tok and b_ref_tok in baseline_by_name:
                 eff_b_xy = baseline_by_name[b_ref_tok]
+            elif c_map.get("vfill_y") is not None:
+                eff_b_xy = (col_x, int(c_map["vfill_y"]))  # type: ignore[arg-type]
             elif s_grp_tok and s_grp_tok in baseline_by_group:
                 eff_b_xy = baseline_by_group[s_grp_tok]
             else:
@@ -3562,7 +3587,15 @@ def _plot_layer_into_glayer(
                 p_main.set_fill_area(above=c_color, type=1, below=c_color)
             p_main.transparency = trans_b
         elif c_map["up"] is None and (not has_hfill_s) and s.fill_alpha is not None and s.fill_alpha > 0 and has_line:
-            p_main.set_fill_area(above=c_color, type=1, below=c_color)
+            if c_map.get("vfill_y") is not None:
+                p_vb_anch = gl.add_plot(wks, coly=int(c_map["vfill_y"]), colx=col_x, type="l")  # type: ignore[arg-type]
+                vb_anch_idx = len(gl.plot_list())
+                p_vb_anch.color = c_color
+                p_vb_anch.transparency = 100
+                gl.lt_exec(f"range rba = !{vb_anch_idx}; set rba -w 0;")
+                p_main.set_fill_area(above=c_color, type=9, below=c_color)
+            else:
+                p_main.set_fill_area(above=c_color, type=1, below=c_color)
             p_main.transparency = int(round((1.0 - float(s.fill_alpha)) * 100.0))
 
         # High-density scatter transparency (`volcano_plot` or >=150 points without connecting line)
@@ -4924,7 +4957,12 @@ def _apply_custom_quantitative_ticks(
         lbl_rng = f"[{wb.name}]{wks_tk.name}!B"
 
     ob.activate_layer(op, gp, layer_num_1based)
-    oc.set_axis_ticks_dataset(op, gp.name, layer_num_1based - 1, axis=ax_k, dataset_range=pos_rng)
+    ok_tk = oc.set_axis_ticks_dataset(op, gp.name, layer_num_1based - 1, axis=ax_k, dataset_range=pos_rng)
+    if not ok_tk:
+        raise RuntimeError(
+            f"ERR_ORIGIN_CUSTOM_TICKS_BIND_FAILED: Failed to bind dataset-backed custom ticks "
+            f"for {gp.name} layer {layer_num_1based} {ax_k}-axis ({pos_rng})."
+        )
 
     show_code = int(label_show_code)
     use_opp = bool(show_code & 2)
@@ -4971,7 +5009,12 @@ def _rebind_custom_quantitative_ticks(
             continue
         pos_rng, _lbl_rng, post_lt = rec
         ob.activate_layer(op, gp, layer_num_1based)
-        oc.set_axis_ticks_dataset(op, gname, layer_num_1based - 1, axis=ax_k, dataset_range=pos_rng)
+        ok_rb = oc.set_axis_ticks_dataset(op, gname, layer_num_1based - 1, axis=ax_k, dataset_range=pos_rng)
+        if not ok_rb:
+            raise RuntimeError(
+                f"ERR_ORIGIN_CUSTOM_TICKS_BIND_FAILED: Failed to rebind dataset-backed custom ticks "
+                f"for {gname} layer {layer_num_1based} {ax_k}-axis ({pos_rng})."
+            )
         if post_lt:
             gl.lt_exec(post_lt)
         rebound = True

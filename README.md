@@ -470,7 +470,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
 
 下面 13 组样图全部由无头 OriginPro 2024 用合成数据渲染。按字体分成两组：**Times New Roman（加粗小写 `(a), (b), ...`，拼版 1–5、8–9）** 和 **Arial（加粗大写 `A, B, ...`，拼版 6–7、10–13）**。
 
-其中 12 组由 `compose_figure` 在原生 `LayoutPage` 里按画框四边对齐拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`）。另有 1 组为 `model_sensitivity` 2×2 共享图例审计拼版。拼版 8–11 共 36 幅子图（含 4D 曲面与 L 型联动等 7 个新增图型），由 OpenCode（`opencode-go/deepseek-v4.1-flash`）通过 OriginSci MCP（`v0.2.0`）直接调 `validate_plot_config` 和 `render_plot` 生成；拼版 12–13 共 18 幅为面向 CS / LLM / 系统与算法的现代无衬线极简风示范（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代柱 + 95% CI 阴影带 + 增益阴影 ROC + 雷达真半透明面，全部仍为可双击编辑的原生 `.opju`）。全部通过视觉检查。
+其中 12 组由 `compose_figure` 在原生 `LayoutPage` 里按画框四边对齐拼合（`margin = 1.2 mm`、`gap = 1.6 / 2.0 mm`）。另有 1 组为 `model_sensitivity` 2×2 共享图例审计拼版。拼版 8–11 共 36 幅子图（含 4D 曲面与 L 型联动等 7 个新增图型），由 OpenCode（`opencode-go/deepseek-v4.1-flash`）通过 OriginSci MCP（`v0.2.0`）直接调 `validate_plot_config` 和 `render_plot` 生成；拼版 12–13 共 18 幅为面向 CS / LLM / 系统与算法的现代无衬线极简风示范（开放 L 轴 + 淡灰虚线网格 + 无粗黑边现代柱 + 95% CI 阴影带 + 增益阴影 ROC + 雷达真半透明面；展示拼版为画框对齐栅格版以控制仓库体积，各子图设 `build_opju: true` 即可输出曲线级可双击编辑的原生 `.opju`）。全部通过视觉检查。
 
 | 拼版 | 预设与标注规范 | 排布与物理尺寸（mm） | 覆盖主题 |
 | :--- | :--- | :---: | :--- |
@@ -623,7 +623,7 @@ python -B examples/discipline_gallery.py --out ./demo_native --only electrochem 
   <img src="assets/gallery/composite_arial_cs_neurips.jpg" alt="Arial modern NeurIPS/ICLR CS and LLM 9-panel composite plate A-I" width="96%" />
 </p>
 <p align="center">
-  <sub><strong>第 1 行</strong>：A. LLM 预训练收敛曲线与 95% CI 带（<code>chart_grammar</code>） · B. Scaling Law 幂律拟合与 95% CI（<code>xy_fit_and_band</code>） · C. 多基准无边现代分组柱（<code>bar_grouped_gradient</code>）<br/><strong>第 2 行</strong>：D. 幻觉检测 ROC + 增益阴影与最优阈值（<code>roc_pr_curve</code>） · E. 层级 CKA 表征相似度热图（<code>matrix_heatmap</code>） · F. 超参数 2D 灵敏度等高面（<code>contour_pseudocolor_2d</code>）<br/><strong>第 3 行</strong>：G. 推理引擎延迟分布小提琴与显著性（<code>stat_violin_raincloud</code>） · H. 量化前后精度变化哑铃图（<code>dumbbell_slope_plot</code>） · I. 大模型六维能力半透明雷达（<code>polar_radar_plot</code>）</sub>
+  <sub><strong>第 1 行</strong>：A. LLM 预训练收敛曲线与 95% CI 带（<code>chart_grammar</code>） · B. Scaling Law 对数计算量线性拟合与 95% CI（<code>xy_fit_and_band</code>） · C. 多基准无边现代分组柱（<code>bar_grouped_gradient</code>）<br/><strong>第 2 行</strong>：D. 幻觉检测 ROC + 增益阴影与最优阈值（<code>roc_pr_curve</code>） · E. 层级 CKA 表征相似度热图（<code>matrix_heatmap</code>） · F. 超参数 2D 灵敏度等高面（<code>contour_pseudocolor_2d</code>）<br/><strong>第 3 行</strong>：G. 推理引擎延迟分布小提琴与显著性（<code>stat_violin_raincloud</code>） · H. 量化前后精度变化哑铃图（<code>dumbbell_slope_plot</code>） · I. 大模型六维能力半透明雷达（<code>polar_radar_plot</code>）</sub>
 </p>
 
 <a id="plate-13"></a>
