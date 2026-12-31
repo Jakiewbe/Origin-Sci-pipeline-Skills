@@ -2064,10 +2064,34 @@ def _rewrite_paths_for_repro_in_place(
                     )
 
 
+_REPRO_STRIP_NESTED_KEYS = frozenset({
+    "_data_file_hydrated_key",
+    "_config_dir",
+    "_source_dir",
+    "_source_path",
+    "_normalized",
+    "_mcp_staged_sha256s",
+    "_mcp_verified_json_cache",
+})
+
+
+def _strip_nested_internal_keys_in_place(node: Any) -> None:
+    if isinstance(node, dict):
+        for k in list(node.keys()):
+            if k in _REPRO_STRIP_NESTED_KEYS:
+                node.pop(k, None)
+            else:
+                _strip_nested_internal_keys_in_place(node[k])
+    elif isinstance(node, list):
+        for item in node:
+            _strip_nested_internal_keys_in_place(item)
+
+
 def _build_portable_repro_config(cfg: Dict[str, Any], repro_dir: Path) -> Dict[str, Any]:
     """Create a self-contained reproducible config whose paths resolve cleanly from `repro_dir`."""
     orig_base = Path(cfg["_config_dir"]).resolve() if cfg.get("_config_dir") else None
     repro = copy.deepcopy({k: v for k, v in cfg.items() if not str(k).startswith("_")})
+    _strip_nested_internal_keys_in_place(repro)
     repro["output_dir"] = "./origin_native_out"
     _rewrite_paths_for_repro_in_place(repro, orig_base, repro_dir)
     return repro

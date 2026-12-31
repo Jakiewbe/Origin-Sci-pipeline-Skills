@@ -1906,6 +1906,28 @@ def test_round13_propose_hardlink_preset_strict_data_file_parity_and_posix_flock
     cli_sub_cfg: dict[str, Any] = {"_config_dir": str(in_root), "data_file": "sub_df/top_sub.json"}
     cg.hydrate_cfg_from_data_file(cli_sub_cfg)
     assert cli_sub_cfg["panels"][0]["layers"][0]["series"][0]["name"] == "SUB_REAL"
+    # Full chained CLI path (_load_preflight_config -> _preload_grammar_config_data -> compile_config_to_figure_spec)
+    # MUST be strictly idempotent and NEVER fail or fall back to root decoy `in_root/panel_layers.json`!
+    chain_cfg_p = in_root / "chain_sub_cfg.json"
+    chain_cfg_p.write_text(
+        _json.dumps({"title": "ChainSub", "output_dir": str(tmp_path / "o_chain_sub"), "data_file": "sub_df/top_sub.json"}),
+        encoding="utf-8",
+    )
+    ch_cfg, ch_mode, _ = rp._load_preflight_config(chain_cfg_p)
+    assert ch_mode == "chart_grammar"
+    ch_pre, ch_lt, _, _ = rp._preload_grammar_config_data(ch_cfg, [])
+    ch_fig = cg.compile_config_to_figure_spec(ch_pre, loaded_tables=ch_lt)
+    assert ch_fig.panels[0].layers[0].series[0].name == "SUB_REAL"
+    # Also verify no root decoy case (delete root decoy so any second-pass root lookup would raise FileNotFoundError!)
+    (in_root / "panel_layers.json").unlink()
+    ch_cfg2, _, _ = rp._load_preflight_config(chain_cfg_p)
+    ch_pre2, ch_lt2, _, _ = rp._preload_grammar_config_data(ch_cfg2, [])
+    ch_fig2 = cg.compile_config_to_figure_spec(ch_pre2, loaded_tables=ch_lt2)
+    assert ch_fig2.panels[0].layers[0].series[0].name == "SUB_REAL"
+    # Portable repro config must strip nested `_data_file_hydrated_key` (never leak host paths / break MCP)
+    repro_sub = rp._build_portable_repro_config(ch_cfg2, tmp_path / "o_chain_repro")
+    assert "_data_file_hydrated_key" not in repro_sub
+    assert "_data_file_hydrated_key" not in repro_sub["panels"][0]
 
     cyc_df = in_root / "cyc_panel.json"
     cyc_df.write_text(_json.dumps({"panels": [{"panel_id": "p1", "data_file": "cyc_panel.json"}]}), encoding="utf-8")

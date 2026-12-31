@@ -112,6 +112,7 @@ _FORBIDDEN_CONFIG_KEYS = frozenset({
     "_normalized",
     "_mcp_staged_sha256s",
     "_mcp_verified_json_cache",
+    "_data_file_hydrated_key",
 })
 _MAX_STYLE_JSON_DEPTH = 6
 _WIN_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")

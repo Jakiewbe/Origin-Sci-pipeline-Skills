@@ -11112,9 +11112,11 @@ def hydrate_cfg_from_data_file(
 
     panels_base_dir: Optional[Path] = None
     panels_seen: FrozenSet[str] = _visited or frozenset()
+    top_resolved_path: Optional[Path] = None
+    top_norm_key: Optional[str] = None
 
     def _hydrate_from_path(raw_df_val: Any, base_hint_cur: Optional[str | Path], depth_cur: int, seen_cur: FrozenSet[str]) -> None:
-        nonlocal panels_base_dir, panels_seen
+        nonlocal panels_base_dir, panels_seen, top_resolved_path, top_norm_key
         if not isinstance(raw_df_val, str) or not raw_df_val.strip():
             return
         if depth_cur >= 6:
@@ -11126,6 +11128,11 @@ def hydrate_cfg_from_data_file(
             p = Path(str(base_hint_cur)) / p
         p = p.resolve()
         p_norm_key = os.path.normcase(str(p))
+        if depth_cur == _depth and top_norm_key is None:
+            top_resolved_path = p
+            top_norm_key = p_norm_key
+            if work_cfg.get("_data_file_hydrated_key") == p_norm_key:
+                return
         if p_norm_key in seen_cur:
             raise ValueError(f"data_file contains a cyclic JSON reference: {p.name}")
 
@@ -11200,6 +11207,9 @@ def hydrate_cfg_from_data_file(
         _depth,
         _visited or frozenset(),
     )
+    if top_resolved_path is not None and top_norm_key is not None:
+        work_cfg["data_file"] = str(top_resolved_path)
+        work_cfg["_data_file_hydrated_key"] = top_norm_key
     raw_panels_h = work_cfg.get("panels")
     if isinstance(raw_panels_h, list):
         eff_panel_base = str(panels_base_dir) if panels_base_dir is not None else (work_cfg.get("_config_dir") or work_cfg.get("_source_dir"))
