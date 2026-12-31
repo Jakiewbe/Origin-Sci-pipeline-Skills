@@ -4965,6 +4965,29 @@ int sciorigin_set_axis_ticks_dataset(string strGraph, int nLayer0, int nAxisCode
     return ok ? 1 : 0;
 }
 
+int sciorigin_get_axis_ticks_dataset(string strGraph, int nLayer0, int nAxisCode)
+{
+    GraphPage gp(strGraph);
+    if (!gp.IsValid()) return -1;
+    GraphLayer gl = gp.Layers(nLayer0);
+    if (!gl.IsValid()) return -2;
+
+    Tree tr;
+    tr = gl.GetFormat(FPB_ALL, FOB_ALL, TRUE, TRUE);
+    TreeNode rt = tr.Root;
+    if (!rt.IsValid()) return -3;
+    TreeNode tnAx = (nAxisCode == 0) ? rt.GetNode("Axes").GetNode("X") : rt.GetNode("Axes").GetNode("Y");
+    if (!tnAx.IsValid()) return -4;
+    TreeNode tnSc = tnAx.GetNode("Scale");
+    if (!tnSc.IsValid()) return -5;
+    TreeNode tnInc = tnSc.GetNode("IncrementBy");
+    TreeNode tnDs = tnSc.GetNode("MajorTicksFromDataset");
+    LT_set_var("__so_gtk_inc", tnInc.IsValid() ? (double)tnInc.nVal : -1.0);
+    string sDs = tnDs.IsValid() ? tnDs.strVal : "";
+    LT_set_str("__so_gtk_ds$", sDs);
+    return 1;
+}
+
 int sciorigin_set_grobj_page_pct(string strGraph, int nLayer0, string strObj, double dLeftPct, double dPosXPct, double dYPct)
 {
     GraphPage gp(strGraph);
@@ -5702,6 +5725,37 @@ def set_axis_ticks_dataset(
         return bool(math.isfinite(rc) and int(round(rc)) == 1)
     except Exception:
         return False
+
+
+def get_axis_ticks_dataset(
+    op: Any,
+    graph_name: str,
+    layer_idx_0based: int,
+    *,
+    axis: str = "x",
+) -> Optional[Dict[str, Any]]:
+    """Read back native `Scale.IncrementBy` and `Scale.MajorTicksFromDataset` from a GraphLayer format tree."""
+    if not ensure_origin_c_bridge(op):
+        return None
+    ax_code = 0 if str(axis).strip().lower() == "x" else 1
+    try:
+        safe_gn = str(graph_name).replace('"', "")
+        set_lt_str_safe(op, "__so_gtk_ds$", "", quiet=True)
+        rc = lt_float_safe(
+            op,
+            f'sciorigin_get_axis_ticks_dataset("{safe_gn}", {int(layer_idx_0based)}, {ax_code})',
+        )
+        if not (math.isfinite(rc) and int(round(rc)) == 1):
+            return None
+        inc_by = int(round(lt_float_safe(op, "__so_gtk_inc", -1.0)))
+        ds_rng = get_lt_str_safe(op, "__so_gtk_ds$").strip()
+        try:
+            op.lt_exec("del -v __so_gtk_inc; del -vs __so_gtk_ds$;")
+        except Exception:
+            pass
+        return {"increment_by": inc_by, "dataset_range": ds_rng}
+    except Exception:
+        return None
 
 
 def is_2d_cartesian_layer(

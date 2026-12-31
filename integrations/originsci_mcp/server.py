@@ -1817,13 +1817,14 @@ def _write_file_exclusive_only(path: Path, text: str, *, allowed_root: Path) -> 
 
 
 class _OwnedPinnedFile:
-    """Kernel-handle-pinned exclusive file object with zero path-based unlink TOCTOU.
+    """Kernel-handle-pinned exclusive file object.
     - On Windows: created inside a pinned non-reparse parent chain via `CreateFileW(CREATE_NEW, FILE_SHARE_READ,
       FILE_FLAG_OPEN_REPARSE_POINT)`, verified under `allowed_root` via `GetFinalPathNameByHandleW` BEFORE writing,
       stepped down to a read-only `FILE_SHARE_READ` handle blocking concurrent write/rename/delete while readers
-      read normally, and deleted strictly by handle via `ReOpenFile(DELETE)` + `SetFileInformationByHandle(FileDispositionInfo)`.
-    - On POSIX: created exclusively via `O_NOFOLLOW` step-by-step `dir_fd`; never performs racy path-based `stat`+`unlink`
-      (OriginPro native staging is Windows-only; offline temp dirs rely on non-destructive empty-dir `rmdir` only).
+      read normally, re-verified by streaming SHA-256 directly through the final `FILE_SHARE_READ` handle, and deleted
+      strictly by handle via `ReOpenFile(DELETE)` + `SetFileInformationByHandle(FileDispositionInfo)` (zero unlink).
+    - On POSIX: created exclusively inside an owner-only (`0o700`) `O_NOFOLLOW` `dir_fd`, locked `0o400`, verified via
+      `lseek`+read SHA-256, and cleaned up deterministically via `dir_fd` + `(st_dev, st_ino)` + owner-dir checks.
     """
 
     def __init__(
@@ -1831,13 +1832,19 @@ class _OwnedPinnedFile:
         path: Path,
         *,
         win_handle: Optional[int] = None,
+        posix_fd: Optional[int] = None,
+        posix_dir_fd: Optional[int] = None,
+        posix_dev_ino: Optional[Tuple[int, int]] = None,
     ) -> None:
         self.path = path
         self._win_handle = win_handle
+        self._posix_fd = posix_fd
+        self._posix_dir_fd = posix_dir_fd
+        self._posix_dev_ino = posix_dev_ino
         self._closed = False
 
     def release_keep(self) -> None:
-        """Close the pinning handle while keeping the committed file on disk."""
+        """Close the pinning handle(s) while keeping the committed file on disk."""
         if self._closed:
             return
         self._closed = True
@@ -1845,9 +1852,21 @@ class _OwnedPinnedFile:
             k32 = _get_win32_k32()
             k32.CloseHandle(self._win_handle)
             self._win_handle = None
+        if self._posix_fd is not None:
+            try:
+                os.close(self._posix_fd)
+            except OSError:
+                pass
+            self._posix_fd = None
+        if self._posix_dir_fd is not None:
+            try:
+                os.close(self._posix_dir_fd)
+            except OSError:
+                pass
+            self._posix_dir_fd = None
 
     def delete_and_close(self) -> None:
-        """Atomically delete ONLY the exact Windows kernel file object we created (zero path-based unlink anywhere)."""
+        """Atomically delete ONLY the exact file object we created (Windows: handle disposition; POSIX: owner dir_fd + inode verified)."""
         if self._closed:
             return
         self._closed = True
@@ -1855,6 +1874,39 @@ class _OwnedPinnedFile:
             h_pin = self._win_handle
             self._win_handle = None
             _win32_delete_pinned_handle(h_pin)
+            return
+        p_fd = self._posix_fd
+        d_fd = self._posix_dir_fd
+        dev_ino = self._posix_dev_ino
+        self._posix_fd = None
+        self._posix_dir_fd = None
+        try:
+            if p_fd is not None and d_fd is not None and dev_ino is not None:
+                try:
+                    st_open = os.fstat(p_fd)
+                    st_dir = os.fstat(d_fd)
+                    owner_ok = (
+                        hasattr(os, "getuid")
+                        and st_dir.st_uid == os.getuid()
+                        and (st_dir.st_mode & 0o022) == 0
+                    )
+                    if owner_ok and (st_open.st_dev, st_open.st_ino) == dev_ino:
+                        st_ent = os.stat(self.path.name, dir_fd=d_fd, follow_symlinks=False)
+                        if (st_ent.st_dev, st_ent.st_ino) == dev_ino:
+                            os.unlink(self.path.name, dir_fd=d_fd)
+                except OSError as exc:
+                    sys.stderr.write(f"[originsci-mcp] warn: posix pinned cleanup failed for {self.path.name}: {exc}\n")
+        finally:
+            if p_fd is not None:
+                try:
+                    os.close(p_fd)
+                except OSError:
+                    pass
+            if d_fd is not None:
+                try:
+                    os.close(d_fd)
+                except OSError:
+                    pass
 
 
 _WIN32_K32_CACHE: Any = None
@@ -1898,6 +1950,21 @@ def _get_win32_k32() -> Any:
             wintypes.LPVOID,
         ]
         k32.WriteFile.restype = wintypes.BOOL
+        k32.SetFilePointerEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            wintypes.DWORD,
+        ]
+        k32.SetFilePointerEx.restype = wintypes.BOOL
+        k32.ReadFile.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        k32.ReadFile.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
         _WIN32_K32_CACHE = k32
@@ -1946,8 +2013,11 @@ def _create_pinned_exclusive_from_chunks(
     *,
     allowed_root: Path,
 ) -> Tuple[_OwnedPinnedFile, str]:
-    """Create `path` exclusively inside a pinned `allowed_root` parent chain, stream `chunks`, compute SHA-256, and return a kernel-pinned handle."""
+    """Create `path` exclusively inside a pinned `allowed_root` parent chain, stream `chunks`, lock read-only,
+    re-verify the exact final SHA-256 directly through the locked handle (closing any step-down write window), and
+    return the kernel-pinned handle + verified SHA-256."""
     h = hashlib.sha256()
+    total_written = 0
     root_real = allowed_root.resolve()
     with _pin_verified_parent_dir(path.parent, root_real, path.name) as posix_dfd:
         if os.name == "nt":
@@ -1978,12 +2048,15 @@ def _create_pinned_exclusive_from_chunks(
                 if err in (80, 183):
                     raise FileExistsError(f"file already exists: {path.name}")
                 raise OSError(f"CreateFileW failed for {path.name} (winerr={err})")
+            h_m1 = 0
+            h_pin = 0
             try:
                 _verify_win_handle_under_roots(int(h_w), (root_real,), path.name)
                 for chunk in chunks:
                     if not chunk:
                         continue
                     h.update(chunk)
+                    total_written += len(chunk)
                     mv = memoryview(chunk)
                     pos = 0
                     while pos < len(mv):
@@ -1994,18 +2067,52 @@ def _create_pinned_exclusive_from_chunks(
                         if nw.value <= 0:
                             raise OSError(f"short WriteFile for {path.name}")
                         pos += int(nw.value)
+                expected_sha = h.hexdigest().lower()
                 h_m1 = k32.ReOpenFile(h_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
                 if h_m1 == invalid_h or not h_m1:
+                    h_m1 = 0
                     raise OSError(f"ReOpenFile(step1) failed for {path.name} (winerr={ctypes.get_last_error()})")
                 k32.CloseHandle(h_w)
                 h_w = 0
                 h_pin = k32.ReOpenFile(h_m1, GENERIC_READ, FILE_SHARE_READ, 0)
                 if h_pin == invalid_h or not h_pin:
-                    _win32_delete_pinned_handle(h_m1)
+                    h_pin = 0
                     raise OSError(f"ReOpenFile(pin) failed for {path.name} (winerr={ctypes.get_last_error()})")
                 k32.CloseHandle(h_m1)
-                return _OwnedPinnedFile(path, win_handle=int(h_pin)), h.hexdigest().lower()
+                h_m1 = 0
+
+                # Post-pin cryptographic verification directly on the immutable FILE_SHARE_READ handle:
+                # Zero concurrent writers can exist once h_pin is open and h_m1 is closed; re-reading via h_pin
+                # mathematically proves ZERO bytes changed during the step-down transition.
+                _verify_win_handle_under_roots(int(h_pin), (root_real,), path.name)
+                new_pos = ctypes.c_int64(0)
+                if not k32.SetFilePointerEx(h_pin, 0, ctypes.byref(new_pos), 0):
+                    raise OSError(f"SetFilePointerEx failed for {path.name} (winerr={ctypes.get_last_error()})")
+                h_verify = hashlib.sha256()
+                total_read = 0
+                rbuf = ctypes.create_string_buffer(262144)
+                n_read = wintypes.DWORD(0)
+                while True:
+                    if not k32.ReadFile(h_pin, rbuf, len(rbuf), ctypes.byref(n_read), None):
+                        raise OSError(f"ReadFile verification failed for {path.name} (winerr={ctypes.get_last_error()})")
+                    nr = int(n_read.value)
+                    if nr == 0:
+                        break
+                    total_read += nr
+                    h_verify.update(rbuf.raw[:nr])
+                if total_read != total_written or not hmac.compare_digest(h_verify.hexdigest().lower(), expected_sha):
+                    raise McpToolError(
+                        "ERR_STAGED_FILE_TAMPERED",
+                        f"Pinned file '{path.name}' was modified during handle step-down transition.",
+                    )
+                ret_pin = int(h_pin)
+                h_pin = 0
+                return _OwnedPinnedFile(path, win_handle=ret_pin), expected_sha
             except Exception:
+                if h_pin:
+                    _win32_delete_pinned_handle(int(h_pin))
+                if h_m1:
+                    _win32_delete_pinned_handle(int(h_m1))
                 if h_w:
                     h_m_err = k32.ReOpenFile(h_w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)
                     k32.CloseHandle(h_w)
@@ -2013,13 +2120,15 @@ def _create_pinned_exclusive_from_chunks(
                         _win32_delete_pinned_handle(int(h_m_err))
                 raise
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path.name, flags, 0o600, dir_fd=posix_dfd)
+        dup_dfd: Optional[int] = None
         try:
             for chunk in chunks:
                 if not chunk:
                     continue
                 h.update(chunk)
+                total_written += len(chunk)
                 mv = memoryview(chunk)
                 written = 0
                 while written < len(mv):
@@ -2027,9 +2136,65 @@ def _create_pinned_exclusive_from_chunks(
                     if n <= 0:
                         raise OSError(f"short write for {path.name}")
                     written += n
-        finally:
-            os.close(fd)
-        return _OwnedPinnedFile(path), h.hexdigest().lower()
+            expected_sha = h.hexdigest().lower()
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o400)
+            os.lseek(fd, 0, os.SEEK_SET)
+            h_verify_p = hashlib.sha256()
+            total_read_p = 0
+            while True:
+                rb = os.read(fd, 262144)
+                if not rb:
+                    break
+                total_read_p += len(rb)
+                h_verify_p.update(rb)
+            if total_read_p != total_written or not hmac.compare_digest(h_verify_p.hexdigest().lower(), expected_sha):
+                raise McpToolError(
+                    "ERR_STAGED_FILE_TAMPERED",
+                    f"Pinned POSIX file '{path.name}' failed post-write digest verification.",
+                )
+            st_c = os.fstat(fd)
+            assert posix_dfd is not None
+            dup_dfd = os.dup(posix_dfd)
+            ret_fd = fd
+            fd = -1
+            ret_dfd = dup_dfd
+            dup_dfd = None
+            return (
+                _OwnedPinnedFile(
+                    path,
+                    posix_fd=ret_fd,
+                    posix_dir_fd=ret_dfd,
+                    posix_dev_ino=(st_c.st_dev, st_c.st_ino),
+                ),
+                expected_sha,
+            )
+        except Exception:
+            if dup_dfd is not None:
+                try:
+                    os.close(dup_dfd)
+                except OSError:
+                    pass
+            if fd >= 0:
+                try:
+                    if posix_dfd is not None:
+                        st_o = os.fstat(fd)
+                        st_d = os.fstat(posix_dfd)
+                        if (
+                            hasattr(os, "getuid")
+                            and st_d.st_uid == os.getuid()
+                            and (st_d.st_mode & 0o022) == 0
+                        ):
+                            st_e = os.stat(path.name, dir_fd=posix_dfd, follow_symlinks=False)
+                            if (st_e.st_dev, st_e.st_ino) == (st_o.st_dev, st_o.st_ino):
+                                os.unlink(path.name, dir_fd=posix_dfd)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
 
 
 def _create_pinned_exclusive_text(path: Path, text: str, *, allowed_root: Path) -> _OwnedPinnedFile:
@@ -2638,7 +2803,7 @@ def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> Call
         val_dir = plots_root / f"_val_{uuid.uuid4().hex[:10]}"
         pending_val_files: List[Tuple[Path, str]] = []
         sanitized_cfg = _sanitize_plot_config(config, job_dir=val_dir, pending_writes=pending_val_files)
-        val_dir.mkdir(parents=True, exist_ok=False)
+        val_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
         val_dir_created = True
         plots_root_real = plots_root.resolve()
         for p_dst, p_txt in pending_val_files:
@@ -2723,7 +2888,7 @@ def render_plot(
         sanitized_cfg = _sanitize_plot_config(config, job_dir=job_dir, pending_writes=pending_plot_files)
 
         try:
-            job_dir.mkdir(parents=False, exist_ok=False)
+            job_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
         except FileExistsError:
             raise McpToolError("ERR_JOB_EXISTS", f"plot job {jid!r} already exists; use a new job_id or omit it") from None
 
@@ -3153,7 +3318,7 @@ def render_batch(
             prepared_items.append((item_dir, sanitized_cfg, item_pending))
 
         try:
-            batch_dir.mkdir(parents=False, exist_ok=False)
+            batch_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
         except FileExistsError:
             raise McpToolError("ERR_JOB_EXISTS", f"batch {bid!r} already exists; use a new batch_id or omit it") from None
 
@@ -3163,7 +3328,7 @@ def render_batch(
         plots_root_real = plots_root.resolve()
         try:
             for item_dir, sanitized_cfg, item_pending in prepared_items:
-                item_dir.mkdir(parents=False, exist_ok=False)
+                item_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
                 item_dirs.append(item_dir)
                 for p_dst, p_txt in item_pending:
                     batch_pins.append(_create_pinned_exclusive_text(p_dst, p_txt, allowed_root=plots_root_real))
@@ -3373,7 +3538,7 @@ def export_compose(
                 if out_dir.exists():
                     raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
                 _assert_no_symlink_components(out_dir, "export output directory")
-                stage_dir.mkdir(parents=False, exist_ok=False)
+                stage_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
                 stage_dir_created = True
                 src, stem, src_sha = _resolve_opju_source_staged(
                     ws_root,
@@ -3754,7 +3919,7 @@ def sync_layout(
                 if out_dir.exists():
                     raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
                 _assert_no_symlink_components(out_dir, "export output directory")
-                stage_dir.mkdir(parents=False, exist_ok=False)
+                stage_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
                 stage_dir_created = True
                 ref_src, _, ref_sha = _resolve_opju_source_staged(
                     ws_root,
@@ -4074,7 +4239,7 @@ def export_ppt(
                 if out_dir.exists():
                     raise McpToolError("ERR_EXPORT_EXISTS", f"export_id {eid!r} already exists; choose a new export_id")
                 _assert_no_symlink_components(out_dir, "export output directory")
-                stage_dir.mkdir(parents=False, exist_ok=False)
+                stage_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
                 stage_dir_created = True
                 src, stem, src_sha = _resolve_opju_source_staged(
                     ws_root,

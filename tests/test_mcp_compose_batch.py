@@ -1164,11 +1164,14 @@ def test_round9_mcp_pinned_configs_root_verified_parent_zero_unlink_and_strict_n
     monkeypatch.setenv("ORIGINSCI_MCP_INPUT_ROOT", str(in_root))
     monkeypatch.setenv("ORIGINSCI_MCP_WORKSPACE_ROOT", str(ws_root))
 
-    # 1. Blocker #3 [high]: Static guard ensuring ZERO path-based unlink() or shutil.rmtree() in server.py
+    # 1. Blocker #3 [high] + R10 Blocker #7 [medium]: Static guard ensuring ZERO Path.unlink() or shutil.rmtree()
+    # anywhere in server.py, and any POSIX os.unlink() is strictly dir_fd + owner-dir + inode verified (never Windows).
     srv_src = SERVER_PY.read_text(encoding="utf-8")
-    assert ".unlink(" not in srv_src
-    assert "os.unlink(" not in srv_src
+    assert ".unlink(" not in srv_src.replace("os.unlink(", "")
     assert "shutil.rmtree(" not in srv_src
+    for ln in srv_src.splitlines():
+        if "os.unlink(" in ln:
+            assert "dir_fd=" in ln, f"Unpinned os.unlink found in server.py: {ln}"
 
     # 2. Blocker #2 [critical]: _create_pinned_exclusive_text & _write_file_exclusive_only reject targets outside allowed_root BEFORE writing bytes
     plots_root = ws_root / "_plots"
@@ -1392,3 +1395,113 @@ def test_round9_mcp_pinned_configs_root_verified_parent_zero_unlink_and_strict_n
     r_pp_ok = srv.export_ppt(project_path="ref.opju", export_id="r9-ppt-ok")
     assert r_pp_ok.is_error is False
     assert _json.loads(r_pp_ok.content[0].text)["pptx_rel"] == "_exports/r9-ppt-ok/ref.pptx"
+
+
+def test_round10_mcp_stepdown_tamper_detection_parent_change_and_posix_cleanup(tmp_path: Path, monkeypatch):
+    srv = _import_server_module_for_offline_tests()
+    ws_root = tmp_path / "ws"
+    plots_root = ws_root / "_plots"
+    plots_root.mkdir(parents=True, exist_ok=True)
+
+    # 1. Blocker #1 [critical] + Low Suggestion #1: Concurrent modification during Windows h_m1 step-down window
+    # MUST be caught by post-h_pin ReadFile SHA-256 verification, delete the file by handle, and raise ERR_STAGED_FILE_TAMPERED!
+    if os.name == "nt":
+        sub_step = plots_root / "step_race"
+        sub_step.mkdir()
+        target_f = sub_step / "task_config.json"
+        k32_real = srv._get_win32_k32()
+
+        class _K32TamperProxy:
+            def __init__(self, real_k32):
+                self._real = real_k32
+                self._reopen_calls = 0
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def ReOpenFile(self, h_in, access, share, flags):
+                self._reopen_calls += 1
+                # Call #2 is ReOpenFile(h_m1, GENERIC_READ, FILE_SHARE_READ, 0) — right after CloseHandle(h_w)!
+                if self._reopen_calls == 2:
+                    # Adversarial concurrent writer modifies the file while h_m1 holds FILE_SHARE_WRITE!
+                    with open(target_f, "r+b") as fh_adv:
+                        fh_adv.seek(0)
+                        fh_adv.write(b'{"tampered": true}')
+                        fh_adv.truncate()
+                return self._real.ReOpenFile(h_in, access, share, flags)
+
+        proxy_k32 = _K32TamperProxy(k32_real)
+        monkeypatch.setattr(srv, "_get_win32_k32", lambda: proxy_k32)
+        with pytest.raises(srv.McpToolError) as exc_tamp:
+            srv._create_pinned_exclusive_text(target_f, '{"safe": true}', allowed_root=plots_root)
+        assert exc_tamp.value.code == "ERR_STAGED_FILE_TAMPERED"
+        assert not target_f.exists()
+        monkeypatch.setattr(srv, "_get_win32_k32", lambda: k32_real)
+
+        # Low Suggestion #1: Parent chain pinning blocks concurrent rename of BOTH intermediate & leaf directories!
+        mid_dir = plots_root / "mid_chain"
+        leaf_dir = mid_dir / "leaf_chain"
+        leaf_dir.mkdir(parents=True)
+        with srv._pin_verified_parent_dir(leaf_dir, plots_root, "chain_test"):
+            with pytest.raises(PermissionError):
+                leaf_dir.rename(mid_dir / "leaf_swapped")
+            with pytest.raises(PermissionError):
+                mid_dir.rename(plots_root / "mid_swapped")
+        leaf_dir.rmdir()
+        mid_dir.rmdir()
+        sub_step.rmdir()
+
+    # 2. Blocker #7 [medium]: POSIX _OwnedPinnedFile.delete_and_close() performs deterministic owner-dir + inode-verified dir_fd unlink,
+    # and refuses to unlink if directory is group/world-writable or inode changed!
+    unlinked_calls: list[tuple[str, int]] = []
+    closed_fds: list[int] = []
+
+    class _FakeStat:
+        def __init__(self, st_dev, st_ino, st_uid=1000, st_mode=0o040700):
+            self.st_dev = st_dev
+            self.st_ino = st_ino
+            self.st_uid = st_uid
+            self.st_mode = st_mode
+
+    monkeypatch.setattr(srv.os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(srv.os, "close", lambda fd: closed_fds.append(fd))
+    monkeypatch.setattr(srv.os, "unlink", lambda nm, dir_fd=None: unlinked_calls.append((nm, dir_fd)))
+
+    # 2a. Matching owner-only 0o700 dir + matching (dev, ino) -> unlinks deterministically via dir_fd and closes both fds!
+    monkeypatch.setattr(
+        srv.os,
+        "fstat",
+        lambda fd: _FakeStat(1, 555, st_uid=1000, st_mode=0o100400) if fd == 11 else _FakeStat(1, 10, st_uid=1000, st_mode=0o040700),
+    )
+    monkeypatch.setattr(srv.os, "stat", lambda nm, dir_fd=None, follow_symlinks=True: _FakeStat(1, 555))
+    pf_ok = srv._OwnedPinnedFile(Path("/tmp/v/task_config.json"), posix_fd=11, posix_dir_fd=12, posix_dev_ino=(1, 555))
+    pf_ok.delete_and_close()
+    assert unlinked_calls == [("task_config.json", 12)]
+    assert set(closed_fds) == {11, 12}
+
+    # 2b. Group/world-writable directory (0o777) -> refuses to unlink, still closes both fds!
+    unlinked_calls.clear()
+    closed_fds.clear()
+    monkeypatch.setattr(
+        srv.os,
+        "fstat",
+        lambda fd: _FakeStat(1, 555, st_uid=1000, st_mode=0o100400) if fd == 21 else _FakeStat(1, 10, st_uid=1000, st_mode=0o040777),
+    )
+    pf_bad_dir = srv._OwnedPinnedFile(Path("/tmp/v/task_config.json"), posix_fd=21, posix_dir_fd=22, posix_dev_ino=(1, 555))
+    pf_bad_dir.delete_and_close()
+    assert unlinked_calls == []
+    assert set(closed_fds) == {21, 22}
+
+    # 2c. Swapped inode on directory entry -> refuses to unlink, still closes both fds!
+    unlinked_calls.clear()
+    closed_fds.clear()
+    monkeypatch.setattr(
+        srv.os,
+        "fstat",
+        lambda fd: _FakeStat(1, 555, st_uid=1000, st_mode=0o100400) if fd == 31 else _FakeStat(1, 10, st_uid=1000, st_mode=0o040700),
+    )
+    monkeypatch.setattr(srv.os, "stat", lambda nm, dir_fd=None, follow_symlinks=True: _FakeStat(1, 999))
+    pf_bad_ino = srv._OwnedPinnedFile(Path("/tmp/v/task_config.json"), posix_fd=31, posix_dir_fd=32, posix_dev_ino=(1, 555))
+    pf_bad_ino.delete_and_close()
+    assert unlinked_calls == []
+    assert set(closed_fds) == {31, 32}

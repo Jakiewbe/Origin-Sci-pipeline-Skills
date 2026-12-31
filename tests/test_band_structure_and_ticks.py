@@ -2213,3 +2213,286 @@ def test_round9_invariants_dos_energy_suffix_case_and_e_ef_units(tmp_path: Path)
     assert cg.parse_header_label_unit("Energy_MJ", allow_physical_suffix=True)[1] == "MJ"
     assert cg.parse_header_label_unit("E-EF_meV", allow_physical_suffix=True)[1] == "meV"
     assert cg.parse_header_label_unit("Energy_KJ", allow_physical_suffix=True)[1] is None
+
+
+def test_round10_invariants_dos_full_paths_fermi_ref_k_units_and_propose_suffix(tmp_path: Path):
+    # 1. Blocker #2a [high]: `Energy_meV (mean)` (suffix unit + non-unit qualifier) preserves `meV` across FULL preload+compile path!
+    p_b10 = tmp_path / "b10_ev.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (eV)": [-1.0, -0.5, -1.0], "CB (eV)": [1.0, 0.8, 1.0]}).to_csv(p_b10, index=False)
+    p_d_mean = tmp_path / "d10_mean_mev.csv"
+    pd.DataFrame({"Total": [5.0, 6.0, 7.0], "Energy_meV (mean)": [-1000.0, 0.0, 1000.0]}).to_csv(p_d_mean, index=False)
+    pre_mean, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r10_mean"),
+            "input_file": str(p_b10),
+            "dos": {"input_file": str(p_d_mean)},
+        },
+        [],
+    )
+    assert pre_mean["dos"]["energy_unit"] == "meV"
+    assert np.allclose(pre_mean["dos"]["energy"], [-1000.0, 0.0, 1000.0])
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        cg.compile_config_to_figure_spec(pre_mean)
+
+    # Contradictory suffix + bracketed unit (`Energy_meV (eV)`) raises ValueError
+    with pytest.raises(ValueError, match="conflicting physical units"):
+        cg.parse_header_label_unit("Energy_meV (eV)", allow_physical_suffix=True)
+
+    # 2. Blocker #2b [high]: `Total, Energy_KJ` & `Energy_KJ, Total` & `Total, StateA` NEVER fall back to col 0 swapping DOS & energy!
+    for fname, cols_d in (
+        ("d10_tot_kj.csv", {"Total": [5.0, 6.0, 7.0], "Energy_KJ": [-1.0, 0.0, 1.0]}),
+        ("d10_kj_tot.csv", {"Energy_KJ": [-1.0, 0.0, 1.0], "Total": [5.0, 6.0, 7.0]}),
+        ("d10_tot_amb.csv", {"Total": [5.0, 6.0, 7.0], "StateA": [1.0, 2.0, 3.0]}),
+    ):
+        p_bad_d = tmp_path / fname
+        pd.DataFrame(cols_d).to_csv(p_bad_d, index=False)
+        with pytest.raises(ValueError):
+            rp._preload_grammar_config_data(
+                {
+                    "mode": "band_structure",
+                    "output_dir": str(tmp_path / f"o_{fname}"),
+                    "input_file": str(p_b10),
+                    "dos": {"input_file": str(p_bad_d)},
+                },
+                [],
+            )
+
+    # 3. Blocker #3 [high]: Main band `absolute` (fermi_energy=5 eV) + DOS header `E-EF_eV` MUST NOT double-shift DOS!
+    p_b_abs = tmp_path / "b10_abs.csv"
+    p_d_eef = tmp_path / "d10_eef.csv"
+    pd.DataFrame({"k": [0.0, 0.5, 1.0], "VB (eV)": [4.0, 4.5, 4.0], "CB (eV)": [6.0, 5.8, 6.0]}).to_csv(p_b_abs, index=False)
+    pd.DataFrame({"E-EF_eV": [-1.0, 0.0, 1.0], "Total": [2.0, 0.5, 3.0]}).to_csv(p_d_eef, index=False)
+    pre_eef, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r10_eef"),
+            "input_file": str(p_b_abs),
+            "energy_reference": "absolute",
+            "fermi_energy": 5.0,
+            "dos": {"input_file": str(p_d_eef)},
+        },
+        [],
+    )
+    assert pre_eef["dos"]["energy_reference"] == "fermi_relative"
+    fig_eef = cg.compile_config_to_figure_spec(pre_eef)
+    dos_y_vals = fig_eef.panels[1].layers[0].series[0].y
+    assert np.allclose(dos_y_vals, [-1.0, 0.0, 1.0])
+    # Explicitly contradicting E-EF_eV with dos.energy_reference='absolute' raises ValueError
+    with pytest.raises(ValueError, match="conflicts with Fermi-relative DOS energy header"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r10_eef_bad"),
+                "input_file": str(p_b_abs),
+                "energy_reference": "absolute",
+                "fermi_energy": 5.0,
+                "dos": {"input_file": str(p_d_eef), "energy_reference": "absolute"},
+            },
+            [],
+        )
+
+    # 4. Blocker #4 [high]: External band group checks k-column physical units (`1/Angstrom` vs `1/nm`) & propagates `band_x_axis.unit`
+    p_k_ang = tmp_path / "b10_k_ang.csv"
+    p_k_nm = tmp_path / "b10_k_nm.csv"
+    p_k_ang2 = tmp_path / "b10_k_ang2.csv"
+    pd.DataFrame({"k (1/Angstrom)": [0.0, 0.5, 1.0], "up_1 (eV)": [-1.0, -0.5, -1.0]}).to_csv(p_k_ang, index=False)
+    pd.DataFrame({"k (1/nm)": [0.0, 0.5, 1.0], "dn_1 (eV)": [-1.1, -0.4, -1.1]}).to_csv(p_k_nm, index=False)
+    pd.DataFrame({"k (1/Angstrom)": [0.0, 0.5, 1.0], "dn_1 (eV)": [-1.1, -0.4, -1.1]}).to_csv(p_k_ang2, index=False)
+
+    with pytest.raises(ValueError, match="ERR_SHARED_AXIS_CONFLICT"):
+        rp._preload_grammar_config_data(
+            {
+                "mode": "band_structure",
+                "output_dir": str(tmp_path / "o_r10_kbad"),
+                "input_file": str(p_k_ang),
+                "band_groups": [
+                    {"name": "Up", "cols": ["up_1 (eV)"]},
+                    {"name": "Dn", "file": str(p_k_nm), "cols": ["dn_1 (eV)"]},
+                ],
+            },
+            [],
+        )
+
+    pre_kok, _, _, _ = rp._preload_grammar_config_data(
+        {
+            "mode": "band_structure",
+            "output_dir": str(tmp_path / "o_r10_kok"),
+            "input_file": str(p_k_ang),
+            "band_groups": [
+                {"name": "Up", "cols": ["up_1 (eV)"]},
+                {"name": "Dn", "file": str(p_k_ang2), "cols": ["dn_1 (eV)"]},
+            ],
+        },
+        [],
+    )
+    assert pre_kok["k_unit"] == "1/Angstrom"
+    fig_kok = cg.compile_config_to_figure_spec(pre_kok)
+    assert fig_kok.panels[0].x_axis.unit == "1/Angstrom"
+
+    # 5. Low Suggestion #3: Generic `cmd_propose` parses suffix units (`_meV` vs `_eV`) and never collapses them onto one unitless Y-axis
+    k_vec10 = np.linspace(0.0, 2.0, 20)
+    p_mix_suf = tmp_path / "mix_suffix_bands.csv"
+    pd.DataFrame(
+        {
+            "k_dist": k_vec10,
+            "B1_meV": -100.0 + 10.0 * k_vec10,
+            "B2_meV": -50.0 + 10.0 * k_vec10,
+            "B3_eV": 0.5 + 0.1 * k_vec10,
+            "B4_eV": 1.0 + 0.1 * k_vec10,
+        }
+    ).to_csv(p_mix_suf, index=False)
+    ns_ms = type("Args", (), {"target": str(p_mix_suf), "output": None, "journal_spec": None, "style_preset": None, "sheet": 0})()
+    rec_ms = rp.cmd_propose(ns_ms)["chart_recommendation"]
+    assert rec_ms["mode"] != "band_structure"
+    st_ms = rec_ms["starter_config"]
+    panels_ms = st_ms.get("panels") or []
+    units_found = {
+        ax.get("unit")
+        for pn in panels_ms
+        for ax in (pn.get("y1_axis") or {}, pn.get("y2_axis") or {})
+        if ax.get("unit")
+    }
+    assert {"meV", "eV"}.issubset(units_found)
+
+
+def test_round10_live_origin_band_reopen_grouped_breaks_and_custom_ticks(tmp_path: Path):
+    """Low Suggestion #2: Real OriginPro save -> close -> reopen readback of grouped curves, break_before_rows, and custom tick dataset bindings."""
+    import json as _json
+    import math
+    import os
+    import subprocess
+
+    if os.name != "nt" or os.environ.get("ORIGINSCI_SKIP_LIVE_ORIGIN") == "1" or os.environ.get("SCIO_SKIP_LIVE") == "1":
+        pytest.skip("Live OriginPro COM test requires Windows with OriginPro enabled")
+    pytest.importorskip("originpro")
+    import origin_builder as ob
+    import origin_compat as oc
+
+    out_dir = tmp_path / "live_r10_reopen"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    k_pts = [0.0, 0.14, 0.28, 0.42, 0.42, 0.68, 0.95, 1.13, 1.32, 1.50]
+    cfg_live = {
+        "mode": "band_structure",
+        "title": "Live_R10_Band_Reopen",
+        "output_dir": str(out_dir),
+        "energy_reference": "fermi_relative",
+        "k": k_pts,
+        "band_groups": [
+            {
+                "name": "Spin-up",
+                "color": "#2563EB",
+                "line_style": "solid",
+                "line_width_pt": 1.6,
+                "bands": [
+                    [-1.8 + 0.3 * x for x in k_pts],
+                    [-0.8 + 0.2 * x for x in k_pts],
+                    [0.9 + 0.25 * x for x in k_pts],
+                ],
+            },
+            {
+                "name": "Spin-dn",
+                "color": "#DC2626",
+                "line_style": "dashed",
+                "line_width_pt": 1.6,
+                "bands": [
+                    [-1.6 + 0.28 * x for x in k_pts],
+                    [-0.6 + 0.18 * x for x in k_pts],
+                    [1.1 + 0.22 * x for x in k_pts],
+                ],
+            },
+        ],
+        "k_path": {
+            "tick_positions": [0.0, 0.42, 0.95, 1.50],
+            "tick_labels": ["Γ", "X|U", "K", "Γ"],
+            "break_before_rows": [4],
+        },
+        "y_limits": [-2.5, 2.5],
+        "export": {"formats": ["png"], "dpi": 150},
+    }
+    cfg_p = out_dir / "task.json"
+    cfg_p.write_text(_json.dumps(cfg_live, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 1. Run real native CLI end-to-end (fresh subprocess guarantees OriginPro closes completely after save)
+    pids_before = oc.list_origin_process_pids()
+    proc = subprocess.run(
+        [sys.executable, "-B", str(Path(rp.__file__)), "run", str(cfg_p)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=180,
+    )
+    assert proc.returncode == 0, f"CLI failed: stdout={proc.stdout}\nstderr={proc.stderr}"
+    raw_out = proc.stdout.strip()
+    res = _json.loads(raw_out[raw_out.index("{") :])
+    assert res["status"] == "success", res
+    assert res["execution_mode"] == "origin_native", res
+    opju_path = Path(res["opju"])
+    assert opju_path.is_file()
+
+    # 2. Reopen the saved .opju cold in a brand-new OriginPro session and read back persisted curves, break rows & tick bindings
+    with ob.origin_session() as op:
+        ob.open_working_project(op, opju_path)
+        gpages = list(op.pages("g"))
+        assert len(gpages) >= 1, "No graph page found after reopening saved .opju"
+        gp = gpages[0]
+        ob.activate_layer(op, gp, 1)
+        gl = gp[0]
+
+        # 2a. All 6 grouped fast-path curves (+ 1 Fermi-level guide line = 7 plots) survived save+reopen with exact Spin-up vs Spin-dn colors & dash codes
+        plots = gl.plot_list()
+        assert len(plots) == 7, f"Expected 6 band curves + 1 Fermi guide = 7 plots after reopen, got {len(plots)}"
+        exp_up_rgb = ot.hex_to_origin_rgb_int("#2563EB")
+        exp_dn_rgb = ot.hex_to_origin_rgb_int("#DC2626")
+        for idx_1based, exp_rgb, exp_dash in ((1, exp_up_rgb, 0), (3, exp_up_rgb, 0), (4, exp_dn_rgb, 1), (6, exp_dn_rgb, 1)):
+            op.lt_exec(f"range __rr = !{idx_1based}; get __rr -c __r10_c; get __rr -d __r10_d;")
+            got_c = int(round(oc.lt_float_safe(op, "__r10_c")))
+            got_d = int(round(oc.lt_float_safe(op, "__r10_d")))
+            assert got_c == exp_rgb, f"Plot {idx_1based} color mismatch after reopen: {got_c} != {exp_rgb}"
+            assert got_d == exp_dash, f"Plot {idx_1based} dash mismatch after reopen: {got_d} != {exp_dash}"
+
+        # 2b. Discontinuous break_before_rows=[4] persisted as a real missing/NaN separator row in the saved band worksheet
+        band_wks = None
+        for wb_p in op.pages("w"):
+            for sh in wb_p:
+                if sh.cols >= 7 and sh.rows == len(k_pts) + 1:
+                    band_wks = sh
+                    break
+            if band_wks is not None:
+                break
+        assert band_wks is not None, "Reopened band worksheet with inserted break row (len=11) not found"
+        col_x_re = band_wks.to_list(0)
+        col_y1_re = band_wks.to_list(1)
+        assert len(col_x_re) == len(k_pts) + 1
+        brk_x = col_x_re[4]
+        brk_y = col_y1_re[4]
+        assert brk_x in (None, "", "--") or (isinstance(brk_x, float) and math.isnan(brk_x)), f"Expected NaN/missing X at break row 4, got {brk_x!r}"
+        assert brk_y in (None, "", "--") or (isinstance(brk_y, float) and math.isnan(brk_y)), f"Expected NaN/missing Y at break row 4, got {brk_y!r}"
+
+        # 2c. Custom quantitative tick dataset bindings survived save+reopen (both label.type=2 dataset AND tick positions/labels workbook!)
+        lbl_type = int(round(oc.lt_float_safe(op, "layer.x.label.type")))
+        op.lt_exec("string __r10_ds$ = layer.x.label.dataset$;")
+        lbl_ds = oc.get_lt_str_safe(op, "__r10_ds$").strip()
+        assert lbl_type == 2, f"Expected layer.x.label.type==2 (dataset) after reopen, got {lbl_type}"
+        assert lbl_ds and "!" in lbl_ds, f"Expected non-empty dataset binding in layer.x.label.dataset$, got {lbl_ds!r}"
+        # Verify Scale.IncrementBy == 2 (MajorTicksFromDataset) and bound tick-position dataset range survived save+reopen
+        tk_tree = oc.get_axis_ticks_dataset(op, gp.name, 0, axis="x")
+        assert tk_tree is not None, "Failed to read Axes.X.Scale format tree after reopen"
+        assert tk_tree["increment_by"] == 2, f"Expected Scale.IncrementBy==2 after reopen, got {tk_tree}"
+        pos_ds = str(tk_tree["dataset_range"]).strip()
+        assert pos_ds and "!" in pos_ds, f"Expected non-empty Scale.MajorTicksFromDataset after reopen, got {tk_tree}"
+
+        # Read back actual persisted tick positions & tick labels from the bound tick worksheet
+        m_ds = __import__("re").match(r"^\[([^\]]+)\]([^!]+)!", lbl_ds)
+        assert m_ds is not None, f"Unexpected tick dataset range format: {lbl_ds!r}"
+        tk_wb = op.find_book("w", m_ds.group(1))
+        assert tk_wb is not None, f"Bound tick workbook {m_ds.group(1)!r} missing after reopen"
+        tk_sh = tk_wb[m_ds.group(2)]
+        assert pos_ds.split("!")[0] == lbl_ds.split("!")[0], f"Position ({pos_ds!r}) and label ({lbl_ds!r}) tick datasets differ"
+        re_pos = [float(v) for v in tk_sh.to_list(0)]
+        re_lbl = [str(v) for v in tk_sh.to_list(1)]
+        assert np.allclose(re_pos, [0.0, 0.42, 0.95, 1.50]), f"Tick positions mismatch after reopen: {re_pos}"
+        assert re_lbl == ["\\g(G)", "X|U", "K", "\\g(G)"], f"Tick labels mismatch after reopen: {re_lbl}"
+
+        op.new()
+    assert oc.list_origin_process_pids() == pids_before

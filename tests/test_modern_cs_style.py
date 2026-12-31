@@ -736,3 +736,91 @@ def test_round9_invariants_parity_implicit_x_r2_and_precomputed_pr_counts():
         else np.trapz(np.asarray(s_ok.y_high) - np.asarray(s_ok.y_low), np.asarray(s_ok.x))
     )
     assert abs(area_ok - 0.375) < 1e-12
+
+
+def test_round10_invariants_precomputed_pr_no_fake_significance_and_single_point_residual():
+    import numpy as np
+
+    # 1. Blocker #5 [high]: Precomputed ROC/PR with ONLY pos_rate=0.25 (missing real n_pos/n_neg) MUST preserve descriptive curves
+    # and NEVER fabricate n=100/100 Hanley-McNeil p-value (4.655e-5, ****) or CI!
+    fpr_23 = [0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0]
+    tpr_23 = [0.0, 0.0, 1.0, 1.0]
+    fig_no_cnt = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "pr",
+            "fill_top_model": True,
+            "models": [
+                {
+                    "name": "OnlyPosRate",
+                    "fpr": fpr_23,
+                    "tpr": tpr_23,
+                    "recall": [0.0, 1.0],
+                    "precision": [1.0, 0.25],
+                    "pos_rate": 0.25,
+                }
+            ],
+        }
+    )
+    rc_nc = fig_no_cnt.meta["roc_curves"][0]
+    assert abs(float(rc_nc["auroc"]) - (2.0 / 3.0)) < 1e-12
+    assert abs(float(rc_nc["auprc"]) - 0.625) < 1e-12
+    assert rc_nc["n_pos"] is None and rc_nc["n_neg"] is None
+    assert rc_nc["se_auc"] is None and rc_nc["ci_low"] is None and rc_nc["ci_high"] is None and rc_nc["p_value"] is None
+    assert fig_no_cnt.meta["statistical_tests"] == []
+
+    # With real counts n_pos=1, n_neg=3, exact Hanley-McNeil inference matches raw labels (p ≈ 0.654721, ns)
+    fig_with_cnt = cg.compile_config_to_figure_spec(
+        {
+            "mode": "roc_pr_curve",
+            "curve_kind": "roc",
+            "models": [{"name": "RealCounts", "fpr": fpr_23, "tpr": tpr_23, "n_pos": 1, "n_neg": 3}],
+        }
+    )
+    rc_wc = fig_with_cnt.meta["roc_curves"][0]
+    assert rc_wc["p_value"] is not None and abs(float(rc_wc["p_value"]) - 0.6547208460185769) < 1e-6
+    assert len(fig_with_cnt.meta["statistical_tests"]) == 1
+    assert fig_with_cnt.meta["statistical_tests"][0]["Significance"] == "ns"
+
+    # 2. Blocker #6 [medium]: Single-point parity_residual_plot enforces residual consistency & metrics_reference="x" guard!
+    fig_1pt_bad = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "show_metrics": True,
+            "x": [1.0],
+            "y": [10.0],
+            "y_fit": [2.0],
+            "y_residual": [0.0],
+        }
+    )
+    assert "rmse" not in fig_1pt_bad.summary_metrics
+    assert "mae" not in fig_1pt_bad.summary_metrics
+    assert "r2" not in fig_1pt_bad.summary_metrics
+    assert not any(g.kind == "text" for g in fig_1pt_bad.panels[0].guides)
+
+    # Single-point implicit X MUST still reject metrics_reference="x"
+    with pytest.raises(ValueError, match="requires explicit X coordinates"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "parity_residual_plot",
+                "metrics_reference": "x",
+                "series": [
+                    {"name": "Obs", "y": [2.0]},
+                    {"name": "Fit", "y": [1.0]},
+                ],
+            }
+        )
+
+    # Single-point consistent auto-computed residual yields exact rmse=8.0, mae=8.0 and omits undefined r2
+    fig_1pt_ok = cg.compile_config_to_figure_spec(
+        {
+            "mode": "parity_residual_plot",
+            "x": [1.0],
+            "y": [10.0],
+            "y_fit": [2.0],
+        }
+    )
+    assert abs(float(fig_1pt_ok.summary_metrics["rmse"]) - 8.0) < 1e-12
+    assert abs(float(fig_1pt_ok.summary_metrics["mae"]) - 8.0) < 1e-12
+    assert "r2" not in fig_1pt_ok.summary_metrics
+    assert np.isfinite(float(fig_1pt_ok.summary_metrics["rmse"]))

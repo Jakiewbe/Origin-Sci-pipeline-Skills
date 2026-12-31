@@ -8929,6 +8929,14 @@ def _compile_parity_residual_plot(
     mae_val: Optional[float] = float(_np.mean(_np.abs(res_arr))) if res_arr.size > 0 else 0.0
     r2_val: Optional[float] = None
     ext_res_consistent = True
+    raw_mref = str(cfg.get("metrics_reference", "auto") or "auto").strip().lower()
+    if raw_mref not in ("auto", "y", "y_fit", "x"):
+        raise ValueError(f"parity_residual_plot metrics_reference must be 'auto', 'y', 'y_fit', or 'x', got {raw_mref!r}.")
+    if raw_mref == "x" and used_implicit_row_x:
+        raise ValueError(
+            "parity_residual_plot metrics_reference='x' requires explicit X coordinates and an identity parity curve (y_fit == x) "
+            "so summary metrics stay consistent with plotted y - y_fit residuals; use 'y' or 'y_fit' for non-identity fits."
+        )
     x_ref_for_res = x_main_eff if x_main_eff is not None else (list(top_series[0].x) if (top_series and top_series[0].x is not None) else None)
     res_x_aligned = (res_x_in is None) or (x_ref_for_res is None) or _arr_matches(res_x_in, x_ref_for_res)
     if top_series_x_mismatch or not res_x_aligned:
@@ -8937,13 +8945,10 @@ def _compile_parity_residual_plot(
         rmse_val = None
         mae_val = None
         r2_val = None
-    elif y_main_eff is not None and y_fit_eff is not None and len(y_main_eff) == len(y_fit_eff) and len(y_main_eff) > 1:
+    elif y_main_eff is not None and y_fit_eff is not None and len(y_main_eff) == len(y_fit_eff) and len(y_main_eff) >= 1:
         y_m_a = _np.asarray(y_main_eff, dtype=float)
         y_f_a = _np.asarray(y_fit_eff, dtype=float)
         x_m_a = _np.asarray(x_main_eff, dtype=float) if (x_main_eff is not None and len(x_main_eff) == len(y_main_eff)) else None
-        raw_mref = str(cfg.get("metrics_reference", "auto") or "auto").strip().lower()
-        if raw_mref not in ("auto", "y", "y_fit", "x"):
-            raise ValueError(f"parity_residual_plot metrics_reference must be 'auto', 'y', 'y_fit', or 'x', got {raw_mref!r}.")
         is_identity_parity = False
         if (not used_implicit_row_x) and x_m_a is not None and x_m_a.size > 0:
             x_span_p = float(_np.max(x_m_a) - _np.min(x_m_a))
@@ -8981,15 +8986,16 @@ def _compile_parity_residual_plot(
             )
         )
         if ext_res_consistent:
-            # Two-pass shifted variance avoids catastrophic cancellation on large-offset data (e.g. 1e15 + 0.125)
-            y_ref_shifted = y_ref_a - float(_np.min(y_ref_a)) if y_ref_a.size else y_ref_a
-            y_ref_span = float(_np.max(y_ref_shifted)) if y_ref_shifted.size else 0.0
-            if y_ref_span > 0.0:
-                y_ref_centered = y_ref_shifted - float(_np.mean(y_ref_shifted))
-                ss_tot = float(_np.sum(y_ref_centered * y_ref_centered))
-                ss_res = float(_np.sum(res_arr * res_arr))
-                if ss_tot > 0.0:
-                    r2_val = 1.0 - (ss_res / ss_tot)
+            if y_ref_a.size > 1:
+                # Two-pass shifted variance avoids catastrophic cancellation on large-offset data (e.g. 1e15 + 0.125)
+                y_ref_shifted = y_ref_a - float(_np.min(y_ref_a))
+                y_ref_span = float(_np.max(y_ref_shifted))
+                if y_ref_span > 0.0:
+                    y_ref_centered = y_ref_shifted - float(_np.mean(y_ref_shifted))
+                    ss_tot = float(_np.sum(y_ref_centered * y_ref_centered))
+                    ss_res = float(_np.sum(res_arr * res_arr))
+                    if ss_tot > 0.0:
+                        r2_val = 1.0 - (ss_res / ss_tot)
         else:
             # External y_residual contradicts plotted y - y_fit: suppress all contradicting fit metrics (R^2, RMSE, MAE).
             rmse_val = None
@@ -9329,6 +9335,21 @@ _PHYSICAL_UNIT_SUFFIX_RE = re.compile(
 _DOS_ENERGY_COL_HDR_RE = re.compile(
     rf"^(?:(?i:e\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+(?i:ef|rel))?(?:[_\-\s]+(?:{_SUFFIX_UNIT_ALT_EXACT}))?)(?:\s*[\(\[（【［].*[\)\]）】］])?$"
 )
+# Broader energy-like detector used strictly to catch unrecognized/wrong-case suffixes (e.g. `Energy_KJ`) instead of silently swapping axes.
+_DOS_ENERGY_LIKE_HDR_RE = re.compile(
+    r"^(?:e\s*-\s*e[_]?f|e(?:nergy)?|freq(?:uency)?|omega|wavenumber|ν|ω)(?:[_\-\s]+[^\(\[（【［]+)?(?:\s*[\(\[（【［].*[\)\]）】］])?$",
+    re.I,
+)
+# Explicit Fermi-relative energy headers (already shifted to E - E_F; must never be shifted again by -fermi_energy).
+_FERMI_REL_HDR_RE = re.compile(
+    r"^(?:e\s*-\s*e[_]?f|e(?:nergy)?[_\-\s]+ef)(?:$|[_\-\s\(\[（【［])",
+    re.I,
+)
+# Common DOS intensity headers that must never be silently adopted as the energy coordinate via column-0 fallback.
+_DOS_VAL_COL_HDR_RE = re.compile(
+    r"^(?:total|t?dos|p?dos|l?dos|dos[_\-\s].+|total[_\-\s].+|spin[_\-\s]?(?:up|dn|down).*|[spdf](?:[_\-\s]?(?:orb|orbital|states?|dos))?)(?:\s*[\(\[（【［].*[\)\]）】］])?$",
+    re.I,
+)
 
 
 def canonicalize_unit_key(raw_unit: Optional[str]) -> str:
@@ -9348,27 +9369,47 @@ def canonicalize_unit_key(raw_unit: Optional[str]) -> str:
     return u
 
 
+def _match_physical_unit_suffix(text: str) -> Optional[Tuple[str, str, str]]:
+    ms = _PHYSICAL_UNIT_SUFFIX_RE.match(text)
+    if not ms:
+        return None
+    base_s = (ms.group("base") or "").strip()
+    u_raw = (ms.group("unit") or "").strip()
+    if not (base_s and u_raw):
+        return None
+    if u_raw.startswith("states/"):
+        den = u_raw[7:]
+        u_norm = f"states/{_LOWERCASE_SUFFIX_UNIT_NORM.get(den, den)}"
+    else:
+        u_norm = _LOWERCASE_SUFFIX_UNIT_NORM.get(u_raw, u_raw)
+    return base_s, u_norm, canonicalize_unit_key(u_norm)
+
+
 def parse_header_label_unit(col_name: str, *, allow_physical_suffix: bool = False) -> Tuple[str, Optional[str], str]:
     """Unified label/header unit parser covering ASCII/fullwidth brackets (`() [] （） 【】 ［］`) and optional physical suffixes (`E_meV`)."""
     raw = str(col_name or "").strip()
+    suffix_target = raw
     m = _HEADER_UNIT_RE.match(raw)
     if m:
         base = (m.group(1) or "").strip()
         unit_cand = next((g for g in m.groups()[1:] if g is not None), "").strip()
-        if base and unit_cand and not _NON_UNIT_QUALIFIER_RE.fullmatch(unit_cand):
-            return base, unit_cand, canonicalize_unit_key(unit_cand)
+        if base and unit_cand:
+            if not _NON_UNIT_QUALIFIER_RE.fullmatch(unit_cand):
+                uk_brk = canonicalize_unit_key(unit_cand)
+                if allow_physical_suffix:
+                    suf_chk = _match_physical_unit_suffix(base)
+                    if suf_chk is not None and suf_chk[2] and suf_chk[2] != uk_brk:
+                        raise ValueError(
+                            f"Column header {raw!r} declares conflicting physical units ({suf_chk[1]!r} vs {unit_cand!r})."
+                        )
+                return base, unit_cand, uk_brk
+            # Non-unit bracket qualifier (e.g. `Energy_meV (mean)`, `VB_meV (rep1)`):
+            # strip qualifier and still parse physical unit suffixes on `base`!
+            suffix_target = base
     if allow_physical_suffix:
-        ms = _PHYSICAL_UNIT_SUFFIX_RE.match(raw)
-        if ms:
-            base_s = (ms.group("base") or "").strip()
-            u_raw = (ms.group("unit") or "").strip()
-            if base_s and u_raw:
-                if u_raw.startswith("states/"):
-                    den = u_raw[7:]
-                    u_norm = f"states/{_LOWERCASE_SUFFIX_UNIT_NORM.get(den, den)}"
-                else:
-                    u_norm = _LOWERCASE_SUFFIX_UNIT_NORM.get(u_raw, u_raw)
-                return base_s, u_norm, canonicalize_unit_key(u_norm)
+        suf = _match_physical_unit_suffix(suffix_target)
+        if suf is not None:
+            return suf
     return raw, None, ""
 
 
@@ -9962,10 +10003,18 @@ def _compile_band_structure(
     if band_point_callouts:
         band_panel_meta["point_callouts"] = band_point_callouts
 
+    raw_ku = str(cfg.get("k_unit") or "").strip()
+    raw_xu = str(cfg.get("x_unit") or "").strip()
+    if raw_ku and raw_xu and _norm_band_unit_key(raw_ku) != _norm_band_unit_key(raw_xu):
+        raise ValueError(
+            f"band_structure specifies conflicting x_unit ({raw_xu!r}) and k_unit ({raw_ku!r})."
+        )
+    x_unit_str = raw_xu or raw_ku
     x_show_ticks_val = cfg.get("x_show_ticks", False if tick_positions else None)
     band_x_axis = AxisSpec(
         which="x",
         label=str(cfg.get("x_label") or ""),
+        unit=x_unit_str,
         axis_kind="quantitative",
         limits=x_limits,
         tick_positions=tick_positions,

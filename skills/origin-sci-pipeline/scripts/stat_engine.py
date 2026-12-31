@@ -1444,13 +1444,13 @@ def compute_roc_pr_curves(
                         f"Precomputed model {name!r} 'n_pos' and 'n_neg' must be positive integers "
                         f"(no bool or float), got n_pos={raw_n_pos!r}, n_neg={raw_n_neg!r}."
                     )
-                n_pos = int(raw_n_pos)
-                n_neg = int(raw_n_neg)
+                n_pos: Optional[int] = int(raw_n_pos)
+                n_neg: Optional[int] = int(raw_n_neg)
+                if n_pos <= 0 or n_neg <= 0:
+                    raise ValueError(f"Precomputed ROC model {name!r} requires positive n_pos and n_neg.")
             else:
-                n_pos = 100
-                n_neg = 100
-            if n_pos <= 0 or n_neg <= 0:
-                raise ValueError(f"Precomputed ROC model {name!r} requires positive n_pos and n_neg.")
+                n_pos = None
+                n_neg = None
             raw_pos_rate = cfg.get("pos_rate")
             if raw_pos_rate is not None:
                 if isinstance(raw_pos_rate, (bool, np.bool_)):
@@ -1463,20 +1463,25 @@ def compute_roc_pr_curves(
                     ) from exc
                 if not math.isfinite(pos_rate_val) or not (0.0 <= pos_rate_val <= 1.0):
                     raise ValueError(f"Precomputed model {name!r} 'pos_rate' must be in [0, 1], got {raw_pos_rate!r}.")
-                if has_explicit_counts:
+                if has_explicit_counts and n_pos is not None and n_neg is not None:
                     counts_pos_rate = float(n_pos / float(n_pos + n_neg))
                     if abs(pos_rate_val - counts_pos_rate) > 1e-9:
                         raise ValueError(
                             f"Precomputed model {name!r} specifies conflicting pos_rate={pos_rate_val!r} "
                             f"vs n_pos/(n_pos+n_neg)={counts_pos_rate:.9g} (n_pos={n_pos}, n_neg={n_neg})."
                         )
-            elif has_explicit_counts:
+            elif has_explicit_counts and n_pos is not None and n_neg is not None:
                 pos_rate_val = float(n_pos / float(n_pos + n_neg))
             else:
                 pos_rate_val = None
 
             auroc = float(np.clip(_trapz_1d(tpr_c, fpr_c), 0.0, 1.0))
-            se_auc, ci_lo, ci_hi, z_stat, p_val = _hanley_mcneil_ci(auroc, n_pos, n_neg, conf_level=conf_level)
+            if n_pos is not None and n_neg is not None:
+                se_auc, ci_lo, ci_hi, z_stat, p_val = _hanley_mcneil_ci(auroc, n_pos, n_neg, conf_level=conf_level)
+            else:
+                # Without real positive/negative sample counts, preserve descriptive ROC/PR curves ONLY
+                # (never fabricate n_pos=100, n_neg=100 inference, CI, or p-values).
+                se_auc, ci_lo, ci_hi, z_stat, p_val = None, None, None, None, None
 
             j_arr = tpr_c - fpr_c
             best_idx = int(np.argmax(j_arr))
@@ -1546,23 +1551,24 @@ def compute_roc_pr_curves(
                     "p_value": p_val,
                 }
             )
-            raw_stat_items.append(
-                {
-                    "name": name,
-                    "z_stat": z_stat,
-                    "p_raw": p_val,
-                    "auroc": auroc,
-                    "ci_low": ci_lo,
-                    "ci_high": ci_hi,
-                }
-            )
+            if n_pos is not None and n_neg is not None and p_val is not None:
+                raw_stat_items.append(
+                    {
+                        "name": name,
+                        "z_stat": z_stat,
+                        "p_raw": p_val,
+                        "auroc": auroc,
+                        "ci_low": ci_lo,
+                        "ci_high": ci_hi,
+                    }
+                )
         else:
             raise KeyError(
                 f"Model {name!r} must supply either ('y_true', 'y_score') or precomputed ('fpr', 'tpr')."
             )
 
     padj_method = "fdr_bh" if len(raw_stat_items) > 1 else "none"
-    p_adj_list = adjust_pvalues([it["p_raw"] for it in raw_stat_items], method=padj_method)
+    p_adj_list = adjust_pvalues([it["p_raw"] for it in raw_stat_items], method=padj_method) if raw_stat_items else []
     stat_rows: List[Dict[str, Any]] = []
     for it, p_adj in zip(raw_stat_items, p_adj_list):
         stat_rows.append(

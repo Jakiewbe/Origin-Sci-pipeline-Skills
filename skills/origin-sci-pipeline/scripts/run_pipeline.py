@@ -967,7 +967,7 @@ def _infer_discipline_style_preset(path: Path, columns: List[Dict[str, Any]]) ->
 
 def _derive_group_y_axis(series_cols: List[Dict[str, Any]]) -> Tuple[str, Optional[str]]:
     """Build a crisp Y-axis `(label, unit)` without concatenating 6 headers."""
-    parsed = [_parse_header_label_unit(c["name"]) for c in series_cols]
+    parsed = [_parse_header_label_unit(c["name"], allow_physical_suffix=True) for c in series_cols]
     labels = [p[0] for p in parsed]
     units = [p[1] for p in parsed if p[1]]
     unit_keys = [p[2] for p in parsed if p[2]]
@@ -1198,7 +1198,7 @@ def _recommend_table_chart(
     unit_order: List[str] = []
     unit_buckets: Dict[str, List[Dict[str, Any]]] = {}
     for c in ys:
-        _, _, ukey = _parse_header_label_unit(c["name"])
+        _, _, ukey = _parse_header_label_unit(c["name"], allow_physical_suffix=True)
         if ukey not in unit_buckets:
             unit_order.append(ukey)
             unit_buckets[ukey] = []
@@ -1372,7 +1372,7 @@ def _recommend_table_chart(
     def _build_series_items(cols_subset: List[Dict[str, Any]], strip_unit_from_name: bool) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
         for c in cols_subset:
-            c_lbl, _, _ = _parse_header_label_unit(c["name"])
+            c_lbl, _, _ = _parse_header_label_unit(c["name"], allow_physical_suffix=True)
             disp_name = c_lbl if (strip_unit_from_name and c_lbl) else c["name"]
             entry: Dict[str, Any] = {"name": disp_name, "y_col": c["name"]}
             if c["name"] in paired_err_map:
@@ -2954,6 +2954,18 @@ def _preload_grammar_config_data_impl(
                 else:
                     k_col_spec = 0
             k_col_name = tc.resolve_column(df_b, k_col_spec)
+            _, primary_k_u, primary_k_uk = _parse_header_label_unit(str(k_col_name), allow_physical_suffix=False)
+            if primary_k_u:
+                _cfg_ku_s = str(work_cfg.get("k_unit") or work_cfg.get("x_unit") or "").strip()
+                if not _cfg_ku_s:
+                    work_cfg["k_unit"] = primary_k_u
+                elif _canonicalize_unit_key(_cfg_ku_s) != primary_k_uk:
+                    raise ValueError(
+                        f"ERR_SHARED_AXIS_CONFLICT: band_structure k_unit/x_unit ({_cfg_ku_s!r}) conflicts with "
+                        f"primary k-column '{k_col_name}' unit ({primary_k_u!r})."
+                    )
+            eff_primary_k_u = primary_k_u or (str(work_cfg.get("k_unit") or work_cfg.get("x_unit") or "").strip() or None)
+            eff_primary_k_uk = _canonicalize_unit_key(eff_primary_k_u) if eff_primary_k_u else ""
             k_num = pd.to_numeric(df_b[k_col_name], errors="coerce")
             if k_num.isna().any():
                 bad_rows_k = [int(i) for i in k_num.index[k_num.isna()].tolist()[:5]]
@@ -3071,6 +3083,19 @@ def _preload_grammar_config_data_impl(
                             g_k_col_exclude = None
                         else:
                             g_k_nm = tc.resolve_column(g_df, g_k_spec)
+                            _, g_k_u, g_k_uk = _parse_header_label_unit(str(g_k_nm), allow_physical_suffix=False)
+                            if eff_primary_k_uk and g_k_uk and g_k_uk != eff_primary_k_uk:
+                                raise ValueError(
+                                    f"ERR_SHARED_AXIS_CONFLICT: band_structure external group file {g_it['file']!r} "
+                                    f"k-column '{g_k_nm}' unit ({g_k_u!r}) conflicts with primary k-column "
+                                    f"'{k_col_name}' unit ({eff_primary_k_u!r})."
+                                )
+                            if (bool(eff_primary_k_uk) != bool(g_k_uk)) and not assume_same_k_g:
+                                raise ValueError(
+                                    f"ERR_SHARED_AXIS_CONFLICT: band_structure external group file {g_it['file']!r} "
+                                    f"k-column '{g_k_nm}' unit ({g_k_u!r}) cannot be verified against primary k-column "
+                                    f"'{k_col_name}' unit ({eff_primary_k_u!r}); align k-column units or set 'assume_same_k': true."
+                                )
                             g_k_num = pd.to_numeric(g_df[g_k_nm], errors="coerce")
                             g_k_arr = g_k_num.to_numpy(dtype=float)
                             if (
@@ -3195,12 +3220,30 @@ def _preload_grammar_config_data_impl(
                     and not _idx_col_hdr_re.match(str(c).strip())
                     and _dos_e_col_hdr_re.match(str(c).strip())
                 ]
-                if _idx_col_hdr_re.match(str(d_col0).strip()) or d_col0 in explicit_dos_cols:
+                e_like_bad_d = [
+                    str(c)
+                    for c in df_d.columns
+                    if c not in explicit_dos_cols
+                    and c not in e_cands_d
+                    and not _idx_col_hdr_re.match(str(c).strip())
+                    and chart_grammar._DOS_ENERGY_LIKE_HDR_RE.match(str(c).strip())
+                ]
+                if e_like_bad_d and len(e_cands_d) == 0:
+                    raise ValueError(
+                        f"band_structure dos table contains energy-like column(s) {e_like_bad_d} with unrecognized "
+                        "or wrong-case unit suffix; use standard SI unit case (e.g. kJ, MJ, meV, MeV, eV) or "
+                        "specify 'dos.energy_col' and 'dos.energy_unit' explicitly."
+                    )
+                if (
+                    _idx_col_hdr_re.match(str(d_col0).strip())
+                    or d_col0 in explicit_dos_cols
+                    or chart_grammar._DOS_VAL_COL_HDR_RE.match(str(d_col0).strip())
+                ):
                     if len(e_cands_d) == 1:
                         e_col_spec = e_cands_d[0]
                     else:
                         raise ValueError(
-                            f"band_structure dos leading column '{d_col0}' is an index or data column "
+                            f"band_structure dos leading column '{d_col0}' is an index or DOS intensity column "
                             f"and no unique energy column could be inferred (candidates={e_cands_d}); specify 'dos.energy_col' explicitly."
                         )
                 elif len(e_cands_d) == 1:
@@ -3212,7 +3255,18 @@ def _preload_grammar_config_data_impl(
                 else:
                     e_col_spec = 0
             e_col_nm = tc.resolve_column(df_d, e_col_spec)
-            _, _dos_hdr_u, _dos_hdr_uk = _parse_header_label_unit(str(e_col_nm), allow_physical_suffix=True)
+            e_col_str = str(e_col_nm).strip()
+            _, _dos_hdr_u, _dos_hdr_uk = _parse_header_label_unit(e_col_str, allow_physical_suffix=True)
+            if (
+                _dos_hdr_u is None
+                and not str(dos_blk.get("energy_unit") or "").strip()
+                and chart_grammar._DOS_ENERGY_LIKE_HDR_RE.match(e_col_str)
+                and not _dos_e_col_hdr_re.match(e_col_str)
+            ):
+                raise ValueError(
+                    f"band_structure dos energy column '{e_col_nm}' has an unrecognized or wrong-case unit suffix; "
+                    "use standard SI unit case (e.g. kJ, MJ, meV, MeV, eV) or specify 'dos.energy_unit' explicitly."
+                )
             if _dos_hdr_u:
                 _cfg_du_s = str(dos_blk.get("energy_unit") or "").strip()
                 if not _cfg_du_s:
@@ -3220,6 +3274,15 @@ def _preload_grammar_config_data_impl(
                 elif _canonicalize_unit_key(_cfg_du_s) != _dos_hdr_uk:
                     raise ValueError(
                         f"band_structure dos.energy_unit ({_cfg_du_s!r}) conflicts with DOS energy column unit ({_dos_hdr_u!r})."
+                    )
+            if chart_grammar._FERMI_REL_HDR_RE.match(e_col_str):
+                _cfg_dref = str(dos_blk.get("energy_reference") or "").strip().lower()
+                if not _cfg_dref:
+                    dos_blk["energy_reference"] = "fermi_relative"
+                elif _cfg_dref == "absolute":
+                    raise ValueError(
+                        f"band_structure dos.energy_reference='absolute' conflicts with Fermi-relative DOS energy "
+                        f"header '{e_col_nm}'; set dos.energy_reference='fermi_relative' or use an absolute energy column."
                     )
             e_num = pd.to_numeric(df_d[e_col_nm], errors="coerce")
             if e_num.isna().any():
@@ -3269,6 +3332,7 @@ def _preload_grammar_config_data_impl(
                         if _idx_col_hdr_re.match(str(c).strip())
                         or _k_col_hdr_re.match(str(c).strip())
                         or _dos_e_col_hdr_re.match(str(c).strip())
+                        or chart_grammar._DOS_ENERGY_LIKE_HDR_RE.match(str(c).strip())
                     ]
                     if bad_non_dos:
                         raise ValueError(
