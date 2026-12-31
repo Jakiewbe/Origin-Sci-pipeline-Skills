@@ -1,8 +1,8 @@
 {
   "name": "origin-sci-pipeline",
-  "displayName": "OriginSci v9.7 · 跨 Agent OriginPro 原生出图与全学科科研套件",
-  "version": "9.7.3",
-  "description": "面向全科研领域与国内外主流 AI Agent 的 OriginPro 原生出图与可选分析套件（v9.7.3）：支持 3 步 Golden Path（doctor --live / propose -o / run --auto-heal）、会话级 Origin UFF 防污染卫士与模板库清理/回滚（doctor --uff-audit / uff-clean / uff-rollback）、无 EMF 畸变跨 OPJU 组图单源导出与画框对齐（align_mode: plot_frame）、手调组图只读再导出与严格 1:1 布局跨图同步（export-compose / sync-layout --panel-map）、固定层缩放与列对齐图例、多基线堆叠分峰与纯净交付（--clean-delivery）、LayoutPage 与 GraphPage PowerPoint OLE / 300 DPI 插入（export-ppt --prefer-layout/--insert-into）、存量 .opju 局部编辑工作区（D1–D6）、15 工具 uvx/Streamable HTTP MCP 适配器，以及 6 大学科包与 51 种模式。",
+  "displayName": "OriginSci v9.8 · 跨 Agent OriginPro 原生出图与全学科科研套件",
+  "version": "9.8.0",
+  "description": "面向全科研领域与国内外主流 AI Agent 的 OriginPro 原生出图与可选分析套件（v9.8.0）：支持原生能带/Band+PDOS 与非均匀定量自定义刻度、L0-L2 共享 X 高速写入与现代 CS/Systems 图库、3 步 Golden Path（doctor --live / propose -o / run --auto-heal）、会话级 Origin UFF 防污染卫士与模板库清理/回滚、无 EMF 畸变跨 OPJU 组图单源导出与画框对齐（align_mode: plot_frame）、手调组图只读再导出与严格 1:1 布局跨图同步（export-compose / sync-layout --panel-map）、LayoutPage 与 GraphPage PowerPoint OLE / 300 DPI 插入、存量 .opju 局部编辑工作区（D1–D6）、18 工具 uvx/Streamable HTTP MCP 适配器（v0.4.0），以及 6 大学科包与 52 种模式。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "运行 doctor --live 与 propose data.csv -o task.json 自检本机 OriginPro 2021–2026+ 环境并一键起稿配置",
