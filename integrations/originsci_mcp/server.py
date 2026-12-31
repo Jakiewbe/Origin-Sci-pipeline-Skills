@@ -1643,6 +1643,17 @@ def _sanitize_plot_config_node(
                             inline_json_assets=inline_json_assets,
                         )
                         out[k] = san_t if isinstance(san_t, dict) else str(san_t)
+                    elif k == "theme":
+                        out[k] = str(
+                            _resolve_relative_to_base_inside_roots(
+                                sv,
+                                base_dir=base_dir,
+                                allowed_exts=_ALLOWED_STYLE_SOURCE_EXTS,
+                                label=k,
+                            )
+                            if base_dir is not None
+                            else _resolve_input_file(sv, allowed_exts=_ALLOWED_STYLE_SOURCE_EXTS, label=k)
+                        )
                     else:
                         out[k] = str(_resolve_asset(sv, k))
                 elif val is None:

@@ -1451,7 +1451,7 @@ def _extract_column_from_table(table_obj: Any, col_spec: Any) -> Optional[List[A
         return None
     # pandas DataFrame duck-typing (without importing pandas eagerly if not needed)
     if hasattr(table_obj, "iloc") and hasattr(table_obj, "columns"):
-        if isinstance(col_spec, int):
+        if isinstance(col_spec, int) and not isinstance(col_spec, bool):
             return table_obj.iloc[:, col_spec].tolist()
         col_str = str(col_spec).strip()
         if col_str in table_obj.columns:
@@ -9778,18 +9778,10 @@ def _compile_band_structure(
         fermi_shift = float(raw_ef)
         if not math.isfinite(fermi_shift):
             raise ValueError(f"band_structure fermi_energy must be finite, got {raw_ef!r}.")
-        # Never double-shift primary bands whose y_label or column names already declare Fermi-relative energy (`E-E_F`, `Energy−E_F`)!
-        _fermi_rel_chk_names: List[str] = []
+        # Never double-shift primary bands whose y_label or inline band/series names (dict OR list[dict]) already declare Fermi-relative energy!
+        _fermi_rel_chk_names: List[str] = list(_inline_band_names)
         if y_lbl_stripped:
             _fermi_rel_chk_names.append(y_lbl_stripped)
-        if isinstance(cfg.get("bands"), dict):
-            _fermi_rel_chk_names.extend(str(k) for k in cfg["bands"].keys())
-        for _bg_chk in (cfg.get("band_groups") or []):
-            if isinstance(_bg_chk, dict) and isinstance(_bg_chk.get("bands"), dict):
-                _fermi_rel_chk_names.extend(str(k) for k in _bg_chk["bands"].keys())
-        for _sr_chk in (cfg.get("series") or []):
-            if isinstance(_sr_chk, dict) and _sr_chk.get("name"):
-                _fermi_rel_chk_names.append(str(_sr_chk["name"]))
         for _chk_nm in _fermi_rel_chk_names:
             if _FERMI_REL_HDR_RE.match(normalize_header_dashes(str(_chk_nm).strip())):
                 raise ValueError(
@@ -11118,7 +11110,11 @@ def hydrate_cfg_from_data_file(
     import os
     import stat
 
+    panels_base_dir: Optional[Path] = None
+    panels_seen: FrozenSet[str] = _visited or frozenset()
+
     def _hydrate_from_path(raw_df_val: Any, base_hint_cur: Optional[str | Path], depth_cur: int, seen_cur: FrozenSet[str]) -> None:
+        nonlocal panels_base_dir, panels_seen
         if not isinstance(raw_df_val, str) or not raw_df_val.strip():
             return
         if depth_cur >= 6:
@@ -11191,6 +11187,9 @@ def hydrate_cfg_from_data_file(
         for k, v in payload.items():
             if str(k) in _DATA_FILE_HYDRATE_KEYS and work_cfg.get(str(k)) is None:
                 work_cfg[str(k)] = copy.deepcopy(v)
+                if str(k) == "panels":
+                    panels_base_dir = p.parent
+                    panels_seen = seen_cur | {p_norm_key}
         nested_df = payload.get("data_file")
         if isinstance(nested_df, str) and nested_df.strip():
             _hydrate_from_path(nested_df, p.parent, depth_cur + 1, seen_cur | {p_norm_key})
@@ -11203,18 +11202,28 @@ def hydrate_cfg_from_data_file(
     )
     raw_panels_h = work_cfg.get("panels")
     if isinstance(raw_panels_h, list):
+        eff_panel_base = str(panels_base_dir) if panels_base_dir is not None else (work_cfg.get("_config_dir") or work_cfg.get("_source_dir"))
         for p_item_h in raw_panels_h:
             if isinstance(p_item_h, dict) and isinstance(p_item_h.get("data_file"), str) and p_item_h["data_file"].strip():
-                injected_ctx: List[str] = []
-                for ctx_k in ("_config_dir", "_source_dir", "_mcp_staged_sha256s", "_mcp_verified_json_cache"):
+                saved_ctx: Dict[str, Any] = {}
+                added_ctx: List[str] = []
+                if eff_panel_base is not None:
+                    if "_config_dir" in p_item_h:
+                        saved_ctx["_config_dir"] = p_item_h["_config_dir"]
+                    else:
+                        added_ctx.append("_config_dir")
+                    p_item_h["_config_dir"] = eff_panel_base
+                for ctx_k in ("_source_dir", "_mcp_staged_sha256s", "_mcp_verified_json_cache"):
                     if ctx_k not in p_item_h and work_cfg.get(ctx_k) is not None:
                         p_item_h[ctx_k] = work_cfg[ctx_k]
-                        injected_ctx.append(ctx_k)
+                        added_ctx.append(ctx_k)
                 try:
-                    hydrate_cfg_from_data_file(p_item_h, _depth=_depth + 1, _visited=_visited)
+                    hydrate_cfg_from_data_file(p_item_h, _depth=_depth + 1, _visited=panels_seen)
                 finally:
-                    for ctx_k in injected_ctx:
+                    for ctx_k in added_ctx:
                         p_item_h.pop(ctx_k, None)
+                    for ctx_k, orig_v in saved_ctx.items():
+                        p_item_h[ctx_k] = orig_v
 
 
 def compile_config_to_figure_spec(

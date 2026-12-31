@@ -3002,6 +3002,30 @@ def test_round13_errbar_qualifier_neg_iloc_voltage_band_fermi_mhz_and_quant_stri
                 "bands": {"Energy\u2212E_F (eV)": [-1.0, 0.0, 1.0]},
             }
         )
+    # Round-14 Helium Blocker #1: list[dict] forms for `bands` AND `band_groups[*].bands` MUST also reject Fermi-relative + absolute!
+    with pytest.raises(ValueError, match="Ambiguous band energy reference"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "k": [0.0, 0.5, 1.0],
+                "energy_reference": "absolute",
+                "fermi_energy": 5.0,
+                "bands": [{"name": "Energy\u2212E_F (eV)", "y": [-1.0, 0.0, 1.0]}],
+            }
+        )
+    with pytest.raises(ValueError, match="Ambiguous band energy reference"):
+        cg.compile_config_to_figure_spec(
+            {
+                "mode": "band_structure",
+                "k": [0.0, 0.5, 1.0],
+                "energy_reference": "absolute",
+                "fermi_energy": 5.0,
+                "band_groups": [{"name": "SpinUp", "bands": [{"name": "E - E_F (eV)", "y": [-1.0, 0.0, 1.0]}]}],
+            }
+        )
+    # Round-14 Helium Low #2: `_extract_column_from_table` explicitly rejects `bool` as integer index
+    with pytest.raises(KeyError):
+        cg._extract_column_from_table(df_neg, True)
 
     # 5. Blocker #6 [high]: `VB_mHz` suffix resolves identically to `VB (mHz)` -> Frequency (mHz), as_provided, NO Fermi line!
     p_mhz = tmp_path / "band_mhz.csv"

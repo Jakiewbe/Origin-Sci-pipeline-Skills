@@ -1734,13 +1734,13 @@ def cmd_propose(args: argparse.Namespace) -> Dict[str, Any]:
                 raise ValueError(
                     f"ERR_OVERWRITE_INPUT: propose -o output path '{out_p}' points to the same underlying file (or hardlink) as raw input '{target_p}'."
                 )
-            if out_p.suffix.lower() != ".json":
-                raise ValueError(
-                    f"ERR_OVERWRITE_PROTECTED: propose -o refuses to overwrite existing non-JSON file '{out_p}'."
-                )
         elif out_p == target_p.resolve():
             raise ValueError(
                 f"ERR_OVERWRITE_INPUT: propose -o output path '{out_p}' must not overwrite the raw input data file."
+            )
+        if out_p.suffix.lower() != ".json":
+            raise ValueError(
+                f"ERR_OVERWRITE_PROTECTED: propose -o output path '{out_p}' must end with '.json'."
             )
         try:
             rel_s = os.path.relpath(str(target_p.resolve()), str(out_p.parent)).replace("\\", "/")

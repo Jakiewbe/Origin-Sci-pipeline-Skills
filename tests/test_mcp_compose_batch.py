@@ -1886,7 +1886,45 @@ def test_round13_propose_hardlink_preset_strict_data_file_parity_and_posix_flock
     # Low #3: Mechanical SSOT parity between server._DATA_FILE_HYDRATE_KEYS and chart_grammar._DATA_FILE_HYDRATE_KEYS
     assert srv._DATA_FILE_HYDRATE_KEYS == cg._DATA_FILE_HYDRATE_KEYS
 
-    # 4. Blocker #8 [medium]: POSIX cleanup enforces strict 0o700 (`& 0o077 == 0`, rejecting 0o750/0o755) AND `st_nlink == 1`!
+    # 4. Round-14 Helium Blocker #2 + Low #1/#3 (before monkeypatching global os.stat for POSIX tests!):
+    # (a) Subdirectory top-level `data_file` (`sub_df/top_sub.json`) resolves relative panel `data_file` against `sub_df/` (NOT root decoy!),
+    #     and self-referential panel `data_file` raises cyclic error (NOT depth 6)!
+    sub_df_dir = in_root / "sub_df"
+    sub_df_dir.mkdir()
+    (in_root / "panel_layers.json").write_text(
+        _json.dumps({"layers": [{"mark": "line_scatter", "series": [{"name": "DECOY_ROOT", "x": [0, 1], "y": [0, 0]}]}]}),
+        encoding="utf-8",
+    )
+    (sub_df_dir / "panel_layers.json").write_text(
+        _json.dumps({"layers": [{"mark": "line_scatter", "series": [{"name": "SUB_REAL", "x": [0, 1], "y": [5, 6]}]}]}),
+        encoding="utf-8",
+    )
+    (sub_df_dir / "top_sub.json").write_text(
+        _json.dumps({"panels": [{"panel_id": "p1", "data_file": "panel_layers.json"}]}),
+        encoding="utf-8",
+    )
+    cli_sub_cfg: dict[str, Any] = {"_config_dir": str(in_root), "data_file": "sub_df/top_sub.json"}
+    cg.hydrate_cfg_from_data_file(cli_sub_cfg)
+    assert cli_sub_cfg["panels"][0]["layers"][0]["series"][0]["name"] == "SUB_REAL"
+
+    cyc_df = in_root / "cyc_panel.json"
+    cyc_df.write_text(_json.dumps({"panels": [{"panel_id": "p1", "data_file": "cyc_panel.json"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="cyclic JSON reference"):
+        cg.hydrate_cfg_from_data_file({"_config_dir": str(in_root), "data_file": "cyc_panel.json"})
+
+    # (b) Low #1: non-JSON `theme` rejects `.txt` (restricted to _ALLOWED_STYLE_SOURCE_EXTS)
+    (in_root / "bad_theme.txt").write_text("not a theme", encoding="utf-8")
+    r_bad_th = srv.validate_plot_config(
+        config={"mode": "line_scatter", "title": "BadTheme", "theme": "bad_theme.txt", "series": [{"name": "s", "x": [0, 1], "y": [1, 2]}]}
+    )
+    assert r_bad_th.is_error is True and _json.loads(r_bad_th.content[0].text)["error_code"] == "ERR_INVALID_ARGUMENT"
+
+    # (c) Low #3: `propose -o` rejects nonexistent non-.json output path too
+    ns_nonjson = type("Args", (), {"target": str(raw_csv), "output": str(tmp_path / "new_notes.txt"), "journal_spec": None, "style_preset": None, "sheet": 0, "output_dir": None})()
+    with pytest.raises(ValueError, match="ERR_OVERWRITE_PROTECTED"):
+        rp.cmd_propose(ns_nonjson)
+
+    # 5. Blocker #8 [medium]: POSIX cleanup enforces strict 0o700 (`& 0o077 == 0`, rejecting 0o750/0o755) AND `st_nlink == 1`!
     unlinked_p: list[tuple[str, int]] = []
     closed_p: list[int] = []
 
@@ -1921,5 +1959,6 @@ def test_round13_propose_hardlink_preset_strict_data_file_parity_and_posix_flock
     )
     srv._OwnedPinnedFile(Path("/tmp/v/a.json"), posix_fd=51, posix_dir_fd=52, posix_dev_ino=(1, 777)).delete_and_close()
     assert unlinked_p == [] and set(closed_p) == {51, 52}
+
 
 
