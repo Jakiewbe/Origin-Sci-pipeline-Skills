@@ -65,6 +65,9 @@ RUN_PIPELINE = REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts" / "run_p
 PRESET_DIR = REPO_ROOT / "skills" / "origin-sci-pipeline" / "presets"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_JOURNAL_SPEC_RAW_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_JOURNAL_SPEC_UNSAFE_RE = re.compile(r"(?:\.\.|[\\;|`$<>]|^[A-Za-z]:|:(?! ))")
+_JOURNAL_SPEC_IEEE_CVF_RE = re.compile(r"ieee/cvf", re.I)
 _REV_RE = re.compile(r"^r[0-9]{1,6}$")
 _PLAN_RE = re.compile(r"^pl-[0-9a-f]{16}$")
 _MODE_RE = re.compile(r"^[A-Za-z0-9_:-]{1,64}$")
@@ -401,6 +404,34 @@ def _validate_id(raw: Any, label: str, *, allow_trailing_dot: bool = False) -> s
         suffix = "" if allow_trailing_dot else " without trailing '.'"
         raise McpToolError("ERR_INVALID_ARGUMENT", f"{label} must be 1..64 chars of [A-Za-z0-9._-]{suffix}")
     return s
+
+
+def _validate_journal_spec(raw: Any, label: str = "journal_spec") -> str:
+    if not isinstance(raw, str) or _JOURNAL_SPEC_RAW_CTRL_RE.search(raw):
+        raise McpToolError(
+            "ERR_INVALID_ARGUMENT",
+            f"{label} must be a 1..128 char journal name, alias, built-in preset, or sf_* spec ID without path or control characters",
+        )
+    s = raw.strip()
+    if (
+        not s
+        or len(s) > 128
+        or _JOURNAL_SPEC_UNSAFE_RE.search(s)
+        or ("/" in s and "/" in _JOURNAL_SPEC_IEEE_CVF_RE.sub("", s))
+    ):
+        raise McpToolError(
+            "ERR_INVALID_ARGUMENT",
+            f"{label} must be a 1..128 char journal name, alias, built-in preset, or sf_* spec ID without path or control characters",
+        )
+    return s
+
+
+def _validate_optional_journal_spec(raw: Any, label: str = "journal_spec") -> str:
+    if raw is None or raw == "":
+        return ""
+    if isinstance(raw, str) and not _JOURNAL_SPEC_RAW_CTRL_RE.search(raw) and raw.strip() == "":
+        return ""
+    return _validate_journal_spec(raw, label)
 
 
 def _validate_rev(raw: Any, label: str) -> str:
@@ -2612,6 +2643,31 @@ def list_plot_catalog(
         aliases = [m for m in (modes_pay.get("subtype_aliases") or []) if not q_low or q_low in str(m).lower()]
         jspecs = list(modes_pay.get("journal_specs") or [])
 
+        matching_journals: List[Dict[str, Any]] = []
+        if q:
+            try:
+                scripts_dir = str(REPO_ROOT / "skills" / "origin-sci-pipeline" / "scripts")
+                if scripts_dir not in sys.path:
+                    sys.path.insert(0, scripts_dir)
+                import scifigure_registry as _sf_reg  # type: ignore[import-not-found]
+
+                sf_cat = PRESET_DIR / "scifigure_catalog.json"
+                if sf_cat.is_file():
+                    for r in _sf_reg.search_journals(q, limit=10, catalog_path=sf_cat):
+                        matching_journals.append(
+                            {
+                                "slug": r["slug"],
+                                "abbr": r["abbr"],
+                                "name": r["name"],
+                                "single_mm": r["single_mm"],
+                                "double_mm": r["double_mm"],
+                                "single_spec_id": f"sf_{r['slug']}_single",
+                                "double_spec_id": f"sf_{r['slug']}_{'3col' if r['column_count'] == 3 else 'double'}",
+                            }
+                        )
+            except Exception:
+                pass
+
         out: Dict[str, Any] = {
             "status": "ok",
             "query": q or None,
@@ -2621,8 +2677,11 @@ def list_plot_catalog(
             "subtype_aliases": aliases,
             "style_presets": [s for s in modes_pay.get("style_presets", []) if q_low in s.lower()],
             "journal_specs": jspecs,
+            "scifigure_catalog_journals": modes_pay.get("scifigure_catalog_journals", 0),
             "cli_exit_code": modes_pay.get("cli_exit_code", 0),
         }
+        if matching_journals:
+            out["matching_journals"] = matching_journals
         if include_templates:
             targs = ["list-templates", "--limit", "100"]
             if q:
@@ -2698,10 +2757,9 @@ def propose_plot(
 ) -> CallToolResult:
     t0 = time.time()
     dp = str(data_path or "").strip()
-    js = str(journal_spec or "").strip()
     sp = str(style_preset or "").strip()
     sh = str(sheet if sheet is not None else "0").strip() or "0"
-    params = {"data_path": dp, "journal_spec": js, "style_preset": sp, "sheet": sh}
+    params = {"data_path": dp, "journal_spec": journal_spec, "style_preset": sp, "sheet": sh}
     try:
         ws_root = _workspace_root()
         roots = _input_roots()
@@ -2711,8 +2769,8 @@ def propose_plot(
                 "propose_plot expects tabular CSV/TSV/Excel data, not .opju/.opj; use inspect_project or audit_opju",
             )
         src = _resolve_input_file(dp, allowed_exts=_ALLOWED_INSPECT_DATA_EXTS, label="data_path")
-        if js:
-            js = _validate_id(js, "journal_spec")
+        js = _validate_optional_journal_spec(journal_spec, "journal_spec")
+        params["journal_spec"] = js
         if sp:
             if not _is_builtin_preset_name(sp):
                 raise McpToolError("ERR_INVALID_ARGUMENT", f"style_preset must be a valid built-in preset identifier: {sp!r}")
@@ -2766,12 +2824,11 @@ def extract_style(
     t0 = time.time()
     raw_sources = list(source_paths) if isinstance(source_paths, list) else []
     sid_raw = str(style_id or "").strip()
-    js = str(journal_spec or "").strip()
     gr = str(graph or "").strip()
     params = {
         "source_paths": raw_sources,
         "style_id": sid_raw,
-        "journal_spec": js,
+        "journal_spec": journal_spec,
         "graph": gr,
         "skip_origin": bool(skip_origin),
     }
@@ -2779,6 +2836,8 @@ def extract_style(
         ws_root = _workspace_root()
         roots = _input_roots()
         sroot = _styles_root(ws_root)
+        js = _validate_optional_journal_spec(journal_spec, "journal_spec")
+        params["journal_spec"] = js
         if not raw_sources or len(raw_sources) > 8:
             raise McpToolError("ERR_INVALID_ARGUMENT", "source_paths must contain between 1 and 8 relative asset paths")
         resolved_sources: List[Path] = []
@@ -2788,8 +2847,6 @@ def extract_style(
             resolved_sources.append(
                 _resolve_input_file(raw_sp, allowed_exts=_ALLOWED_STYLE_SOURCE_EXTS, label=f"source_paths[{idx}]")
             )
-        if js:
-            js = _validate_id(js, "journal_spec")
         if gr and (len(gr) > 128 or "\x00" in gr):
             raise McpToolError("ERR_INVALID_ARGUMENT", "graph selector must be a bounded graph name or 0-based index")
         sid = _validate_id(sid_raw, "style_id") if sid_raw else f"style_{uuid.uuid4().hex[:10]}"
@@ -3110,13 +3167,12 @@ def scaffold_plot_config(mode: str = "chart_grammar", data_path: str = "", data_
 )
 def validate_plot_config(config: Dict[str, Any], journal_spec: str = "") -> CallToolResult:
     t0 = time.time()
-    js = str(journal_spec or "").strip()
-    params = {"journal_spec": js, "mode": config.get("mode") if isinstance(config, dict) else None}
+    params = {"journal_spec": journal_spec, "mode": config.get("mode") if isinstance(config, dict) else None}
     try:
         ws_root = _workspace_root()
         roots = _input_roots()
-        if js:
-            js = _validate_id(js, "journal_spec")
+        js = _validate_optional_journal_spec(journal_spec, "journal_spec")
+        params["journal_spec"] = js
         # Stdin validation: inline sanitized JSON assets in memory and pass config over stdin (`validate -`),
         # writing ZERO temporary config or secondary asset files (`_val_*`) on BOTH Windows and POSIX
         # (only normal MCP workspace call logging applies).
@@ -3151,11 +3207,10 @@ def render_plot(
     auto_heal: int = 2,
 ) -> CallToolResult:
     t0 = time.time()
-    js = str(journal_spec or "").strip()
     jid_in = str(job_id or "").strip()
     params = {
         "job_id": jid_in,
-        "journal_spec": js,
+        "journal_spec": journal_spec,
         "skip_origin": bool(skip_origin),
         "auto_heal": auto_heal,
         "include_preview": bool(include_preview),
@@ -3165,8 +3220,8 @@ def render_plot(
         ws_root = _workspace_root()
         roots = _input_roots()
         plots_root = _plots_root(ws_root)
-        if js:
-            js = _validate_id(js, "journal_spec")
+        js = _validate_optional_journal_spec(journal_spec, "journal_spec")
+        params["journal_spec"] = js
         if type(auto_heal) is not int or auto_heal < 0:
             raise McpToolError("ERR_INVALID_ARGUMENT", "auto_heal must be a non-negative integer")
         if jid_in:
@@ -3615,12 +3670,11 @@ def render_batch(
 ) -> CallToolResult:
     t0 = time.time()
     bid_in = str(batch_id or "").strip()
-    js = str(journal_spec or "").strip()
     n_cfg = len(configs) if isinstance(configs, list) else -1
     params = {
         "batch_id": bid_in,
         "count": n_cfg,
-        "journal_spec": js,
+        "journal_spec": journal_spec,
         "skip_origin": bool(skip_origin),
         "auto_heal": auto_heal,
         "continue_on_error": bool(continue_on_error),
@@ -3636,8 +3690,8 @@ def render_batch(
                 "ERR_INVALID_ARGUMENT",
                 f"configs length ({len(configs)}) exceeds maximum batch size ({_MAX_BATCH_CONFIGS})",
             )
-        if js:
-            js = _validate_id(js, "journal_spec")
+        js = _validate_optional_journal_spec(journal_spec, "journal_spec")
+        params["journal_spec"] = js
         if type(auto_heal) is not int or not (0 <= auto_heal <= 3):
             raise McpToolError("ERR_INVALID_ARGUMENT", "auto_heal must be an integer between 0 and 3")
         bid = _validate_id(bid_in, "batch_id") if bid_in else f"batch-{uuid.uuid4().hex[:10]}"

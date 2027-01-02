@@ -1403,19 +1403,22 @@ def validate_compose_figure_config(
     js_name: Optional[str] = None
     js_spec: Optional[Dict[str, Any]] = None
     raw_js = norm.get("journal_spec")
-    if (raw_js is None or not str(raw_js).strip()) and ps_norm is not None and ps_norm.get("journal_spec"):
+    if raw_js is not None and (not isinstance(raw_js, str) or re.search(r"[\x00-\x1f\x7f-\x9f]", raw_js)):
+        raise ValueError(
+            f"ERR_COMPOSE_CONFIG: Unsupported journal_spec {raw_js!r}: control characters are not allowed."
+        )
+    if (raw_js is None or not raw_js.strip()) and ps_norm is not None and ps_norm.get("journal_spec"):
         raw_js = ps_norm["journal_spec"]
-    if raw_js is not None and str(raw_js).strip():
-        all_js = origin_theme.load_journal_specs()
-        js_tok = str(raw_js).strip()
-        js_aliases = getattr(origin_theme, "_JOURNAL_SPEC_ALIASES", {})
-        js_key = js_aliases.get(js_tok.lower(), js_tok)
-        if js_key not in all_js:
+    if raw_js is not None and raw_js.strip():
+        js_key, resolved_js_spec = origin_theme.resolve_journal_spec_entry(raw_js)
+        if js_key is None or resolved_js_spec is None:
+            all_js = origin_theme.load_journal_specs()
             raise ValueError(
-                f"ERR_COMPOSE_CONFIG: Unsupported journal_spec {raw_js!r}; expected one of {sorted(all_js.keys())}."
+                f"ERR_COMPOSE_CONFIG: Unsupported journal_spec {raw_js!r}; expected one of {sorted(all_js.keys())} "
+                "or a SciFigureAtlas journal name/abbr (e.g. 'jacs_double', 'am_single', 'science_2col')."
             )
         js_name = js_key
-        js_spec = all_js[js_key]
+        js_spec = resolved_js_spec
         norm["journal_spec"] = js_key
     else:
         norm["journal_spec"] = None
@@ -1489,12 +1492,31 @@ def validate_compose_figure_config(
             def_font = "Times New Roman"
     elif js_name is not None and any(js_name.startswith(p) for p in ("nature_", "science_", "cell_")):
         def_font = "Arial"
+    elif isinstance(js_spec, dict) and js_spec.get("source_catalog") == "scifigure_catalog":
+        # Honor exact primary (first-listed) font family from official catalog (e.g. Helvetica, Times New Roman, Arial)
+        _sf_primary_ff = str(js_spec.get("font_family") or "").split("/")[0].strip()
+        if _sf_primary_ff.lower() in ("times", "times new roman"):
+            def_font = "Times New Roman"
+        elif _sf_primary_ff:
+            def_font = _sf_primary_ff
+        else:
+            def_font = "Arial"
     else:
         def_font = "Times New Roman"
 
     is_arial_tag = ("arial" in def_font.lower()) or ("helvetica" in def_font.lower())
     def_style = "upper" if is_arial_tag else "paren_lower"
     def_bold = False if is_arial_tag else True
+    if isinstance(js_spec, dict) and js_spec.get("source_catalog") == "scifigure_catalog":
+        _sf_case_map = {
+            "upper_bold": ("upper", True),
+            "lower_bold": ("lower", True),
+            "paren_lower": ("paren_lower", True),
+            "paren_upper": ("paren_upper", True),
+        }
+        _sf_case = str(js_spec.get("panel_tag_case") or "").strip().lower()
+        if _sf_case in _sf_case_map:
+            def_style, def_bold = _sf_case_map[_sf_case]
     def_size_pt = 10.0
     if js_spec is not None and js_name != "presentation_4_3" and js_spec.get("panel_tag_pt") is not None:
         def_size_pt = max(8.0, min(14.0, float(js_spec["panel_tag_pt"])))

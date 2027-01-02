@@ -1112,11 +1112,13 @@ def _recommend_table_chart(
             )
 
     if journal_spec is not None:
-        js_norm = str(journal_spec).strip()
-        if js_norm not in origin_theme.VALID_JOURNAL_SPECS:
+        js_key, _ = origin_theme.resolve_journal_spec_entry(journal_spec)
+        if js_key is None:
             raise ValueError(
-                f"Invalid journal_spec {js_norm!r}. Valid options: {list(origin_theme.VALID_JOURNAL_SPECS)}"
+                f"Invalid journal_spec {journal_spec!r}. Valid built-in options: {list(origin_theme.VALID_JOURNAL_SPECS)} "
+                "(or any of 253 SciFigureAtlas journals such as 'jacs_single', 'am_double', 'science_2col')."
             )
+        js_norm = js_key
     else:
         js_norm = None
 
@@ -1289,6 +1291,7 @@ def _recommend_table_chart(
                     _dn_cols = [c["name"] for c in _band_ys_cand if re.match(r"^(?:spin_?dn|spin_?down|dn|down)[_\-\s]?\d*$", str(c["name"]).strip(), re.I)]
                     _band_preset = style_preset or "style_semiconductor"
                     _band_js = js_norm or "nature_single_89mm"
+                    _band_dpi = int(origin_theme.resolve_export_spec({}, journal_spec=_band_js)["dpi"])
                     _inferred_y_lbl, _inferred_y_unit = _derive_group_y_axis(_band_ys_cand)
                     _alt_y1_ax: Dict[str, Any] = {"label": _inferred_y_lbl}
                     if _inferred_y_unit:
@@ -1306,7 +1309,7 @@ def _recommend_table_chart(
                         **({"y_label": _inferred_y_lbl} if (_inferred_y_lbl and _inferred_y_lbl != "Value") else {}),
                         "fermi_line": False,
                         "gap": {"mode": "off"},
-                        "export": {"formats": ["tif", "pdf"], "dpi": 300, "compression": "lzw", "crop": "tight_in_page", "build_opju": True},
+                        "export": {"formats": ["tif", "pdf"], "dpi": _band_dpi, "compression": "lzw", "crop": "tight_in_page", "build_opju": True},
                     }
                     if sheet not in (None, 0, "0"):
                         _band_cfg["sheet"] = sheet
@@ -4714,8 +4717,8 @@ def _load_preflight_config(
             if ps_tok:
                 ps_cand = Path(ps_tok)
                 cfg["paper_style"] = str(ps_cand.resolve()) if ps_cand.exists() else ps_tok
-    if journal_spec:
-        cfg["journal_spec"] = str(journal_spec).strip()
+    if journal_spec is not None and journal_spec != "":
+        cfg["journal_spec"] = journal_spec if isinstance(journal_spec, str) else str(journal_spec)
     if not cfg.get("mode"):
         rp_hint = str(cfg.get("render_path") or "").strip().lower()
         if rp_hint in _NATIVE_RENDER_PATH_MODES:
@@ -5661,9 +5664,23 @@ def _format_cli_exception(
             bad_js = m_js.group(1) if m_js else None
             all_js = list(getattr(origin_theme, "VALID_JOURNAL_SPECS", ()))
             valid_options = all_js
-            valid_values = _rank_close_values(bad_js, all_js, limit=8)
+            valid_values = _rank_close_values(bad_js, all_js, limit=6)
+            if bad_js:
+                try:
+                    sf_reg = origin_theme._get_scifigure_registry()
+                    sf_cat = origin_theme.PRESET_DIR / "scifigure_catalog.json"
+                    if sf_reg is not None and sf_cat.is_file():
+                        for hit in sf_reg.search_journals(bad_js, limit=4, catalog_path=sf_cat):
+                            cand = sf_reg.to_originsci_spec(hit)["spec_id"]
+                            if cand not in valid_values:
+                                valid_values.append(cand)
+                except Exception:
+                    pass
             best_js = valid_values[0] if valid_values else "nature_single_89mm"
-            fix_hint = f"Replace journal_spec with {best_js!r} (single column: 'nature_single_89mm', multi-panel: 'nature_double_183mm')."
+            fix_hint = (
+                f"Replace journal_spec with {best_js!r} (built-in: 'nature_single_89mm'/'nature_double_183mm', "
+                "or any of 253 SciFigureAtlas journals such as 'jacs_double', 'am_single', 'science_2col')."
+            )
             hint = fix_hint
         elif "column" in low_msg and ("not found" in low_msg or "available" in low_msg):
             if err_code in ("ERR_CONFIG_VALIDATION", "ERR_MISSING_KEY"):
@@ -6476,12 +6493,15 @@ def main() -> None:
             grammar_modes = sorted(chart_grammar.SUPPORTED_GRAMMAR_MODES)
             domain_modes = list(CANONICAL_DOMAIN_MODES)
             js_valid = list(getattr(origin_theme, "VALID_JOURNAL_SPECS", ("presentation_4_3",)))
+            sf_meta = origin_theme.scifigure_catalog_summary()
             out = {
                 "total_modes": len(grammar_modes) + len(domain_modes),
                 "grammar_modes": grammar_modes,
                 "domain_pipeline_modes": domain_modes,
                 "subtype_aliases": list(GRAMMAR_ALIAS_MODES),
                 "journal_specs": js_valid,
+                "scifigure_catalog_journals": sf_meta.get("total_journals", 0),
+                "scifigure_catalog_publishers": sf_meta.get("total_publishers", 0),
                 "style_presets": sorted(set(origin_theme.BUILTIN_STYLE_ALIASES.values())),
             }
         elif args.cmd == "list-packs":

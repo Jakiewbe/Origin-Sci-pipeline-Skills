@@ -1432,9 +1432,12 @@ def load_paper_style(
 
     raw_js = raw.get("journal_spec")
     journal_spec: Optional[str] = None
-    if raw_js is not None and str(raw_js).strip():
-        js_tok = str(raw_js).strip()
-        journal_spec = _JOURNAL_SPEC_ALIASES.get(js_tok.lower(), js_tok)
+    if raw_js is not None and raw_js != "":
+        if not isinstance(raw_js, str) or re.search(r"[\x00-\x1f\x7f-\x9f]", raw_js):
+            raise ValueError(f"Unsupported journal_spec {raw_js!r}: control characters are not allowed")
+        if raw_js.strip():
+            resolved_key, _ = resolve_journal_spec_entry(raw_js)
+            journal_spec = resolved_key or _JOURNAL_SPEC_ALIASES.get(raw_js.strip().lower(), raw_js.strip())
 
     # Merge optional top-level structured blocks (`typography`, `axes`, `colors`, `plots`, `legend`, `canvas`) with `style_overrides`
     merged_so: Dict[str, Any] = {}
@@ -1743,31 +1746,104 @@ def load_journal_specs() -> Dict[str, Dict[str, Any]]:
     return copy.deepcopy(specs)
 
 
+def _get_scifigure_registry():
+    try:
+        import scifigure_registry as _sf_reg  # type: ignore[import-not-found]
+        return _sf_reg
+    except Exception:
+        return None
+
+
+def scifigure_catalog_summary() -> Dict[str, Any]:
+    """Return metadata for the bundled 253-journal SciFigureAtlas SSOT catalog (if present)."""
+    reg = _get_scifigure_registry()
+    cat_file = PRESET_DIR / "scifigure_catalog.json"
+    if reg is None or not cat_file.is_file():
+        return {"available": False, "total_journals": 0, "total_publishers": 0}
+    try:
+        cat = reg.load_catalog(cat_file)
+        return {
+            "available": True,
+            "total_journals": int(cat.get("total_journals", 0)),
+            "total_publishers": int(cat.get("total_publishers", 0)),
+            "verified_date": str(cat.get("verified_date", "")),
+        }
+    except Exception:
+        return {"available": False, "total_journals": 0, "total_publishers": 0}
+
+
+def resolve_journal_spec_entry(journal_spec: Optional[str]) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Resolve a built-in `journal_specs.json` preset OR any of the 253 SciFigureAtlas journals.
+
+    Built-in keys and legacy aliases in `journal_specs.json` always take precedence for 100%
+    backward compatibility. Any other journal name, abbreviation, alias, or column-suffixed token
+    (e.g. `'jacs'`, `'jacs_double'`, `'am_single'`, `'science_2col'`, `'nature_1.5col'`, `'cvpr_double'`)
+    resolves deterministically from `presets/scifigure_catalog.json`.
+    """
+    if not isinstance(journal_spec, str) or re.search(r"[\x00-\x1f\x7f-\x9f]", journal_spec):
+        return None, None
+    raw_key = journal_spec.strip()
+    if not raw_key:
+        return None, None
+    all_specs = load_journal_specs()
+    alias_key = _JOURNAL_SPEC_ALIASES.get(raw_key.lower(), raw_key)
+    if alias_key in all_specs:
+        return alias_key, copy.deepcopy(all_specs[alias_key])
+    # Case-insensitive exact match against built-in keys
+    low_key = raw_key.lower()
+    for bk in all_specs:
+        if bk.lower() == low_key:
+            return bk, copy.deepcopy(all_specs[bk])
+
+    reg = _get_scifigure_registry()
+    cat_file = PRESET_DIR / "scifigure_catalog.json"
+    if reg is not None and cat_file.is_file():
+        resolved = reg.resolve_journal(journal_spec, catalog_path=cat_file)
+        if resolved is not None:
+            entry = reg.to_originsci_spec(resolved)
+            return str(entry["spec_id"]), entry
+    return None, None
+
+
+def is_valid_journal_spec(journal_spec: Optional[str]) -> bool:
+    """Return True when `journal_spec` resolves to either a built-in preset or a SciFigureAtlas journal."""
+    if not isinstance(journal_spec, str) or re.search(r"[\x00-\x1f\x7f-\x9f]", journal_spec) or journal_spec.strip() == "":
+        return False
+    spec_key, entry = resolve_journal_spec_entry(journal_spec)
+    return spec_key is not None and isinstance(entry, dict)
+
+
 def apply_journal_spec(theme_dict: Dict[str, Any], journal_spec: Optional[str]) -> Dict[str, Any]:
     """
     Apply an orthogonal journal physical layout & typography spec (`nature_single_89mm`,
-    `science_single_55mm`, `cell_single_85mm`, `acs_single_3.25in`, `ieee_single_3.5in`, etc.)
+    `science_single_55mm`, `cell_single_85mm`, `acs_single_3.25in`, `ieee_single_3.5in`,
+    or any of the 253 SciFigureAtlas journals such as `jacs_double`, `am_single`, `science_2col`)
     onto `theme_dict` while strictly preserving `font_family` and `font_weight` of the style preset.
     Returns an untouched deep copy when `journal_spec` is `None` or `'presentation_4_3'`.
     """
     out = copy.deepcopy(theme_dict)
-    if journal_spec is None or str(journal_spec).strip() == "":
+    if journal_spec is None or (
+        isinstance(journal_spec, str)
+        and not re.search(r"[\x00-\x1f\x7f-\x9f]", journal_spec)
+        and journal_spec.strip() == ""
+    ):
         return out
 
-    raw_key = str(journal_spec).strip()
-    spec_key = _JOURNAL_SPEC_ALIASES.get(raw_key.lower(), raw_key)
-    if spec_key in VALID_JOURNAL_SPECS and theme_dict.get("_journal_spec_applied") == spec_key:
+    spec_key, js = resolve_journal_spec_entry(journal_spec)
+    if spec_key is None or js is None:
+        raise ValueError(
+            f"Unsupported journal_spec {journal_spec!r}; expected one of {VALID_JOURNAL_SPECS} "
+            "or a SciFigureAtlas journal name/abbr (e.g. 'jacs_single', 'am_double', 'science_2col')"
+        )
+    if theme_dict.get("_journal_spec_applied") == spec_key:
         out["journal_spec"] = spec_key
         return out
-    all_specs = load_journal_specs()
-    if spec_key not in all_specs:
-        raise ValueError(
-            f"Unsupported journal_spec {journal_spec!r}; expected one of {VALID_JOURNAL_SPECS}"
-        )
 
     out["journal_spec"] = spec_key
-    js = all_specs[spec_key]
     if spec_key == "presentation_4_3" or bool(js.get("preserve_theme_typography", False)):
+        out.pop("panel_tag_pt", None)
+        if isinstance(out.get("origin_native"), dict):
+            out["origin_native"].pop("panel_tag_pt", None)
         out["_journal_spec_applied"] = spec_key
         return out
 
@@ -1785,6 +1861,13 @@ def apply_journal_spec(theme_dict: Dict[str, Any], journal_spec: Optional[str]) 
     callout_pt = float(js.get("callout_pt", leg_pt))
     inset_tk_pt = float(js.get("inset_tick_pt", max(5.0, tick_pt - 1.5)))
     inset_ttl_pt = float(js.get("inset_title_pt", max(5.5, tick_pt - 1.0)))
+    # Only propagate panel_tag_pt into runtime spec for dynamic SciFigureAtlas journals;
+    # keep legacy 9 built-in presets 100% bit-for-bit compatible with origin_renderer.py.
+    explicit_panel_tag_pt = (
+        float(js["panel_tag_pt"])
+        if (js.get("source_catalog") == "scifigure_catalog" and js.get("panel_tag_pt") is not None)
+        else None
+    )
     mk_pt = float(js.get("marker_size_pt", 3.5))
     inset_mk_pt = float(js.get("inset_marker_size_pt", max(2.2, round(mk_pt * 0.7, 2))))
 
@@ -1808,6 +1891,10 @@ def apply_journal_spec(theme_dict: Dict[str, Any], journal_spec: Optional[str]) 
             "log_minor_tick_length": max(1.5, round(box_lw * 2.2, 2)),
         }
     )
+    if explicit_panel_tag_pt is not None:
+        out["panel_tag_pt"] = explicit_panel_tag_pt
+    else:
+        out.pop("panel_tag_pt", None)
 
     on = out.setdefault("origin_native", {})
     on.update(
@@ -1843,6 +1930,10 @@ def apply_journal_spec(theme_dict: Dict[str, Any], journal_spec: Optional[str]) 
             "inset_marker_size_pt": inset_mk_pt,
         }
     )
+    if explicit_panel_tag_pt is not None:
+        on["panel_tag_pt"] = explicit_panel_tag_pt
+    else:
+        on.pop("panel_tag_pt", None)
 
     if isinstance(out.get("axis_tick_matrix"), dict):
         for ak, apol in out["axis_tick_matrix"].items():
@@ -1921,10 +2012,14 @@ def resolve_runtime_spec(
     )
 
     # Layer L3: Journal Spec (strictly above Paper Style, strictly below Figure Overrides)
-    eff_js = journal_spec if journal_spec else (th.get("journal_spec") or (eff_ps.get("journal_spec") if eff_ps else None))
-    if eff_js:
-        eff_js_norm = _JOURNAL_SPEC_ALIASES.get(str(eff_js).strip().lower(), str(eff_js).strip())
-        if th.get("_journal_spec_applied") != eff_js_norm:
+    eff_js = (
+        journal_spec
+        if (journal_spec is not None and journal_spec != "")
+        else (th.get("journal_spec") or (eff_ps.get("journal_spec") if eff_ps else None))
+    )
+    if eff_js is not None and eff_js != "":
+        eff_js_key, _ = resolve_journal_spec_entry(eff_js)
+        if eff_js_key is None or th.get("_journal_spec_applied") != eff_js_key:
             th = apply_journal_spec(th, eff_js)
     applied_js = str(th.get("_journal_spec_applied") or th.get("journal_spec") or "")
 
@@ -2044,6 +2139,8 @@ def resolve_runtime_spec(
             "inset_marker_size_pt",
         ):
             prov[jk] = js_tag
+        if th.get("panel_tag_pt") is not None or on.get("panel_tag_pt") is not None:
+            prov["panel_tag_pt"] = js_tag
 
     fam = str(th.get("font_family") or spec["font_family"]).strip()
     wt = str(th.get("font_weight") or "bold").strip().lower()
@@ -2058,6 +2155,11 @@ def resolve_runtime_spec(
     box_rect_top = float(on.get("box_rect_top_in", spec["box_rect_top_in"]))
     box_rect_h = float(on.get("box_rect_h_in", spec["box_rect_h_in"]))
     sy_scale = page_rect_h / 7.80
+
+    if th.get("panel_tag_pt") is not None:
+        spec["panel_tag_pt"] = float(th["panel_tag_pt"])
+    elif on.get("panel_tag_pt") is not None:
+        spec["panel_tag_pt"] = float(on["panel_tag_pt"])
 
     spec.update(
         {
@@ -3636,13 +3738,23 @@ def resolve_style_bundle(
     if paper_style_norm is not None:
         theme = apply_paper_style_to_theme(theme, paper_style_norm)
 
+    _has_cli_js = cli_journal_spec is not None and (
+        not isinstance(cli_journal_spec, str)
+        or bool(re.search(r"[\x00-\x1f\x7f-\x9f]", cli_journal_spec))
+        or bool(cli_journal_spec.strip())
+    )
     raw_js = (
         cli_journal_spec
-        if (cli_journal_spec is not None and str(cli_journal_spec).strip())
-        else (c.get("journal_spec") or (paper_style_norm.get("journal_spec") if paper_style_norm else None))
+        if _has_cli_js
+        else (c.get("journal_spec") if c.get("journal_spec") not in (None, "") else (paper_style_norm.get("journal_spec") if paper_style_norm else None))
     )
-    eff_js: Optional[str] = str(raw_js).strip() if (raw_js is not None and str(raw_js).strip()) else None
-    if eff_js:
+    _has_eff_js = raw_js is not None and (
+        not isinstance(raw_js, str)
+        or bool(re.search(r"[\x00-\x1f\x7f-\x9f]", raw_js))
+        or bool(raw_js.strip())
+    )
+    eff_js: Optional[str] = raw_js if _has_eff_js else None
+    if eff_js is not None:
         theme = apply_journal_spec(theme, eff_js)
         eff_js = str(theme.get("journal_spec") or eff_js)
 
@@ -3736,8 +3848,34 @@ def resolve_export_spec(
     if export_pdf and "pdf" not in formats:
         formats.append("pdf")
 
-    raw_dpi = nested.get("dpi", c.get("tif_dpi", 300))
-    dpi = max(72, int(raw_dpi if raw_dpi is not None else 300))
+    explicit_dpi = nested.get("dpi") is not None or c.get("tif_dpi") is not None
+    raw_dpi = nested.get("dpi", c.get("tif_dpi"))
+    js_entry_for_dpi: Optional[Dict[str, Any]] = None
+    if journal_spec is not None and journal_spec != "":
+        if not isinstance(journal_spec, str) or re.search(r"[\x00-\x1f\x7f-\x9f]", journal_spec):
+            raise ValueError(f"Unsupported journal_spec {journal_spec!r}: control characters are not allowed")
+        if journal_spec.strip():
+            js_key_dpi, js_entry_for_dpi = resolve_journal_spec_entry(journal_spec)
+            if js_key_dpi is None:
+                raise ValueError(
+                    f"Unsupported journal_spec {journal_spec!r}; expected one of {VALID_JOURNAL_SPECS} "
+                    "or a SciFigureAtlas journal name/abbr (e.g. 'jacs_single', 'am_double', 'science_2col')"
+                )
+    js_hard_min_dpi = 300
+    js_rec_dpi: Optional[int] = None
+    js_is_scifigure = isinstance(js_entry_for_dpi, dict) and js_entry_for_dpi.get("source_catalog") == "scifigure_catalog"
+    js_dpi_is_recommended = bool(js_entry_for_dpi.get("dpi_is_recommended", False)) if js_is_scifigure else False
+    if js_is_scifigure:
+        raw_js_dpi = js_entry_for_dpi.get("dpi_halftone")
+        if raw_js_dpi is not None:
+            if js_dpi_is_recommended:
+                js_rec_dpi = max(300, int(raw_js_dpi))
+            else:
+                js_hard_min_dpi = max(300, int(raw_js_dpi))
+    if explicit_dpi and raw_dpi is not None:
+        dpi = max(72, int(raw_dpi))
+    else:
+        dpi = js_hard_min_dpi
     compression = str(nested.get("compression", c.get("compression", "lzw")) or "lzw").strip().lower()
 
     raw_crop = nested.get("crop")
@@ -3851,11 +3989,9 @@ def resolve_export_spec(
             elif raw_fb_in is not None and not isinstance(raw_fb_in, bool) and math.isfinite(float(raw_fb_in)) and float(raw_fb_in) > 0.0:
                 chk_w_in = float(raw_fb_in)
             elif journal_spec and str(journal_spec).strip():
-                js_raw_k = str(journal_spec).strip()
-                js_key = _JOURNAL_SPEC_ALIASES.get(js_raw_k.lower(), js_raw_k)
-                all_js = load_journal_specs()
-                if js_key in all_js and all_js[js_key].get("width_mm") is not None and float(all_js[js_key]["width_mm"]) > 0.0:
-                    chk_w_in = float(all_js[js_key]["width_mm"]) / 25.4
+                _, js_entry = resolve_journal_spec_entry(str(journal_spec))
+                if isinstance(js_entry, dict) and js_entry.get("width_mm") is not None and float(js_entry["width_mm"]) > 0.0:
+                    chk_w_in = float(js_entry["width_mm"]) / 25.4
         if chk_w_in is not None and chk_w_in > 0.0:
             eff_w_px_chk = int(round(chk_w_in * float(dpi)))
             if eff_w_px_chk <= 2 * int(trim_pad_px):
@@ -3886,6 +4022,14 @@ def resolve_export_spec(
     if journal_spec and target_width_mm is not None:
         advisories.append(
             f"Explicit export target_width_mm={target_width_mm:g}mm overrides journal_spec={journal_spec!r} export width."
+        )
+    if js_is_scifigure and not js_dpi_is_recommended and dpi < js_hard_min_dpi:
+        advisories.append(
+            f"export.dpi={dpi} is below journal_spec={journal_spec!r} mandatory minimum ({js_hard_min_dpi} DPI)."
+        )
+    elif js_rec_dpi is not None and dpi < js_rec_dpi:
+        advisories.append(
+            f"export.dpi={dpi} is below journal_spec={journal_spec!r} recommended halftone resolution ({js_rec_dpi} DPI)."
         )
 
     return {
@@ -4518,9 +4662,12 @@ def synthesize_style_profile(
     base_theme["description"] = f"Extracted from local Origin asset(s): {src_names_str}"
 
     eff_js: Optional[str] = None
-    if journal_spec and str(journal_spec).strip():
-        js_tok = str(journal_spec).strip()
-        eff_js = _JOURNAL_SPEC_ALIASES.get(js_tok.lower(), js_tok)
+    if journal_spec is not None and journal_spec != "":
+        if not isinstance(journal_spec, str) or re.search(r"[\x00-\x1f\x7f-\x9f]", journal_spec):
+            raise ValueError(f"Unsupported journal_spec {journal_spec!r}: control characters are not allowed")
+        if journal_spec.strip():
+            resolved_js, _ = resolve_journal_spec_entry(journal_spec)
+            eff_js = resolved_js or _JOURNAL_SPEC_ALIASES.get(journal_spec.strip().lower(), journal_spec.strip())
 
     eff_pal = list(base_theme.get("series_palette") or _PAIRED_INTERLEAVED)
     on_final = base_theme.get("origin_native") or {}

@@ -32,6 +32,7 @@ MODULE_LAYERS: Dict[str, int] = {
     "__init__": 0,
     "origin_compat": 0,
     "origin_theme": 0,
+    "scifigure_registry": 0,
     "tabular_core": 0,
     "curve_models": 0,
     "excel_exporter": 0,
@@ -77,6 +78,7 @@ DISCIPLINE_MODULES: Set[str] = {
 NON_DISCIPLINE_MODULES: Set[str] = {
     "origin_compat",
     "origin_theme",
+    "scifigure_registry",
     "tabular_core",
     "excel_exporter",
     "layout_solver",

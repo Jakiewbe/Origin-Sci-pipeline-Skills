@@ -3619,11 +3619,7 @@ def _resolve_active_typography_pt(
         )
         if js_raw and any(v is None for v in resolved.values()):
             try:
-                js_key = str(js_raw).strip().lower()
-                js_aliases = getattr(ot, "_JOURNAL_SPEC_ALIASES", {}) or {}
-                js_key = js_aliases.get(js_key, js_key)
-                js_tbl = ot.load_journal_specs()
-                js_entry = js_tbl.get(js_key) if isinstance(js_tbl, Mapping) else None
+                _, js_entry = ot.resolve_journal_spec_entry(str(js_raw))
                 if isinstance(js_entry, Mapping):
                     _set_if_valid("tick_label_pt", js_entry.get("tick_label_pt"))
                     _set_if_valid("legend_pt", js_entry.get("legend_pt"))
@@ -5954,9 +5950,7 @@ def audit_rendered_deliverables(
         h_mm_f = float(fig_d.get("height_mm") or ((fig_d.get("theme") or {}).get("height_mm") if isinstance(fig_d.get("theme"), Mapping) else 0) or 0)
         if (w_mm_f <= 0.0 or h_mm_f <= 0.0) and fig_d.get("journal_spec"):
             try:
-                js_k = str(fig_d["journal_spec"]).strip().lower()
-                js_k = (getattr(ot, "_JOURNAL_SPEC_ALIASES", {}) or {}).get(js_k, js_k)
-                js_e = (ot.load_journal_specs() or {}).get(js_k)
+                _, js_e = ot.resolve_journal_spec_entry(str(fig_d["journal_spec"]))
                 if isinstance(js_e, Mapping):
                     if w_mm_f <= 0.0 and js_e.get("width_mm"):
                         w_mm_f = float(js_e["width_mm"])
