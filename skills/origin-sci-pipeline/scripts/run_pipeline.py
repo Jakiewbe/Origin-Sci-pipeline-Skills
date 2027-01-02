@@ -1116,7 +1116,8 @@ def _recommend_table_chart(
         if js_key is None:
             raise ValueError(
                 f"Invalid journal_spec {journal_spec!r}. Valid built-in options: {list(origin_theme.VALID_JOURNAL_SPECS)} "
-                "(or any of 253 SciFigureAtlas journals such as 'jacs_single', 'am_double', 'science_2col')."
+                "(or any of 253 SciFigureAtlas journals such as 'jacs_single', 'am_double', 'science_2col', "
+                "or publisher family defaults such as 'publisher:elsevier_double', 'publisher:wiley_double')."
             )
         js_norm = js_key
     else:
@@ -1144,7 +1145,7 @@ def _recommend_table_chart(
         return {
             "mode": None,
             "style_preset": preset,
-            "journal_spec": js_norm or "nature_single_89mm",
+            "journal_spec": js_norm,
             "assumptions": assumptions,
             "alternatives": [],
             "starter_config": None,
@@ -1290,7 +1291,7 @@ def _recommend_table_chart(
                     _up_cols = [c["name"] for c in _band_ys_cand if re.match(r"^(?:spin_?up|up)[_\-\s]?\d*$", str(c["name"]).strip(), re.I)]
                     _dn_cols = [c["name"] for c in _band_ys_cand if re.match(r"^(?:spin_?dn|spin_?down|dn|down)[_\-\s]?\d*$", str(c["name"]).strip(), re.I)]
                     _band_preset = style_preset or "style_semiconductor"
-                    _band_js = js_norm or "nature_single_89mm"
+                    _band_js = js_norm
                     _band_dpi = int(origin_theme.resolve_export_spec({}, journal_spec=_band_js)["dpi"])
                     _inferred_y_lbl, _inferred_y_unit = _derive_group_y_axis(_band_ys_cand)
                     _alt_y1_ax: Dict[str, Any] = {"label": _inferred_y_lbl}
@@ -1301,7 +1302,7 @@ def _recommend_table_chart(
                         "title": path.stem,
                         "output_dir": output_dir,
                         "style_preset": _band_preset,
-                        "journal_spec": _band_js,
+                        **({"journal_spec": _band_js} if _band_js else {}),
                         "input_file": eff_data_ref,
                         "k_col": _bk_name,
                         "energy_reference": "as_provided",
@@ -1343,7 +1344,7 @@ def _recommend_table_chart(
                                     "title": path.stem,
                                     "output_dir": output_dir,
                                     "style_preset": preset,
-                                    "journal_spec": _band_js,
+                                    **({"journal_spec": _band_js} if _band_js else {}),
                                     "panels": [
                                         {
                                             "panel_id": "panel_a",
@@ -1536,13 +1537,13 @@ def _recommend_table_chart(
                 alternatives.append(
                     {
                         "id": "dual_y_bar_line",
-                        "summary": "Single-column dual-Y combo (left bars + right line/symbols) when space is limited to 89 mm.",
-                        "when_to_use": "Use if you want a single compact column instead of 2 side-by-side panels.",
+                        "summary": "Compact dual-Y combo (left bars + right line/symbols) on a single panel.",
+                        "when_to_use": "Use if you want a single compact panel instead of 2 side-by-side panels.",
                         "starter_config": {
                             "mode": "chart_grammar",
                             "title": path.stem,
                             "style_preset": preset,
-                            "journal_spec": js_norm or "nature_single_89mm",
+                            **({"journal_spec": js_norm} if js_norm else {}),
                             "export": {"crop": "page"},
                             "output_dir": output_dir,
                             "panels": [dual_panel],
@@ -1571,13 +1572,13 @@ def _recommend_table_chart(
             alternatives.append(
                 {
                     "id": "two_panel_split",
-                    "summary": "2-panel side-by-side layout (nature_double_183mm) separating the two physical units.",
+                    "summary": "2-panel side-by-side layout separating the two physical units.",
                     "when_to_use": "Use if overlapping dual-Y curves feel visually busy.",
                     "starter_config": {
                         "mode": "chart_grammar",
                         "title": path.stem,
                         "style_preset": preset,
-                        "journal_spec": js_norm or "nature_double_183mm",
+                        **({"journal_spec": js_norm} if js_norm else {}),
                         "export": {"crop": "page"},
                         "layout": {"type": "grid", "nrows": 1, "ncols": 2},
                         "output_dir": output_dir,
@@ -1607,12 +1608,12 @@ def _recommend_table_chart(
                 )
         panels = [p_single]
 
-    eff_journal_spec = js_norm or ("nature_double_183mm" if len(panels) > 1 else "nature_single_89mm")
+    eff_journal_spec = js_norm
     if js_norm:
         assumptions.append(f"journal_spec='{eff_journal_spec}' (explicitly requested via --journal-spec).")
     else:
         assumptions.append(
-            f"journal_spec='{eff_journal_spec}' (default publication layout for {len(panels)} panel(s); override via --journal-spec)."
+            "journal_spec omitted (single-plot starter is journal-neutral by default; bind a journal at compose_figure or pass --journal-spec)."
         )
 
     if high_density:
@@ -1646,9 +1647,9 @@ def _recommend_table_chart(
         alternatives.append(
             {
                 "id": "horizontal_or_wrapped_categories",
-                "summary": "Use horizontal bar orientation or wrap long labels with '\\n' / label_map (and nature_double_183mm).",
+                "summary": "Use horizontal bar orientation or wrap long labels with '\\n' / label_map (and a wider 180 mm canvas).",
                 "when_to_use": "Use if rotated X-axis category names still consume too much vertical margin.",
-                "patch": {"journal_spec": "nature_double_183mm", "x_axis": {"tick_policy": {"rotation": 45}}},
+                "patch": {"width_mm": 180.0, "x_axis": {"tick_policy": {"rotation": 45}}},
             }
         )
 
@@ -1675,10 +1676,11 @@ def _recommend_table_chart(
         "mode": "chart_grammar",
         "title": path.stem,
         "style_preset": preset,
-        "journal_spec": eff_journal_spec,
         "export": {"crop": "page"},
         "output_dir": output_dir,
     }
+    if eff_journal_spec is not None:
+        starter["journal_spec"] = eff_journal_spec
     if paired_err_records:
         err_types_seen = sorted({r["error_type"] for r in paired_err_records})
         starter["meta"] = {"error_type": err_types_seen[0] if len(err_types_seen) == 1 else "/".join(err_types_seen)}
@@ -5674,12 +5676,22 @@ def _format_cli_exception(
                             cand = sf_reg.to_originsci_spec(hit)["spec_id"]
                             if cand not in valid_values:
                                 valid_values.append(cand)
+                        if bad_js.lower().startswith("publisher:") or not any(c.startswith("sf_") for c in valid_values):
+                            for pub_hit in sf_reg.list_publishers(catalog_path=sf_cat):
+                                pub_cand = f"publisher:{pub_hit['id']}_double"
+                                if bad_js.lower().startswith("publisher:"):
+                                    if pub_cand not in valid_values and len(valid_values) < 10:
+                                        valid_values.append(pub_cand)
+                                elif pub_hit["id"] in ("elsevier", "wiley", "acs"):
+                                    if pub_cand not in valid_values and len(valid_values) < 10:
+                                        valid_values.append(pub_cand)
                 except Exception:
                     pass
             best_js = valid_values[0] if valid_values else "nature_single_89mm"
             fix_hint = (
                 f"Replace journal_spec with {best_js!r} (built-in: 'nature_single_89mm'/'nature_double_183mm', "
-                "or any of 253 SciFigureAtlas journals such as 'jacs_double', 'am_single', 'science_2col')."
+                "any of 253 SciFigureAtlas journals such as 'jacs_double', 'am_single', 'science_2col', "
+                "or a publisher family default such as 'publisher:elsevier_double', 'publisher:wiley_double')."
             )
             hint = fix_hint
         elif "column" in low_msg and ("not found" in low_msg or "available" in low_msg):
@@ -5914,15 +5926,28 @@ def cmd_validate_config(
                 findings.append({"level": "WARN_COMPOSE_LAYOUT", "region": "Compose_Layout", "detail": str(adv)})
             for adv in (pre_meta.get("export_spec") or {}).get("advisories") or []:
                 findings.append({"level": "INFO_EXPORT_SPEC", "region": "Export_Spec", "detail": str(adv)})
+            js_report = pre_meta.get("journal_spec_report")
+            if isinstance(js_report, dict):
+                if js_report.get("is_publisher_fallback") and js_report.get("disclaimer"):
+                    findings.append(
+                        {"level": "INFO_JOURNAL_SPEC_FALLBACK", "region": "Journal_Spec", "detail": str(js_report["disclaimer"])}
+                    )
+                for cf in js_report.get("conflicts") or []:
+                    findings.append(
+                        {"level": "WARN_JOURNAL_SPEC_CONFLICT", "region": str(cf.get("field") or "Journal_Spec"), "detail": str(cf.get("detail") or "")}
+                    )
             summary = {
                 **summary,
                 "layout_name": norm_cfg["layout_name"],
                 "panel_count": len(norm_cfg["panels"]),
                 "panel_tags": norm_cfg["panel_tags"],
+                "journal_spec": norm_cfg.get("journal_spec"),
                 "canvas_lu": preflight_plan.get("canvas_lu"),
                 "export_spec": pre_meta["export_spec"],
+                **({"journal_spec_report": js_report} if isinstance(js_report, dict) else {}),
             }
         elif chart_grammar.resolve_grammar_mode_alias(mode) is not None:
+            raw_grammar_cfg = copy.deepcopy(cfg)
             style_g, _, exp_spec, ps_norm = origin_theme.resolve_style_bundle(
                 cfg, base_dir=cfg.get("_config_dir"), validate_overrides=True
             )
@@ -5946,6 +5971,25 @@ def cmd_validate_config(
             _run_grammar_semantic_audits(work_cfg, fig_spec, layout_plan_obj, findings, swallow_exceptions=False)
             for adv in exp_spec.get("advisories") or []:
                 findings.append({"level": "INFO_EXPORT_SPEC", "region": "Export_Spec", "detail": str(adv)})
+            js_report_g = origin_theme.build_journal_spec_report(
+                raw_grammar_cfg,
+                resolved_journal_spec=js_name,
+                effective_width_mm=float(fig_spec.width_mm),
+                effective_height_mm=float(fig_spec.height_mm),
+                effective_export_spec=exp_spec,
+                resolved_paper_style=ps_norm,
+                mode=effective_mode,
+                requested_journal_spec=journal_spec or cfg.get("journal_spec") or js_name,
+            )
+            if isinstance(js_report_g, dict):
+                if js_report_g.get("is_publisher_fallback") and js_report_g.get("disclaimer"):
+                    findings.append(
+                        {"level": "INFO_JOURNAL_SPEC_FALLBACK", "region": "Journal_Spec", "detail": str(js_report_g["disclaimer"])}
+                    )
+                for cf in js_report_g.get("conflicts") or []:
+                    findings.append(
+                        {"level": "WARN_JOURNAL_SPEC_CONFLICT", "region": str(cf.get("field") or "Journal_Spec"), "detail": str(cf.get("detail") or "")}
+                    )
             summary = {
                 **summary,
                 "title": fig_spec.title,
@@ -5954,6 +5998,7 @@ def cmd_validate_config(
                 "journal_spec": js_name,
                 "paper_id": ps_norm["paper_id"] if ps_norm else None,
                 "export_spec": exp_spec,
+                **({"journal_spec_report": js_report_g} if isinstance(js_report_g, dict) else {}),
             }
             palette_warnings = [f for f in findings if f.get("code", "").startswith("WARN_PALETTE_")]
             if palette_warnings:

@@ -85,6 +85,13 @@ def _is_safe_query_string(raw: Any) -> bool:
     s = raw.strip()
     if not s or len(s) > _MAX_QUERY_LEN:
         return False
+    if s.lower().startswith("publisher:"):
+        rest = s[10:]
+        if not rest or rest != rest.lstrip():
+            return False
+        if _UNSAFE_QUERY_RE.search(rest) is not None or "/" in rest:
+            return False
+        return True
     if _UNSAFE_QUERY_RE.search(s) is not None:
         return False
     # Permit '/' ONLY inside the literal official conference token "IEEE/CVF"
@@ -486,9 +493,40 @@ def _build_lookup_index(resolved_path: str, mtime_ns: int) -> dict[str, Any]:
             exact_map.setdefault(sh.lower(), target_slug)
             norm_map.setdefault(_norm_key(sh), target_slug)
 
+    # 5. Explicit `publisher:<id>` lookup index (strictly publisher-family default specs)
+    pub_exact_map: dict[str, str] = {}
+    pub_norm_map: dict[str, str] = {}
+    for pid, pub in pubs_by_id.items():
+        pub_exact_map[pid.lower()] = pid
+        pub_norm_map[_norm_key(pid)] = pid
+        for alias_tok in (pub.get("short_label", ""), pub.get("name", ""), pub.get("name_zh", "")):
+            tok_l = str(alias_tok or "").strip().lower()
+            tok_n = _norm_key(alias_tok)
+            if tok_l and tok_l not in pub_exact_map:
+                pub_exact_map[tok_l] = pid
+            if tok_n and tok_n not in pub_norm_map:
+                pub_norm_map[tok_n] = pid
+    for extra_tok, target_pid in (
+        ("ieee", "ieee-cs"),
+        ("ieee_cs", "ieee-cs"),
+        ("aps", "physics-optics"),
+        ("aip", "physics-optics"),
+        ("iop", "physics-optics"),
+        ("optica", "physics-optics"),
+        ("physics_optics", "physics-optics"),
+        ("china_flagship", "china-flagship"),
+        ("cas", "china-flagship"),
+        ("society_oa", "society-oa"),
+    ):
+        if target_pid in pubs_by_id:
+            pub_exact_map.setdefault(extra_tok, target_pid)
+            pub_norm_map.setdefault(_norm_key(extra_tok), target_pid)
+
     return {
         "catalog": cat,
         "pubs_by_id": pubs_by_id,
+        "pub_exact_map": pub_exact_map,
+        "pub_norm_map": pub_norm_map,
         "overrides": overrides,
         "journals_by_slug": journals_by_slug,
         "exact_map": exact_map,
@@ -607,16 +645,40 @@ def _parse_explicit_panel_tag_pt(panel_label_style: str) -> float | None:
     return float(m.group(1)) if m else None
 
 
+def list_publishers(catalog_path: Path | str | None = None) -> list[dict[str, Any]]:
+    """List the 12 publisher families available for explicit `publisher:<id>[_<col>]` fallback."""
+    idx = _get_index(catalog_path)
+    out: list[dict[str, Any]] = []
+    for pub in idx["catalog"].get("publishers", []):
+        spec = pub.get("default_spec") or {}
+        out.append(
+            {
+                "id": pub["id"],
+                "name": pub["name"],
+                "name_zh": pub.get("name_zh", pub["name"]),
+                "short_label": pub.get("short_label", pub["id"]),
+                "single_mm": spec.get("single_mm"),
+                "intermediate_mm": spec.get("intermediate_mm"),
+                "double_mm": spec.get("double_mm"),
+                "evidence_status": pub.get("evidence_status", "publisher_default"),
+                "official_url": pub.get("official_url", ""),
+                "journal_count": int(pub.get("journal_count") or 0),
+            }
+        )
+    return out
+
+
 def resolve_journal(
     query: str,
     *,
     column: str | None = None,
     catalog_path: Path | str | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve any journal name, abbreviation, unambiguous alias, slug, or column-suffixed preset.
+    """Resolve any journal name, abbreviation, unambiguous alias, slug, column-suffixed preset,
+    or explicit publisher-family fallback (`publisher:<id>[_<col>]`, e.g. `publisher:elsevier_double`).
 
     Returns ``None`` when ``query`` is unsafe, ambiguous, unknown, or carries an explicit width
-    suffix (`_999mm`, `_3.26in`, `_99.5mm`, `_57.5mm`) that disagrees with the journal's actual specification.
+    suffix (`_999mm`, `_3.26in`, `_99.5mm`, `_57.5mm`) that disagrees with the target specification.
     """
     if not _is_safe_query_string(query):
         return None
@@ -625,6 +687,8 @@ def resolve_journal(
     idx = _get_index(catalog_path)
     exact_map: dict[str, str] = idx["exact_map"]
     norm_map: dict[str, str] = idx["norm_map"]
+    pub_exact_map: dict[str, str] = idx["pub_exact_map"]
+    pub_norm_map: dict[str, str] = idx["pub_norm_map"]
 
     def _lookup_slug(key: str) -> str | None:
         hit = exact_map.get(key.lower())
@@ -635,28 +699,59 @@ def resolve_journal(
             return None
         return norm_map.get(_norm_key(key))
 
-    # Try exact unwrapped match first (handles titles like "Nature", "Science", "PLOS ONE")
-    lookup_raw = raw[3:].strip() if raw.lower().startswith("sf_") else raw
+    def _lookup_pub_id(key: str) -> str | None:
+        hit = pub_exact_map.get(key.lower())
+        if hit is not None:
+            return hit
+        if ":" in key or "/" in key:
+            return None
+        return pub_norm_map.get(_norm_key(key))
+
+    is_publisher_fallback = raw.lower().startswith("publisher:")
     slug: str | None = None
+    pub_fallback_id: str | None = None
     col_hint: str | None = None
     explicit_mm: float | None = None
     explicit_unit: str | None = None
     explicit_mm_exact: Fraction | None = None
 
-    if not raw.lower().startswith("sf_"):
-        slug = _lookup_slug(lookup_raw)
+    if is_publisher_fallback:
+        pub_raw = raw[10:]
+        pub_fallback_id = _lookup_pub_id(pub_raw)
+        if pub_fallback_id is None:
+            base, col_hint, explicit_mm, explicit_unit, explicit_mm_exact = _parse_journal_query_detail(pub_raw)
+            if base:
+                pub_fallback_id = _lookup_pub_id(base)
+        if pub_fallback_id is None:
+            return None
+        pub = idx["pubs_by_id"][pub_fallback_id]
+        j: dict[str, Any] = {
+            "slug": f"pub_{pub['id']}",
+            "name": f"{pub['name']} (Publisher Default)",
+            "abbr": str(pub.get("short_label") or pub["id"]),
+            "publisher_id": pub["id"],
+            "discipline": "Publisher Default",
+            "verified_date": pub.get("verified_date"),
+        }
+        slug = j["slug"]
+        merged: dict[str, Any] = dict(pub["default_spec"])
+    else:
+        # Try exact unwrapped match first (handles titles like "Nature", "Science", "PLOS ONE")
+        lookup_raw = raw[3:].strip() if raw.lower().startswith("sf_") else raw
+        if not raw.lower().startswith("sf_"):
+            slug = _lookup_slug(lookup_raw)
 
-    if slug is None:
-        base, col_hint, explicit_mm, explicit_unit, explicit_mm_exact = _parse_journal_query_detail(raw)
-        if base:
-            slug = _lookup_slug(base)
-    if slug is None:
-        return None
+        if slug is None:
+            base, col_hint, explicit_mm, explicit_unit, explicit_mm_exact = _parse_journal_query_detail(raw)
+            if base:
+                slug = _lookup_slug(base)
+        if slug is None:
+            return None
 
-    j = idx["journals_by_slug"][slug]
-    pub = idx["pubs_by_id"][j["publisher_id"]]
-    ov = idx["overrides"].get(j.get("override_id") or "", {}) if j.get("override_id") else {}
-    merged: dict[str, Any] = {**pub["default_spec"], **ov}
+        j = idx["journals_by_slug"][slug]
+        pub = idx["pubs_by_id"][j["publisher_id"]]
+        ov = idx["overrides"].get(j.get("override_id") or "", {}) if j.get("override_id") else {}
+        merged = {**pub["default_spec"], **ov}
 
     single_mm = float(merged["single_mm"])
     intermediate_mm = float(merged["intermediate_mm"]) if merged.get("intermediate_mm") is not None else None
@@ -808,10 +903,19 @@ def resolve_journal(
     empirical_raw = copy.deepcopy(j.get("empirical"))
     empirical_caveat = str(idx["catalog"].get("empirical_caveat") or "") if empirical_raw else None
 
+    fallback_disclaimer = (
+        f"Publisher-family default ({pub['name']}); reference only, not individually verified for a specific unlisted journal."
+        if is_publisher_fallback
+        else None
+    )
+
     return {
         "slug": slug,
         "name": j["name"],
         "abbr": j["abbr"],
+        "spec_scope": "publisher_family_fallback" if is_publisher_fallback else "journal",
+        "is_publisher_fallback": is_publisher_fallback,
+        "fallback_disclaimer": fallback_disclaimer,
         "publisher_id": pub["id"],
         "publisher_name": pub["name"],
         "publisher_name_zh": pub.get("name_zh", pub["name"]),
@@ -1104,7 +1208,12 @@ def to_originsci_spec(resolved: dict[str, Any], *, spec_id: str | None = None) -
         col_tag = "3col" if col_count == 3 else "double"
     else:
         col_tag = "single"
-    eff_id = spec_id or f"sf_{resolved['slug']}_{col_tag}"
+    is_pub_fallback = bool(resolved.get("is_publisher_fallback", False))
+    eff_id = spec_id or (
+        f"publisher:{resolved['publisher_id']}_{col_tag}"
+        if is_pub_fallback
+        else f"sf_{resolved['slug']}_{col_tag}"
+    )
 
     dpi_photo = int(resolved["dpi_photo"])
     dpi_combo = int(resolved["dpi_combo"])
@@ -1117,6 +1226,9 @@ def to_originsci_spec(resolved: dict[str, Any], *, spec_id: str | None = None) -
         "journal_slug": resolved["slug"],
         "journal_abbr": resolved["abbr"],
         "publisher_id": resolved["publisher_id"],
+        "spec_scope": resolved.get("spec_scope", "publisher_family_fallback" if is_pub_fallback else "journal"),
+        "is_publisher_fallback": is_pub_fallback,
+        "fallback_disclaimer": resolved.get("fallback_disclaimer"),
         "column_mode": col_mode,
         "column_count": col_count,
         "preserve_theme_typography": False,

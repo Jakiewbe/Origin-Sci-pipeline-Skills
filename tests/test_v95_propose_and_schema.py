@@ -69,13 +69,13 @@ def test_propose_cycling_csv_pairs_sd_and_avoids_caterpillar(tmp_path):
 
     rec = res["chart_recommendation"]
     assert rec["style_preset"] == "style_electrochem"
-    assert rec["journal_spec"] == "nature_single_89mm"
+    assert rec["journal_spec"] is None
     assert len(rec["paired_error_columns"]) == 3
     assert rec["assumptions"] and any("y_err_col" in a for a in rec["assumptions"])
     assert any(alt["id"] == "sparse_markers" for alt in rec["alternatives"])
 
     starter = json.loads(raw_bytes.decode("utf-8"))
-    assert starter["journal_spec"] == "nature_single_89mm"
+    assert "journal_spec" not in starter
     assert len(starter["panels"]) == 1
     p0 = starter["panels"][0]
     assert p0["y1_axis"]["label"] == "Specific Capacity"
@@ -130,7 +130,7 @@ def test_propose_catalyst_csv_splits_incompatible_units_and_rotates_ticks(tmp_pa
     assert rc == 0 and res["status"] == "ok"
 
     rec = res["chart_recommendation"]
-    assert rec["journal_spec"] == "nature_double_183mm"
+    assert rec["journal_spec"] is None
     assert rec["panel_count"] == 2
     assert rec["horizontal_bar"] is True
     assert len(rec["paired_error_columns"]) == 2
@@ -177,7 +177,7 @@ def test_propose_continuous_dual_y_for_two_incompatible_units(tmp_path):
     rc, res = _cli("propose", csv_p, "-o", cfg_p)
     assert rc == 0
     starter = json.loads(cfg_p.read_text(encoding="utf-8"))
-    assert starter["journal_spec"] == "nature_single_89mm"
+    assert "journal_spec" not in starter
     assert len(starter["panels"]) == 1
     p0 = starter["panels"][0]
     assert p0["y1_axis"]["unit"] == "mAh/g"

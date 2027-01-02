@@ -106,7 +106,7 @@ NATIVE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "layout_name": "ComposeFig",
         "output_dir": "path/to/new_output_folder",
         "journal_spec": "nature_double_183mm",
-        "canvas": {"width_mm": 183.0, "height_mm": 135.0, "margin_mm": 3.0, "gap_mm": 3.0},
+        "canvas": {"margin_mm": 3.0, "gap_mm": 3.0},
         "layout": {
             "type": "rows",
             "rows": [
@@ -118,10 +118,6 @@ NATIVE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "panel_tags": {
             "enabled": True,
             "auto": True,
-            "style": "paren_lower",
-            "font": "Times New Roman",
-            "bold": True,
-            "size_pt": 10.0,
             "color": "#000000",
             "anchor": "slot_top_left",
             "offset_mm": [0.8, 0.4],
@@ -178,7 +174,6 @@ NATIVE_TEMPLATES: Dict[str, Dict[str, Any]] = {
         ],
         "export": {
             "formats": ["tif"],
-            "dpi": 300,
             "compression": "lzw",
             "crop": "page",
             "build_opju": True,
@@ -1414,8 +1409,9 @@ def validate_compose_figure_config(
         if js_key is None or resolved_js_spec is None:
             all_js = origin_theme.load_journal_specs()
             raise ValueError(
-                f"ERR_COMPOSE_CONFIG: Unsupported journal_spec {raw_js!r}; expected one of {sorted(all_js.keys())} "
-                "or a SciFigureAtlas journal name/abbr (e.g. 'jacs_double', 'am_single', 'science_2col')."
+                f"ERR_COMPOSE_CONFIG: Unsupported journal_spec {raw_js!r}; expected one of {sorted(all_js.keys())}, "
+                "a SciFigureAtlas journal name/abbr (e.g. 'jacs_double', 'am_single', 'science_2col'), "
+                "or a publisher family default (e.g. 'publisher:elsevier_double', 'publisher:wiley_double')."
             )
         js_name = js_key
         js_spec = resolved_js_spec
@@ -1507,7 +1503,11 @@ def validate_compose_figure_config(
     is_arial_tag = ("arial" in def_font.lower()) or ("helvetica" in def_font.lower())
     def_style = "upper" if is_arial_tag else "paren_lower"
     def_bold = False if is_arial_tag else True
-    if isinstance(js_spec, dict) and js_spec.get("source_catalog") == "scifigure_catalog":
+    if (
+        isinstance(js_spec, dict)
+        and js_name != "presentation_4_3"
+        and not bool(js_spec.get("preserve_theme_typography", False))
+    ):
         _sf_case_map = {
             "upper_bold": ("upper", True),
             "lower_bold": ("lower", True),
@@ -1853,6 +1853,17 @@ def validate_compose_figure_config(
     combined_source_hashes.update(image_hashes)
     norm["_source_hashes"] = combined_source_hashes
     norm["_image_hashes"] = dict(image_hashes)
+    js_report = origin_theme.build_journal_spec_report(
+        cfg,
+        resolved_journal_spec=js_name,
+        effective_width_mm=float(norm["canvas"]["width_mm"]),
+        effective_height_mm=float(norm["canvas"]["height_mm"]),
+        effective_panel_tags=norm["panel_tags"],
+        effective_export_spec=exp_spec,
+        resolved_paper_style=ps_norm,
+        mode="compose_figure",
+        requested_journal_spec=raw_js if isinstance(raw_js, str) and raw_js.strip() else js_name,
+    )
     preflight_meta = {
         "out_opju": str(out_opju_p),
         "layout_name": norm["layout_name"],
@@ -1861,6 +1872,7 @@ def validate_compose_figure_config(
         "image_hashes": image_hashes,
         "intrinsic_sizes": {k: [v[0], v[1]] for k, v in intrinsic_sizes.items()},
         "export_spec": exp_spec,
+        "journal_spec_report": js_report,
         "paper_id": ps_norm["paper_id"] if ps_norm else None,
     }
     return norm, preflight_plan, inline_fig_specs, preflight_meta

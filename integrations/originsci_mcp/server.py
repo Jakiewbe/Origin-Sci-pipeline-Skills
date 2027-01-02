@@ -410,18 +410,29 @@ def _validate_journal_spec(raw: Any, label: str = "journal_spec") -> str:
     if not isinstance(raw, str) or _JOURNAL_SPEC_RAW_CTRL_RE.search(raw):
         raise McpToolError(
             "ERR_INVALID_ARGUMENT",
-            f"{label} must be a 1..128 char journal name, alias, built-in preset, or sf_* spec ID without path or control characters",
+            f"{label} must be a 1..128 char journal name, alias, built-in preset, publisher:<id>, or sf_* spec ID without path or control characters",
         )
     s = raw.strip()
+    if not s or len(s) > 128:
+        raise McpToolError(
+            "ERR_INVALID_ARGUMENT",
+            f"{label} must be a 1..128 char journal name, alias, built-in preset, publisher:<id>, or sf_* spec ID without path or control characters",
+        )
+    if s.lower().startswith("publisher:"):
+        rest = s[10:]
+        if not rest or rest != rest.lstrip() or _JOURNAL_SPEC_UNSAFE_RE.search(rest) or "/" in rest:
+            raise McpToolError(
+                "ERR_INVALID_ARGUMENT",
+                f"{label} must be a 1..128 char journal name, alias, built-in preset, publisher:<id>, or sf_* spec ID without path or control characters",
+            )
+        return s
     if (
-        not s
-        or len(s) > 128
-        or _JOURNAL_SPEC_UNSAFE_RE.search(s)
+        _JOURNAL_SPEC_UNSAFE_RE.search(s)
         or ("/" in s and "/" in _JOURNAL_SPEC_IEEE_CVF_RE.sub("", s))
     ):
         raise McpToolError(
             "ERR_INVALID_ARGUMENT",
-            f"{label} must be a 1..128 char journal name, alias, built-in preset, or sf_* spec ID without path or control characters",
+            f"{label} must be a 1..128 char journal name, alias, built-in preset, publisher:<id>, or sf_* spec ID without path or control characters",
         )
     return s
 

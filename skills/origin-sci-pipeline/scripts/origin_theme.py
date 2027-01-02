@@ -1813,6 +1813,378 @@ def is_valid_journal_spec(journal_spec: Optional[str]) -> bool:
     return spec_key is not None and isinstance(entry, dict)
 
 
+def build_journal_spec_report(
+    raw_cfg: Dict[str, Any],
+    *,
+    resolved_journal_spec: Optional[str],
+    effective_width_mm: Optional[float] = None,
+    effective_height_mm: Optional[float] = None,
+    effective_panel_tags: Optional[Dict[str, Any]] = None,
+    effective_export_spec: Optional[Dict[str, Any]] = None,
+    resolved_paper_style: Optional[Dict[str, Any]] = None,
+    mode: str = "chart_grammar",
+    requested_journal_spec: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build a factual provenance & conflict report for an active `journal_spec`.
+
+    Distinguishes fields inherited from the target specification vs fields locked by explicit
+    user config, and reports concrete bound/policy conflicts without mutating config or claiming
+    downstream print compliance.
+    """
+    if not resolved_journal_spec or not str(resolved_journal_spec).strip():
+        return None
+    spec_key, js_entry = resolve_journal_spec_entry(str(resolved_journal_spec))
+    if spec_key is None or not isinstance(js_entry, dict):
+        return None
+
+    is_sf = js_entry.get("source_catalog") == "scifigure_catalog"
+    is_pub_fb = bool(js_entry.get("is_publisher_fallback", False))
+    scope = (
+        "publisher_family_fallback"
+        if is_pub_fb
+        else ("journal" if is_sf else "builtin_preset")
+    )
+
+    fields: Dict[str, Dict[str, Any]] = {}
+    inherited_fields: List[str] = []
+    locked_fields: List[str] = []
+    conflicts: List[Dict[str, Any]] = []
+
+    def _record_field(name: str, info: Dict[str, Any]) -> None:
+        fields[name] = info
+        src = info.get("source")
+        if src == "inherited_journal_spec":
+            inherited_fields.append(name)
+        elif src == "locked_user_config":
+            locked_fields.append(name)
+
+    def _add_conflict(field: str, effective: Any, target: Any, code: str, detail: str) -> None:
+        conflicts.append(
+            {
+                "field": field,
+                "effective": effective,
+                "target": target,
+                "code": code,
+                "detail": detail,
+            }
+        )
+
+    is_pres = spec_key == "presentation_4_3" or bool(js_entry.get("preserve_theme_typography", False))
+    target_w = float(js_entry["width_mm"]) if js_entry.get("width_mm") is not None else None
+    min_w = float(js_entry["min_width_mm"]) if js_entry.get("min_width_mm") is not None else None
+    max_w = float(js_entry["max_width_mm"]) if js_entry.get("max_width_mm") is not None else (target_w if not is_pres else None)
+    w_bound_mode = str(js_entry.get("width_bound_mode") or "max")
+    target_h = float(js_entry["height_mm"]) if js_entry.get("height_mm") is not None else None
+    max_h = float(js_entry["max_height_mm"]) if js_entry.get("max_height_mm") is not None else None
+    max_h_mode = str(js_entry.get("max_height_mode") or ("fixed" if max_h is not None else "unspecified"))
+    col_mode = str(js_entry.get("column_mode") or "single")
+
+    tallest_cond_h: Optional[float] = None
+    if max_h_mode == "conditional" and isinstance(js_entry.get("max_height_conditions"), dict):
+        tiers = [t for t in (js_entry["max_height_conditions"].get("tiers") or []) if isinstance(t, dict)]
+        tier_vals = [
+            float(t["single_mm"] if col_mode == "single" else t.get("double_mm", t["single_mm"]))
+            for t in tiers
+            if t.get("single_mm") is not None
+        ]
+        if tier_vals:
+            tallest_cond_h = max(tier_vals)
+
+    raw_export = raw_cfg.get("export") if isinstance(raw_cfg.get("export"), dict) else (
+        raw_cfg.get("export_spec") if isinstance(raw_cfg.get("export_spec"), dict) else {}
+    )
+    default_nonlocked_src = "theme_default" if is_pres else "inherited_journal_spec"
+
+    if mode == "compose_figure":
+        raw_canvas = raw_cfg.get("canvas") if isinstance(raw_cfg.get("canvas"), dict) else {}
+        w_locked = raw_canvas.get("width_mm") is not None
+        h_locked = raw_canvas.get("height_mm") is not None
+        _record_field(
+            "canvas.width_mm",
+            {
+                "effective": effective_width_mm,
+                "target": target_w,
+                "width_bound_mode": w_bound_mode,
+                "source": "locked_user_config" if w_locked else default_nonlocked_src,
+            },
+        )
+        _record_field(
+            "canvas.height_mm",
+            {
+                "effective": effective_height_mm,
+                "target": target_h,
+                "max_height_mm": max_h,
+                "max_height_mode": max_h_mode,
+                "source": "locked_user_config" if h_locked else default_nonlocked_src,
+            },
+        )
+        width_field_name = "canvas.width_mm"
+        height_field_name = "canvas.height_mm"
+    else:
+        w_locked = raw_cfg.get("width_mm") is not None
+        h_locked = raw_cfg.get("height_mm") is not None
+        if effective_width_mm is not None or target_w is not None:
+            _record_field(
+                "width_mm",
+                {
+                    "effective": effective_width_mm,
+                    "target": target_w,
+                    "width_bound_mode": w_bound_mode,
+                    "source": "locked_user_config" if w_locked else default_nonlocked_src,
+                },
+            )
+        if effective_height_mm is not None or target_h is not None:
+            _record_field(
+                "height_mm",
+                {
+                    "effective": effective_height_mm,
+                    "target": target_h,
+                    "max_height_mm": max_h,
+                    "max_height_mode": max_h_mode,
+                    "source": "locked_user_config" if h_locked else default_nonlocked_src,
+                },
+            )
+        width_field_name = "width_mm"
+        height_field_name = "height_mm"
+
+    def _check_width_bounds(field_label: str, eff_w_val: float) -> None:
+        if w_bound_mode == "min":
+            if min_w is not None and eff_w_val < min_w - 0.05:
+                _add_conflict(
+                    field_label,
+                    eff_w_val,
+                    min_w,
+                    "below_min_width",
+                    f"{field_label}={eff_w_val:g} mm is below {spec_key} minimum width ({min_w:g} mm).",
+                )
+        else:
+            if max_w is not None and eff_w_val > max_w + 0.05:
+                _add_conflict(
+                    field_label,
+                    eff_w_val,
+                    max_w,
+                    "exceeds_max_width",
+                    f"{field_label}={eff_w_val:g} mm exceeds {spec_key} max width ({max_w:g} mm); remove explicit width to inherit.",
+                )
+            elif min_w is not None and eff_w_val < min_w - 0.05:
+                _add_conflict(
+                    field_label,
+                    eff_w_val,
+                    min_w,
+                    "below_min_width",
+                    f"{field_label}={eff_w_val:g} mm is below {spec_key} min width ({min_w:g} mm).",
+                )
+
+    if not is_pres and effective_width_mm is not None:
+        _check_width_bounds(width_field_name, float(effective_width_mm))
+
+    exp_w_locked = (
+        raw_export.get("target_width_mm") is not None
+        or raw_export.get("target_width_in") is not None
+        or raw_cfg.get("target_width_mm") is not None
+        or raw_cfg.get("target_width_in") is not None
+    )
+    if exp_w_locked and isinstance(effective_export_spec, dict) and effective_export_spec.get("target_width_mm") is not None:
+        eff_exp_w = float(effective_export_spec["target_width_mm"])
+        _record_field(
+            "export.target_width_mm",
+            {
+                "effective": eff_exp_w,
+                "target": target_w,
+                "width_bound_mode": w_bound_mode,
+                "source": "locked_user_config",
+            },
+        )
+        if not is_pres:
+            _check_width_bounds("export.target_width_mm", eff_exp_w)
+
+    if not is_pres and effective_height_mm is not None:
+        eff_h = float(effective_height_mm)
+        if max_h is not None and eff_h > max_h + 0.05:
+            _add_conflict(
+                height_field_name,
+                eff_h,
+                max_h,
+                "exceeds_max_height",
+                f"{height_field_name}={eff_h:g} mm exceeds {spec_key} max height ({max_h:g} mm).",
+            )
+        elif tallest_cond_h is not None and eff_h > tallest_cond_h + 0.05:
+            _add_conflict(
+                height_field_name,
+                eff_h,
+                tallest_cond_h,
+                "exceeds_max_conditional_height",
+                f"{height_field_name}={eff_h:g} mm exceeds {spec_key} tallest conditional height tier ({tallest_cond_h:g} mm).",
+            )
+
+    if mode == "compose_figure" and isinstance(effective_panel_tags, dict):
+        raw_pt = raw_cfg.get("panel_tags") if isinstance(raw_cfg.get("panel_tags"), dict) else {}
+        pt_enabled = bool(effective_panel_tags.get("enabled", True))
+        target_case = str(js_entry.get("panel_tag_case") or "").strip().lower()
+        target_case_policy = str(js_entry.get("panel_tag_case_policy") or target_case).strip().lower()
+        case_to_style = {
+            "upper_bold": "upper",
+            "lower_bold": "lower",
+            "paren_lower": "paren_lower",
+            "paren_upper": "paren_upper",
+        }
+        target_style = case_to_style.get(target_case)
+        target_pt = float(js_entry["panel_tag_pt"]) if js_entry.get("panel_tag_pt") is not None else None
+        official_pt = float(js_entry["panel_label_font_pt"]) if js_entry.get("panel_label_font_pt") is not None else None
+
+        style_locked = raw_pt.get("style") is not None
+        font_locked = raw_pt.get("font") is not None
+        bold_locked = raw_pt.get("bold") is not None
+        size_locked = raw_pt.get("size_pt") is not None
+        want_bold = (
+            not is_pres
+            and (
+                target_case_policy in ("upper_bold", "lower_bold", "either_bold")
+                or "bold" in str(js_entry.get("panel_label_style") or "").lower()
+            )
+        )
+
+        _record_field(
+            "panel_tags.style",
+            {
+                "effective": effective_panel_tags.get("style"),
+                "target": None if is_pres else target_style,
+                "case_policy": None if is_pres else (target_case_policy or None),
+                "source": "locked_user_config" if style_locked else default_nonlocked_src,
+            },
+        )
+        font_src = "locked_user_config" if font_locked else default_nonlocked_src
+        if not font_locked:
+            ps_rep = (
+                resolved_paper_style
+                if isinstance(resolved_paper_style, dict)
+                else (raw_cfg.get("paper_style") if isinstance(raw_cfg.get("paper_style"), dict) else None)
+            )
+            ps_ov = (ps_rep.get("style_overrides") or {}) if isinstance(ps_rep, dict) else {}
+            ps_ff = ps_ov.get("font_family") or ((ps_ov.get("typography") or {}).get("font_family") if isinstance(ps_ov.get("typography"), dict) else None)
+            if ps_ff:
+                font_src = "paper_style"
+            elif raw_cfg.get("style_preset") or (isinstance(ps_rep, dict) and ps_rep.get("base_theme")):
+                font_src = "style_preset"
+
+        _record_field(
+            "panel_tags.font",
+            {
+                "effective": effective_panel_tags.get("font"),
+                "target": None if is_pres else js_entry.get("font_family"),
+                "source": font_src,
+            },
+        )
+        _record_field(
+            "panel_tags.bold",
+            {
+                "effective": effective_panel_tags.get("bold"),
+                "target": True if want_bold else None,
+                "source": "locked_user_config" if bold_locked else default_nonlocked_src,
+            },
+        )
+        _record_field(
+            "panel_tags.size_pt",
+            {
+                "effective": effective_panel_tags.get("size_pt"),
+                "target": None if is_pres else (official_pt if official_pt is not None else target_pt),
+                "source": "locked_user_config" if size_locked else default_nonlocked_src,
+            },
+        )
+
+        if not is_pres and pt_enabled:
+            eff_style = str(effective_panel_tags.get("style") or "").strip().lower()
+            if style_locked and target_case and target_case_policy != "either_bold":
+                eff_is_upper = eff_style in ("upper", "paren_upper")
+                want_is_upper = target_case in ("upper_bold", "paren_upper")
+                if eff_is_upper != want_is_upper:
+                    _add_conflict(
+                        "panel_tags.style",
+                        eff_style,
+                        target_style or target_case,
+                        "panel_tag_case_mismatch",
+                        f"Locked panel_tags.style={eff_style!r} conflicts with {spec_key} panel tag case ({js_entry.get('panel_label_style') or target_case}); remove panel_tags.style to inherit.",
+                    )
+            if bold_locked and want_bold and not bool(effective_panel_tags.get("bold", False)):
+                _add_conflict(
+                    "panel_tags.bold",
+                    False,
+                    True,
+                    "panel_tag_bold_mismatch",
+                    f"Locked panel_tags.bold=false conflicts with {spec_key} bold panel label requirement ({js_entry.get('panel_label_style') or target_case_policy}); set bold=true or omit to inherit.",
+                )
+            eff_pt = effective_panel_tags.get("size_pt")
+            if size_locked and eff_pt is not None:
+                eff_pt_f = float(eff_pt)
+                if official_pt is not None and abs(eff_pt_f - official_pt) > 0.05:
+                    _add_conflict(
+                        "panel_tags.size_pt",
+                        eff_pt_f,
+                        official_pt,
+                        "panel_tag_size_mismatch",
+                        f"Locked panel_tags.size_pt={eff_pt_f:g} pt differs from {spec_key} explicit panel label size ({official_pt:g} pt); remove panel_tags.size_pt to inherit.",
+                    )
+                elif js_entry.get("font_min_pt") is not None and eff_pt_f < float(js_entry["font_min_pt"]) - 0.05:
+                    _add_conflict(
+                        "panel_tags.size_pt",
+                        eff_pt_f,
+                        float(js_entry["font_min_pt"]),
+                        "below_min_font_pt",
+                        f"panel_tags.size_pt={eff_pt_f:g} pt is below {spec_key} minimum font size ({float(js_entry['font_min_pt']):g} pt).",
+                    )
+
+    if isinstance(effective_export_spec, dict):
+        dpi_locked = raw_export.get("dpi") is not None or raw_cfg.get("tif_dpi") is not None
+        eff_dpi = int(effective_export_spec.get("dpi") or 300)
+        dpi_is_rec = bool(js_entry.get("dpi_is_recommended", False)) if is_sf else False
+        raw_js_dpi = js_entry.get("dpi_halftone") if is_sf else None
+        target_min_dpi = max(300, int(raw_js_dpi)) if (raw_js_dpi is not None and not dpi_is_rec) else 300
+        rec_dpi = max(300, int(raw_js_dpi)) if (raw_js_dpi is not None and dpi_is_rec) else None
+        dpi_max = int(js_entry["dpi_max"]) if js_entry.get("dpi_max") is not None else None
+        _record_field(
+            "export.dpi",
+            {
+                "effective": eff_dpi,
+                "target_min": target_min_dpi,
+                "recommended_min": rec_dpi,
+                "max": dpi_max,
+                "source": "locked_user_config" if dpi_locked else default_nonlocked_src,
+            },
+        )
+        if not is_pres:
+            if eff_dpi < target_min_dpi:
+                _add_conflict(
+                    "export.dpi",
+                    eff_dpi,
+                    target_min_dpi,
+                    "below_min_dpi",
+                    f"export.dpi={eff_dpi} is below {spec_key} mandatory minimum ({target_min_dpi} DPI).",
+                )
+            elif dpi_max is not None and eff_dpi > dpi_max:
+                _add_conflict(
+                    "export.dpi",
+                    eff_dpi,
+                    dpi_max,
+                    "exceeds_max_dpi",
+                    f"export.dpi={eff_dpi} exceeds {spec_key} maximum allowed DPI ({dpi_max} DPI).",
+                )
+
+    return {
+        "requested": str(requested_journal_spec) if requested_journal_spec else spec_key,
+        "spec_id": spec_key,
+        "scope": scope,
+        "journal": str(js_entry.get("journal") or spec_key),
+        "publisher_id": js_entry.get("publisher_id"),
+        "evidence_status": js_entry.get("evidence_status"),
+        "is_publisher_fallback": is_pub_fb,
+        "disclaimer": js_entry.get("fallback_disclaimer"),
+        "inherited_fields": sorted(inherited_fields),
+        "locked_fields": sorted(locked_fields),
+        "conflicts": conflicts,
+        "fields": fields,
+    }
+
+
 def apply_journal_spec(theme_dict: Dict[str, Any], journal_spec: Optional[str]) -> Dict[str, Any]:
     """
     Apply an orthogonal journal physical layout & typography spec (`nature_single_89mm`,
@@ -1832,8 +2204,9 @@ def apply_journal_spec(theme_dict: Dict[str, Any], journal_spec: Optional[str]) 
     spec_key, js = resolve_journal_spec_entry(journal_spec)
     if spec_key is None or js is None:
         raise ValueError(
-            f"Unsupported journal_spec {journal_spec!r}; expected one of {VALID_JOURNAL_SPECS} "
-            "or a SciFigureAtlas journal name/abbr (e.g. 'jacs_single', 'am_double', 'science_2col')"
+            f"Unsupported journal_spec {journal_spec!r}; expected one of {VALID_JOURNAL_SPECS}, "
+            "a SciFigureAtlas journal name/abbr (e.g. 'jacs_single', 'am_double', 'science_2col'), "
+            "or a publisher family default (e.g. 'publisher:elsevier_double', 'publisher:wiley_double')"
         )
     if theme_dict.get("_journal_spec_applied") == spec_key:
         out["journal_spec"] = spec_key
@@ -3858,8 +4231,9 @@ def resolve_export_spec(
             js_key_dpi, js_entry_for_dpi = resolve_journal_spec_entry(journal_spec)
             if js_key_dpi is None:
                 raise ValueError(
-                    f"Unsupported journal_spec {journal_spec!r}; expected one of {VALID_JOURNAL_SPECS} "
-                    "or a SciFigureAtlas journal name/abbr (e.g. 'jacs_single', 'am_double', 'science_2col')"
+                    f"Unsupported journal_spec {journal_spec!r}; expected one of {VALID_JOURNAL_SPECS}, "
+                    "a SciFigureAtlas journal name/abbr (e.g. 'jacs_single', 'am_double', 'science_2col'), "
+                    "or a publisher family default (e.g. 'publisher:elsevier_double', 'publisher:wiley_double')"
                 )
     js_hard_min_dpi = 300
     js_rec_dpi: Optional[int] = None
@@ -4023,6 +4397,12 @@ def resolve_export_spec(
         advisories.append(
             f"Explicit export target_width_mm={target_width_mm:g}mm overrides journal_spec={journal_spec!r} export width."
         )
+    if js_is_scifigure and bool(js_entry_for_dpi.get("is_publisher_fallback", False)):
+        fb_note = str(
+            js_entry_for_dpi.get("fallback_disclaimer")
+            or f"journal_spec={journal_spec!r} uses a publisher-family default; verify final unlisted journal guidelines before submission."
+        )
+        advisories.append(fb_note)
     if js_is_scifigure and not js_dpi_is_recommended and dpi < js_hard_min_dpi:
         advisories.append(
             f"export.dpi={dpi} is below journal_spec={journal_spec!r} mandatory minimum ({js_hard_min_dpi} DPI)."
