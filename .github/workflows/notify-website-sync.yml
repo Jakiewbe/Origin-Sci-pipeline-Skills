@@ -1,0 +1,50 @@
+name: Notify PersonalWebsite Sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plugin.json'
+      - 'pyproject.toml'
+      - 'skills/origin-sci-pipeline/presets/chart_catalog.json'
+      - 'skills/origin-sci-pipeline/presets/scifigure_catalog.json'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: notify-website-sync
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    name: Dispatch PersonalWebsite sync
+    if: github.repository == 'Jakiewbe/Origin-Sci-pipeline-Skills'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger repository_dispatch on PersonalWebsite
+        env:
+          GH_HOST: github.com
+          GH_TOKEN: ${{ secrets.WEBSITE_SYNC_DISPATCH_TOKEN }}
+          SOURCE_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+          SOURCE_EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::notice::Secret WEBSITE_SYNC_DISPATCH_TOKEN is not configured; skipping immediate PersonalWebsite dispatch (daily schedule remains active)."
+            exit 0
+          fi
+          jq -nc \
+            --arg repo "$SOURCE_REPO" \
+            --arg sha "$SOURCE_SHA" \
+            --arg event "$SOURCE_EVENT" \
+            '{event_type:"upstream-release",client_payload:{source_repo:$repo,source_sha:$sha,source_event:$event}}' \
+            | gh api --method POST \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                repos/Jakiewbe/PersonalWebsite/dispatches --input -
+          echo "Dispatched upstream-release to Jakiewbe/PersonalWebsite for ${SOURCE_REPO}@${SOURCE_SHA}"
